@@ -305,7 +305,6 @@ pub const Writer = struct {
             .root_size = @intCast(graph.size(image_layout)),
             .root_type = root_type,
             .layout_digest = try self.layoutDigest(image_layout),
-            .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
         });
     }
 
@@ -344,7 +343,6 @@ pub const Writer = struct {
             .root_size = @intCast(image.graph.size(ret_layout)),
             .root_type = root_type,
             .layout_digest = try self.layoutDigest(ret_layout),
-            .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
         });
     }
 
@@ -644,7 +642,6 @@ pub const Writer = struct {
             .root_size = @intCast(graph.size(layout_idx)),
             .root_type = root_type,
             .layout_digest = try self.layoutDigest(layout_idx),
-            .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
         });
     }
 

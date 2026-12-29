@@ -1650,8 +1650,7 @@ pub const Program = struct {
     }
 
     /// Hash the value compile-time evaluation stored for root `root` of
-    /// `module_index`: an image by its digest, a value holding functions by
-    /// its graph, its modules named by checked key.
+    /// `module_index`, its modules named by link name.
     fn hashRootValue(self: *Program, hasher: *base.TypeDigestHasher, module_index: ModuleIndex, root: checked.ComptimeRootId) Allocator.Error!void {
         const view = self.module(module_index);
         const node = switch (view.view.compile_time_roots.root(root).payloadFor(.boxy)) {
@@ -1659,16 +1658,18 @@ pub const Program = struct {
             .fn_value, .pending, .unevaluated, .discarded, .expect, .runtime => invariant("a restored root has no stored Boxy value"),
         };
         const Context = struct {
-            module_key: [32]u8,
-            pub fn moduleDigest(_: @This(), digest: anytype) [32]u8 {
-                return digest.bytes;
+            modules: *const types.Modules,
+            pub fn moduleDigest(context: @This(), digest: checked.ModuleId) [32]u8 {
+                return context.modules.byKey(digest).link_name;
             }
-            pub fn fnValueDigest(context: @This(), _: check.ConstStore.ConstFnId) [32]u8 {
-                return context.module_key;
+            pub fn declarationOrdinal(context: @This(), digest: checked.ModuleId, source_decl: u32) u32 {
+                return context.modules.byKey(digest).types().sourceDeclarationOrdinal(source_decl);
             }
         };
+        var values: check.ConstStore.ConstStore.ValueHasher(Context) = .{ .store = view.view.const_store, .type_names = view.nameStore(), .scratch = self.allocator, .context = .{ .modules = &self.modules } };
+        defer values.deinit();
         var value_hasher = base.Sha256.init(.{});
-        try view.view.const_store.hashGraph(self.allocator, node, &value_hasher, Context{ .module_key = view.key.bytes });
+        try values.hashNode(&value_hasher, node);
         hasher.update(&value_hasher.finalResult());
     }
 

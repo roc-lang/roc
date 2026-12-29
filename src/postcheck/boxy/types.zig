@@ -2449,14 +2449,7 @@ pub const Converter = struct {
         if (self.store.decl_name_ids.get(decl)) |existing| return existing;
         const view = self.modules.get(decl.module);
         const decl_id = decl.decl.get().?;
-        const declaration = view.types().nominalDeclarationById(decl_id);
-        // Declarations sharing a name are told apart by their order, which
-        // the rest of the module's source leaves alone.
-        var ordinal: u32 = 0;
-        const name = view.types().nominalDeclarationName(declaration);
-        for (view.types().nominal_declarations[0..@backingInt(decl_id)]) |earlier| {
-            if (view.types().nominalDeclarationName(earlier) == name) ordinal += 1;
-        }
+        const ordinal = view.types().nominalDeclarationOrdinal(decl_id);
         return try self.store.internDeclName(decl, self.modules.linkName(decl.module), ordinal, text);
     }
 

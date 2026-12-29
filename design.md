@@ -37024,18 +37024,26 @@ it reads is that constant's image copied through the part's plan
 once (`ImageGraph.mergeEqualAllocations`). A literal argument root is an
 evaluated root.
 
-The image's digest is computed once, as the image is stored, over the
-identity of the type the value was stored at (`ConstTypeStore.identityDigest`:
-its structure, with tag and field names by their text and named types by
-their declaring module, name and arguments), the content digest of the root's
-layout (`layout.Digests`, a function of the layout's structure alone, the
-same in every program and on every target), the block, and the pointer
-offsets. Two values with one layout and one block at different types (`A` of
-`[A, B]` and `C` of `[C, D]`, or a `Celsius` and a `Fahrenheit` of one
-backing) are different values with different digests, so nothing keyed by a
-digest takes a renamed tag for an unchanged value. Everything that names the value by
-content reads that digest: a module's interface and object-input digests
-(`boxy_interface.Digests.hashRootValue`) never walk an imaged value. Object
+The image's digest is computed once, as the image is stored, over the content
+digest of the root's layout (`layout.Digests`, a function of the layout's
+structure alone, the same in every program and on every target), the block,
+and the pointer offsets. It names the block, so images of one layout and one
+block share it whatever types they were stored at. Everything that names the
+value by content hashes that digest and the type the value was stored at
+(`ConstStore.ValueHasher`): the type's structure, with tag and field names by
+their text and each nominal type by its declaring module, its name, its
+position among the module's declarations sharing that name, and its
+arguments. Two values with one layout and one block at different types (`A`
+of `[A, B]` and `C` of `[C, D]`, or a `Celsius` and a `Fahrenheit` of one
+backing) are different values, so nothing keyed on a value takes a renamed
+tag for an unchanged one. A module is named by its link name and a
+declaration by that position, never by the module's checked key or the
+declaration's statement: a checked key covers the bodies of everything the
+module imports, and a statement moves with any definition above it, so either
+would make a value change with an edit that leaves it alone (Caching Under
+`.boxy`). A module's interface and object-input digests
+(`boxy_interface.Digests`) hash values this way and never walk an imaged
+value, and hash each stored type once however many images hold it. Object
 keys are needed without a cache manager too: a runtime unit takes the object
 compile-time evaluation built in the same compilation by its key
 (`BuildEnv.boxyObjectWithKey`).

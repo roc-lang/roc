@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = base.Sha256;
 const CheckedArtifact = check.CheckedArtifact;
 const Artifact = CheckedArtifact.CheckedModuleArtifact;
-const ConstStore = check.ConstStore;
+const ConstStore = check.ConstStore.ConstStore;
 const canonical = check.CanonicalNames;
 const ModuleNames = eval.CompileTimeFinalization.ModuleNames;
 const EmbeddedUnits = @import("boxy_embedded_units.zig").Units;
@@ -166,13 +166,15 @@ pub const Digests = struct {
         var interface = Sha256.init(.{});
         interface.update("roc.boxy.interface.v2");
         interface.update(&self.nameOf(artifact.key.bytes));
-        try self.hashPublicSurface(&interface, artifact);
+        var values = self.valuesOf(artifact);
+        defer values.deinit();
+        try self.hashPublicSurface(&interface, artifact, &values);
         var object_input = Sha256.init(.{});
         object_input.update("roc.boxy.object_input.v1");
         object_input.update(&artifact.source_hash);
         object_input.update(&self.nameOf(artifact.key.bytes));
         object_input.update(&CheckedArtifact.checkingContextPolicyHash(artifact.checking_context_identity));
-        try self.hashStoredValues(&object_input, artifact, .every_root);
+        try self.hashStoredValues(&object_input, artifact, &values, .every_root);
         return .{ .interface = interface, .object_input = object_input };
     }
 
@@ -229,8 +231,16 @@ pub const Digests = struct {
             .methods => try self.hashMethods(hasher, artifact),
             .defaults => hasher.update(std.mem.asBytes(&@as(u32, @intCast(try artifact.bodies().defaultExprCount(self.gpa))))),
             .nominals => try self.hashNominals(hasher, artifact),
-            .consts => try self.hashConsts(hasher, artifact),
-            .values => try self.hashStoredValues(hasher, artifact, .read_by_importers),
+            .consts => {
+                var values = self.valuesOf(artifact);
+                defer values.deinit();
+                try self.hashConsts(hasher, artifact, &values);
+            },
+            .values => {
+                var values = self.valuesOf(artifact);
+                defer values.deinit();
+                try self.hashStoredValues(hasher, artifact, &values, .read_by_importers);
+            },
             .imports => for (artifact.direct_import_module_keys.items()) |key| {
                 const imported = self.artifactOf(key.bytes);
                 hasher.update(&try self.interfaceOfLocked(imported));
@@ -283,8 +293,10 @@ pub const Digests = struct {
     /// trace of two builds shows which part an edit changed. Called with
     /// the mutex held.
     fn traceObjectInput(self: *Digests, artifact: *const Artifact, digest: Digest) Allocator.Error!void {
+        var value_hasher = self.valuesOf(artifact);
+        defer value_hasher.deinit();
         var values = Sha256.init(.{});
-        try self.hashStoredValues(&values, artifact, .every_root);
+        try self.hashStoredValues(&values, artifact, &value_hasher, .every_root);
         var imports = Sha256.init(.{});
         for (artifact.direct_import_module_keys.items()) |key| {
             const imported = self.artifactOf(key.bytes);
@@ -315,14 +327,14 @@ pub const Digests = struct {
     /// interface (its names, schemes, nominal backings and method bindings),
     /// what checking's commit derives from bodies for callers, the workers
     /// they name, and the stored values they restore.
-    fn hashPublicSurface(self: *Digests, hasher: *Sha256, artifact: *const Artifact) Allocator.Error!void {
+    fn hashPublicSurface(self: *Digests, hasher: *Sha256, artifact: *const Artifact, values: *ValueHasher) Allocator.Error!void {
         hasher.update(&artifact.moduleEnvConst().checking_dependency.digest);
         self.hashBindings(hasher, artifact);
         try self.hashMethods(hasher, artifact);
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(try artifact.bodies().defaultExprCount(self.gpa)))));
         try self.hashNominals(hasher, artifact);
-        try self.hashConsts(hasher, artifact);
-        try self.hashStoredValues(hasher, artifact, .read_by_importers);
+        try self.hashConsts(hasher, artifact, values);
+        try self.hashStoredValues(hasher, artifact, values, .read_by_importers);
     }
 
     fn hashBindings(self: *Digests, hasher: *Sha256, artifact: *const Artifact) void {
@@ -447,15 +459,15 @@ pub const Digests = struct {
     /// by its own module's code, whose object holds its value. A function
     /// value compile-time evaluation stored for an exposed constant is read
     /// whatever its template says.
-    fn hashConsts(self: *Digests, hasher: *Sha256, artifact: *const Artifact) Allocator.Error!void {
+    fn hashConsts(self: *Digests, hasher: *Sha256, artifact: *const Artifact, values: *ValueHasher) Allocator.Error!void {
         for (artifact.exported_const_templates.templates.items()) |exported| {
-            try self.hashConstTemplate(hasher, artifact, exported.template);
+            try self.hashConstTemplate(hasher, artifact, values, exported.template);
             const root_id = switch (exported.template.owner) {
                 .top_level_binding => |top_level| artifact.compile_time_roots.lookupIdByPattern(top_level.pattern) orelse continue,
                 .hoisted_root => continue,
             };
             const root = artifact.compile_time_roots.root(root_id);
-            if (root.boxy_value != null) try self.hashRootValue(hasher, artifact, root);
+            if (root.boxy_value != null) try hashRootValue(hasher, values, root);
         }
     }
 
@@ -487,7 +499,7 @@ pub const Digests = struct {
 
     /// How an importer reads a constant: the value stored for it, or the
     /// entry procedure of one compile-time evaluation did not store.
-    fn hashConstTemplate(self: *Digests, hasher: *Sha256, artifact: *const Artifact, template: CheckedArtifact.ConstTemplate) Allocator.Error!void {
+    fn hashConstTemplate(self: *Digests, hasher: *Sha256, artifact: *const Artifact, values: *ValueHasher, template: CheckedArtifact.ConstTemplate) Allocator.Error!void {
         hashTag(hasher, @tagName(std.meta.activeTag(template.state)));
         switch (template.state) {
             .eval_template => |eval_template| self.hashTemplateRef(hasher, artifact, eval_template.entry_template),
@@ -496,7 +508,7 @@ pub const Digests = struct {
                     .hoisted_root => |hoisted| (artifact.hoisted_constants.lookupByRoot(hoisted.root) orelse return).root,
                     .top_level_binding => |top_level| artifact.compile_time_roots.lookupIdByPattern(top_level.pattern) orelse return,
                 };
-                try self.hashRootValue(hasher, artifact, artifact.compile_time_roots.root(root));
+                try hashRootValue(hasher, values, artifact.compile_time_roots.root(root));
             },
             .reserved, .unimplemented => {},
         }
@@ -514,7 +526,7 @@ pub const Digests = struct {
 
     /// The values of `artifact`'s compile-time roots in `scope`. A module's
     /// own object stores all of them.
-    fn hashStoredValues(self: *Digests, hasher: *Sha256, artifact: *const Artifact, scope: RootScope) Allocator.Error!void {
+    fn hashStoredValues(_: *Digests, hasher: *Sha256, artifact: *const Artifact, values: *ValueHasher, scope: RootScope) Allocator.Error!void {
         for (artifact.compile_time_roots.roots.items()) |root| {
             switch (scope) {
                 .every_root => {},
@@ -527,41 +539,40 @@ pub const Digests = struct {
                     .constant, .hoisted_constant, .hoisted_validation, .expect, .numeral_conversion, .quote_conversion, .interpolation_conversion, .repl_expr => continue,
                 },
             }
-            try self.hashRootValue(hasher, artifact, root);
+            try hashRootValue(hasher, values, root);
         }
     }
 
-    fn hashRootValue(self: *Digests, hasher: *Sha256, artifact: *const Artifact, root: CheckedArtifact.CompileTimeRoot) Allocator.Error!void {
-        const context: ValueContext = .{ .digests = self, .artifact = artifact };
+    fn hashRootValue(hasher: *Sha256, values: *ValueHasher, root: CheckedArtifact.CompileTimeRoot) Allocator.Error!void {
         const payload = root.payloadFor(.boxy);
         hashTag(hasher, @tagName(std.meta.activeTag(payload)));
         switch (payload) {
-            // A value that is data alone names itself by the digest its
-            // image was stored with, which nothing recomputes.
-            .const_node => |node| if (artifact.const_store.imageOf(node)) |image| {
-                hashTag(hasher, "image");
-                hasher.update(&artifact.const_store.image(image).digest);
-            } else try artifact.const_store.hashGraph(self.gpa, node, hasher, context),
-            .fn_value => |id| hasher.update(&context.fnValueDigest(id)),
+            .const_node => |node| try values.hashNode(hasher, node),
+            .fn_value => base.invariant("a Boxy root's value is a specialized function", .{}),
             .pending, .unevaluated, .discarded, .expect, .runtime => {},
         }
     }
+
+    /// Hashes the values `artifact` stored.
+    fn valuesOf(self: *Digests, artifact: *const Artifact) ValueHasher {
+        return .{ .store = &artifact.const_store, .type_names = &artifact.canonical_names, .scratch = self.gpa, .context = .{ .digests = self } };
+    }
 };
 
-/// How `ConstStore.hashGraph` names what a value refers to outside itself.
+const ValueHasher = ConstStore.ValueHasher(ValueContext);
+
+/// How a hashed value names the modules it refers to: by link name, which an
+/// edit to a module's bodies, or to those of anything it imports, leaves
+/// alone.
 const ValueContext = struct {
     digests: *Digests,
-    artifact: *const Artifact,
 
     pub fn moduleDigest(self: ValueContext, module: check.CheckedArtifact.CheckedModuleDigest) Digest {
         return self.digests.nameOf(module.bytes);
     }
 
-    /// A stored function's evidence names types by canonical key, which
-    /// names their modules by content, so a function value changes with its
-    /// own module's key.
-    pub fn fnValueDigest(self: ValueContext, _: ConstStore.ConstFnId) Digest {
-        return self.artifact.key.bytes;
+    pub fn declarationOrdinal(self: ValueContext, module: check.CheckedArtifact.CheckedModuleDigest, source_decl: u32) u32 {
+        return self.digests.artifactOf(module.bytes).typesView().sourceDeclarationOrdinal(source_decl);
     }
 };
 

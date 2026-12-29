@@ -15859,6 +15859,49 @@ test "Boxy edits to what an importer reads rebuild the importer" {
     try expectLeafEdit(allocator, &tmp, path, cache, "spare : I64 -> I64\nspare = |n|", "spared : I64 -> I64\nspared = |n|", false, 240);
 }
 
+test "Boxy constants of nominal types leave their module's object alone when an import's body is edited" {
+    if (is_freestanding) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeEditLoopFixture(&tmp);
+    // `Mid` holds constants of a nominal type it declares, of one `Leaf`
+    // declares, and of a list and a tag union of them.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Mid.roc", .data =
+        \\module [run, shade]
+        \\import Leaf
+        \\
+        \\Shade := { depth : I64 }
+        \\
+        \\shade : Shade
+        \\shade = { depth: 1000 }
+        \\
+        \\start : Leaf.Counter
+        \\start = { n: 2000 }
+        \\
+        \\steps : List([Shaded(Shade), Counted(Leaf.Counter)])
+        \\steps = [Shaded({ depth: 1 }), Counted({ n: 2 }), Counted({ n: 3 })]
+        \\
+        \\run : I64 -> I64
+        \\run = |n| Leaf.bump(n) + shade.depth + start.get() + List.len(steps).to_i64_wrap()
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "app.roc", allocator);
+    defer allocator.free(path);
+    const cache = try tmp.dir.realPathFileAlloc(std.testing.io, "cache", allocator);
+    defer allocator.free(cache);
+    // 20 + 1000 + 2000 + 3
+    const cold = try runEditLoop(allocator, path, cache);
+    try std.testing.expectEqual(@as(?bool, false), cold.mid_restored);
+    try std.testing.expectEqual(@as(?i64, 3023), cold.answer);
+
+    // A private helper's body.
+    try expectLeafEdit(allocator, &tmp, path, cache, "helper = |n| n + 1", "helper = |n| n + 2", true, 3033);
+    // A new private function above `Counter`, which moves its declaration.
+    try expectLeafEdit(allocator, &tmp, path, cache, "helper : I64 -> I64\n", "extra : I64 -> I64\nextra = |s| s * 3\n\nhelper : I64 -> I64\n", true, 3033);
+    // A new private type above it.
+    try expectLeafEdit(allocator, &tmp, path, cache, "helper : I64 -> I64\n", "Extra := [One, Two]\n\nhelper : I64 -> I64\n", true, 3033);
+}
+
 test "Boxy private constants are no part of what importers are keyed on" {
     if (is_freestanding) return error.SkipZigTest;
     const allocator = std.testing.allocator;

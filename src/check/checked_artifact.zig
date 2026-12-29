@@ -5290,6 +5290,26 @@ pub const CheckedTypeStoreView = struct {
         };
     }
 
+    /// The position of declaration `id` among the module's declarations
+    /// sharing its name, which the rest of the module's source leaves alone.
+    pub fn nominalDeclarationOrdinal(self: *const CheckedTypeStoreView, id: CheckedNominalDeclarationId) u32 {
+        const name = self.nominalDeclarationName(self.nominalDeclarationById(id));
+        var ordinal: u32 = 0;
+        for (self.nominal_declarations[0..@backingInt(id)]) |earlier| {
+            if (self.nominalDeclarationName(earlier) == name) ordinal += 1;
+        }
+        return ordinal;
+    }
+
+    /// `nominalDeclarationOrdinal` of the module's declaration at statement
+    /// `source_decl`.
+    pub fn sourceDeclarationOrdinal(self: *const CheckedTypeStoreView, source_decl: u32) u32 {
+        for (self.nominal_declarations) |declaration| {
+            if (declaration.nominal.source_decl == source_decl) return self.nominalDeclarationOrdinal(declaration.id);
+        }
+        base.invariant("a stored type names a statement that declares no nominal type of its module", .{});
+    }
+
     pub fn nominalDeclarationById(
         self: *const CheckedTypeStoreView,
         id: CheckedNominalDeclarationId,

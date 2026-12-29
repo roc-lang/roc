@@ -657,9 +657,10 @@ pub const ConstImage = struct {
     /// The content digest (`layout.digest`) of the value's layout, which is
     /// a function of its structure alone, the same in every program.
     layout_digest: [32]u8,
-    /// The digest of the value: of `layout_digest`, the bytes, and the
+    /// The digest of the block: of `layout_digest`, the bytes, and the
     /// pointer offsets, computed once as the image is written. Everything
-    /// that names the value by content reads it from here.
+    /// that names the value by content reads it from here, with `root_type`
+    /// where the type matters (`ConstStore.ValueHasher`).
     digest: [32]u8,
 };
 
@@ -926,70 +927,6 @@ pub const ConstTypeStore = struct {
             .erased => |index| .{ .erased = self.erased_pool.items()[index] },
             inline .primitive, .record, .tuple, .tag_union, .list, .box, .func, .zst => |payload, tag| @unionInit(ConstType, @tagName(tag), payload),
         };
-    }
-
-    /// The identity of stored type `root` as the type of a value: its
-    /// structure, with record field and tag names by their text and each
-    /// named type by its declaring module, its name, its declaring
-    /// statement and its arguments, in `names`. A named type's backing is
-    /// its declaration's, which its declaring module's identity covers.
-    pub fn identityDigest(self: *const ConstTypeStore, allocator: Allocator, type_names: *const names.CanonicalNameStore, root: ConstTypeId) Allocator.Error![32]u8 {
-        var hasher = base.Sha256.init(.{});
-        hasher.update("roc.const.type.v1");
-        var pending: std.ArrayList(ConstTypeId) = .empty;
-        defer pending.deinit(allocator);
-        try pending.append(allocator, root);
-        while (pending.pop()) |id| {
-            const ty = self.get(id);
-            hasher.update(@tagName(std.meta.activeTag(ty)));
-            hasher.update(&[_]u8{0});
-            // Children are pushed in reverse, so they are hashed in order.
-            const start = pending.items.len;
-            switch (ty) {
-                .zst => {},
-                .primitive => |primitive| hasher.update(@tagName(primitive)),
-                .erased => |digest| hasher.update(std.mem.asBytes(&digest)),
-                .list, .box => |item| try pending.append(allocator, item),
-                .tuple => |items| try pending.appendSlice(allocator, self.typeSpan(items)),
-                .func => |func| {
-                    try pending.appendSlice(allocator, self.typeSpan(func.args));
-                    try pending.append(allocator, func.ret);
-                    hasher.update(std.mem.asBytes(&func.args.len));
-                },
-                .record => |fields| {
-                    hasher.update(std.mem.asBytes(&fields.len));
-                    for (self.fieldSpan(fields)) |field| {
-                        hashIdentityText(&hasher, type_names.recordFieldLabelText(field.name));
-                        try pending.append(allocator, field.ty);
-                    }
-                },
-                .tag_union => |tags| {
-                    hasher.update(std.mem.asBytes(&tags.len));
-                    for (self.tagSpan(tags)) |tag| {
-                        hashIdentityText(&hasher, type_names.tagLabelText(tag.name));
-                        const payloads = self.typeSpan(tag.payloads);
-                        hasher.update(std.mem.asBytes(&payloads.len));
-                        try pending.appendSlice(allocator, payloads);
-                    }
-                },
-                .named => |named| {
-                    hasher.update(&named.named_type.module.bytes);
-                    hashIdentityText(&hasher, type_names.typeNameText(named.def.type_name));
-                    const decl: u32 = if (named.def.source_decl.get()) |decl| decl + 1 else 0;
-                    hasher.update(std.mem.asBytes(&decl));
-                    const args = self.typeSpan(named.args);
-                    hasher.update(std.mem.asBytes(&args.len));
-                    try pending.appendSlice(allocator, args);
-                },
-            }
-            std.mem.reverse(ConstTypeId, pending.items[start..]);
-        }
-        return hasher.finalResult();
-    }
-
-    fn hashIdentityText(hasher: *base.Sha256, text: []const u8) void {
-        hasher.update(std.mem.asBytes(&@as(u64, text.len)));
-        hasher.update(text);
     }
 
     pub fn typeSpan(self: *const ConstTypeStore, range: ConstRange) []const ConstTypeId {
@@ -1541,18 +1478,16 @@ pub const ConstStore = struct {
         root_size: u32,
         root_type: ConstTypeId,
         layout_digest: [32]u8,
-        /// The identity of `root_type` (`ConstTypeStore.identityDigest`).
-        type_digest: [32]u8,
     };
 
-    /// The digest of an image: of its type's identity, its layout digest,
-    /// block and pointer offsets. Two values with the same layout and bytes
-    /// at different types (`[A, B]` and `[C, D]`, or two nominal types with
-    /// one backing) are different values, so their digests differ.
+    /// The digest of an image: of its layout digest, block and pointer
+    /// offsets. It names the block, not the value: two values with the same
+    /// layout and bytes at different types (`[A, B]` and `[C, D]`, or two
+    /// nominal types with one backing) share it, and `ValueHasher` names the
+    /// type beside it.
     pub fn imageDigest(input: ImageInput) [32]u8 {
         var hasher = base.Sha256.init(.{});
-        hasher.update("roc.const.image.v2");
-        hasher.update(&input.type_digest);
+        hasher.update("roc.const.image.v3");
         hasher.update(&input.layout_digest);
         hasher.update(std.mem.asBytes(&input.root_size));
         hasher.update(std.mem.asBytes(&@as(u64, input.bytes.len)));
@@ -2077,9 +2012,10 @@ pub const ConstStore = struct {
     /// Structural equality of two value graphs: scalars bitwise, blob and tag
     /// bytes, children in order, and named types by declaring module. A named
     /// type's checked occurrence (`named_type.ty`) is provenance, not value
-    /// identity. Function values are never equal; no compared graph holds one.
+    /// identity. An image is compared as its block, without the type it was
+    /// stored at. Function values are never equal; no compared graph holds one.
     /// The walk's own tables live in `scratch`, never in either store's
-    /// allocator, for the reason `hashGraph` gives.
+    /// allocator, for the reason `ValueHasher` gives.
     pub fn graphEql(self: *const ConstStore, scratch: Allocator, root: ConstNodeId, other: *const ConstStore, other_root: ConstNodeId) Allocator.Error!bool {
         const Pair = struct { left: ConstNodeId, right: ConstNodeId };
         var seen = std.AutoHashMap(Pair, void).init(scratch);
@@ -2148,76 +2084,185 @@ pub const ConstStore = struct {
         return recipe[positions_at + 4 + @as(usize, position_count) * 4 ..];
     }
 
-    /// Feed `root`'s value into `hasher`, shared nodes once each. Equal
-    /// values built the same way feed equal bytes whatever their node ids.
-    /// `context.moduleDigest` gives the bytes naming a nominal type's module,
-    /// and `context.fnValueDigest` the bytes naming a stored function.
-    /// The walk's own tables live in `scratch`, never in the store's
+    /// Hashes stored values of one store by content: equal values at equal
+    /// types feed equal bytes, whatever their node and type ids and wherever
+    /// in their modules their types are declared. The values are ones a
+    /// `.boxy` reader takes (`CompileTimeRoot.payloadFor`), whose functions
+    /// are recipes.
+    ///
+    /// `Context` names what a value refers to outside the store.
+    /// `moduleDigest(module: names.CheckedModuleDigest) [32]u8` gives the
+    /// bytes naming a module, and `declarationOrdinal(module:
+    /// names.CheckedModuleDigest, source_decl: u32) u32` the position of the
+    /// nominal declaration at a statement of it among the module's
+    /// declarations sharing its name.
+    ///
+    /// The walks' own tables live in `scratch`, never in the store's
     /// allocator: a completed store is read from any thread, while its
     /// allocator can be a single-threaded arena owned by its module (a
     /// reopened cache entry's evaluation columns, a pairing overlay).
-    pub fn hashGraph(
-        self: *const ConstStore,
-        scratch: Allocator,
-        root: ConstNodeId,
-        hasher: *base.Sha256,
-        context: anytype,
-    ) Allocator.Error!void {
-        var ordinals = collections.DenseMap(ConstNodeId, u32).init(scratch);
-        defer ordinals.deinit();
-        var next_ordinal: u32 = 0;
-        var pending = std.ArrayList(ConstNodeId).empty;
-        defer pending.deinit(scratch);
-        try pending.append(scratch, root);
-        while (pending.pop()) |node| {
-            const entry = try ordinals.getOrPut(node);
-            if (entry.found_existing) {
-                hasher.update("seen");
-                hasher.update(std.mem.asBytes(&entry.value_ptr.*));
-                continue;
+    pub fn ValueHasher(comptime Context: type) type {
+        return struct {
+            const Self = @This();
+
+            store: *const ConstStore,
+            /// The names the store's types are written in.
+            type_names: *const names.CanonicalNameStore,
+            scratch: Allocator,
+            context: Context,
+            /// The digest of each image type hashed so far.
+            types: std.AutoHashMapUnmanaged(ConstTypeId, [32]u8) = .empty,
+
+            pub fn deinit(self: *Self) void {
+                self.types.deinit(self.scratch);
             }
-            entry.value_ptr.* = next_ordinal;
-            next_ordinal += 1;
-            const value = self.get(node);
-            hasher.update(@tagName(std.meta.activeTag(value)));
-            hasher.update(&[_]u8{0});
-            switch (value) {
-                .pending => {},
-                .image => |id| hasher.update(&self.image(id).digest),
-                .fn_value => |id| hasher.update(&context.fnValueDigest(id)),
-                inline .crash, .checked_error => |str| hashBytes(hasher, self.blobData(str)),
-                .box => |payload| try pending.append(scratch, payload),
-                .nominal => |nominal| {
-                    hasher.update(&context.moduleDigest(nominal.named_type.module));
-                    try pending.append(scratch, nominal.backing);
-                },
-                .list => |list| {
-                    hasher.update(std.mem.asBytes(&list.capacity));
-                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(list.items.len))));
-                    try pending.appendSlice(scratch, list.items);
-                },
-                inline .tuple, .record => |items| {
-                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(items.len))));
-                    try pending.appendSlice(scratch, items);
-                },
-                .boxy_fn => |function| {
-                    // The recipe names its modules by checked key; the
-                    // identity names them as `context` does.
-                    const recipe = self.blobData(function.recipe);
-                    const keys = recipeModuleKeys(recipe);
-                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(keys.len))));
-                    for (keys) |key| hasher.update(&context.moduleDigest(.{ .bytes = key }));
-                    hashBytes(hasher, recipeBody(recipe));
-                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(function.captures.len))));
-                    try pending.appendSlice(scratch, function.captures);
-                },
-                .tag => |tag| {
-                    hashBytes(hasher, tag.tag_name);
-                    hasher.update(std.mem.asBytes(&@as(u32, @intCast(tag.payloads.len))));
-                    try pending.appendSlice(scratch, tag.payloads);
-                },
+
+            /// Feed the value of `root` into `hasher`, shared nodes once each.
+            pub fn hashNode(self: *Self, hasher: *base.Sha256, root: ConstNodeId) Allocator.Error!void {
+                const store = self.store;
+                // Most values are data alone, which is one node.
+                if (store.imageOf(root)) |id| {
+                    hashNodeTag(hasher, .image);
+                    return try self.hashImage(hasher, id);
+                }
+                const scratch = self.scratch;
+                var ordinals = collections.DenseMap(ConstNodeId, u32).init(scratch);
+                defer ordinals.deinit();
+                var next_ordinal: u32 = 0;
+                var pending = std.ArrayList(ConstNodeId).empty;
+                defer pending.deinit(scratch);
+                try pending.append(scratch, root);
+                while (pending.pop()) |node| {
+                    const entry = try ordinals.getOrPut(node);
+                    if (entry.found_existing) {
+                        hasher.update("seen");
+                        hasher.update(std.mem.asBytes(&entry.value_ptr.*));
+                        continue;
+                    }
+                    entry.value_ptr.* = next_ordinal;
+                    next_ordinal += 1;
+                    const value = store.get(node);
+                    hashNodeTag(hasher, value);
+                    switch (value) {
+                        .pending => {},
+                        .image => |id| try self.hashImage(hasher, id),
+                        .fn_value => constStoreInvariant("a hashed value holds a specialized function"),
+                        inline .crash, .checked_error => |str| hashBytes(hasher, store.blobData(str)),
+                        .box => |payload| try pending.append(scratch, payload),
+                        .nominal => |nominal| {
+                            hasher.update(&self.context.moduleDigest(nominal.named_type.module));
+                            try pending.append(scratch, nominal.backing);
+                        },
+                        .list => |list| {
+                            hasher.update(std.mem.asBytes(&list.capacity));
+                            hasher.update(std.mem.asBytes(&@as(u32, @intCast(list.items.len))));
+                            try pending.appendSlice(scratch, list.items);
+                        },
+                        inline .tuple, .record => |items| {
+                            hasher.update(std.mem.asBytes(&@as(u32, @intCast(items.len))));
+                            try pending.appendSlice(scratch, items);
+                        },
+                        .boxy_fn => |function| {
+                            // The recipe names its modules by checked key; the
+                            // identity names them as the context does.
+                            const recipe = store.blobData(function.recipe);
+                            const keys = recipeModuleKeys(recipe);
+                            hasher.update(std.mem.asBytes(&@as(u32, @intCast(keys.len))));
+                            for (keys) |key| hasher.update(&self.context.moduleDigest(.{ .bytes = key }));
+                            hashBytes(hasher, recipeBody(recipe));
+                            hasher.update(std.mem.asBytes(&@as(u32, @intCast(function.captures.len))));
+                            try pending.appendSlice(scratch, function.captures);
+                        },
+                        .tag => |tag| {
+                            hashBytes(hasher, tag.tag_name);
+                            hasher.update(std.mem.asBytes(&@as(u32, @intCast(tag.payloads.len))));
+                            try pending.appendSlice(scratch, tag.payloads);
+                        },
+                    }
+                }
             }
-        }
+
+            fn hashNodeTag(hasher: *base.Sha256, tag: std.meta.Tag(ConstValue)) void {
+                hasher.update(@tagName(tag));
+                hasher.update(&[_]u8{0});
+            }
+
+            /// Feed the value image `id` holds into `hasher`: its block, by
+            /// the digest it was stored with, and its type.
+            fn hashImage(self: *Self, hasher: *base.Sha256, id: ConstImageId) Allocator.Error!void {
+                const stored = self.store.image(id);
+                hasher.update(&stored.digest);
+                hasher.update(&try self.typeDigest(stored.root_type));
+            }
+
+            /// The digest of stored type `root` as the type of a value: its
+            /// structure, with record field and tag names by their text and
+            /// each named type by its declaring module, its name, its
+            /// position among that module's declarations of the name, and
+            /// its arguments. A named type's backing is its declaration's,
+            /// which its declaring module's identity covers.
+            fn typeDigest(self: *Self, root: ConstTypeId) Allocator.Error![32]u8 {
+                if (self.types.get(root)) |known| return known;
+                const type_store = &self.store.type_store;
+                const scratch = self.scratch;
+                var hasher = base.Sha256.init(.{});
+                hasher.update("roc.const.type.v2");
+                var pending: std.ArrayList(ConstTypeId) = .empty;
+                defer pending.deinit(scratch);
+                try pending.append(scratch, root);
+                while (pending.pop()) |id| {
+                    const ty = type_store.get(id);
+                    hasher.update(@tagName(std.meta.activeTag(ty)));
+                    hasher.update(&[_]u8{0});
+                    // Children are pushed in reverse, so they are hashed in order.
+                    const start = pending.items.len;
+                    switch (ty) {
+                        .zst => {},
+                        .primitive => |primitive| hasher.update(@tagName(primitive)),
+                        .erased => |digest| hasher.update(std.mem.asBytes(&digest)),
+                        .list, .box => |item| try pending.append(scratch, item),
+                        .tuple => |items| {
+                            hasher.update(std.mem.asBytes(&items.len));
+                            try pending.appendSlice(scratch, type_store.typeSpan(items));
+                        },
+                        .func => |func| {
+                            try pending.appendSlice(scratch, type_store.typeSpan(func.args));
+                            try pending.append(scratch, func.ret);
+                            hasher.update(std.mem.asBytes(&func.args.len));
+                        },
+                        .record => |fields| {
+                            hasher.update(std.mem.asBytes(&fields.len));
+                            for (type_store.fieldSpan(fields)) |field| {
+                                hashBytes(&hasher, self.type_names.recordFieldLabelText(field.name));
+                                try pending.append(scratch, field.ty);
+                            }
+                        },
+                        .tag_union => |tags| {
+                            hasher.update(std.mem.asBytes(&tags.len));
+                            for (type_store.tagSpan(tags)) |tag| {
+                                hashBytes(&hasher, self.type_names.tagLabelText(tag.name));
+                                const payloads = type_store.typeSpan(tag.payloads);
+                                hasher.update(std.mem.asBytes(&payloads.len));
+                                try pending.appendSlice(scratch, payloads);
+                            }
+                        },
+                        .named => |named| {
+                            const source_decl = named.def.source_decl.get() orelse constStoreInvariant("a hashed value's nominal type names no declaring statement");
+                            hasher.update(&self.context.moduleDigest(named.named_type.module));
+                            hashBytes(&hasher, self.type_names.typeNameText(named.def.type_name));
+                            hasher.update(std.mem.asBytes(&@as(u32, self.context.declarationOrdinal(named.named_type.module, source_decl))));
+                            const args = type_store.typeSpan(named.args);
+                            hasher.update(std.mem.asBytes(&args.len));
+                            try pending.appendSlice(scratch, args);
+                        },
+                    }
+                    std.mem.reverse(ConstTypeId, pending.items[start..]);
+                }
+                const digest = hasher.finalResult();
+                try self.types.put(scratch, root, digest);
+                return digest;
+            }
+        };
     }
 
     pub fn verifyComplete(self: *const ConstStore) Allocator.Error!void {
@@ -2393,7 +2438,7 @@ fn constStoreInvariant(comptime message: []const u8) noreturn {
 /// "Constant Pool"). A store is registered once; an image it stores after
 /// registration is indexed at the first lookup that misses, so the index
 /// follows stores evaluation is still filling. Equal digests name equal
-/// images, so whichever store an image is found in, it is the same image.
+/// blocks, so whichever store an image is found in, it is the same block.
 pub const ImageIndex = struct {
     allocator: Allocator,
     stores: std.ArrayList(*const ConstStore) = .empty,
@@ -2645,57 +2690,70 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     try std.testing.expect(!try ConstStore.evidenceFramesValid(std.testing.allocator, corrupt_range));
 }
 
-test "an image's digest covers its type: equal bytes at unions with other tag names, or nominal types, differ" {
+test "a hashed image covers its type: equal blocks at other tag names, nominal types, modules or declarations differ" {
     const gpa = std.testing.allocator;
     var type_names = names.NameStore.init(gpa);
     defer type_names.deinit();
-    var types = ConstTypeStore.init(gpa);
-    defer types.deinit();
-    const a = try type_names.internTagLabel("A");
-    const b = try type_names.internTagLabel("B");
-    const c = try type_names.internTagLabel("C");
-    const d = try type_names.internTagLabel("D");
-    const ab = try types.append(.{ .tag_union = try types.appendTagSpan(&.{
-        .{ .name = a, .checked_name = a, .payloads = .{} },
-        .{ .name = b, .checked_name = b, .payloads = .{} },
-    }) });
-    const cd = try types.append(.{ .tag_union = try types.appendTagSpan(&.{
-        .{ .name = c, .checked_name = c, .payloads = .{} },
-        .{ .name = d, .checked_name = d, .payloads = .{} },
-    }) });
-    const ab_again = try types.append(.{ .tag_union = try types.appendTagSpan(&.{
-        .{ .name = a, .checked_name = a, .payloads = .{} },
-        .{ .name = b, .checked_name = b, .payloads = .{} },
-    }) });
-    const u8_ty = try types.append(.{ .primitive = .u8 });
-    const module: [32]u8 = @splat(0x11);
-    var nominals: [2]ConstTypeId = undefined;
-    for (&nominals, [_][]const u8{ "Celsius", "Fahrenheit" }) |*nominal, name| nominal.* = try types.append(.{ .named = .{
-        .named_type = .{ .module = .{} },
-        .def = .{ .module = try type_names.internModuleIdentity(&module), .type_name = try type_names.internTypeName(name) },
-        .kind = .nominal,
-        .args = .{},
-        .backing = .some(.{ .ty = u8_ty, .use = .inspectable }),
-    } });
+    var store = ConstStore.init(gpa);
+    defer store.deinit();
+    const Fixture = struct {
+        type_names: *names.NameStore,
+        store: *ConstStore,
 
-    const digest = struct {
-        fn of(store: *const ConstTypeStore, store_names: *const names.NameStore, ty: ConstTypeId) Allocator.Error![32]u8 {
-            const bytes = [_]u8{0};
-            return ConstStore.imageDigest(.{
-                .bytes = &bytes,
+        fn tags(self: @This(), first: []const u8, second: []const u8) Allocator.Error!ConstTypeId {
+            const a = try self.type_names.internTagLabel(first);
+            const b = try self.type_names.internTagLabel(second);
+            return try self.store.type_store.append(.{ .tag_union = try self.store.type_store.appendTagSpan(&.{
+                .{ .name = a, .checked_name = a, .payloads = .{} },
+                .{ .name = b, .checked_name = b, .payloads = .{} },
+            }) });
+        }
+
+        /// The nominal type `name` declared at statement `source_decl` of a
+        /// module whose checked key is `key` repeated.
+        fn nominal(self: @This(), key: [32]u8, name: []const u8, source_decl: u32) Allocator.Error!ConstTypeId {
+            return try self.store.type_store.append(.{ .named = .{
+                .named_type = .{ .module = .{ .bytes = key } },
+                .def = .{ .module = try self.type_names.internModuleIdentity(&key), .type_name = try self.type_names.internTypeName(name), .source_decl = .some(source_decl) },
+                .kind = .nominal,
+                .args = .{},
+                .backing = .some(.{ .ty = try self.store.type_store.append(.{ .primitive = .u8 }), .use = .inspectable }),
+            } });
+        }
+
+        /// The hash of a one-byte image stored at `ty`.
+        fn hash(self: @This(), ty: ConstTypeId) Allocator.Error![32]u8 {
+            const node = try self.store.appendImage(.{
+                .bytes = &.{0},
                 .pointers = &.{},
                 .alignment = 1,
                 .root_size = 1,
                 .root_type = ty,
                 .layout_digest = @splat(0x77),
-                .type_digest = try store.identityDigest(std.testing.allocator, store_names, ty),
             });
+            var values: ConstStore.ValueHasher(TestValueContext) = .{ .store = self.store, .type_names = self.type_names, .scratch = std.testing.allocator, .context = .{} };
+            defer values.deinit();
+            var hasher = base.Sha256.init(.{});
+            try values.hashNode(&hasher, node);
+            return hasher.finalResult();
         }
-    }.of;
-    try std.testing.expectEqual(try digest(&types, &type_names, ab), try digest(&types, &type_names, ab_again));
-    try std.testing.expect(!std.meta.eql(try digest(&types, &type_names, ab), try digest(&types, &type_names, cd)));
-    try std.testing.expect(!std.meta.eql(try digest(&types, &type_names, nominals[0]), try digest(&types, &type_names, nominals[1])));
-    try std.testing.expect(!std.meta.eql(try digest(&types, &type_names, nominals[0]), try digest(&types, &type_names, u8_ty)));
+    };
+    const fixture: Fixture = .{ .type_names = &type_names, .store = &store };
+    const key: [32]u8 = @splat(0x11);
+    const celsius = try fixture.hash(try fixture.nominal(key, "Celsius", 3));
+
+    try std.testing.expectEqual(try fixture.hash(try fixture.tags("A", "B")), try fixture.hash(try fixture.tags("A", "B")));
+    try std.testing.expect(!std.meta.eql(try fixture.hash(try fixture.tags("A", "B")), try fixture.hash(try fixture.tags("C", "D"))));
+    try std.testing.expect(!std.meta.eql(celsius, try fixture.hash(try fixture.nominal(key, "Fahrenheit", 3))));
+    try std.testing.expect(!std.meta.eql(celsius, try fixture.hash(try store.type_store.append(.{ .primitive = .u8 }))));
+    // Another module's, and the next declaration of the name.
+    try std.testing.expect(!std.meta.eql(celsius, try fixture.hash(try fixture.nominal(@splat(0x22), "Celsius", 3))));
+    try std.testing.expect(!std.meta.eql(celsius, try fixture.hash(try fixture.nominal(key, "Celsius", 4))));
+    // The same module and declaration after an edit to a body, which moves
+    // the module's checked key and the declaration's statement.
+    var edited_key: [32]u8 = @splat(0x33);
+    edited_key[0] = 0x11;
+    try std.testing.expectEqual(celsius, try fixture.hash(try fixture.nominal(edited_key, "Celsius", 13)));
 }
 
 test "ConstTypeStore: one translation copies each shared type once and the copies survive serialization" {
@@ -2933,7 +2991,18 @@ fn hashBytes(hasher: *base.Sha256, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
-test "ConstStore.hashGraph: walks in the caller's scratch, not the store's allocator" {
+/// Names a module by its first byte, and the declaration at statement `n` as
+/// declaration `n % 10` of its name.
+const TestValueContext = struct {
+    pub fn moduleDigest(_: @This(), module: names.CheckedModuleDigest) [32]u8 {
+        return @splat(module.bytes[0]);
+    }
+    pub fn declarationOrdinal(_: @This(), _: names.CheckedModuleDigest, source_decl: u32) u32 {
+        return source_decl % 10;
+    }
+};
+
+test "ConstStore.ValueHasher: walks in the caller's scratch, not the store's allocator" {
     // A completed store is hashed from several threads at once while its own
     // allocator can be a single-threaded arena owned by its module. The store
     // here keeps an allocator that fails every request, so the hash succeeds
@@ -2947,23 +3016,19 @@ test "ConstStore.hashGraph: walks in the caller's scratch, not the store's alloc
     const tag = try store.append(.{ .tag = .{ .tag_name = "Pair", .payloads = &payloads } });
     const root = try store.append(.{ .record = &.{ tag, a } });
 
-    const Context = struct {
-        pub fn moduleDigest(_: @This(), _: names.CheckedModuleDigest) [32]u8 {
-            return @splat(0);
-        }
-        pub fn fnValueDigest(_: @This(), _: ConstFnId) [32]u8 {
-            return @splat(0);
-        }
-    };
+    var type_names = names.NameStore.init(gpa);
+    defer type_names.deinit();
+    var values: ConstStore.ValueHasher(TestValueContext) = .{ .store = &store, .type_names = &type_names, .scratch = gpa, .context = .{} };
+    defer values.deinit();
 
     var expected = base.Sha256.init(.{});
-    try store.hashGraph(gpa, root, &expected, Context{});
+    try values.hashNode(&expected, root);
 
     const owning = store.allocator;
     store.allocator = std.testing.failing_allocator;
     defer store.allocator = owning;
     var hasher = base.Sha256.init(.{});
-    try store.hashGraph(gpa, root, &hasher, Context{});
+    try values.hashNode(&hasher, root);
     try std.testing.expectEqual(expected.finalResult(), hasher.finalResult());
 }
 
