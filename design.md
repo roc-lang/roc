@@ -82,7 +82,9 @@ F0-F7: 4), and a sequence running past the end of the input is
 outside 80-BF is `ExpectedContinuation`; otherwise the lead and second byte
 decide `OverlongEncoding`, `EncodesSurrogateHalf`, or `CodepointTooLarge`.
 
-Validation never decodes code points, and two kernels implement it with
+Validation never decodes code points. Linked LLVM size builds use the scalar
+reference implementation of Table 3-7: a single pass over the sequences, with
+no tables or separate error-localization path. The two speed kernels give
 identical results. The DFA kernel skips ASCII in 32- and 16-byte blocks while no
 sequence is in progress, checks a tail shorter than 16 bytes with loads that may
 overlap already-validated bytes, and runs every other byte through a
@@ -100,7 +102,8 @@ sequence. Inputs shorter than 16 bytes use the DFA kernel. In both kernels only
 a rejection reruns the DFA, out of line, from the start of the sequence in
 progress to find where the ill-formed sequence begins.
 
-The kernel is fixed by the CPU features the builtins are compiled for
+Outside linked LLVM size builds the kernel is fixed by the CPU features
+the builtins are compiled for
 (`Kernel.forCpu`), never by a runtime probe: a lookup kernel exactly when the
 features carry a 16-lane byte table lookup (x86 SSSE3 `pshufb`, AArch64 NEON
 `tbl`, Wasm simd128 `i8x16.swizzle`), and the DFA otherwise. Generic
@@ -3864,7 +3867,7 @@ SHA-256 state is the builtin's own versioned format (the chaining words, the
 pending partial block, and the message length), independent of which rounds
 produced it, so saved states resume identically on every target.
 
-Both LLVM payload families link their UTF-8 validation kernel the same way:
+Both speed payload families link their UTF-8 validation kernel the same way:
 they reference `roc_builtins_utf8_validate`, and the LLVM backend links the
 payload built for the kernel the target machine's CPU features select (see
 "UTF-8 validation").
@@ -3962,6 +3965,14 @@ is the one measure of every inlining decision, exactly as it is for a C or
 Zig module built for minimum size. The builtins pinned in every
 build keep `alwaysinline`; those pinned only in speed builds, `list_set` and
 `list_swap`, leave the decision to the size cost model.
+
+The linked program's optimization goal applies from the first compilation
+of the builtin and private runtime bitcode. `minsize` cannot undo unrolling
+or vectorization that has already happened. Size builds use `ReleaseSmall`
+payloads and omit the speed pipeline's extra unrolling, interleaving, SLP
+and late vectorization. Integer formatting writes one digit per iteration
+without the speed formatter's pair table, using native-width division even
+for a 128-bit input.
 
 A size build for a WebAssembly target with bulk memory (`wasm32`, not
 `wasm32v1`) also lowers every `llvm.memcpy`, `llvm.memmove` and
@@ -39126,9 +39137,19 @@ symbol-backed adapter, whose entries forward to those symbols, so the
 dispatch would only add a load from a mutable global and an indirect call
 to every allocation. The dispatch stays in an in-process host, which enters
 a per-thread `RocOps` the symbols cannot name. `crash`, `dbg` and
-`expectFailed` dispatch through the table in every build. They are off the
-hot path, and the table is what an isolated-effects process replaces to
-record them ("Isolated Effects").
+`expectFailed` use the table where an isolated-effects process can replace
+it to record them ("Isolated Effects"). In the linked LLVM size payload
+there is no redirection entrypoint, so diagnostics too call the symbols
+directly. An app that needs no adapter therefore takes no callback
+addresses merely to report a crash.
+
+For a final LLVM size link against a single wasm host object, the compiler
+can inline a `roc_crashed` definition consisting solely of `unreachable`.
+The proof requires the strong, non-COMDAT function definition with the host
+ABI, and the linker consumes the same bytes inspected for that proof.
+The transformation happens in LLVM IR, where every use of a message is
+explicit. A message with another use survives. No analysis of integer
+addresses in final wasm memory can establish that a data segment is dead.
 
 An isolated-effects link additionally resolves `roc_isolated_run`, which the
 compiler defines and the platform's isolated host calls once. It is the only

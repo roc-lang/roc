@@ -77,8 +77,7 @@ pub const LinkedBuiltins = struct {
     sha256_rounds: builtins.sha256.Rounds,
     /// The UTF-8 validation kernel the target's CPU features select
     /// (`builtins.utf8.Kernel.forCpu` of the CPU that `cpu` and `features`
-    /// name). The 64-bit builtin payload links the validation function built
-    /// for it.
+    /// name). Speed payloads link the validation function built for it.
     utf8_kernel: builtins.utf8.Kernel,
     /// Link the stack-checked builtins, for a wasm platform that reserves low
     /// memory (`builtins.stack_guard`).
@@ -137,6 +136,9 @@ pub const CompileConfig = struct {
     /// internal to the object. A target `llvmPrivateRuntimeTarget` names no
     /// runtime for composes its support elsewhere.
     private_runtime: bool = false,
+    /// The object pinned for the final wasm link defines `roc_crashed` as
+    /// a bare trap. Apply that definition to the app and builtins together.
+    wasm_crash_is_trap: bool = false,
     /// When non-null, LLVM times each pass and code generation stage, and its
     /// report is written here.
     time_report: ?*TimeReport = null,
@@ -339,6 +341,8 @@ const llvm_externs = if (llvm_available) struct {
     extern fn LLVMAddAttributeAtIndex(fn_val: ?*anyopaque, idx: c_uint, attr: ?*anyopaque) void;
     extern fn LLVMGetNamedFunction(module: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
     extern fn ZigLLVMRunGlobalDCE(module: ?*anyopaque) void;
+    extern fn ZigLLVMWasmDefinesTrap(bytes: [*]const u8, len: usize, name: [*:0]const u8) bool;
+    extern fn ZigLLVMInlineTrapCalls(module: ?*anyopaque, name: [*:0]const u8) void;
     extern fn ZigLLVMEnableBranchTargetEnforcement(module: ?*anyopaque) void;
     // The private runtime's routines are kept through `llvm.compiler.used`.
     extern fn LLVMGetNamedGlobalAlias(module: ?*anyopaque, name: [*]const u8, len: usize) ?*anyopaque;
@@ -362,12 +366,6 @@ const llvm_embedded = if (llvm_available) @import("llvm_embedded") else struct {
     pub const builtins64_bc: []const u8 = "";
     pub const builtins32_core_bc: []const u8 = "";
     pub const builtins64_core_bc: []const u8 = "";
-    pub const builtins32_extern_bc: []const u8 = "";
-    pub const builtins64_extern_bc: []const u8 = "";
-    pub const builtins32_core_extern_bc: []const u8 = "";
-    pub const builtins64_core_extern_bc: []const u8 = "";
-    pub const builtins32_extern_stack_checked_bc: []const u8 = "";
-    pub const builtins32_core_extern_stack_checked_bc: []const u8 = "";
     pub const sha256_portable_bc: []const u8 = "";
     pub const sha256_x86_sha_bc: []const u8 = "";
     pub const sha256_aarch64_sha2_bc: []const u8 = "";
@@ -379,7 +377,7 @@ const llvm_embedded = if (llvm_available) @import("llvm_embedded") else struct {
 };
 
 const llvm_private_runtimes = if (llvm_available) @import("llvm_private_runtimes") else struct {
-    pub const PrivateRuntime = struct { target: target.RocTarget, bitcode: []const u8 };
+    pub const PrivateRuntime = struct { target: target.RocTarget, bitcode: []const u8, size_bitcode: []const u8 };
     pub const private_runtimes = [_]PrivateRuntime{};
 };
 
@@ -397,19 +395,29 @@ fn canUseCoreBuiltins(app_decls: *const std.StringHashMap(void)) bool {
     return true;
 }
 
-fn selectBuiltinBitcode(ptr_width: u16, app_decls: *const std.StringHashMap(void), host_call_extern: bool, stack_checked: bool) []const u8 {
+fn linkedPayload(comptime width: []const u8, comptime stack: []const u8, core: bool, opt: OptimizationLevel) []const u8 {
+    if (comptime !llvm_available) unreachable;
+    const full_name = "builtins" ++ width ++ "_extern" ++ stack;
+    const core_name = "builtins" ++ width ++ "_core_extern" ++ stack;
+    return switch (opt) {
+        .size => if (core) @field(llvm_embedded, core_name ++ "_size_bc") else @field(llvm_embedded, full_name ++ "_size_bc"),
+        .speed => if (core) @field(llvm_embedded, core_name ++ "_bc") else @field(llvm_embedded, full_name ++ "_bc"),
+    };
+}
+
+fn selectBuiltinBitcode(ptr_width: u16, app_decls: *const std.StringHashMap(void), host_call_extern: bool, stack_checked: bool, opt: OptimizationLevel) []const u8 {
     const use_core = canUseCoreBuiltins(app_decls);
     if (stack_checked) {
         if (ptr_width != 32 or !host_call_extern) {
             base.invariant("LLVM builtins invariant violated: stack-checked builtins requested for {d}-bit {s} output", .{ ptr_width, if (host_call_extern) "symbol-ABI" else "RocOps-ABI" });
         }
         if (comptime !llvm_embedded.has_32bit) unreachable; // host-only build rejects non-host targets before LLVM codegen
-        return if (use_core) llvm_embedded.builtins32_core_extern_stack_checked_bc else llvm_embedded.builtins32_extern_stack_checked_bc;
+        return linkedPayload("32", "_stack_checked", use_core, opt);
     }
     if (host_call_extern) {
         return switch (ptr_width) {
-            32 => if (comptime llvm_embedded.has_32bit) (if (use_core) llvm_embedded.builtins32_core_extern_bc else llvm_embedded.builtins32_extern_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
-            64 => if (comptime llvm_embedded.has_64bit) (if (use_core) llvm_embedded.builtins64_core_extern_bc else llvm_embedded.builtins64_extern_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            32 => if (comptime llvm_embedded.has_32bit) linkedPayload("32", "", use_core, opt) else unreachable,
+            64 => if (comptime llvm_embedded.has_64bit) linkedPayload("64", "", use_core, opt) else unreachable,
             else => "",
         };
     }
@@ -548,9 +556,9 @@ pub fn writeStaticArchive(
 }
 
 /// The embedded private runtime bitcode `runtime_target` names.
-fn privateRuntimeBitcode(runtime_target: target.RocTarget) []const u8 {
+fn privateRuntimeBitcode(runtime_target: target.RocTarget, opt: OptimizationLevel) []const u8 {
     for (llvm_private_runtimes.private_runtimes) |runtime| {
-        if (runtime.target == runtime_target) return runtime.bitcode;
+        if (runtime.target == runtime_target) return if (opt == .size) runtime.size_bitcode else runtime.bitcode;
     }
     unreachable; // build.zig embeds a runtime for every target available in this build that llvmPrivateRuntimeTarget names
 }
@@ -640,6 +648,12 @@ fn valueName(value: ?*anyopaque) []const u8 {
     var name_len: usize = 0;
     const name_ptr = llvm_externs.LLVMGetValueName2(value, &name_len);
     return name_ptr[0..name_len];
+}
+
+/// Does the object itself supply an unconditional trap for `roc_crashed`?
+pub fn wasmCrashIsTrap(bytes: []const u8) bool {
+    if (comptime !llvm_available) unreachable;
+    return llvm_externs.ZigLLVMWasmDefinesTrap(bytes.ptr, bytes.len, builtins.shim_symbols.roc_crashed);
 }
 
 /// Initialize LLVM targets (must be called once before using LLVM)
@@ -771,7 +785,7 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
             try app_defs.put(name, {});
         }
 
-        const builtins_bc = selectBuiltinBitcode(config.target.ptrBitWidth(), &app_decls, linked_builtins.host_call_extern, linked_builtins.stack_checked);
+        const builtins_bc = selectBuiltinBitcode(config.target.ptrBitWidth(), &app_decls, linked_builtins.host_call_extern, linked_builtins.stack_checked, config.optimization);
         if (builtins_bc.len == 0) {
             std.log.err("No embedded builtin bitcode for {d}-bit target pointers", .{config.target.ptrBitWidth()});
             return false;
@@ -799,7 +813,12 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                     return false;
                 }
             }
-            if (selectUtf8KernelBitcode(config.target.ptrBitWidth(), linked_builtins.utf8_kernel)) |kernel_bc| {
+            // Only speed payloads declare an external validation kernel.
+            const kernel = if (externs.LLVMGetNamedFunction(builtins_module, builtins.utf8.validate_symbol) != null)
+                selectUtf8KernelBitcode(config.target.ptrBitWidth(), linked_builtins.utf8_kernel)
+            else
+                null;
+            if (kernel) |kernel_bc| {
                 var kernel_module: ?*anyopaque = null;
                 if (!parseEmbeddedBitcode(kernel_bc, "roc-utf8-kernel-bc", &kernel_module)) {
                     std.log.err("Failed to parse UTF-8 kernel bitcode", .{});
@@ -949,9 +968,14 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         }
     }
 
+    if (config.wasm_crash_is_trap) {
+        std.debug.assert(config.optimization == .size and config.target.toCpuArch().isWasm());
+        externs.ZigLLVMInlineTrapCalls(module, builtins.shim_symbols.roc_crashed);
+    }
+
     if (config.private_runtime) {
         if (config.target.llvmPrivateRuntimeTarget()) |runtime_target| {
-            if (!linkPrivateRuntime(module, privateRuntimeBitcode(runtime_target), target_triple_z.ptr)) {
+            if (!linkPrivateRuntime(module, privateRuntimeBitcode(runtime_target, config.optimization), target_triple_z.ptr)) {
                 std.log.err("Failed to link the LLVM private runtime for {s}", .{@tagName(runtime_target)});
                 return false;
             }

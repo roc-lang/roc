@@ -24,6 +24,7 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/OptBisect.h>
@@ -45,6 +46,7 @@
 #include <llvm/Object/COFF.h>
 #include <llvm/Object/COFFImportFile.h>
 #include <llvm/Object/COFFModuleDefinition.h>
+#include <llvm/Object/Wasm.h>
 #include <llvm/PassRegistry.h>
 #include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Support/CommandLine.h>
@@ -319,6 +321,55 @@ ZIG_EXTERN_C void ZigLLVMEnableBranchTargetEnforcement(LLVMModuleRef module_ref)
     llvm_module.setModuleFlag(Module::Min, "branch-target-enforcement", 1u);
 }
 
+// Only a strong, unconditionally selected definition whose entire body is
+// `unreachable; end` proves that neither argument can be observed. In
+// particular a function ending in unreachable may already have printed them.
+ZIG_EXTERN_C bool ZigLLVMWasmDefinesTrap(const char *bytes, size_t len, const char *name) {
+    auto result = object::ObjectFile::createWasmObjectFile(MemoryBufferRef(StringRef(bytes, len), "host"));
+    if (!result) {
+        // A malformed input is diagnosed by wasm-ld, not a proof.
+        consumeError(result.takeError());
+        return false;
+    }
+    const auto &host = **result;
+    if (!host.isRelocatableObject()) return false;
+    for (auto symbol : host.symbols()) {
+        const auto &sym = host.getWasmSymbol(symbol);
+        if (sym.Info.Name != name || !sym.isBindingGlobal() || !sym.isTypeFunction() || !sym.isDefined())
+            continue;
+        if (!sym.Signature || !sym.Signature->Returns.empty() || sym.Signature->Params.size() != 2 ||
+            sym.Signature->Params[0] != wasm::ValType::I32 || sym.Signature->Params[1] != wasm::ValType::I32)
+            return false;
+        const auto index = sym.Info.ElementIndex - host.getNumImportedFunctions();
+        if (index >= host.functions().size()) return false;
+        const auto &fn = host.functions()[index];
+        if (fn.Comdat != UINT32_MAX || fn.Body.size() != 2 || fn.Body[0] != 0 || fn.Body[1] != wasm::WASM_OPCODE_END)
+            return false;
+        for (auto section : host.sections()) {
+            const auto &code = host.getWasmSection(section);
+            if (code.Type != wasm::WASM_SEC_CODE) continue;
+            for (const auto &reloc : code.Relocations)
+                if (reloc.Offset >= fn.CodeSectionOffset && reloc.Offset - fn.CodeSectionOffset < fn.Size)
+                    return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Inline the proven definition while literals still have IR use lists.
+// Address-taken references still resolve to the host at the final link.
+ZIG_EXTERN_C void ZigLLVMInlineTrapCalls(LLVMModuleRef module_ref, const char *name) {
+    Function *handler = unwrap(module_ref)->getFunction(name);
+    if (!handler || !handler->isDeclaration()) return;
+    for (User *user : make_early_inc_range(handler->users())) {
+        auto *call = dyn_cast<CallInst>(user);
+        if (!call || call->getCalledFunction() != handler) continue;
+        IRBuilder<>(call).CreateIntrinsic(Intrinsic::trap, ArrayRef<Type *>(), {});
+        call->eraseFromParent();
+    }
+}
+
 ZIG_EXTERN_C void ZigLLVMRunGlobalDCE(LLVMModuleRef module_ref) {
     Module &llvm_module = *unwrap(module_ref);
 
@@ -520,11 +571,13 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     // that attempt, and a loop the vectorizer first sees already unrolled is
     // vectorized as interleaved strided groups, spending a shuffle sequence
     // per vector on a loop whose iterations are plain lane arithmetic.
-    const bool unroll_loops = !options->is_debug;
+    // The extra vectorization and unrolling attempts trade code size for
+    // throughput. At Oz leave only transformations forced by IR metadata.
+    const bool speed_loops = !options->is_debug && opt_level == OptimizationLevel::O3;
     pipeline_opts.LoopUnrolling = false;
-    pipeline_opts.SLPVectorization = !options->is_debug;
+    pipeline_opts.SLPVectorization = speed_loops;
     pipeline_opts.LoopVectorization = false; // https://github.com/llvm/llvm-project/issues/186922
-    pipeline_opts.LoopInterleaving = !options->is_debug;
+    pipeline_opts.LoopInterleaving = speed_loops;
     pipeline_opts.MergeFunctions = !options->is_debug;
 
     // Instrumentations
@@ -582,7 +635,7 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     // that pass, so adding an unrestricted full unroll here restores it at the
     // same position.
     pass_builder.registerLoopOptimizerEndEPCallback([&](LoopPassManager &loop_pm, OptimizationLevel level) {
-        if (unroll_loops) {
+        if (speed_loops) {
             loop_pm.addPass(LoopFullUnrollPass(level.getSpeedupLevel(), /*OnlyWhenForced=*/false, pipeline_opts.ForgetAllSCEVInLoopUnroll));
         }
     });
@@ -656,7 +709,7 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     // only the later passes that prove the check redundant leave it in a
     // shape a vectorizer would take. Running one after those passes catches
     // the loops the first attempt could not see.
-    if (opt_level != OptimizationLevel::O0) {
+    if (opt_level == OptimizationLevel::O3) {
         FunctionPassManager revectorize_pm;
         revectorize_pm.addPass(LoopVectorizePass());
         revectorize_pm.addPass(SLPVectorizerPass());
@@ -664,7 +717,7 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
         revectorize_pm.addPass(SimplifyCFGPass());
         // Runtime unrolling follows vectorization, as in LLVM's default
         // pipeline, with the cleanup that pipeline runs after it.
-        if (unroll_loops) {
+        if (speed_loops) {
             revectorize_pm.addPass(LoopUnrollPass(LoopUnrollOptions(opt_level.getSpeedupLevel(), /*OnlyWhenForced=*/false, pipeline_opts.ForgetAllSCEVInLoopUnroll)));
             revectorize_pm.addPass(SROAPass(SROAOptions::PreserveCFG));
             revectorize_pm.addPass(InstCombinePass());
