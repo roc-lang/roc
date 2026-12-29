@@ -35533,10 +35533,9 @@ compiler-implemented code.
 
 The price is one copy of the sort for each pair of an item type and a
 comparator, so the sort is written to be small. It is a stable merge sort over
-the runs already in the list, in powersort's merge order, that hands the
-stretches between long runs to a stable quicksort, the design of Rust's
-driftsort. It calls the comparator from about a dozen places, one per loop that
-needs it, and has a single merge routine and a single partition routine; an
+the long runs already in the list that hands what lies between them to a stable
+quicksort, as Rust's driftsort does. It calls the comparator from about ten
+places and has a single merge routine and a single partition routine; an
 unrolled or special-cased copy of either has to pay for its size in every
 program that sorts. `src/compile/test/issue_12905_test.zig` limits how much LIR
 another sorted item type may add.
@@ -35562,18 +35561,17 @@ slot an item was moved out of keeps its bytes, and the algorithm, not ARC,
 decides which slot holds the live copy: pivots and median samples are extra
 bytewise copies that are never released. The invariant the Roc code maintains
 is that every path through the sort ends with the list holding exactly one copy
-of each item it started with, whatever the comparator answers. A merge works
-from both ends of its two runs at once for as many steps as the shorter run has
-items, so it never reads outside them, and when the ends turn out to have taken
-the same item it keeps the items in the order they had. Partitions move every
-item back into the list before they return. So a comparator that contradicts
-itself yields some permutation of the input rather than a duplicated or dropped
-refcounted item. ARC sees only borrowed reads for comparisons
-(`list_get_unsafe`) and the two lists flowing through the helpers as owned
-values; it inserts no refcount operations in the sort's loops. That holds in
-dev builds too, where a cached procedure's signature is all-owned, because the
-loops read items in place instead of passing a list to a helper that only reads
-it.
+of each item it started with, whatever the comparator answers. A merge copies
+its left run to scratch and stops when either run is used up, and what is left
+of the copy goes back into the slots that remain. A partition keeps count of
+both groups, and quicksort copies the group it left in scratch back into the
+list. So a comparator that contradicts itself yields some permutation of the
+input rather than a duplicated or dropped refcounted item. ARC sees only
+borrowed reads for comparisons (`list_get_unsafe`) and the two lists flowing
+through the helpers as owned values; it inserts no refcount operations in the
+sort's loops. That holds in dev builds too, where a cached procedure's
+signature is all-owned, because the loops read items in place instead of
+passing a list to a helper that only reads it.
 
 ### Destination-Passing Results and Allocation Reuse
 

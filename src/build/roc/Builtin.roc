@@ -25896,15 +25896,15 @@ reverse_order = |order|
 # ---------------------------------------------------------------------------
 # List sorting
 #
-# `sort_impl` is a stable merge sort over the runs already in the list, merged in
-# powersort's order, which hands the stretches between long runs to a stable
-# quicksort. This is the design of Rust's driftsort.
+# `sort_impl` is a stable merge sort over the long runs already in the list, which
+# hands what lies between them to a stable quicksort. Rust's driftsort combines
+# the two in the same way.
 #
 # Every pair of an item type and a comparator gets its own copy of all of this,
 # with the comparator called directly so that the backend can inline it. The code
-# is therefore kept small: the comparator is called from about a dozen places,
-# and there is one merge and one partition. Neither branches on what the
-# comparator answers, which is most of what makes them fast.
+# is therefore kept small: the comparator is called from about ten places, and
+# there is one merge and one partition. Neither branches on what the comparator
+# answers, which is most of what makes them fast.
 #
 # The sort works on two lists. `items` is the list being sorted: it is unique
 # (either `list_owned_unique` said so or `sort_impl` copied it), so it is
