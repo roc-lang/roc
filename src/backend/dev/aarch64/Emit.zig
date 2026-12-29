@@ -17,6 +17,9 @@ const Call = @import("Call.zig");
 
 const Relocation = @import("../Relocation.zig").Relocation;
 
+/// The encoding of `BTI c` (`HINT #34`).
+pub const bti_c_instruction: u32 = 0xd503245f;
+
 /// aarch64 instruction emitter for generating machine code.
 /// Parameterized by the ABI of the code it emits.
 pub fn Emit(comptime machine_abi: Abi) type {
@@ -62,13 +65,6 @@ pub fn Emit(comptime machine_abi: Abi) type {
             /// Offset of the first incoming stack argument from
             /// `CALLER_STACK_ARG_BASE_REG`.
             pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 0;
-            /// Registers a frame-replacing call hands to the frame teardown:
-            /// the callee's address, and the signed distance from this
-            /// procedure's entry stack pointer to the callee's. Neither carries
-            /// an argument, is callee-saved, or is used by address
-            /// materialization.
-            pub const TAIL_CALL_TARGET_REG = Registers.GeneralReg.IP1;
-            pub const TAIL_CALL_DELTA_REG = Registers.GeneralReg.X15;
             /// Callee-saved register that holds an entrypoint's result pointer.
             pub const RESULT_PTR_SAVE_REG = Registers.GeneralReg.X19;
             /// Callee-saved register that holds the RocOps pointer.
@@ -101,7 +97,7 @@ pub fn Emit(comptime machine_abi: Abi) type {
         }
 
         /// Emit a 32-bit instruction (little-endian)
-        fn emit32(self: *Self, inst: u32) Allocator.Error!void {
+        pub fn emit32(self: *Self, inst: u32) Allocator.Error!void {
             try self.buf.appendSlice(self.allocator, &@as([4]u8, @bitCast(inst)));
         }
 
@@ -795,6 +791,18 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.emit32(encodeAddSubRegRegReg64(dst, dst, scratch, subtract));
         }
 
+        /// The encoding of `BR Xn`.
+        pub fn encodeBr(rn: GeneralReg) u32 {
+            return 0xD61F0000 | (@as(u32, rn.enc()) << 5);
+        }
+
+        /// The encoding of `RET Xn`: a branch to the address in a register
+        /// that Branch Target Identification never checks, so it may land
+        /// where there is no landing pad.
+        pub fn encodeRetReg(rn: GeneralReg) u32 {
+            return 0xD65F0000 | (@as(u32, rn.enc()) << 5);
+        }
+
         /// BR Xn (branch to the address in a register)
         pub fn brReg(self: *Self, reg: GeneralReg) Allocator.Error!void {
             // BR <Xn>
@@ -806,6 +814,13 @@ pub fn Emit(comptime machine_abi: Abi) type {
                 (@as(u32, reg.enc()) << 5) |
                 0b00000;
             try self.emit32(inst);
+        }
+
+        /// BTI c: the landing pad an indirect call (BLR, or BR through X16
+        /// or X17) may enter a BTI-guarded page at. It sits in the hint
+        /// space, so a CPU without BTI runs it as a NOP.
+        pub fn btiC(self: *Self) Allocator.Error!void {
+            try self.emit32(bti_c_instruction);
         }
 
         /// BLR Xn (branch with link to register - call to address in register)
