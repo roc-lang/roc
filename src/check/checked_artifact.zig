@@ -32052,14 +32052,30 @@ fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedType
 pub const ClosedRowNodeWalk = struct {
     allocator: Allocator,
     types: CheckedTypeStoreView,
-    sealed_tails: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// The variables a row node's row may end in.
+    tails: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
     pending: std.ArrayList(CheckedTypeId) = .empty,
     seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
 
     pub fn deinit(self: *ClosedRowNodeWalk) void {
-        self.sealed_tails.deinit(self.allocator);
+        self.tails.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.seen.deinit(self.allocator);
+    }
+
+    /// Append to `out` each record and tag union of the signature `root` with
+    /// `evidence_params` that names a field or a tag and whose row ends in one
+    /// of the scheme variables `scheme_vars`, in the order of `append`.
+    pub fn appendOpen(
+        self: *ClosedRowNodeWalk,
+        root: CheckedTypeId,
+        evidence_params: []const static_dispatch.EvidenceParamRecord,
+        scheme_vars: []const CheckedTypeId,
+        out: *std.ArrayList(CheckedTypeId),
+    ) Allocator.Error!void {
+        self.tails.clearRetainingCapacity();
+        for (scheme_vars) |variable| try self.tails.put(self.allocator, variable, {});
+        try self.walk(root, evidence_params, .open, out);
     }
 
     /// Append to `out` each closed row node of the signature `fn_root` with
@@ -32076,24 +32092,43 @@ pub const ClosedRowNodeWalk = struct {
         sealed_slots: []const u32,
         out: *std.ArrayList(CheckedTypeId),
     ) Allocator.Error!void {
-        self.sealed_tails.clearRetainingCapacity();
-        self.pending.clearRetainingCapacity();
-        self.seen.clearRetainingCapacity();
+        self.tails.clearRetainingCapacity();
         for (sealed_slots) |slot| {
             const variable = scheme_vars[slot];
             switch (self.types.payload(variable)) {
-                .flex => |flex| if (flex.row_tail == .uncommitted_record) try self.sealed_tails.put(self.allocator, variable, {}),
+                .flex => |flex| if (flex.row_tail == .uncommitted_record) try self.tails.put(self.allocator, variable, {}),
                 .pending, .err, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
             }
         }
+        try self.walk(fn_root, evidence_params, .closed, out);
+    }
+
+    /// What a walk lists: closed row nodes (`append`), or open ones
+    /// (`appendOpen`).
+    const Kind = enum { closed, open };
+
+    /// Append to `out` each record of the signature `root` with
+    /// `evidence_params` whose row ends in one of `tails`, and each tag union
+    /// with a tag whose row ends in an uncommitted tag tail (`.closed`) or in
+    /// one of `tails` (`.open`). An open record without a field is its row
+    /// variable alone, so it is not listed.
+    fn walk(
+        self: *ClosedRowNodeWalk,
+        root: CheckedTypeId,
+        evidence_params: []const static_dispatch.EvidenceParamRecord,
+        kind: Kind,
+        out: *std.ArrayList(CheckedTypeId),
+    ) Allocator.Error!void {
+        self.pending.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
         var index = evidence_params.len;
         while (index > 0) {
             index -= 1;
             try self.pending.append(self.allocator, evidence_params[index].dispatcher_ty);
             try self.pending.append(self.allocator, evidence_params[index].callable_ty);
         }
-        try self.pending.append(self.allocator, fn_root);
-        // `seen` visits each type once, so each closed row node is appended
+        try self.pending.append(self.allocator, root);
+        // `seen` visits each type once, so each row node is appended
         // once.
         while (self.pending.pop()) |ty| {
             if ((try self.seen.getOrPut(self.allocator, ty)).found_existing) continue;
@@ -32103,7 +32138,9 @@ pub const ClosedRowNodeWalk = struct {
                 .record => |record| {
                     var fields = record.fields;
                     var current = record.ext;
+                    var field_count: usize = 0;
                     while (true) {
+                        field_count += fields.len();
                         for (0..fields.len()) |field_index| try self.pending.append(self.allocator, fields.get(field_index).ty);
                         fields = .empty;
                         switch (self.types.payload(current)) {
@@ -32115,7 +32152,7 @@ pub const ClosedRowNodeWalk = struct {
                             .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => break,
                         }
                     }
-                    if (self.sealed_tails.contains(current)) try out.append(self.allocator, ty);
+                    if ((field_count != 0 or kind == .closed) and self.tails.contains(current)) try out.append(self.allocator, ty);
                 },
                 .tag_union => |tag_union| {
                     var tags = tag_union.tags;
@@ -32134,7 +32171,11 @@ pub const ClosedRowNodeWalk = struct {
                             .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .record, .empty_tag_union, .field_kind => break,
                         }
                     }
-                    if (tag_count != 0 and self.types.uncommittedTagTail(current)) try out.append(self.allocator, ty);
+                    const listed = switch (kind) {
+                        .closed => self.types.uncommittedTagTail(current),
+                        .open => self.tails.contains(current),
+                    };
+                    if (tag_count != 0 and listed) try out.append(self.allocator, ty);
                 },
                 .tuple => |items| try self.pending.appendSlice(self.allocator, items),
                 .function => |function| {

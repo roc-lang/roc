@@ -6443,10 +6443,10 @@ pub const Builder = struct {
     /// declaring the local.
     fn enterLocalScopeFrame(self: *Builder, declaring: *const types.ModuleView, scope_id: checked.DispatchScopeId, use: LocalFrameUse) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
-        const scheme = try self.localSchemeIn(declaring, scope_id);
+        const scheme = try self.program.localScheme(declaring.index, scope_id);
         const templates = declaring.view.checked_procedure_templates;
         const row_nodes = templates.scopeClosedRowNodes(&templates.dispatch_scopes.items()[@backingInt(scope_id)]);
-        const variable_env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, self.env);
+        const variable_env = try types.LazySubstitution.init(arena, declaring.index, scheme.variables(), use.subst, self.module, self.env, self.env);
         const context: ParamContext = .{
             .module = declaring.index,
             .params = scheme.params,
@@ -6894,17 +6894,18 @@ pub const Builder = struct {
         for (generic_bound[scheme.scheme_vars.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         const alias_ty = self.bodies().exprType(local.expr);
         const generic_fn = try self.program.converter().convert(self.module, alias_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, outer_count + scheme.scheme_vars.len);
+        const related = try self.relateLocalScheme(&scheme, generic_fn, use_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound }, outer_count);
         defer self.allocator.free(related);
         const own_types = try arena.alloc(TypeId, scheme.scheme_vars.len);
         // A variable the use's type does not relate takes the use's checked
         // instantiation of it, or, the checker having fixed none, seals as a
         // variable no use relates.
-        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
+        for (scheme.variables(), 0..) |variable, index| own_types[index] = related[outer_count + index].get() orelse
             if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
+        try self.bindLocalRowNodes(&scheme, self.env.vars, self.env.bound, own_types, related[outer_count..]);
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         try self.fillLiteralArgs(null, edge, literals);
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
@@ -7088,7 +7089,7 @@ pub const Builder = struct {
                 value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
             }
         }
-        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, recorded_site);
+        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, declaring.scheme_vars, scope.bound, related[outer_count..], subst, recorded_site);
         defer self.allocator.free(own_types);
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
         const own_descs = try self.descWordsIn(own_types, try self.siteOverrides(context, evidence, recorded_site));
@@ -7138,30 +7139,71 @@ pub const Builder = struct {
         defer self.allocator.free(generic_bound);
         for (generic_bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         const generic_fn = try self.program.converter().convert(self.module, self.bodies().exprType(lambda_expr), .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, vars.len);
+        const related = try self.relateLocalScheme(&scheme, generic_fn, use_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound }, outer_bound.len);
         errdefer self.allocator.free(related);
         for (related[0..outer_bound.len], outer_bound) |*slot, ty| {
             if (slot.* == .none) slot.* = .some(ty);
         }
-        try self.program.relateThroughRequirements(self.module, vars, scheme.params, related);
+        const variable_count = vars.len - scheme.row_nodes.len;
+        try self.program.relateThroughRequirements(self.module, vars[0..variable_count], scheme.params, related[0..variable_count]);
         return .{ .generic_fn = generic_fn, .related = related };
     }
 
-    /// The types of a generalized-local scope's own variables at a use, from
+    /// What a use at function type `use_ty` relates to each variable `env`
+    /// binds, to itself, over which `generic_fn` is the function type of the
+    /// generalized local scheme `scheme`. The scheme's own positions start at
+    /// `first`, and a row node's holds the type at its place in `use_ty`, as
+    /// a whole (`Worker.row_nodes`). Caller frees.
+    fn relateLocalScheme(self: *Builder, scheme: *const lower.LocalScheme, generic_fn: TypeId, use_ty: TypeId, env: types.Env, first: usize) Allocator.Error![]lower.Related {
+        const count = scheme.row_nodes.len;
+        const nodes = try self.allocator.alloc(lower.RowNode, count);
+        defer self.allocator.free(nodes);
+        const node_start = first + scheme.variables().len;
+        for (nodes, scheme.row_nodes, node_start..) |*node, ty, index| node.* = .{ .index = @intCast(index), .ty = try self.program.converter().convert(self.module, ty, env) };
+        const captured = try self.allocator.alloc(lower.Related, count);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ generic_fn, use_ty }}, env.vars.len, null, nodes, captured);
+        for (nodes, captured) |node, ty| related[node.index] = ty;
+        return related;
+    }
+
+    /// Give the row nodes of the generalized local scheme `scheme` their
+    /// types at a use, in the last of `own_types`, whose others are the types
+    /// its variables take there: what the use relates to each (`own_related`,
+    /// by the scheme's positions), or the plain record or tag union. The
+    /// enclosing scope's variables `outer_vars` take `outer_bound`.
+    fn bindLocalRowNodes(self: *Builder, scheme: *const lower.LocalScheme, outer_vars: []const checked.CheckedTypeId, outer_bound: []const TypeId, own_types: []TypeId, own_related: ?[]const lower.Related) Allocator.Error!void {
+        if (scheme.row_nodes.len == 0) return;
+        const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ outer_vars, scheme.scheme_vars });
+        defer self.allocator.free(vars);
+        const nodes = try self.program.localRowNodes(self.module, scheme, vars);
+        defer self.allocator.free(nodes);
+        const bound = try std.mem.concat(self.allocator, TypeId, &.{ outer_bound, own_types });
+        defer self.allocator.free(bound);
+        const variable_count = scheme.variables().len;
+        try self.program.bindRowNodes(nodes, bound, if (own_related) |related| related[variable_count..] else null);
+        @memcpy(own_types[variable_count..], bound[outer_vars.len + variable_count ..]);
+    }
+
+    /// The types of a generalized-local scope's own positions at a use, from
     /// what the use relates to them (`own_related`): where it relates
-    /// nothing, the use's checked substitution `subst`, read in `site`, or
-    /// the variable sealed. Caller frees.
-    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ReadingScope) Allocator.Error![]TypeId {
+    /// nothing to a variable, the use's checked substitution `subst`, read in
+    /// `site`, or the variable sealed, and where it relates nothing to a row
+    /// node, the plain record or tag union. The declaring scope's variables
+    /// `outer_vars` take `outer_bound`. Caller frees.
+    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, outer_vars: []const checked.CheckedTypeId, outer_bound: []const TypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ReadingScope) Allocator.Error![]TypeId {
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         errdefer self.allocator.free(own_types);
-        for (own_types, own_related, scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty.get() orelse if (index < subst.len and site.view.types().payloadTag(subst[index]) != .err) blk: {
+        for (scheme.variables(), 0..) |variable, index| {
+            own_types[index] = own_related[index].get() orelse if (index < subst.len and site.view.types().payloadTag(subst[index]) != .err) blk: {
                 const declared_site = self.readingScope();
                 defer self.setReadingScope(declared_site);
                 self.setReadingScope(site);
                 break :blk try self.convert(subst[index]);
             } else try self.program.converter().sealedScheme(self.module, variable);
         }
+        try self.bindLocalRowNodes(&scheme, outer_vars, outer_bound, own_types, own_related);
         try self.resolveOwnKinds(lambda_ty, scheme, own_types);
         return own_types;
     }
@@ -7481,14 +7523,16 @@ pub const Builder = struct {
         return declaration;
     }
 
-    /// The types of the variables of `scheme`, of root type `checked_ty`, in
-    /// a scope nothing instantiates, declared in the entered one: an
-    /// enclosing function's keeps its type there, and the scheme's own seal.
+    /// The types of the positions of `scheme`, of root type `checked_ty`, in
+    /// a scope nothing instantiates, declared in the entered one: a variable
+    /// or row node of an enclosing function keeps its type there, and the
+    /// scheme's own variables seal, its own row nodes being plain values.
     fn unenteredTypes(self: *Builder, checked_ty: checked.CheckedTypeId, scheme: lower.LocalScheme) Allocator.Error![]TypeId {
         const own_types = try self.program.arena.allocator().alloc(TypeId, scheme.scheme_vars.len);
-        for (own_types, scheme.scheme_vars) |*own_ty, variable| {
-            own_ty.* = self.env.lookup(self.module, variable) orelse try self.program.converter().sealedScheme(self.module, variable);
+        for (scheme.variables(), 0..) |variable, index| {
+            own_types[index] = self.env.lookup(self.module, variable) orelse try self.program.converter().sealedScheme(self.module, variable);
         }
+        try self.bindLocalRowNodes(&scheme, self.env.vars, self.env.bound, own_types, null);
         try self.resolveOwnKinds(checked_ty, scheme, own_types);
         return own_types;
     }
@@ -7988,7 +8032,7 @@ pub const Builder = struct {
         defer self.allocator.free(vars);
         const relation = try self.localSchemeRelation(scheme, lambda_expr, vars, outer_bound, use.ty);
         defer self.allocator.free(relation.related);
-        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), relation.related[outer_bound.len..], use.subst, self.readingScope());
+        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), self.program.worker(outer_worker).scheme_vars, outer_bound, relation.related[outer_bound.len..], use.subst, self.readingScope());
         defer self.allocator.free(own_types);
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         try self.fillLiteralArgs(null, use.edge, literals);
@@ -8281,27 +8325,10 @@ pub const Builder = struct {
         };
     }
 
-    /// The own scheme of generalized-local scope `scope_id`: its quantified
-    /// variables and its runtime evidence parameters.
+    /// The own scheme of generalized-local scope `scope_id` of this body's
+    /// module.
     pub fn localScheme(self: *Builder, scope_id: checked.DispatchScopeId) Allocator.Error!lower.LocalScheme {
-        return try self.localSchemeIn(self.view, scope_id);
-    }
-
-    pub fn localSchemeIn(self: *Builder, view: *const types.ModuleView, scope_id: checked.DispatchScopeId) Allocator.Error!lower.LocalScheme {
-        const templates = view.view.checked_procedure_templates;
-        const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
-        const evidence_params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params);
-        var dictionaries: std.ArrayList(u32) = .empty;
-        for (evidence_params, 0..) |_, index| {
-            try dictionaries.append(self.program.arena.allocator(), @intCast(index));
-        }
-        return .{
-            .scheme_vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
-            .dictionaries = dictionaries.items,
-            .params = evidence_params,
-            .literal_requirements = templates.scopeLiteralRequirements(&scope),
-            .per_call = try self.program.isLocalProc(view.index, scope.checked_expr),
-        };
+        return try self.program.localScheme(self.module, scope_id);
     }
 
     /// A call of a generalized local procedure: its function value, called
@@ -8331,7 +8358,7 @@ pub const Builder = struct {
         for (generic_bound[scheme.scheme_vars.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         const lambda_ty = self.bodies().exprType(lambda_expr);
         const generic_fn = try self.program.converter().convert(self.module, lambda_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_fn, try self.valueType(call.func) }}, outer_count + scheme.scheme_vars.len);
+        const related = try self.relateLocalScheme(&scheme, generic_fn, try self.valueType(call.func), .{ .module = self.module, .vars = vars, .bound = generic_bound }, outer_count);
         defer self.allocator.free(related);
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         defer self.allocator.free(own_types);
@@ -8339,11 +8366,12 @@ pub const Builder = struct {
         // checked instantiation of it, or, the checker having fixed none,
         // seals as a variable no use relates.
         const subst = self.siteSubstitution(call.func);
-        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
+        for (scheme.variables(), 0..) |variable, index| own_types[index] = related[outer_count + index].get() orelse
             if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
+        try self.bindLocalRowNodes(&scheme, self.env.vars, self.env.bound, own_types, related[outer_count..]);
         try self.resolveOwnKinds(lambda_ty, scheme, own_types);
         const bound = try self.allocator.alloc(TypeId, vars.len);
         defer self.allocator.free(bound);
@@ -8978,7 +9006,7 @@ pub const Builder = struct {
         const expr = owner_view.bodies().expr(lambda_expr);
         const captures = try self.program.siteCaptures(owner.module, lambda_expr);
         const own: ?lower.LocalScheme = if (try self.program.localScope(owner.module, lambda_expr)) |scope_id| blk: {
-            var scheme = try self.localSchemeIn(owner_view, scope_id);
+            var scheme = try self.program.localScheme(owner.module, scope_id);
             if (scheme.isEmpty()) break :blk null;
             if (captured_scheme) scheme.per_call = false;
             break :blk scheme;
@@ -11809,15 +11837,16 @@ pub const Builder = struct {
     /// relates.
     fn constructionTypes(self: *Builder, expr_id: ExprId, scheme: lower.LocalScheme) Allocator.Error![]TypeId {
         const subst = self.siteSubstitution(expr_id);
-        if (subst.len != 0 and subst.len != scheme.scheme_vars.len) invariant("a generalized lambda's construction substitution differs from its scheme");
+        if (subst.len != 0 and subst.len != scheme.variables().len) invariant("a generalized lambda's construction substitution differs from its scheme");
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         errdefer self.allocator.free(own_types);
-        for (own_types, scheme.scheme_vars, 0..) |*own_ty, variable, index| {
-            own_ty.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
+        for (scheme.variables(), 0..) |variable, index| {
+            own_types[index] = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
         }
+        try self.bindLocalRowNodes(&scheme, self.env.vars, self.env.bound, own_types, null);
         try self.resolveOwnKinds(self.bodies().exprType(expr_id), scheme, own_types);
         return own_types;
     }
