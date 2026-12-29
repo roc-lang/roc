@@ -477,7 +477,9 @@ pub const Constants = struct {
     /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
     /// 229: a rejected reference to a local value from a function inside its own
     /// definition has a diagnostic of its own.
-    pub const CACHE_VERSION = 229;
+    /// 230: each codec requirement a binding scheme captured records whether
+    /// it is validation-only.
+    pub const CACHE_VERSION = 230;
 };
 
 /// Configuration for the Roc cache system.
