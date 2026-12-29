@@ -62660,9 +62660,7 @@ const BodyContext = struct {
         self.builder.count("evidence_contract_relations");
         switch (entry) {
             .target => |target| try open.relateSignature(self, target, target_ctx, param),
-            .structural => |structural| if (structural.checked) |checked_structural| {
-                try self.relateStructuralEvidenceToConstraint(checked_structural, target_ctx, param);
-            },
+            .structural => |structural| try self.relateStructuralEvidence(structural, target_ctx, param),
             .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
         }
     }
