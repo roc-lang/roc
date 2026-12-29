@@ -10571,6 +10571,52 @@ test "RC a call that reads one list of a record holding every list of its contai
     }
 }
 
+test "RC a record only passed on gives each callee the one list it takes" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // push0(p) = append(p.0); push1(p) = append(p.1)
+    var pushes: [2]LIR.LirProcSpecId = undefined;
+    for (&pushes, 0..) |*push, field| {
+        const pushed = try f.local(f.pair_list);
+        const pushed_list = try f.local(f.list_i64);
+        const appended = try f.local(f.list_i64);
+        push.* = try f.addProc(&.{pushed}, try f.assignRefField(pushed_list, pushed, @intCast(field), try f.assignLowLevel(
+            appended,
+            &.{pushed_list},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(appended),
+        )), f.list_i64);
+    }
+
+    // pair = { [], [] }; b = push1(pair); a = push0(pair); { a, b }
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const next_first = try f.local(f.list_i64);
+    const next_second = try f.local(f.list_i64);
+    const next_pair = try f.local(f.pair_list);
+    const second_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = next_first,
+        .proc = pushes[0],
+        .args = try f.span(&.{pair}),
+        .next = try f.assignStruct(next_pair, &.{ next_first, next_second }, try f.ret(next_pair)),
+    } }, .test_fixture);
+    const first_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = next_second,
+        .proc = pushes[1],
+        .args = try f.span(&.{pair}),
+        .next = second_call,
+    } }, .test_fixture);
+    const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignStruct(pair, &.{ first, second }, first_call))), f.pair_list);
+
+    _ = try insert(&f.store, &f.layouts, .{});
+
+    // Nothing reads a field of the record here, and neither list is ever
+    // retained or released: each leaves with the call that takes it.
+    try testing.expect(try firstCallee(&f, caller) != pushes[1]);
+    try testing.expectEqual(ListFieldRc{}, try ListFieldRc.before(&f, caller, .ret));
+}
+
 test "RC a call's result lent out of a parameter is the caller's only unit in a variant that owns the parameter" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -22884,8 +22930,9 @@ fn solvedOutcomeRows(f: *ArcTest, proc: LIR.LirProcSpecId, rows: *std.ArrayList(
 
 /// One arm moves the list out of a record argument into tag 1, or, with
 /// `then_whole`, into another list before the record itself moves into tag 2.
-/// Another arm moves the whole record into tag 2, and the last returns tag 0.
-fn componentMoveOutcomeRows(then_whole: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+/// Another arm moves the whole record into tag 2, and the last returns tag 0,
+/// after moving the list into another list with `on_every_outcome`.
+fn componentMoveOutcomeRows(shape: enum { into_result, then_whole, on_every_outcome }, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const record_layout = try f.layouts.putStructFields(&.{
@@ -22904,12 +22951,17 @@ fn componentMoveOutcomeRows(then_whole: bool, rows: *std.ArrayList(arc_sig.Outco
     const other = try f.local(try f.layouts.insertList(f.list_i64));
     const result = try f.local(outcome_layout);
 
-    const moves_component = try f.assignRefField(items, param, 0, if (then_whole)
+    const moves_component = try f.assignRefField(items, param, 0, if (shape == .then_whole)
         try f.assignList(other, &.{items}, try f.assignTag(result, 2, param, try f.ret(result)))
     else
         try f.assignTag(result, 1, items, try f.ret(result)));
     const moves_whole = try f.assignTag(result, 2, param, try f.ret(result));
-    const failure = try f.assignTag(result, 0, null, try f.ret(result));
+    const fails = try f.assignTag(result, 0, null, try f.ret(result));
+    const failure = if (shape == .on_every_outcome) moved: {
+        const failed_items = try f.local(f.list_i64);
+        const failed_other = try f.local(try f.layouts.insertList(f.list_i64));
+        break :moved try f.assignRefField(failed_items, param, 0, try f.assignList(failed_other, &.{failed_items}, fails));
+    } else fails;
     const moves = try f.switchStmt(choose_component, moves_component, moves_whole, null);
     const body = try f.switchStmt(choose, moves, failure, null);
     const proc = try f.addProc(&.{ param, choose, choose_component }, body, outcome_layout);
@@ -22919,7 +22971,7 @@ fn componentMoveOutcomeRows(then_whole: bool, rows: *std.ArrayList(arc_sig.Outco
 test "ARC outcome capability spends a record whose field moves into the result" {
     var rows = std.ArrayList(arc_sig.Outcome).empty;
     defer rows.deinit(testing.allocator);
-    try componentMoveOutcomeRows(false, &rows);
+    try componentMoveOutcomeRows(.into_result, &rows);
     try testing.expectEqualSlices(arc_sig.Outcome, &.{
         .{ .discriminant = 0, .restituted_params = 1 },
         .{ .discriminant = 1, .restituted_params = 0 },
@@ -22930,11 +22982,18 @@ test "ARC outcome capability spends a record whose field moves into the result" 
 test "ARC outcome capability spends a record that moves after one of its fields" {
     var rows = std.ArrayList(arc_sig.Outcome).empty;
     defer rows.deinit(testing.allocator);
-    try componentMoveOutcomeRows(true, &rows);
+    try componentMoveOutcomeRows(.then_whole, &rows);
     try testing.expectEqualSlices(arc_sig.Outcome, &.{
         .{ .discriminant = 0, .restituted_params = 1 },
         .{ .discriminant = 2, .restituted_params = 0 },
     }, rows.items);
+}
+
+test "ARC outcome capability hands back no record whose every outcome moves a field" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try componentMoveOutcomeRows(.on_every_outcome, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{}, rows.items);
 }
 
 /// The success arm reverses the entry list into tag 1 of one local and
