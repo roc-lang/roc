@@ -1772,7 +1772,7 @@ pub const Store = struct {
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
             .frozen_anchors_count = self.frozen_anchors.count(),
-            .nominal_decls_len = self.nominal_decls.len(),
+            .nominal_decls_len = @intCast(self.nominal_decls.len()),
             .unlisted_tag_tails_len = self.unlisted_tag_tails.items.len,
             .invalid_nominal_decl_written = self.invalid_nominal_decl_written,
         };
