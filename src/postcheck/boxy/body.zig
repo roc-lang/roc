@@ -8242,11 +8242,13 @@ pub const Builder = struct {
                     .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
                 }
             };
-            const declaring = self.program.worker(scope_worker).*;
+            // Read from the worker rather than from the entered scope: an
+            // alias's scope, entered where the alias is used, puts its own
+            // variables before the enclosing ones.
             return .{
                 .declaring = scope_worker,
                 .worker = found,
-                .bound = self.env.bound[0..declaring.scheme_vars.len],
+                .bound = try self.lexicalBound(.{ .worker = scope_worker }),
                 .table = try self.scopeTableWord(scope_worker),
                 .declaration = null,
             };
