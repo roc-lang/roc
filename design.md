@@ -1252,6 +1252,9 @@ build leaves the last installed binary intact and reports failure. No
 build-wide lock is held through linking. Scratch object ownership remains
 independent of the public binary name.
 
+Static archives are installed the same way. roc opens the private file itself
+and has LLVM stream the archive into it.
+
 ### Deterministic Dev Images
 
 A build's executable binary is a function of its source, command line, and
@@ -8277,6 +8280,15 @@ its scheme states it. Otherwise the function depends on the type context of
 the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
+
+A holder whose requirement is validation-only (Parked Codec Relations Validate
+A Private Instance) reads no evidence for it, so what its users take from it is
+validation-only too. A user can also reach the requirement through a member
+that does read it, and then needs the evidence. The boundary therefore follows
+the references from the holders that take evidence first, and from the
+validation-only ones after, to the members the first pass did not reach. A
+reference that carries only validation supplies nothing, so it makes nothing
+around it depend on the enclosing scheme.
 
 A method of a type declared in a function body is the exception, because a
 dispatch outside the function can select it, where there is no enclosing scheme
@@ -18067,6 +18079,16 @@ would be if the local were called.
 A relation that names none of the definition's own quantified variables is the
 enclosing scope's already, and joins that scope's scheme unchanged
 (`Check.activateSchemeDeferredCodecConstraints`).
+What the boundary gives the enclosing scheme either way is validation-only
+(`ModuleEnv.BindingSchemeCodecRequirement.validation_only`), and so is every
+copy an instantiation of the enclosing scheme makes of it. The definition's
+body reads its own scheme's requirement, and each use of the definition hands
+that on through its own copy, so no edge of the enclosing body dispatches the
+boundary's relation or hands it on. It is therefore no evidence parameter: the
+evidence schema leaves it out, no call passes a dictionary for it, and no
+caller builds its codec. A use that registers the same relation makes it one.
+`test/cli/DeadLocalCodecRequirement.roc` runs a capturing local that is called
+and ones that are not.
 A relation with an input the definition quantifies by inference (`y` in a local
 `middle = |y| encode({ x, y }, state)`) waits for a use of the definition, which
 settles the input and gives the enclosing scope its own copy, so the boundary
@@ -18753,11 +18775,13 @@ method that recurses by dispatching on another method's result
 (`x.pred().is_odd()`) closes, because `pred`'s selected target fixes the
 receiver of `is_odd`. The edge reuses the ancestor's selected method instance; it
 does not instantiate another copy of the same requirements. Checking records
-this recursive target explicitly, and call-edge evidence analysis emits a finite
-callable-based evidence recipe; Monotype derives the target's evidence from the
-concrete callable, relating each selected requirement target to its constraint
-callable to a fixpoint, which binds the receivers reached through those
-callables. The ancestor's other requirements must still check successfully. A
+this recursive target explicitly, and call-edge evidence analysis emits a node
+over the target procedure itself, whatever alias the method is bound to, since
+the edge instantiates no alias scheme, naming the node whose evidence it
+repeats (Recursive Dispatch Evidence). Monotype derives the target's evidence
+from the concrete callable, relating each selected requirement target to its
+constraint callable to a fixpoint, which binds the receivers reached through
+those callables. The ancestor's other requirements must still check successfully. A
 state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
 on the deferred queue: once they resolve, it is a new state or a concrete
@@ -22906,20 +22930,39 @@ it captures their dictionaries, after them.
 
 An instantiation checking recorded no edge for (a platform's call of the
 app's binding, a stored closure restored from a constant store, a target
-derived from its callable type) derives its literal arguments from its
-types as it derives its dictionaries: a *literal thunk* worker per
-literal requirement (`WorkerKey.literal_thunk`, keyed by the worker, the types its
-scheme takes, and the literal requirement), whose body enters the worker's scopes at
-those types with dictionaries resolved from types
-(`Program.resolveRequirement`) and converts the literal there. Its frames
-compose their dictionaries at the first read too, so a derived codec or map
-requirement of a scope, which no conversion reads, is never resolved from a
-type. Generic code composes the descriptor of an open nominal type with the
-methods it carries, and a `to_inspect` among them can read a polymorphic
-constant at the type's own arguments (Polymorphic Constants). The thunk of a
+derived from its callable type) derives its literal arguments from its types
+as it derives its dictionaries (`Body.derivedLiteralArgs`). As a requirement
+on a variable of the body composing the instantiation takes the dictionary
+the body's own scope holds, a literal requirement at a type naming one takes
+the literal argument that scope has for the literal at that type, when it has
+one: a literal and a type name one literal requirement of a scheme. An
+instantiation that restates one whose edge checking recorded in the scope
+always finds it. The recursive dispatch `inner.items()` in an unannotated
+method `items` returning the polymorphic constant `empty = []` is one: a
+constant's instance adds no evidence, so the method's type determines the
+dispatch's node, whose dictionaries derive from its callable (Recursive
+Dispatch Evidence), and the edge it repeats forwarded the constant's instance
+to the scheme around it. A recursive dispatch whose method returns a number
+literal instead passes on a conversion requirement of that scheme, so its type
+does not determine it, and it reads the literal arguments of the edge it
+repeats.
+
+Any other literal requirement takes a *literal thunk* worker
+(`WorkerKey.literal_thunk`, keyed by the worker, the types its scheme takes,
+and the literal requirement), whose body enters the worker's scopes at those
+types with dictionaries resolved from types (`Program.resolveRequirement`) and
+converts the literal there. Its frames compose their dictionaries at the first
+read too, so a derived codec or map requirement of a scope, which no
+conversion reads, is never resolved from a type. The type is usually one
+naming no variable. It names one where generic code composes the descriptor of
+an open nominal type with the methods it carries: a `to_inspect` among them
+can read a polymorphic constant at the type's own arguments (Polymorphic
+Constants), an instance no edge of the body's scope forwards. The thunk of a
 value whose type is open there is generic over the worker's scheme: it is one
 worker for every such composition, and captures a type table of the
-descriptors the scheme's variables take, as any other generic entry does.
+descriptors the scheme's variables take, as any other generic entry does. A
+literal's conversion is its type's, so no thunk converts one at a type that is
+itself a variable (`Program.literalThunkWorker` asserts it).
 
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements
@@ -38765,6 +38808,16 @@ Build output preparation distinguishes a missing destination file from a missing
 parent directory. Missing parents are file-write errors that name the requested
 output path and explain the missing directory, before compilation or linking.
 User-selected output directories are not created implicitly.
+
+LLD cannot write into a directory with a `%` in its name. It writes a temporary
+file beside its output, and LLVM names that file by replacing every `%` in the
+whole path with a random digit, directory names included. No path LLD writes
+may therefore have a `%` in a directory name (`linker.percentFolder`). A build
+whose output LLVM writes reports such an output directory before it compiles; a
+link in a scratch directory reports the cache directory instead of running.
+Outputs roc writes itself, which are archives and fast dev links, have no such
+limit, and neither does a `%` in the output's own file name or in a parent of
+the working directory that a relative output path does not name.
 
 The `check`, `build`, `run`, and `test` command family resolves its final process
 status only after completing all requested independent work. Any check-phase
