@@ -49,11 +49,8 @@ pub const NodeFlags = packed struct(u8) {
     rejected_method_decl: bool = false,
     /// The binding pattern of a promoted local procedure.
     promoted_pattern: bool = false,
-    /// A reached `s_decl` statement of a recursive value.
-    recursive_decl: bool = false,
-    /// A binder bound by a recursive value declaration.
-    recursive_binder: bool = false,
-    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`).
+    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`), or of a
+    /// local method bound to a function by name (`indexDeclarations`).
     scheme_alias_binder: bool = false,
     /// A defaulted-field default expression.
     default: bool = false,
@@ -61,6 +58,7 @@ pub const NodeFlags = packed struct(u8) {
     /// (`bindsDestructuredSchemeAlias`): set on its statement and on each
     /// binder its pattern binds.
     destructured_alias: bool = false,
+    _padding: u2 = 0,
 };
 
 /// Whether an expression's own kind is a literal or a construction: it does
@@ -354,14 +352,6 @@ pub const ModuleIndex = struct {
 
     pub fn isPromotedPattern(self: *const ModuleIndex, pattern: PatternId) bool {
         return self.flags(@backingInt(pattern)).promoted_pattern;
-    }
-
-    pub fn isRecursiveDecl(self: *const ModuleIndex, statement: StatementId) bool {
-        return self.flags(@backingInt(statement)).recursive_decl;
-    }
-
-    pub fn isRecursiveBinder(self: *const ModuleIndex, pattern: PatternId) bool {
-        return self.flags(@backingInt(pattern)).recursive_binder;
     }
 
     pub fn isSchemeAlias(self: *const ModuleIndex, pattern: PatternId) bool {
@@ -955,8 +945,11 @@ pub const ModuleIndex = struct {
             }
         }
 
-        /// Rejected method declarations, recursive value declarations and
-        /// their binders, and scheme alias declarations.
+        /// Rejected method declarations and scheme alias declarations. A local
+        /// method bound to a function by name (`label = shown`) is a scheme alias
+        /// even where its binding generalizes nothing: a dispatch on it reads the
+        /// lookup in the alias's own scope, whose scheme then holds the type
+        /// variables its annotation takes from the enclosing function.
         fn indexDeclarations(self: *Builder) Allocator.Error!void {
             const env = self.env;
             const store = &env.store;
@@ -964,18 +957,14 @@ pub const ModuleIndex = struct {
                 if (store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
                 const statement: StatementId = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
                 const decl = store.statementView(statement).s_decl.decode();
-                if (store.exprKind(decl.expr) != .e_runtime_error) continue;
-                self.node_flags[@backingInt(statement)].rejected_method_decl = true;
-            }
-
-            var recursively_referenced = collections.DenseMap(u32, void).init(self.allocator);
-            defer recursively_referenced.deinit();
-            for (env.scheme_uses.items()) |record| {
-                if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.recursive_value_reference)) continue;
-                const node: CIR.Node.Idx = @fromBackingInt(@intCast(record.node_idx));
-                if (store.nodes.get(node).tag != .expr_var) continue;
-                const lookup = store.exprAs(@fromBackingInt(@intCast(record.node_idx)), .e_lookup_local) orelse continue;
-                try recursively_referenced.put(@backingInt(lookup.pattern_idx), {});
+                if (store.exprKind(decl.expr) == .e_runtime_error) {
+                    self.node_flags[@backingInt(statement)].rejected_method_decl = true;
+                } else if (bindsLookup(env, decl.pattern, decl.expr) and
+                    !self.node_flags[@backingInt(decl.pattern)].promoted_pattern and
+                    env.types.varResolvesToFunction(ModuleEnv.varFrom(decl.pattern)))
+                {
+                    self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
+                }
             }
 
             var binders: std.ArrayList(PatternId) = .empty;
@@ -991,26 +980,14 @@ pub const ModuleIndex = struct {
                 if (bindsLocalSchemeAlias(env, decl.pattern, decl.expr)) {
                     self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
                 }
-                // Only a destructuring scheme alias and a recursive value
-                // need the declaration's binders.
-                const destructured_alias = bindsDestructuredSchemeAlias(env, decl.pattern, decl.expr);
-                if (!destructured_alias and recursively_referenced.count() == 0) continue;
+                if (!bindsDestructuredSchemeAlias(env, decl.pattern, decl.expr)) continue;
                 binders.clearRetainingCapacity();
                 try can.DependencyGraph.appendPatternBinders(env, decl.pattern, &binders, &scratch, self.allocator);
-                if (destructured_alias) {
-                    self.node_flags[@backingInt(statement)].destructured_alias = true;
-                    for (binders.items) |binder| {
-                        self.node_flags[@backingInt(binder)].destructured_alias = true;
-                        try self.destructured_aliases.append(self.allocator, .{ .binder = @backingInt(binder), .statement = statement });
-                    }
+                self.node_flags[@backingInt(statement)].destructured_alias = true;
+                for (binders.items) |binder| {
+                    self.node_flags[@backingInt(binder)].destructured_alias = true;
+                    try self.destructured_aliases.append(self.allocator, .{ .binder = @backingInt(binder), .statement = statement });
                 }
-                if (recursively_referenced.count() == 0) continue;
-                const recursive = for (binders.items) |binder| {
-                    if (recursively_referenced.contains(@backingInt(binder))) break true;
-                } else false;
-                if (!recursive) continue;
-                self.node_flags[@backingInt(statement)].recursive_decl = true;
-                for (binders.items) |binder| self.node_flags[@backingInt(binder)].recursive_binder = true;
             }
         }
     };
@@ -1030,11 +1007,15 @@ pub fn bindsProcedureAlias(env: *const ModuleEnv, pattern: PatternId, expr: Expr
 /// way a use lowers the lookup at the use's own instantiation; the
 /// declaration computes nothing.
 pub fn bindsLocalSchemeAlias(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
+    return bindsLookup(env, pattern, expr) and env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
+}
+
+/// Whether `pattern = expr` names a looked-up value.
+fn bindsLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
     const rhs_kind = env.store.exprKind(expr);
     const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
         rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
-    return is_lookup and env.store.patternKind(pattern) == .assign and
-        env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
+    return is_lookup and env.store.patternKind(pattern) == .assign;
 }
 
 /// Whether the local declaration `pattern = expr` is a destructuring scheme
@@ -2922,7 +2903,6 @@ const SourceCallShapes = struct {
                     const id: StatementId = @fromBackingInt(raw);
                     switch (bodies.statementData(id)) {
                         .decl => |decl| {
-                            if (bodies.declIsRecursive(id)) continue;
                             if (bodies.patternDataKind(decl.pattern) != .assign) continue;
                             try shapes.bound_by.put(@backingInt(decl.expr), @backingInt(decl.pattern));
                         },

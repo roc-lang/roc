@@ -1613,14 +1613,6 @@ pub const DynOp = union(enum) {
     list: struct { elem_desc: LocalId, elems: LocalSpan },
     /// Box `payload`, which `desc` describes.
     box: struct { desc: LocalId, payload: LocalId },
-    /// A box whose payload `desc` describes, zeroed: the slot of a recursive
-    /// value (design.md "Recursive values"), filled by `slot_store` once
-    /// the value is built.
-    slot_alloc: struct { desc: LocalId },
-    /// Move `value`, which `desc` describes, into the zeroed payload of the
-    /// box `slot`; the target is the filled slot. `slot` and `value` are
-    /// consumed.
-    slot_store: struct { slot: LocalId, value: LocalId, desc: LocalId },
     /// Structural equality (target: `Bool`) honoring nominal overrides.
     eq: struct { lhs: LocalId, rhs: LocalId, desc: LocalId },
     /// Structural hashing of `value` into `hasher` (target: the hasher's
@@ -2088,6 +2080,12 @@ pub const ProcShapes = packed struct(u32) {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
     }
 };
+
+/// The parameter positions whose ownership modes ARC solves, one bit each.
+/// Every refcounted parameter at a later position is owned.
+pub const ParamMask = u16;
+/// Number of parameter positions a `ParamMask` represents.
+pub const tracked_param_count = @bitSizeOf(ParamMask);
 
 /// Lowered proc specification rooted either at a statement body or at explicit
 /// hosted-proc metadata.

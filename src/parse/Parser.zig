@@ -778,6 +778,7 @@ fn recordValueDecl(
 ///   already has, with every name its sub-pattern contains
 /// - a list rest after the first rest of its list, and a rest outside a list
 /// - an `as` whose inner pattern is malformed, in parentheses or not
+/// - a string pattern capture directly after another capture
 ///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
@@ -833,10 +834,20 @@ fn recordDestructuredValueNames(
             .tuple => |p| {
                 for (self.store.patternSlice(p.patterns)) |item| try pending.append(self.gpa, item);
             },
+            .string => |p| {
+                for (self.store.patternStringPartSlice(p.parts)) |part_idx| {
+                    switch (self.store.getPatternStringPart(part_idx)) {
+                        .text => {},
+                        .capture => |capture| {
+                            if (capture.unreachable_after_capture) continue;
+                            if (capture.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+                        },
+                    }
+                }
+            },
             // A `var` binder is rejected outside a block, where names are not
-            // referenced ahead of their declaration. Alternatives are rejected
-            // in a declaration pattern, and a string pattern cannot start a
-            // declaration, so neither binds a name here.
+            // referenced ahead of their declaration, and alternatives are
+            // rejected in a declaration pattern, so neither binds a name here.
             // A rest reaches this switch only outside a list, where it is rejected.
             .list_rest,
             .var_ident,
@@ -845,7 +856,6 @@ fn recordDestructuredValueNames(
             .frac,
             .typed_int,
             .typed_frac,
-            .string,
             .single_quote,
             .underscore,
             .malformed,
@@ -900,6 +910,27 @@ fn addTypeDeclStatement(
 fn tokenText(self: *const Parser, token: Token.Idx) []const u8 {
     const region = self.tok_buf.resolve(token);
     return self.tok_buf.env.source[region.start.offset..region.end.offset];
+}
+
+/// Reports a record field or package shorthand whose name is spelled like a
+/// `var` (`$name`, or `_$name` for an unused one). This is a naming rule
+/// only: the parse continues as if the name were spelled normally.
+fn reportVarSpelledFieldName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
+    try self.reportVarSpelledName(token, .record_field_name_cannot_be_var);
+}
+
+/// Reports a method or module member name after `.` that is spelled like a
+/// `var`. The parse continues as if the name were spelled normally.
+fn reportVarSpelledDotName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
+    try self.reportVarSpelledName(token, .dot_name_cannot_be_var);
+}
+
+fn reportVarSpelledName(self: *Parser, token: Token.Idx, tag: AST.Diagnostic.Tag) std.mem.Allocator.Error!void {
+    const ident = self.tok_buf.resolveIdentifier(token) orelse return;
+    const text = self.tok_buf.env.getIdent(ident);
+    if (std.mem.startsWith(u8, text, "$") or std.mem.startsWith(u8, text, "_$")) {
+        try self.pushDiagnostic(tag, .{ .start = token, .end = token + 1 });
+    }
 }
 
 /// Intern the source module target selected by import parsing, excluding nested
@@ -1262,6 +1293,7 @@ fn parseRecordFieldTokens(self: *Parser) std.mem.Allocator.Error!AST.RecordField
     self.expect(.LowerIdent) catch {
         return try self.pushMalformed(AST.RecordField.Idx, .expected_expr_record_field_name, start);
     };
+    try self.reportVarSpelledFieldName(start);
     const name = start;
     var value: AST.RecordField.Value = .punned;
     if (self.peek() == .OpColon) {
@@ -1749,6 +1781,7 @@ fn parseOpenedDependencyRecordTokens(
             return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_or_platform_name, header_start, self.pos) };
         }
         const name_tok = self.pos;
+        try self.reportVarSpelledFieldName(name_tok);
         self.advance();
         var is_platform = false;
         const field_value: AST.RecordField.Value = if (self.peek() != .OpColon) blk: {
@@ -2071,11 +2104,14 @@ fn parsePatternString(self: *Parser) std.mem.Allocator.Error!AST.Pattern.Idx {
     const scratch_top = self.store.scratchTop(AST.PatternStringPart);
     errdefer self.store.clearScratchFrom(AST.PatternStringPart, scratch_top);
 
+    // Whether a capture has been parsed with no text after it yet.
+    var after_capture = false;
     while (true) {
         const tag = self.peek();
         if (tag == .StringPart) {
             const part_start = self.pos;
             self.advance();
+            if (self.tokenText(part_start).len != 0) after_capture = false;
             const part = try self.store.addPatternStringPart(.{ .text = .{
                 .token = part_start,
                 .region = .{ .start = part_start, .end = self.pos },
@@ -2118,7 +2154,9 @@ fn parsePatternString(self: *Parser) std.mem.Allocator.Error!AST.Pattern.Idx {
             const part = try self.store.addPatternStringPart(.{ .capture = .{
                 .name = name,
                 .region = .{ .start = hole_start, .end = self.pos },
+                .unreachable_after_capture = after_capture,
             } });
+            after_capture = true;
             try self.store.addScratch(AST.PatternStringPart, part);
         } else if (tag == .StringEnd) {
             self.advance();
@@ -2483,6 +2521,7 @@ fn parseSymbolMapEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.SymbolMa
             return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_map_function, start, self.pos);
         }
         func = self.pos;
+        try self.reportVarSpelledDotName(func);
         self.advance();
     } else if (self.peek() == .LowerIdent) {
         func = self.pos;
@@ -3511,6 +3550,7 @@ fn readQualificationChain(self: *Parser, mode: QualificationMode) std.mem.Alloca
             final_token = self.pos;
             is_upper = false;
             saw_lower_segment = true;
+            try self.reportVarSpelledDotName(final_token);
             self.advance();
         } else {
             break;
@@ -4336,6 +4376,7 @@ fn runExprStatementKernel(
                     const receiver = expr_finish_state.expr;
                     self.advance();
                     if (self.peek() == .NoSpaceOpenRound) {
+                        try self.reportVarSpelledDotName(s);
                         self.advance();
                         try expr_collections.enter(open_allocator, .{
                             .start = s,
@@ -4352,6 +4393,7 @@ fn runExprStatementKernel(
                         });
                         continue :expr_kernel .collection_next;
                     }
+                    try self.reportVarSpelledFieldName(s);
                     expr_finish_state.expr = try self.store.addOrExtendFieldAccess(
                         receiver,
                         .{ .field_token = s, .mode = .required },
@@ -4363,6 +4405,7 @@ fn runExprStatementKernel(
                 if (tok_int >= @backingInt(Token.Tag.DotQuestionLowerIdent) and tok_int <= @backingInt(Token.Tag.NoSpaceDotQuestionLowerIdent)) {
                     open_syntax.notePipeNonMethodPostfix();
                     const field_token = self.pos;
+                    try self.reportVarSpelledFieldName(field_token);
                     self.advance();
                     expr_finish_state.expr = try self.store.addOrExtendFieldAccess(
                         expr_finish_state.expr,
@@ -5296,6 +5339,7 @@ fn runExprStatementKernel(
                 continue :expr_kernel .record_finish;
             } else if (self.peek() == .LowerIdent) {
                 const field_start = self.pos;
+                try self.reportVarSpelledFieldName(field_start);
                 self.advance();
                 const name = field_start;
                 if (self.peek() == .OpColon or self.peek() == .OpAssign) {
@@ -5987,6 +6031,7 @@ fn runExprStatementKernel(
             else if (self.peek() == .LowerIdent or self.peek() == .Underscore or self.peek() == .NamedUnderscore) {
                 const field_start = self.pos;
                 const name_tag = self.peek();
+                try self.reportVarSpelledFieldName(field_start);
                 const name = self.pos;
                 self.advance();
                 var optional_mark: ?Token.Idx = null;
@@ -6192,6 +6237,7 @@ fn runExprStatementKernel(
 
                 const name_tok = self.pos;
                 if (self.peek() == .NoSpaceDotLowerIdent or self.peek() == .DotLowerIdent) {
+                    try self.reportVarSpelledDotName(name_tok);
                     self.advance();
                 } else if (self.peek() == .NoSpaceDotUpperIdent or self.peek() == .DotUpperIdent) {
                     // A where alias reference. Its name is read as an
@@ -6624,7 +6670,8 @@ fn runExprStatementKernel(
                         continue :expr_kernel .statement_complete;
                     }
                     self.advance();
-                    if (self.peek() != .LowerIdent) {
+                    // `var _name` parses so the compiler can suggest `_$name`.
+                    if (self.peek() != .LowerIdent and self.peek() != .NamedUnderscore) {
                         last_statement = try self.pushMalformed(AST.Statement.Idx, .var_must_have_ident, self.pos);
                         continue :expr_kernel .statement_complete;
                     }
@@ -7052,7 +7099,8 @@ fn runExprStatementKernel(
                 if (tok == .KwVar) {
                     const start = self.pos;
                     self.advance();
-                    if (self.peek() != .LowerIdent) {
+                    // `var _name` parses so the compiler can suggest `_$name`.
+                    if (self.peek() != .LowerIdent and self.peek() != .NamedUnderscore) {
                         last_pattern = try self.pushMalformed(AST.Pattern.Idx, .var_must_have_ident, self.pos);
                         continue :expr_kernel .pattern_complete;
                     }
@@ -7432,6 +7480,7 @@ fn runExprStatementKernel(
                 continue :expr_kernel .pattern_record_finish;
             } else if (self.peek() == .LowerIdent) {
                 const field_start = self.pos;
+                try self.reportVarSpelledFieldName(field_start);
                 const name = self.pos;
                 self.advance();
                 if (self.peek() == .Comma or self.peek() == .CloseCurly) {

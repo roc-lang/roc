@@ -372,6 +372,7 @@ const Publication = struct {
     }
 
     /// Publish one type; the result is its variable in the projected store.
+    /// A variable no scheme quantifies stays so, for an importer to decide on.
     fn ty(self: *Publication, source: Var) Allocator.Error!Var {
         const copied = try copy_import.copyVar(
             &self.env.types,
@@ -383,6 +384,7 @@ const Publication = struct {
             .of(self.env),
             .ofInterface(&self.projected, self.env.gpa),
             self.env.gpa,
+            .keep,
         );
         dependencies.hashU32(&self.hasher, @backingInt(copied));
         return copied;
@@ -405,6 +407,7 @@ const Publication = struct {
             try self.value(constraint.origin);
             try self.value(requirement.requires_instantiation);
             try self.value(requirement.is_synthetic);
+            try self.value(requirement.validation_only);
             if (!first_publication) continue;
             // An importer places its own copy of the relation, so provenance
             // that names this module's expressions stays here.
@@ -420,6 +423,7 @@ const Publication = struct {
                 .constraint_index = @backingInt(range.start),
                 .requires_instantiation = requirement.requires_instantiation,
                 .is_synthetic = requirement.is_synthetic,
+                .validation_only = requirement.validation_only,
             });
         }
     }
