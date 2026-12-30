@@ -7593,7 +7593,8 @@ const Cloner = struct {
     /// statically known value structure:
     ///
     /// - Each arm's result value must be a known structure (constructor,
-    ///   record, tuple, callable). An opaque arm result gains nothing from
+    ///   record, tuple, callable), unless some arm holds a function the
+    ///   continuation uses (below). An opaque arm result gains nothing from
     ///   the rewrite and would only push the continuation behind a join—
     ///   defeating downstream tail-call and loop-shape recognition—so the
     ///   rewrite declines and the let lowers as an ordinary binding, exactly
@@ -7968,8 +7969,8 @@ const Cloner = struct {
     /// arm keeps its statements as they stand and only its tail changes, so
     /// no emitted expression is ever re-derived. Only a source arm reused
     /// unchanged by this clone has no recorded value, and re-reading it is
-    /// reading source. Returns null when the arm's value is opaque,
-    /// declining the whole rewrite.
+    /// reading source. Returns null when the arm's value is opaque and
+    /// `admits_opaque` is false, declining the whole rewrite.
     const LetCaseArmBodyTask = struct {
         probe: Ast.LocalId,
         dispatch: Ast.ExprId,
