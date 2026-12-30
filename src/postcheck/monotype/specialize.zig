@@ -89,13 +89,6 @@ pub const Counters = struct {
     evidence_missing: u64 = 0,
 };
 
-/// Result of reserving or reusing a specialization record.
-pub const ReserveResult = struct {
-    spec: ?Ast.SpecId,
-    target: Ast.FnSlot,
-    created: bool,
-};
-
 /// Existing local specialization found by a lookup.
 pub const LocalHit = struct {
     spec: Ast.SpecId,
@@ -186,17 +179,6 @@ fn evidenceDigestMatches(identity: Ast.SpecIdentity, evidence: EvidenceView) boo
     }
     return true;
 }
-
-/// Existing specialization found by a lookup.
-pub const LookupResult = union(enum(u8)) {
-    local: LocalHit,
-
-    pub fn target(self: LookupResult) Ast.FnSlot {
-        return switch (self) {
-            .local => |hit| .{ .local = hit.fn_id },
-        };
-    }
-};
 
 /// Flat, hash-map-friendly image of one lookup key: the callable identity,
 /// its dispatch context, and one closed monomorphic function type digest (a
@@ -297,6 +279,23 @@ const identity_shadow_enabled = builtin.mode == .debug;
 
 const SpecLookupBucket = collections.ChainedBuckets(SpecLookupAddress, Ast.SpecId, SpecLookupAddressContext);
 
+/// A request a lookup proved no record satisfies. `SpecBuilder.reserve` files
+/// the request's record from it without matching the table again, so nothing
+/// may enter the table between the two.
+pub const Vacancy = struct {
+    identity: Ast.SpecIdentity,
+    evidence: EvidenceView,
+    address: SpecLookupAddress,
+    /// How many entries the table held at the lookup, checked in debug builds.
+    table_entries: if (identity_shadow_enabled) usize else void,
+};
+
+/// The outcome of looking a request up in order to reserve it when absent.
+pub const FindOrVacancy = union(enum(u8)) {
+    found: LocalHit,
+    vacant: Vacancy,
+};
+
 /// Direct specialization reservation table keyed by callable identity, its
 /// dispatch context, and the closed requested (or solved-alias) type digest.
 pub const SpecBuilder = struct {
@@ -351,30 +350,22 @@ pub const SpecBuilder = struct {
         self.owned_evidence_by_program_span.deinit();
     }
 
-    /// Reserve a fresh record for `identity`, or return the existing
-    /// specialization it matches. A fresh record starts `.reserved`
-    /// with both type views mirroring the requested type. The whole
-    /// find-or-create runs against one lookup bucket, probed once.
+    /// Reserve a fresh record for the request `vacancy` was found for. The
+    /// record starts `.reserved` with both type views mirroring the requested
+    /// type.
     pub fn reserve(
         self: *SpecBuilder,
-        identity: Ast.SpecIdentity,
-        evidence: EvidenceView,
+        vacancy: Vacancy,
         fn_id: Ast.FnId,
-    ) std.mem.Allocator.Error!ReserveResult {
-        if (!evidenceDigestMatches(identity, evidence)) invariant("Monotype specialization evidence digest did not match its exact topology");
-        const address = SpecLookupAddress.from(identity.callable, identity.evidence_digest, identity.codec_contract_digest, identity.request_fn_ty_digest);
-        if (try self.matchInBucket(self.lookup.get(address), identity, evidence)) |hit| {
-            return .{
-                .spec = hit.local.spec,
-                .target = hit.target(),
-                .created = false,
-            };
+    ) std.mem.Allocator.Error!Ast.SpecId {
+        if (identity_shadow_enabled and vacancy.table_entries != self.lookup.nodes.items.len) {
+            invariant("Monotype specialization table changed between a lookup and its reservation");
         }
-
+        const identity = vacancy.identity;
         const spec_id: Ast.SpecId = @fromBackingInt(@intCast(@as(u32, @intCast(self.records.len()))));
         if (self.local_evidence.items.len != @backingInt(spec_id)) invariant("Monotype local specialization evidence table diverged from its records");
         try self.lookup.ensureUnusedCapacity(self.allocator, 1, 1);
-        const owned_index = try self.ownedEvidenceIndex(evidence);
+        const owned_index = try self.ownedEvidenceIndex(vacancy.evidence);
         try self.records.append(self.allocator, .{
             .identity = identity,
             .solved_fn_ty = identity.request_fn_ty,
@@ -391,12 +382,8 @@ pub const SpecBuilder = struct {
         errdefer if (identity_shadow_enabled) {
             _ = self.reserved_identities.pop();
         };
-        self.lookup.appendAssumeCapacity(address, spec_id);
-        return .{
-            .spec = spec_id,
-            .target = .{ .local = fn_id },
-            .created = true,
-        };
+        self.lookup.appendAssumeCapacity(vacancy.address, spec_id);
+        return spec_id;
     }
 
     /// Whether any specialization is filed in the lookup bucket of
@@ -408,23 +395,30 @@ pub const SpecBuilder = struct {
     }
 
     /// Find the specialization a request at `identity` should reuse.
-    pub fn find(self: *SpecBuilder, identity: Ast.SpecIdentity, evidence: EvidenceView) std.mem.Allocator.Error!?LookupResult {
-        return try self.findInScope(identity, evidence);
+    pub fn find(self: *SpecBuilder, identity: Ast.SpecIdentity, evidence: EvidenceView) std.mem.Allocator.Error!?LocalHit {
+        return try self.findAt(SpecLookupAddress.fromIdentity(identity), identity, evidence);
     }
 
-    /// Find like `find`, returning the local hit directly.
-    pub fn findLocal(self: *SpecBuilder, identity: Ast.SpecIdentity, evidence: EvidenceView) std.mem.Allocator.Error!?LocalHit {
-        const hit = (try self.findInScope(identity, evidence)) orelse return null;
-        return hit.local;
+    /// Find the specialization a request at `identity` should reuse, or the
+    /// vacancy `reserve` files its record in.
+    pub fn findOrVacancy(self: *SpecBuilder, identity: Ast.SpecIdentity, evidence: EvidenceView) std.mem.Allocator.Error!FindOrVacancy {
+        const address = SpecLookupAddress.fromIdentity(identity);
+        if (try self.findAt(address, identity, evidence)) |hit| return .{ .found = hit };
+        return .{ .vacant = .{
+            .identity = identity,
+            .evidence = evidence,
+            .address = address,
+            .table_entries = if (identity_shadow_enabled) self.lookup.nodes.items.len else {},
+        } };
     }
 
-    fn findInScope(
+    fn findAt(
         self: *SpecBuilder,
+        address: SpecLookupAddress,
         identity: Ast.SpecIdentity,
         evidence: EvidenceView,
-    ) std.mem.Allocator.Error!?LookupResult {
+    ) std.mem.Allocator.Error!?LocalHit {
         if (!evidenceDigestMatches(identity, evidence)) invariant("Monotype specialization lookup evidence digest did not match its exact topology");
-        const address = SpecLookupAddress.from(identity.callable, identity.evidence_digest, identity.codec_contract_digest, identity.request_fn_ty_digest);
         const entries = self.lookup.get(address);
         if (entries.isEmpty()) return null;
         if (self.counters != null) {
@@ -446,7 +440,7 @@ pub const SpecBuilder = struct {
         entries: SpecLookupBucket.Iterator,
         identity: Ast.SpecIdentity,
         evidence: EvidenceView,
-    ) std.mem.Allocator.Error!?LookupResult {
+    ) std.mem.Allocator.Error!?LocalHit {
         // Owned copies are one per distinct topology, so once the request's
         // program position is known to equal one, comparing copies is
         // comparing topologies.
@@ -711,14 +705,14 @@ pub const SpecBuilder = struct {
     }
 };
 
-fn localResult(spec: Ast.SpecId, record: *const Ast.SpecRecord, match_ty: Type.TypeId) LookupResult {
-    return .{ .local = .{
+fn localResult(spec: Ast.SpecId, record: *const Ast.SpecRecord, match_ty: Type.TypeId) LocalHit {
+    return .{
         .spec = spec,
         .fn_id = record.fn_id,
         .status = record.status,
         .match_ty = match_ty,
         .solved_fn_ty = record.solved_fn_ty,
-    } };
+    };
 }
 
 fn identityEql(left: Ast.SpecIdentity, right: Ast.SpecIdentity) bool {
@@ -753,6 +747,21 @@ test "monotype specialize declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
 
+const TestReservation = struct { spec: Ast.SpecId, fn_id: Ast.FnId, created: bool };
+
+/// Reuse the record a request matches, or reserve one for it at `fn_id`.
+fn testReserve(
+    builder: *SpecBuilder,
+    identity: Ast.SpecIdentity,
+    evidence: EvidenceView,
+    fn_id: Ast.FnId,
+) std.mem.Allocator.Error!TestReservation {
+    return switch (try builder.findOrVacancy(identity, evidence)) {
+        .found => |hit| .{ .spec = hit.spec, .fn_id = hit.fn_id, .created = false },
+        .vacant => |vacancy| .{ .spec = try builder.reserve(vacancy, fn_id), .fn_id = fn_id, .created = true },
+    };
+}
+
 test "monotype spec builder reuses exact specialization identities" {
     var name_store = names.NameStore.init(std.testing.allocator);
     defer name_store.deinit();
@@ -771,22 +780,22 @@ test "monotype spec builder reuses exact specialization identities" {
 
     const requested_fn: Ast.FnId = @fromBackingInt(@intCast(1));
     const duplicate_request_fn: Ast.FnId = @fromBackingInt(@intCast(2));
-    try std.testing.expectEqual(@as(?LookupResult, null), try builder.find(identity, testEvidenceView()));
+    try std.testing.expectEqual(@as(?LocalHit, null), try builder.find(identity, testEvidenceView()));
 
-    const first = try builder.reserve(identity, testEvidenceView(), requested_fn);
-    const second = try builder.reserve(identity, testEvidenceView(), duplicate_request_fn);
+    const first = try testReserve(&builder, identity, testEvidenceView(), requested_fn);
+    const second = try testReserve(&builder, identity, testEvidenceView(), duplicate_request_fn);
 
     try std.testing.expect(first.created);
     try std.testing.expect(!second.created);
     try std.testing.expectEqual(first.spec, second.spec);
-    try std.testing.expectEqual(Ast.FnSlot{ .local = requested_fn }, first.target);
-    try std.testing.expectEqual(Ast.FnSlot{ .local = requested_fn }, second.target);
+    try std.testing.expectEqual(requested_fn, first.fn_id);
+    try std.testing.expectEqual(requested_fn, second.fn_id);
     try std.testing.expectEqual(@as(usize, 1), builder.records.len());
     const found = (try builder.find(identity, testEvidenceView())) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(first.spec, @as(?Ast.SpecId, found.local.spec));
-    try std.testing.expectEqual(requested_fn, found.local.fn_id);
+    try std.testing.expectEqual(first.spec, found.spec);
+    try std.testing.expectEqual(requested_fn, found.fn_id);
 
-    const first_spec = first.spec orelse return error.TestUnexpectedResult;
+    const first_spec = first.spec;
     builder.markLowering(first_spec);
     try std.testing.expectEqual(Ast.SpecStatus.lowering, builder.records.get(@backingInt(first_spec)).status);
     try builder.markReady(first_spec, unit_ty, identity.request_fn_ty_digest);
@@ -831,9 +840,9 @@ test "monotype spec builder shares equal nominal requests" {
     const first_identity = testSpecIdentity(first, types.equalityDigest(&name_store, first));
     const second_identity = testSpecIdentity(second, types.equalityDigest(&name_store, second));
     const distinct_identity = testSpecIdentity(distinct, types.equalityDigest(&name_store, distinct));
-    const reserved = try builder.reserve(first_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const reused = try builder.reserve(second_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
-    const separate = try builder.reserve(distinct_identity, testEvidenceView(), @fromBackingInt(@intCast(3)));
+    const reserved = try testReserve(&builder, first_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const reused = try testReserve(&builder, second_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
+    const separate = try testReserve(&builder, distinct_identity, testEvidenceView(), @fromBackingInt(@intCast(3)));
     try std.testing.expect(!reused.created);
     try std.testing.expectEqual(reserved.spec, reused.spec);
     try std.testing.expect(separate.created);
@@ -862,12 +871,12 @@ test "monotype spec builder keeps identity immutable and aliases the solved type
     var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
     defer builder.deinit();
 
-    const reserved = try builder.reserve(request_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const spec = reserved.spec orelse return error.TestUnexpectedResult;
+    const reserved = try testReserve(&builder, request_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const spec = reserved.spec;
     builder.markLowering(spec);
 
     // Before the record is ready, a solved-shaped request must not match.
-    try std.testing.expectEqual(@as(?LookupResult, null), try builder.find(solved_shaped_identity, testEvidenceView()));
+    try std.testing.expectEqual(@as(?LocalHit, null), try builder.find(solved_shaped_identity, testEvidenceView()));
 
     try builder.markReady(spec, solved_ty, solved_digest);
 
@@ -881,16 +890,16 @@ test "monotype spec builder keeps identity immutable and aliases the solved type
     // the original request shape (less specific than the solved type) still
     // reuses it through the request entry—the record is never rekeyed.
     const solved_found = (try builder.find(solved_shaped_identity, testEvidenceView())) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(spec, solved_found.local.spec);
-    try std.testing.expectEqual(solved_ty, solved_found.local.match_ty);
+    try std.testing.expectEqual(spec, solved_found.spec);
+    try std.testing.expectEqual(solved_ty, solved_found.match_ty);
     const request_found = (try builder.find(request_identity, testEvidenceView())) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(spec, request_found.local.spec);
-    try std.testing.expectEqual(request_ty, request_found.local.match_ty);
-    try std.testing.expectEqual(solved_ty, request_found.local.solved_fn_ty);
+    try std.testing.expectEqual(spec, request_found.spec);
+    try std.testing.expectEqual(request_ty, request_found.match_ty);
+    try std.testing.expectEqual(solved_ty, request_found.solved_fn_ty);
 
-    const repeated = try builder.reserve(solved_shaped_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
+    const repeated = try testReserve(&builder, solved_shaped_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
     try std.testing.expect(!repeated.created);
-    try std.testing.expectEqual(@as(?Ast.SpecId, spec), repeated.spec);
+    try std.testing.expectEqual(spec, repeated.spec);
     try std.testing.expectEqual(@as(usize, 1), records.len());
     builder.validateLookupIntegrity();
 }
@@ -914,16 +923,16 @@ test "monotype spec builder keeps checked module boundary in callable identity" 
     const first_module = testSpecIdentityWithModule(unit_ty, moduleDigestWithFirstByte(1), request_digest);
     const second_module = testSpecIdentityWithModule(unit_ty, moduleDigestWithFirstByte(2), request_digest);
 
-    const first = try builder.reserve(first_module, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const second = try builder.reserve(second_module, testEvidenceView(), @fromBackingInt(@intCast(2)));
-    const repeated_first = try builder.reserve(first_module, testEvidenceView(), @fromBackingInt(@intCast(3)));
+    const first = try testReserve(&builder, first_module, testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const second = try testReserve(&builder, second_module, testEvidenceView(), @fromBackingInt(@intCast(2)));
+    const repeated_first = try testReserve(&builder, first_module, testEvidenceView(), @fromBackingInt(@intCast(3)));
 
     try std.testing.expect(first.created);
     try std.testing.expect(second.created);
     try std.testing.expect(!repeated_first.created);
     try std.testing.expect(first.spec != second.spec);
     try std.testing.expectEqual(first.spec, repeated_first.spec);
-    try std.testing.expectEqual(Ast.FnSlot{ .local = @fromBackingInt(@intCast(1)) }, repeated_first.target);
+    try std.testing.expectEqual(@as(Ast.FnId, @fromBackingInt(@intCast(1))), repeated_first.fn_id);
     try std.testing.expectEqual(@as(usize, 2), builder.records.len());
     builder.validateLookupIntegrity();
 }
@@ -951,16 +960,16 @@ test "monotype spec builder keeps dispatch evidence in specialization identity" 
     var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
     defer builder.deinit();
 
-    const first = try builder.reserve(first_identity, first_evidence, @fromBackingInt(@intCast(1)));
-    const second = try builder.reserve(second_identity, second_evidence, @fromBackingInt(@intCast(2)));
-    const repeated_first = try builder.reserve(first_identity, first_evidence, @fromBackingInt(@intCast(3)));
+    const first = try testReserve(&builder, first_identity, first_evidence, @fromBackingInt(@intCast(1)));
+    const second = try testReserve(&builder, second_identity, second_evidence, @fromBackingInt(@intCast(2)));
+    const repeated_first = try testReserve(&builder, first_identity, first_evidence, @fromBackingInt(@intCast(3)));
 
     try std.testing.expect(first.created);
     try std.testing.expect(second.created);
     try std.testing.expect(!repeated_first.created);
     try std.testing.expect(first.spec != second.spec);
     try std.testing.expectEqual(first.spec, repeated_first.spec);
-    try std.testing.expectEqual(@as(?LookupResult, null), try builder.find(
+    try std.testing.expectEqual(@as(?LocalHit, null), try builder.find(
         testSpecIdentityWithEvidence(unit_ty, request_digest, schemeEvidenceView(2)),
         schemeEvidenceView(2),
     ));
@@ -998,10 +1007,10 @@ test "monotype spec builder keeps nested site and owner context in callable iden
     var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
     defer builder.deinit();
 
-    const first = try builder.reserve(first_site, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const second = try builder.reserve(second_site, testEvidenceView(), @fromBackingInt(@intCast(2)));
-    const third = try builder.reserve(other_owner, testEvidenceView(), @fromBackingInt(@intCast(3)));
-    const repeated_first = try builder.reserve(first_site, testEvidenceView(), @fromBackingInt(@intCast(4)));
+    const first = try testReserve(&builder, first_site, testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const second = try testReserve(&builder, second_site, testEvidenceView(), @fromBackingInt(@intCast(2)));
+    const third = try testReserve(&builder, other_owner, testEvidenceView(), @fromBackingInt(@intCast(3)));
+    const repeated_first = try testReserve(&builder, first_site, testEvidenceView(), @fromBackingInt(@intCast(4)));
 
     try std.testing.expect(first.created);
     try std.testing.expect(second.created);
@@ -1045,8 +1054,8 @@ test "monotype spec builder uses exact type equality after digest match" {
     var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
     defer builder.deinit();
 
-    const first = try builder.reserve(testSpecIdentity(first_ty, forced_digest), testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const second = try builder.reserve(testSpecIdentity(second_ty, forced_digest), testEvidenceView(), @fromBackingInt(@intCast(2)));
+    const first = try testReserve(&builder, testSpecIdentity(first_ty, forced_digest), testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const second = try testReserve(&builder, testSpecIdentity(second_ty, forced_digest), testEvidenceView(), @fromBackingInt(@intCast(2)));
 
     try std.testing.expect(first.created);
     try std.testing.expect(second.created);
@@ -1090,10 +1099,10 @@ test "monotype spec builder uses exact codec contract equality after digest matc
     var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
     defer builder.deinit();
 
-    const first = try builder.reserve(first_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const second = try builder.reserve(second_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
-    const third = try builder.reserve(third_identity, testEvidenceView(), @fromBackingInt(@intCast(4)));
-    const repeated_first = try builder.reserve(first_identity, testEvidenceView(), @fromBackingInt(@intCast(3)));
+    const first = try testReserve(&builder, first_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const second = try testReserve(&builder, second_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
+    const third = try testReserve(&builder, third_identity, testEvidenceView(), @fromBackingInt(@intCast(4)));
+    const repeated_first = try testReserve(&builder, first_identity, testEvidenceView(), @fromBackingInt(@intCast(3)));
 
     try std.testing.expect(first.created);
     try std.testing.expect(second.created);
@@ -1125,8 +1134,8 @@ test "monotype spec builder validator catches a hand-corrupted identity" {
     var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
     defer builder.deinit();
 
-    const reserved = try builder.reserve(identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const spec = reserved.spec orelse return error.TestUnexpectedResult;
+    const reserved = try testReserve(&builder, identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
+    const spec = reserved.spec;
     try std.testing.expectEqual(@as(?SpecBuilder.IntegrityError, null), builder.lookupIntegrityError());
 
     // Rewrite the identity behind the builder's back—the exact mutation the

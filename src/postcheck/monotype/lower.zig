@@ -246,12 +246,14 @@ const CommittedGraphTypes = struct {
     }
 };
 
-/// A deferred request is counted at its caller-facing draft edge. Resolving
-/// that edge after the caller seals must not count the same logical request a
-/// second time.
+/// Which counters a template request belongs to.
 const TemplateRequestAccounting = enum {
-    count,
-    already_counted,
+    /// A request made directly, counted among the template requests.
+    direct,
+    /// A request resolved after its caller sealed. Its caller-facing draft edge
+    /// already counted the logical request, so only the body diagnostics
+    /// record whether it reused a specialization.
+    deferred,
 };
 
 /// Options used while lowering checked modules into Monotype IR.
@@ -9467,7 +9469,7 @@ const Builder = struct {
             fn_ty,
             evidence,
             null,
-            .count,
+            .direct,
             null,
             null,
             .queued,
@@ -9887,7 +9889,7 @@ const Builder = struct {
         var resolution_profile = ResolutionProfile.Scope.begin(&self.resolution_profile, .evidence_completion);
         defer resolution_profile.end();
 
-        if (request_accounting == .count) self.count("template_requests");
+        if (request_accounting == .direct) self.count("template_requests");
         const lower_fn_ty = fn_ty;
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = view.templates.get(template_ref.template);
@@ -9920,62 +9922,70 @@ const Builder = struct {
             request_digest,
         );
         resolution_profile.enter(.local_lookup);
-        if (try self.spec_store.findLocal(spec_identity, specializationEvidenceView(identity_evidence))) |hit| {
-            resolution_profile.enter(.local_reuse);
-            if (request_accounting == .count) self.count("template_hits");
-            const existing = self.lowered_templates.get(hit.fn_id) orelse
-                Common.invariant("Monotype specialization index found a local template missing from lowering state");
-            if (std.debug.runtime_safety and !try specEvidenceVectorEql(self.allocator, existing.evidence, spec_evidence)) {
-                Common.invariant("Monotype specialization hit disagreed on dispatch evidence");
-            }
-            if (stored_source_topology) |requested| {
-                const existing_topology = existing.topology orelse
-                    Common.invariant("Monotype specialization hit had no explicit evidence topology");
-                if (!storedConstFnEvidenceEql(existing_topology, requested)) {
-                    Common.invariant("Monotype specialization hit disagreed on lexical evidence topology");
+        const vacancy = switch (try self.spec_store.findOrVacancy(spec_identity, specializationEvidenceView(identity_evidence))) {
+            .vacant => |vacancy| vacancy,
+            .found => |hit| {
+                resolution_profile.enter(.local_reuse);
+                switch (request_accounting) {
+                    .direct => self.count("template_hits"),
+                    .deferred => self.countBodyDiagnostic("deferred_template_reuses"),
                 }
-            }
-            if (demand == .evaluation) try self.upgradeDiscoverySpec(hit.fn_id);
-            switch (hit.status) {
-                .ready,
-                .lowering,
-                => {
-                    return existing.def;
-                },
-                .reserved => {
-                    switch (body_scheduling) {
-                        // A queued request reuses the reserved id; the body
-                        // is already owned by the queue, or parked.
-                        .queued => return existing.def,
-                        // An immediate caller consumes the callee's solved
-                        // representation, so it claims the queued body and
-                        // lowers it now with the reservation's own winning
-                        // seed. The queued job later observes the ready
-                        // record and is skipped instead of re-lowered. A
-                        // parked body is claimed for the caller's discovery.
-                        .immediate => {
-                            const job = self.pendingSpecJobFor(hit.fn_id) orelse
-                                try self.claimParkedSpecJob(hit.fn_id) orelse
-                                Common.invariant("reserved Monotype specialization had no queued body to claim");
-                            self.spec_store.markLowering(job.spec);
-                            try self.completeTemplateReservation(
-                                job.reservation,
-                                job.fn_template,
-                                job.template_ref,
-                                job.source_fn_key,
-                                job.fn_ty,
-                                job.evidence,
-                                job.subst,
-                                null,
-                                job.codec_contract,
-                            );
-                            return existing.def;
-                        },
+                const existing = self.lowered_templates.get(hit.fn_id) orelse
+                    Common.invariant("Monotype specialization index found a local template missing from lowering state");
+                if (std.debug.runtime_safety and !try specEvidenceVectorEql(self.allocator, existing.evidence, spec_evidence)) {
+                    Common.invariant("Monotype specialization hit disagreed on dispatch evidence");
+                }
+                if (stored_source_topology) |requested| {
+                    const existing_topology = existing.topology orelse
+                        Common.invariant("Monotype specialization hit had no explicit evidence topology");
+                    if (!storedConstFnEvidenceEql(existing_topology, requested)) {
+                        Common.invariant("Monotype specialization hit disagreed on lexical evidence topology");
                     }
-                },
-            }
-        } else {
-            if (request_accounting == .count) self.count("template_misses");
+                }
+                if (demand == .evaluation) try self.upgradeDiscoverySpec(hit.fn_id);
+                switch (hit.status) {
+                    .ready,
+                    .lowering,
+                    => {
+                        return existing.def;
+                    },
+                    .reserved => {
+                        switch (body_scheduling) {
+                            // A queued request reuses the reserved id; the body
+                            // is already owned by the queue, or parked.
+                            .queued => return existing.def,
+                            // An immediate caller consumes the callee's solved
+                            // representation, so it claims the queued body and
+                            // lowers it now with the reservation's own winning
+                            // seed. The queued job later observes the ready
+                            // record and is skipped instead of re-lowered. A
+                            // parked body is claimed for the caller's discovery.
+                            .immediate => {
+                                const job = self.pendingSpecJobFor(hit.fn_id) orelse
+                                    try self.claimParkedSpecJob(hit.fn_id) orelse
+                                    Common.invariant("reserved Monotype specialization had no queued body to claim");
+                                self.spec_store.markLowering(job.spec);
+                                try self.completeTemplateReservation(
+                                    job.reservation,
+                                    job.fn_template,
+                                    job.template_ref,
+                                    job.source_fn_key,
+                                    job.fn_ty,
+                                    job.evidence,
+                                    job.subst,
+                                    null,
+                                    job.codec_contract,
+                                );
+                                return existing.def;
+                            },
+                        }
+                    },
+                }
+            },
+        };
+        switch (request_accounting) {
+            .direct => self.count("template_misses"),
+            .deferred => self.countBodyDiagnostic("deferred_template_bodies_lowered"),
         }
 
         resolution_profile.enter(.native_classification);
@@ -10043,18 +10053,11 @@ const Builder = struct {
                 .body = .{ .hosted = .empty() },
                 .ret = functionShape(&self.program.types, lower_fn_ty, "procedure template root type was not a function").ret,
             });
-            const spec = try self.addTemplateSpecRecord(
-                template_ref,
-                identity_evidence,
-                lower_fn_ty,
-                request_digest,
-                self.codecContractIdentity(codec_contract),
-                fn_id,
-                switch (body_scheduling) {
-                    .immediate => .lowering,
-                    .queued => .reserved,
-                },
-            );
+            const spec = try self.spec_store.reserve(vacancy, fn_id);
+            switch (body_scheduling) {
+                .immediate => self.spec_store.markLowering(spec),
+                .queued => {},
+            }
             try self.lowered_templates.put(fn_id, .{
                 .def = def_id,
                 .spec = spec,
@@ -12693,74 +12696,6 @@ const Builder = struct {
         };
     }
 
-    fn addTemplateSpecRecord(
-        self: *Builder,
-        template_ref: names.ProcTemplate,
-        evidence: StoredConstFnEvidence,
-        request_fn_ty: Type.TypeId,
-        request_fn_ty_digest: names.TypeDigest,
-        codec_contract: ?Ast.CodecContractIdentity,
-        fn_id: Ast.FnId,
-        status: Ast.SpecStatus,
-    ) Allocator.Error!Ast.SpecId {
-        const evidence_digest = evidence.digest;
-        return try self.addSpecRecord(
-            self.templateSpecIdentity(
-                template_ref,
-                evidence_digest,
-                codec_contract,
-                request_fn_ty,
-                request_fn_ty_digest,
-            ),
-            evidence,
-            null,
-            fn_id,
-            status,
-        );
-    }
-
-    fn addNestedSpecRecord(
-        self: *Builder,
-        nested: Ast.NestedFn,
-        evidence: StoredConstFnEvidence,
-        program_span: ?specialize.ProgramEvidenceSpan,
-        capture_abi_digest: names.TypeDigest,
-        codec_contract: ?Ast.CodecContractIdentity,
-        request_fn_ty: Type.TypeId,
-        request_fn_ty_digest: names.TypeDigest,
-        fn_id: Ast.FnId,
-    ) Allocator.Error!Ast.SpecId {
-        const evidence_digest = evidence.digest;
-        return try self.addSpecRecord(
-            self.nestedSpecIdentity(nested, evidence_digest, capture_abi_digest, codec_contract, request_fn_ty, request_fn_ty_digest),
-            evidence,
-            program_span,
-            fn_id,
-            .lowering,
-        );
-    }
-
-    fn addSpecRecord(
-        self: *Builder,
-        identity: Ast.SpecIdentity,
-        evidence: StoredConstFnEvidence,
-        program_span: ?specialize.ProgramEvidenceSpan,
-        fn_id: Ast.FnId,
-        status: Ast.SpecStatus,
-    ) Allocator.Error!Ast.SpecId {
-        var view = specializationEvidenceView(evidence);
-        view.program_span = program_span;
-        const reserved = try self.spec_store.reserve(identity, view, fn_id);
-        if (!reserved.created) Common.invariant("Monotype specialization record already existed before lowering registered it");
-        const spec = reserved.spec orelse Common.invariant("fresh Monotype specialization record resolved to an imported target");
-        switch (status) {
-            .reserved => {},
-            .lowering => self.spec_store.markLowering(spec),
-            .ready => Common.invariant("fresh Monotype specialization record cannot be created ready"),
-        }
-        return spec;
-    }
-
     fn registerProcDebugNameForTemplate(
         self: *Builder,
         symbol: Common.Symbol,
@@ -14593,7 +14528,7 @@ const Builder = struct {
             fn_template.mono_fn_ty,
             evidence,
             null,
-            .count,
+            .direct,
             null,
             null,
             .queued,
@@ -16237,26 +16172,7 @@ const Builder = struct {
         const request_fn_ty = if (shaped) |request| request.fn_ty else coordinator_fn_ty;
         const request_subst = if (shaped) |request| request.subst else coordinator_subst;
 
-        const requested_evidence = draftFnEvidence(body_draft, draft_fn.source);
         const request_digest = self.specializationTypeDigest(request_fn_ty);
-        const identity = self.templateSpecIdentity(
-            spec.template_ref,
-            draft_fn.source.evidence_digest,
-            self.codecContractIdentity(codec_contract),
-            request_fn_ty,
-            request_digest,
-        );
-
-        // `lowerTemplateWithMono` owns the validation and recursive state
-        // handling for local specializations.
-        const found_local = !spec.requires_local and
-            try self.spec_store.find(identity, specializationEvidenceView(requested_evidence)) != null;
-
-        if (found_local) {
-            self.countBodyDiagnostic("deferred_template_reuses");
-        } else {
-            self.countBodyDiagnostic("deferred_template_bodies_lowered");
-        }
         const resolved_slot: Ast.FnSlot = blk: {
             const def = try self.lowerTemplateWithMono(
                 spec.template_ref,
@@ -16264,7 +16180,7 @@ const Builder = struct {
                 request_fn_ty,
                 evidence,
                 request_subst,
-                .already_counted,
+                .deferred,
                 request_digest,
                 null,
                 body_scheduling,
@@ -16735,11 +16651,8 @@ const Builder = struct {
                         }
                     }
                 } else {
-                    const committed: ?specialize.LookupResult = if (allow_identity_merge)
-                        if (try self.spec_store.findLocal(wanted, specializationEvidenceView(requested_evidence))) |hit|
-                            .{ .local = hit }
-                        else
-                            null
+                    const committed: ?specialize.LocalHit = if (allow_identity_merge)
+                        try self.spec_store.find(wanted, specializationEvidenceView(requested_evidence))
                     else
                         null;
                     if (committed) |hit| {
@@ -16749,24 +16662,24 @@ const Builder = struct {
                             .evaluation
                         else if (template_spec) |spec| spec.demand else .discovery;
                         switch (merged_demand) {
-                            .evaluation => try self.upgradeDiscoverySpec(hit.local.fn_id),
-                            .discovery => try self.recordDiscoveryCallee(body_draft, hit.local.fn_id),
+                            .evaluation => try self.upgradeDiscoverySpec(hit.fn_id),
+                            .discovery => try self.recordDiscoveryCallee(body_draft, hit.fn_id),
                         }
-                        traceLink("merge", body_draft, merged_demand, hit.local.fn_id);
-                        if (std.debug.runtime_safety and hit.local.status == .ready and
+                        traceLink("merge", body_draft, merged_demand, hit.fn_id);
+                        if (std.debug.runtime_safety and hit.status == .ready and
                             !try self.program.types.typeEql(
                                 &self.program.names,
-                                hit.local.solved_fn_ty,
+                                hit.solved_fn_ty,
                                 fn_ty,
                             ))
                         {
                             Common.compilerBug("equal committed specialization identities produced different solved types");
                         }
-                        const committed_evidence = programViewFnEvidence(self.program.view(), self.program.fnSource(hit.local.fn_id));
+                        const committed_evidence = programViewFnEvidence(self.program.view(), self.program.fnSource(hit.fn_id));
                         if (!storedConstFnEvidenceEql(committed_evidence, requested_evidence)) {
                             Common.invariant("committed specialization hit disagreed on dispatch evidence topology");
                         }
-                        fn_slots[raw_index] = hit.target();
+                        fn_slots[raw_index] = .{ .local = hit.fn_id };
                         emit_fns[raw_index] = false;
                         if (template_spec != null) {
                             self.countBodyDiagnostic("lowered_template_bodies_discarded");
@@ -17271,31 +17184,21 @@ const Builder = struct {
                 request_fn_ty,
                 request_digest,
             );
-            if (try self.spec_store.findLocal(
-                identity,
-                specializationEvidenceView(evidence),
-            )) |hit| {
-                if (hit.fn_id != fn_id) {
+            const vacancy = switch (try self.spec_store.findOrVacancy(identity, specializationEvidenceView(evidence))) {
+                .vacant => |vacancy| vacancy,
+                .found => |hit| {
                     // The commit map never merges a specialization that must
                     // stay local, so it keeps its own function beside an
                     // equal committed one.
-                    if (!spec.requires_local) {
+                    if (hit.fn_id != fn_id and !spec.requires_local) {
                         Common.invariant("eager template duplicate committed to a different winning function");
                     }
                     continue;
-                }
-                continue;
-            }
+                },
+            };
 
-            const spec_id = try self.addTemplateSpecRecord(
-                spec.template_ref,
-                evidence,
-                request_fn_ty,
-                request_digest,
-                spec.committed_codec_contract.get(),
-                fn_id,
-                .lowering,
-            );
+            const spec_id = try self.spec_store.reserve(vacancy, fn_id);
+            self.spec_store.markLowering(spec_id);
             try self.lowered_templates.put(fn_id, .{
                 .def = ids.def(draft_def),
                 .spec = spec_id,
@@ -17322,24 +17225,17 @@ const Builder = struct {
             const digest = self.specializationTypeDigest(fn_ty);
             const fn_template = self.program.fnSource(fn_id);
             const evidence = programViewFnEvidence(self.program.view(), fn_template);
-            const program_span = programFnEvidenceSpan(fn_template);
-            const capture_abi_digest = spec.capture_abi_digest;
             var view = specializationEvidenceView(evidence);
-            view.program_span = program_span;
-            if (try self.spec_store.findLocal(
-                self.nestedSpecIdentity(spec.nested, fn_template.evidence_digest, capture_abi_digest, spec.sealed_codec_contract, fn_ty, digest),
+            view.program_span = programFnEvidenceSpan(fn_template);
+            const vacancy = switch (try self.spec_store.findOrVacancy(
+                self.nestedSpecIdentity(spec.nested, fn_template.evidence_digest, spec.capture_abi_digest, spec.sealed_codec_contract, fn_ty, digest),
                 view,
-            )) |_| continue;
-            const spec_id = try self.addNestedSpecRecord(
-                spec.nested,
-                evidence,
-                program_span,
-                capture_abi_digest,
-                spec.sealed_codec_contract,
-                fn_ty,
-                digest,
-                fn_id,
-            );
+            )) {
+                .vacant => |vacancy| vacancy,
+                .found => continue,
+            };
+            const spec_id = try self.spec_store.reserve(vacancy, fn_id);
+            self.spec_store.markLowering(spec_id);
             try self.lowered_nested_by_fn.put(fn_id, spec_id);
             try self.markNestedFnReady(fn_id, fn_ty);
         }
