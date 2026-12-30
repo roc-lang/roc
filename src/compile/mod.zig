@@ -176,6 +176,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13793_test.zig"));
     std.testing.refAllDecls(@import("test/monotype_sharing_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13010_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15068_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13997_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14298_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14336_test.zig"));
@@ -500,6 +501,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14335_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14882_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14897_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14898_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14858_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14424_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_recursion_box_test.zig"));

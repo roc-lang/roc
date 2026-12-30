@@ -159,6 +159,15 @@ pub const InstVariable = struct {
     origin: InstVariableOrigin,
     numeric_default_phase: ?checked.NumericDefaultPhase = null,
     row_default: ?checked.RowDefault = null,
+    /// Whether the variable is one instance of a quantified tag tail, which
+    /// closes its row unless a use lifts the union it ends (design.md
+    /// "Uncommitted Tag Tails").
+    tag_tail: bool = false,
+
+    /// The variable an instance of a quantified tag tail is.
+    pub fn tagTail() InstVariable {
+        return .{ .origin = .checked_variable, .row_default = .empty_tag_union, .tag_tail = true };
+    }
 
     pub fn checkedVariable(
         numeric_default_phase: ?checked.NumericDefaultPhase,
@@ -4337,7 +4346,24 @@ pub const InstGraph = struct {
     /// down to unresolved cells, each of which denotes only its own class.
     /// Aliases are transparent, and nominal applications are the same when
     /// their declarations and arguments are. Nothing is related.
-    pub fn sameType(self: *InstGraph, raw_left: NodeId, raw_right: NodeId) Allocator.Error!bool {
+    pub fn sameType(self: *InstGraph, left: NodeId, right: NodeId) Allocator.Error!bool {
+        return try self.typesMatch(left, right, .by_cell);
+    }
+
+    /// Whether two live nodes are equal as checking wrote them: they denote
+    /// one type (`sameType`) but for undecided tag tails, of which any two
+    /// are alike, though uses may lift the unions they end into two nominal
+    /// types.
+    pub fn equalAsWritten(self: *InstGraph, left: NodeId, right: NodeId) Allocator.Error!bool {
+        return try self.typesMatch(left, right, .alike);
+    }
+
+    fn typesMatch(
+        self: *InstGraph,
+        raw_left: NodeId,
+        raw_right: NodeId,
+        comptime tag_tails: enum { by_cell, alike },
+    ) Allocator.Error!bool {
         const Pair = struct { left: NodeId, right: NodeId };
         var pending = std.ArrayList(Pair).empty;
         defer pending.deinit(self.allocator);
@@ -4354,7 +4380,11 @@ pub const InstGraph = struct {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             switch (left) {
                 .redirect, .leaf => unreachable, // rootContent reads a class root and expands its leaf
-                .unresolved, .hole => return false,
+                .unresolved => |variable| switch (tag_tails) {
+                    .by_cell => return false,
+                    .alike => if (!variable.tag_tail or !right.unresolved.tag_tail) return false,
+                },
+                .hole => return false,
                 .primitive => |primitive| if (primitive != right.primitive) return false,
                 .erased => |digest| if (!std.mem.eql(u8, &digest.bytes, &right.erased.bytes)) return false,
                 .empty_tag_union, .empty_record, .zst => {},
@@ -5427,6 +5457,39 @@ pub const InstGraph = struct {
         }
     }
 
+    /// Whether the type holds an anonymous tag union or record outside any
+    /// nominal type's backing. A relation can still lift one into a nominal
+    /// type over the same structure, which no relation does to the containers,
+    /// primitives and nominal types around it.
+    pub fn holdsLiftableStructure(self: *InstGraph, root: NodeId) Allocator.Error!bool {
+        var pending = std.ArrayList(NodeId).empty;
+        defer pending.deinit(self.allocator);
+        var seen = self.node_set_pool.acquire();
+        defer self.node_set_pool.release(&seen);
+        var current = root;
+        while (true) {
+            const node = self.find(current);
+            if (!(try seen.getOrPut(node)).found_existing) switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content follows redirects and expands leaves
+                .tag_union, .record, .empty_tag_union, .empty_record => return true,
+                .unresolved, .primitive, .erased, .zst, .hole => {},
+                .list, .box => |child| try pending.append(self.allocator, child),
+                .tuple => |items| try pending.appendSlice(self.allocator, items),
+                .func => |function| {
+                    try pending.appendSlice(self.allocator, function.args);
+                    try pending.append(self.allocator, function.ret);
+                },
+                .named => |named| {
+                    try pending.appendSlice(self.allocator, named.args);
+                    if (named.kind == .alias) {
+                        if (named.backing.get()) |backing| try pending.append(self.allocator, backing.node);
+                    }
+                },
+            };
+            current = pending.pop() orelse return false;
+        }
+    }
+
     /// Whether checked structure of this content can be lifted into a named
     /// type through that type's backing, as `unifyThroughBacking` does.
     fn contentLiftsIntoNamed(node_content: InstNode) bool {
@@ -6102,16 +6165,19 @@ pub const InstGraph = struct {
     /// Return whether a tag row's explicit extension is proven closed. This
     /// preserves the extension as graph-owned evidence while allowing callers
     /// to distinguish a closed marker union from an open row with the same
-    /// currently known tags.
+    /// currently known tags. A quantified tag tail closes its row: a use can
+    /// lift the union it ends into a nominal type, but adds no tag to it
+    /// (design.md "Uncommitted Tag Tails").
     pub fn tagRowIsClosed(self: *InstGraph, raw_row: NodeId) Allocator.Error!bool {
         const structural = try self.shapeRoot(raw_row, "tag row closure", .inspectable);
         const structural_content = (try self.content(structural));
         if (structural_content == .empty_tag_union) return true;
         if (structural_content != .tag_union) Common.invariant("instantiation tag-row closure read had a non-tag-union node");
-        const ext = (try self.content((try self.flattenTagRow(structural)).ext));
-        if (ext == .empty_tag_union) return true;
-        if (ext == .unresolved) return false;
-        Common.invariant("flattened tag row had an invalid extension");
+        return switch ((try self.content((try self.flattenTagRow(structural)).ext))) {
+            .empty_tag_union => true,
+            .unresolved => |variable| variable.tag_tail,
+            .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
+        };
     }
 
     fn tagPayloadNodeWithAccess(
@@ -7007,6 +7073,7 @@ pub const InstGraph = struct {
             .origin = mergeVariableOrigin(a.origin, b.origin),
             .numeric_default_phase = a.numeric_default_phase orelse b.numeric_default_phase,
             .row_default = a.row_default orelse b.row_default,
+            .tag_tail = a.tag_tail and b.tag_tail,
         };
     }
 
@@ -9784,6 +9851,7 @@ const OpenFunctionInterfaceShapeWriter = struct {
         try self.writeBytes(@tagName(variable.origin));
         try self.writeOptionalTagName(variable.numeric_default_phase);
         try self.writeOptionalTagName(variable.row_default);
+        try self.writeU8(@intFromBool(variable.tag_tail));
     }
 
     fn writeTypeDef(self: *OpenFunctionInterfaceShapeWriter, def: Type.TypeDef) Allocator.Error!void {
@@ -9975,6 +10043,58 @@ fn backingEql(left: ?InstBacking, right: ?InstBacking) bool {
             left_backing.authority == right_backing.authority;
     }
     return right == null;
+}
+
+test "undecided tag tails are alike as written and distinct as types" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const tail = try graph.newNode(.{ .unresolved = InstVariable.tagTail() });
+    const other_tail = try graph.newNode(.{ .unresolved = InstVariable.tagTail() });
+    const open_row = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+    const other_open_row = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+    const tail_list = try graph.newNode(.{ .list = tail });
+    const other_tail_list = try graph.newNode(.{ .list = other_tail });
+
+    try std.testing.expect(!try graph.sameType(tail_list, other_tail_list));
+    try std.testing.expect(try graph.equalAsWritten(tail_list, other_tail_list));
+    try std.testing.expect(!try graph.equalAsWritten(open_row, other_open_row));
+    try std.testing.expect(!try graph.equalAsWritten(tail, open_row));
+
+    // A tail related to a variable the requester owns is that variable.
+    try graph.unify(other_tail, open_row);
+    try std.testing.expect(!try graph.equalAsWritten(tail_list, other_tail_list));
+}
+
+test "a tag row that ends in an undecided tag tail is closed" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const label = try name_store.internTagLabel("A");
+    const tags = [_]InstTag{.{ .name = label, .checked_name = label, .payloads = &.{} }};
+    const undecided = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &tags),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.tagTail() }),
+    } });
+    const open = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &tags),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_tag_union) }),
+    } });
+
+    try std.testing.expect(try graph.tagRowIsClosed(undecided));
+    try std.testing.expect(!try graph.tagRowIsClosed(open));
 }
 
 test "monotype solve declarations are referenced" {

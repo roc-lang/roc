@@ -35,6 +35,7 @@ const unit_walk = @import("../unit_walk.zig");
 const fanout = @import("../patch_fanout.zig");
 const jump_window = @import("../jump_window.zig");
 const link_output = @import("../link_output.zig");
+const debug_link = @import("../debug_link.zig");
 const patch_link = @import("../patch_link.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,7 +74,6 @@ const data_section_name = ".rocdata";
 const unwind_section_name = ".rocpdat";
 const relocation_section_name = ".rocrelo";
 const debug_section_names = [_][]const u8{ ".debug_abbrev", ".debug_info", ".debug_line" };
-const debug_regions = [_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line };
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
@@ -331,24 +331,25 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     // The DWARF sections, contiguous after the app: the host's in their
     // order, each with the images' fragments of its region appended, then
     // one for each region with fragments that the host lacks.
+    for (order.items) |index| places[index].debug_kept = .plan(images.items[index].view, reached_atoms[index]);
     var debug_rva = sections.items[relocation_index].end();
     var debug_index = [_]?usize{ null, null, null };
     const host_debug_out = try gpa.alloc(usize, exe.sections.len - host_debug_start);
     defer gpa.free(host_debug_out);
     for (exe.sections[host_debug_start..], host_debug_out, host_debug_start..) |section, *out_index, index| {
         var size: u64 = section.virtual_size;
-        for (debug_regions, debug_host_index, &debug_index, 0..) |region, host_index, *slot_index, slot| {
+        for (debug_host_index, &debug_index, 0..) |host_index, *slot_index, slot| {
             if (host_index != index) continue;
-            size = placeFragments(images.items, order.items, places, region, slot, size);
+            size = placeFragments(order.items, places, slot, size);
             slot_index.* = sections.items.len;
         }
         out_index.* = try addSection(gpa, &sections, section.name, debug_rva, size, size, section.characteristics);
         sections.items[out_index.*].host_index = index;
         debug_rva = sections.items[out_index.*].end();
     }
-    for (debug_regions, debug_host_index, &debug_index, 0..) |region, host_index, *slot_index, slot| {
+    for (debug_host_index, &debug_index, 0..) |host_index, *slot_index, slot| {
         if (host_index != null) continue;
-        const size = placeFragments(images.items, order.items, places, region, slot, 0);
+        const size = placeFragments(order.items, places, slot, 0);
         if (size == 0) continue;
         slot_index.* = try addSection(gpa, &sections, debug_section_names[slot], debug_rva, size, size, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE);
         debug_rva = sections.items[slot_index.*.?].end();
@@ -503,10 +504,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         if (view.data().len != 0) try fanout.addCopies(gpa, &copy_list, view.data(), context.fileOffsetOf(place.data));
         if (view.pdata().len != 0) try fanout.addCopies(gpa, &copy_list, view.pdata(), context.fileOffsetOf(place.pdata));
         if (view.xdata().len != 0) try fanout.addCopies(gpa, &copy_list, view.xdata(), context.fileOffsetOf(place.xdata));
-        for (debug_regions, 0..) |region, slot| {
-            const fragment = view.regionBytes(region);
-            if (fragment.len != 0) try fanout.addCopies(gpa, &copy_list, fragment, sections.items[debug_index[slot].?].raw_offset + place.debug[slot]);
-        }
         try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
         try fanout.addRanges(gpa, &site_ranges, index, view.sites().len);
@@ -528,6 +525,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     for (copy_batches) |batch| try copies.append(gpa, .{ .context = &context, .work = .{ .copies = batch } });
     for (symbol_ranges.items) |range| try copies.append(gpa, .{ .context = &context, .work = .{ .symbols = range } });
     if (arm64) for (order.items) |index| try copies.append(gpa, .{ .context = &context, .work = .{ .veneers = index } });
+    for (order.items) |index| {
+        if (!places[index].debug_kept.isEmpty()) try copies.append(gpa, .{ .context = &context, .work = .{ .debug = index } });
+    }
     var patches: std.ArrayList(Task) = .empty;
     defer patches.deinit(gpa);
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
@@ -634,6 +634,8 @@ const Place = struct {
     /// Offsets of the image's fragments in the output debug sections:
     /// abbrev, info, line.
     debug: [3]u64 = .{ 0, 0, 0 },
+    /// What the link keeps of the image's debug information.
+    debug_kept: debug_link.ImageDebug = .{},
     /// The index of the image's first symbol in the output symbol table.
     first_symbol: u64 = 0,
     /// Offset of the image's names in the output string table.
@@ -699,13 +701,14 @@ fn addSection(gpa: Allocator, sections: *std.ArrayList(OutSection), name: []cons
     return sections.items.len - 1;
 }
 
-/// Place every placed image's fragment of `region` after `start` bytes of
-/// the output debug section in `slot`; returns the section's size.
-fn placeFragments(images: []const ImageInput, order: []const u32, places: []Place, region: UnitImage.Region, slot: usize, start: u64) u64 {
+/// Place what the link keeps of every placed image's debug information after
+/// `start` bytes of the output debug section in `slot`; returns the
+/// section's size.
+fn placeFragments(order: []const u32, places: []Place, slot: usize, start: u64) u64 {
     var size = start;
     for (order) |index| {
         places[index].debug[slot] = size;
-        size += images[index].view.regionBytes(region).len;
+        size += places[index].debug_kept.sizes[slot];
     }
     return size;
 }
@@ -888,25 +891,16 @@ const Context = struct {
 
     /// The output bytes of `region` of the image placed at `place`.
     fn regionOut(self: *const Context, place: Place, view: UnitImage.View, region: UnitImage.Region) []u8 {
-        const len = view.regionBytes(region).len;
+        const len = if (region.isAllocated()) view.regionBytes(region).len else place.debug_kept.sizes[debug_link.slotOf(region)];
         if (len == 0) return &.{};
         return switch (region) {
             .block, .data, .pdata, .xdata => self.out[@intCast(self.fileOffsetOf(place.base(region)))..][0..len],
             .bss => &.{},
             .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
-            .debug_abbrev, .debug_info, .debug_line => self.out[@intCast(self.sections[self.debug_index[debugSlot(region)].?].raw_offset + place.base(region))..][0..len],
+            .debug_abbrev, .debug_info, .debug_line => self.out[@intCast(self.sections[self.debug_index[debug_link.slotOf(region)].?].raw_offset + place.base(region))..][0..len],
         };
     }
 };
-
-fn debugSlot(region: UnitImage.Region) usize {
-    return switch (region) {
-        .debug_abbrev => 0,
-        .debug_info => 1,
-        .debug_line => 2,
-        .block, .data, .bss, .pdata, .xdata, .eh_frame => unreachable, // only debug regions have fragment slots
-    };
-}
 
 const Task = struct {
     context: *const Context,
@@ -916,6 +910,8 @@ const Task = struct {
         sites: fanout.Range,
         /// The veneers of one placed image.
         veneers: u32,
+        /// The debug information of one placed image.
+        debug: u32,
     },
     sites: u64 = 0,
     bytes: u64 = 0,
@@ -927,6 +923,7 @@ const Task = struct {
             .symbols => |range| self.writeSymbols(range),
             .sites => |range| self.applySites(range),
             .veneers => |image| self.writeVeneers(image),
+            .debug => |image| self.writeDebug(image),
         }
         return opaque_task;
     }
@@ -945,6 +942,18 @@ const Task = struct {
             }
         }
         self.bytes = context.resolved[image].len * jump_window.veneer_size;
+    }
+
+    fn writeDebug(self: *Task, image: u32) void {
+        const context = self.context;
+        const place = context.places[image];
+        const view = context.images[image].view;
+        var out: [debug_link.regions.len][]u8 = undefined;
+        for (debug_link.regions, &out) |region, *bytes| {
+            bytes.* = context.regionOut(place, view, region);
+            self.bytes += bytes.len;
+        }
+        place.debug_kept.write(view, context.reached_atoms[image], out, debug_link.WholeBlock{ .view = view, .block = context.image_base + place.block });
     }
 
     fn writeSymbols(self: *Task, range: fanout.Range) void {
@@ -993,6 +1002,7 @@ const Task = struct {
         for (view.sites()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
+            if (!region.isAllocated() and place.debug_kept.isEmpty()) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const out = context.regionOut(place, view, region);
             const field = out[site.offset..][0..@intCast(UnitImage.kindWidth(kind))];

@@ -2465,9 +2465,10 @@ fn templateHasInterfaceRelations(view: ModuleView, template: *const checked.Chec
 /// Whether a procedure template's checked function type is its complete
 /// specialization interface. With no type variables in that root, none
 /// quantified by its scheme (hidden requirement receivers included), and no
-/// evidence supplied by its callers, a request is exactly the checked root:
-/// the template's relation table relates only cells private to its own body,
-/// so requesters never replay it.
+/// evidence supplied by its callers, a request is the checked root with each
+/// union that ends in a quantified tag tail as the use lifted it: the
+/// template's relation table relates only cells private to its own body, so
+/// requesters never replay it.
 fn templateInterfaceIsClosed(view: ModuleView, template: *const checked.CheckedProcedureTemplate) Allocator.Error!bool {
     return template.scheme_vars.len == 0 and
         template.evidence_params.len == 0 and
@@ -9660,7 +9661,8 @@ const Builder = struct {
     }
 
     /// Whether every type of a checked span is ground: no variable of any
-    /// kind, error, or pending payload is reachable from it.
+    /// kind, quantified tag tail, error, or pending payload is reachable from
+    /// it, so it is the same type in every specialization.
     fn checkedTypesGround(self: *Builder, view: ModuleView, tys: []const checked.CheckedTypeId) Allocator.Error!bool {
         if (tys.len == 0) return true;
         const key: CheckedSpanKey = .{ .view = @intFromPtr(view), .span = @intFromPtr(tys.ptr), .len = tys.len };
@@ -9674,7 +9676,8 @@ const Builder = struct {
             if ((try seen.getOrPut(ty)).found_existing) continue;
             switch (checkedPayload(view, ty)) {
                 .pending, .field_kind, .err, .flex, .rigid => break :walk false,
-                .empty_record, .empty_tag_union => {},
+                .empty_record => {},
+                .empty_tag_union => if (try view.types.rootVariesByUse(ty)) break :walk false,
                 .alias => |alias| {
                     try pending.append(self.allocator, alias.backing);
                     try pending.appendSlice(self.allocator, alias.args);
@@ -31602,9 +31605,12 @@ const BodyContext = struct {
     }
 
     /// Whether a checked type occurrence is its scope's cell for the type.
-    /// A closed type is one type wherever it occurs, so an ordinary `shared`
-    /// occurrence of one is the scope's single cell for it. Two occurrence
-    /// roles are distinct cells instead, as they are in an imported Monotype:
+    /// A type no use varies is one type wherever it occurs, so an ordinary
+    /// `shared` occurrence of one is the scope's single cell for it, and any
+    /// other type's cell is its checked id's: a specialization may lift two
+    /// equal unions ending in quantified tag tails into two nominal types.
+    /// Two occurrence roles are distinct cells instead, as they are in an
+    /// imported Monotype:
     /// a record or tag union's row tail and a nominal's backing. Relating an
     /// anonymous structure to a nominal lifts the structure's class into the
     /// nominal, so a row tail sharing that class would become a nominal, and
@@ -31673,18 +31679,19 @@ const BodyContext = struct {
     }
 
     /// The leaf a closed checked type instantiates to in a leaf-instantiating
-    /// context; null when the type builds its structure instead. A shared
+    /// context; null when the type builds its structure instead, as one a use
+    /// may lift a part of does. A shared
     /// occurrence is the leaf scope's cell, recorded as the type's node; an
     /// owned one is a leaf of its own.
     fn closedTypeLeaf(self: *BodyContext, checked_ty: checked.CheckedTypeId, occurrence: InstOccurrence) Allocator.Error!?NodeId {
         const scope, const mono = switch (self.instantiation.closed_types) {
             .structure => return null,
             .leaves => |scope| blk: {
-                if (!try self.checkedTypeIsClosed(checked_ty)) return null;
+                if (try self.checkedTypeVariesByUse(checked_ty)) return null;
                 break :blk .{ scope, try self.closedCheckedMono(checked_ty) };
             },
             .measuring => |scope| blk: {
-                if (!try self.checkedTypeIsClosed(checked_ty)) return null;
+                if (try self.checkedTypeVariesByUse(checked_ty)) return null;
                 break :blk .{ scope, self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null };
             },
         };
@@ -31806,7 +31813,15 @@ const BodyContext = struct {
                     break :built variable_node;
                 },
                 .empty_record => break :built try self.graph.newNode(.empty_record),
-                .empty_tag_union => break :built try self.graph.newNode(.empty_tag_union),
+                // A quantified tag tail closes its row only once no use lifts
+                // the union it ends, so it stays a variable that closes by
+                // default. A finished node would let a captured relation
+                // share the union's cell with every equal union (design.md
+                // "Uncommitted Tag Tails").
+                .empty_tag_union => break :built try self.graph.newNode(if (try self.checkedTypeVariesByUse(task.checked_ty))
+                    .{ .unresolved = InstVariable.tagTail() }
+                else
+                    .empty_tag_union),
                 .nominal => |nominal| {
                     if (nominal.representation == .builtin and checked.builtinRuntimeEncoding(nominal.representation.builtin) == .primitive) {
                         break :built try self.graph.newNode(.{ .primitive = checked.builtinRuntimeEncoding(nominal.representation.builtin).primitive });
@@ -31889,17 +31904,18 @@ const BodyContext = struct {
     //
     // An instance of a checked type is pure under this context's evidence
     // when every variable it reaches is the substitution the evidence gives
-    // that variable and every other part is a function, tuple, empty row, or
-    // primitive. Such an instance has no cell of its own that a later
-    // relation could refine: its variables are the evidence's shared cells,
-    // and no representation evidence can attach to the rest. Two pure
+    // that variable and every other part is a function, tuple, empty row no
+    // use varies, or primitive. Such an instance has no cell of its own that
+    // a later relation could refine: its variables are the evidence's shared
+    // cells, and no representation evidence can attach to the rest. Two pure
     // instances of one checked type under one evidence are therefore the
     // same type wherever they occur, so a fresh pure instance related to a
     // class that already holds one adds nothing to that class.
 
     fn instantiatedNodeIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
         return switch (self.view.types.payloadTag(checked_ty)) {
-            .empty_record, .empty_tag_union => true,
+            .empty_record => true,
+            .empty_tag_union => !try self.checkedTypeVariesByUse(checked_ty),
             .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
             .function => {
                 const function = checkedPayload(self.view, checked_ty).function;
@@ -32463,11 +32479,10 @@ const BodyContext = struct {
         return scopes[scopes.len - 1];
     }
 
-    /// The id a scope's node map holds `checked_ty` under. A type that
-    /// reaches no identity variable is one type wherever it occurs, whichever
-    /// ids name it, so it is memoized under the one id its module's key index
-    /// holds for it and instantiates once per scope (design.md "Synthesized
-    /// Types").
+    /// The id a scope's node map holds `checked_ty` under. A type no use
+    /// varies is one type wherever it occurs, whichever ids name it, so it is
+    /// memoized under the one id its module's key index holds for it and
+    /// instantiates once per scope (design.md "Synthesized Types").
     fn nodeMapType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!checked.CheckedTypeId {
         return try self.view.types.canonicalId(checked_ty);
     }
@@ -32489,7 +32504,7 @@ const BodyContext = struct {
         // scope, so the scope names the same node for it.
         switch (self.instantiation.closed_types) {
             .structure, .measuring => {},
-            .leaves => |scope| if (try self.checkedTypeIsClosed(checked_ty)) {
+            .leaves => |scope| if (!try self.checkedTypeVariesByUse(checked_ty)) {
                 try self.graph.bindCheckedLeaf(scope, try self.closedCheckedMono(checked_ty), node);
             },
         }
@@ -33250,6 +33265,10 @@ const BodyContext = struct {
         );
     }
 
+    /// The request's cells that expansion receives as interface parameters:
+    /// the substitution of each value-position scheme variable, except the
+    /// request roots `decided_roots` marks, which the callee's signature
+    /// decides (`signatureDecidedRoots`).
     fn parametricRequestHoles(
         self: *BodyContext,
         allocator: Allocator,
@@ -33257,6 +33276,7 @@ const BodyContext = struct {
         view: ModuleView,
         template: *const checked.CheckedProcedureTemplate,
         subst: SpecSubstitution,
+        decided_roots: []const bool,
     ) Allocator.Error!ParametricHoles {
         if (subst.len == 0) return .{};
         const cached = try self.builder.parametric_scheme_vars.getOrPut(self.builder.allocator, template_ref);
@@ -33268,25 +33288,15 @@ const BodyContext = struct {
         }
         const mask = cached.value_ptr.*;
         if (mask.len != subst.len) Common.invariant("parametric request substitution differed from its scheme's quantified variables");
-        var count: usize = 0;
-        for (mask, subst) |is_parametric, slot| {
-            switch (slot) {
-                .node => |node| if (is_parametric and !self.classHasFixedSlot(mask, subst, node)) {
-                    count += 1;
-                },
-                .checked_error => {},
-            }
-        }
-        if (count == 0) return .{};
-        const nodes = try allocator.alloc(NodeId, count);
-        const root_indices = try allocator.alloc(u32, count);
+        const nodes = try allocator.alloc(NodeId, subst.len);
+        const root_indices = try allocator.alloc(u32, subst.len);
         var next: usize = 0;
         // Request roots are the function request followed by each node slot.
         var root_index: u32 = 1;
         for (mask, subst) |is_parametric, slot| {
             switch (slot) {
                 .node => |node| {
-                    if (is_parametric and !self.classHasFixedSlot(mask, subst, node)) {
+                    if (is_parametric and !decided_roots[root_index] and !self.classHasFixedSlot(mask, subst, node)) {
                         nodes[next] = node;
                         root_indices[next] = root_index;
                         next += 1;
@@ -33296,7 +33306,29 @@ const BodyContext = struct {
                 .checked_error => {},
             }
         }
-        return .{ .nodes = nodes, .root_indices = root_indices };
+        return .{ .nodes = nodes[0..next], .root_indices = root_indices[0..next] };
+    }
+
+    /// Mark in `decided_roots` each request root captured as a hole whose
+    /// cell in `roots` the callee's signature has related to structure a later
+    /// use can lift into a nominal type. Such a hole is no parameter of the
+    /// interface: the request holds the type every use of the structure has
+    /// to agree with, which the hole hides. Returns whether any was marked.
+    fn signatureDecidedRoots(
+        self: *BodyContext,
+        holes: ParametricHoles,
+        hole_classes: []const solve.MaybeNodeId,
+        roots: []const NodeId,
+        decided_roots: []bool,
+    ) Allocator.Error!bool {
+        var found = false;
+        for (holes.root_indices, hole_classes) |root_index, hole_class| {
+            if (hole_class == .none) continue;
+            if (!try self.graph.holdsLiftableStructure(roots[root_index])) continue;
+            decided_roots[root_index] = true;
+            found = true;
+        }
+        return found;
     }
 
     /// Whether a slot the mask keeps out of the holes holds `node`'s class.
@@ -33519,23 +33551,68 @@ const BodyContext = struct {
         request_fn_node: NodeId,
         replay_state: *InterfaceReplayState,
     ) Allocator.Error!?*InterfaceExpansion {
+        var root_count: usize = 1;
+        for (request_edge.subst) |slot| {
+            if (slot == .node) root_count += 1;
+        }
+        const decided_roots = try self.allocator.alloc(bool, root_count);
+        defer self.allocator.free(decided_roots);
+        @memset(decided_roots, false);
+        // Each repetition marks at least one more root as decided.
+        while (true) {
+            switch (try self.expandTemplateInterface(
+                template_ref,
+                callee_view,
+                template,
+                stored_evidence,
+                request_edge,
+                request_fn_node,
+                decided_roots,
+                replay_state,
+            )) {
+                .related => return null,
+                .expanding => |expansion| return expansion,
+                .signature_decided_holes => self.builder.count("interface_signature_decided_requests"),
+            }
+        }
+    }
+
+    const TemplateInterfaceExpansion = union(enum) {
+        /// The request holds everything the interface implies.
+        related,
+        /// The caller runs the expansion as a frame.
+        expanding: *InterfaceExpansion,
+        /// The callee's signature decides roots captured as holes, now marked
+        /// in `decided_roots`. Nothing was related to the request.
+        signature_decided_holes,
+    };
+
+    /// `applyTemplateInterfaceRelations` for a request whose `decided_roots`
+    /// are captured as themselves rather than as holes.
+    fn expandTemplateInterface(
+        self: *BodyContext,
+        template_ref: names.ProcTemplate,
+        callee_view: ModuleView,
+        template: checked.CheckedProcedureTemplate,
+        stored_evidence: StoredConstFnEvidence,
+        request_edge: EdgeEvidence,
+        request_fn_node: NodeId,
+        decided_roots: []bool,
+        replay_state: *InterfaceReplayState,
+    ) Allocator.Error!TemplateInterfaceExpansion {
         var edge = request_edge;
         const evidence_digest = stored_evidence.digest;
         var input_arena = self.graph.acquireArena();
         var arena_transferred = false;
         defer if (!arena_transferred) self.graph.releaseArena(input_arena);
-        var root_count: usize = 1;
-        for (edge.subst) |slot| {
-            if (slot == .node) root_count += 1;
-        }
-        const request_roots = try input_arena.allocator().alloc(NodeId, root_count);
+        const request_roots = try input_arena.allocator().alloc(NodeId, decided_roots.len);
         request_roots[0] = request_fn_node;
         var root_index_out: usize = 1;
         for (edge.subst) |slot| if (slot == .node) {
             request_roots[root_index_out] = slot.node;
             root_index_out += 1;
         };
-        const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst);
+        const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst, decided_roots);
         const hole_classes = try input_arena.allocator().alloc(solve.MaybeNodeId, holes.nodes.len);
         const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots, holes.nodes, .interfaceParameter(), hole_classes);
         for (hole_classes) |hole_class| if (hole_class != .none) {
@@ -33571,7 +33648,7 @@ const BodyContext = struct {
                         replay_state.entries.items[current].lowlink = @min(replay_state.entries.items[current].lowlink, raw_entry);
                     }
                     try self.relateInterfaceRoots(entry.roots, request_roots);
-                    return null;
+                    return .related;
                 },
                 .ready => {
                     if (!self.builder.replay_interface_summaries.enabled()) continue;
@@ -33589,15 +33666,14 @@ const BodyContext = struct {
             switch (found.summary) {
                 .unchanged => {
                     self.builder.count("interface_summary_unchanged_hits");
-                    return null;
+                    return .related;
                 },
                 .constraints => |constraints| {
                     try self.relateInterfaceRoots(try self.instantiateFoundConstraints(found.domain, constraints), request_roots);
-                    return null;
+                    return .related;
                 },
             }
         }
-        self.builder.count("interface_summary_expansions");
         const expansion = try self.allocator.create(InterfaceExpansion);
         arena_transferred = true;
         expansion.* = .{
@@ -33618,28 +33694,6 @@ const BodyContext = struct {
             slot_index += 1;
         };
         edge.subst = try self.builder.requestDeterminedSubstitution(self.graph, callee_view, &template, detached_subst);
-        const replay_index = replay_state.entries.items.len;
-        try replay_state.entries.append(self.allocator, .{
-            .address = address,
-            .evidence = stored_evidence,
-            .request = try request.copy(self.graph.arena(), InterfaceSummaryCopy{}),
-            .input_len = shape.bytes.len,
-            .hole_classes = try self.graph.arena().dupe(solve.MaybeNodeId, hole_classes),
-            .hole_sources = try self.graph.arena().dupe(NodeId, holes.nodes),
-            .hole_reaches_unfinished_cell = for (holes.nodes) |hole| {
-                if (self.unfinishedHoleSource(replay_state, hole, replay_state.stack.items.len) != null) break true;
-            } else false,
-            .hole_cells = hole_cells: {
-                const cells = try self.graph.arena().alloc(NodeId, holes.root_indices.len);
-                for (holes.root_indices, cells) |root_index, *cell| cell.* = roots[root_index];
-                break :hole_cells cells;
-            },
-            .roots = roots,
-            .lowlink = replay_index,
-        });
-        try expansion.enter(replay_index);
-        try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
-
         try BodyContext.initInto(
             &expansion.ctx,
             self.allocator,
@@ -33661,6 +33715,29 @@ const BodyContext = struct {
         } else {
             try relateConstructionFunctionRequestInterface(self.graph, root_node, roots[0]);
         }
+        if (try self.signatureDecidedRoots(holes, hole_classes, roots, decided_roots)) return .signature_decided_holes;
+        self.builder.count("interface_summary_expansions");
+        const replay_index = replay_state.entries.items.len;
+        try replay_state.entries.append(self.allocator, .{
+            .address = address,
+            .evidence = stored_evidence,
+            .request = try request.copy(self.graph.arena(), InterfaceSummaryCopy{}),
+            .input_len = shape.bytes.len,
+            .hole_classes = try self.graph.arena().dupe(solve.MaybeNodeId, hole_classes),
+            .hole_sources = try self.graph.arena().dupe(NodeId, holes.nodes),
+            .hole_reaches_unfinished_cell = for (holes.nodes) |hole| {
+                if (self.unfinishedHoleSource(replay_state, hole, replay_state.stack.items.len) != null) break true;
+            } else false,
+            .hole_cells = hole_cells: {
+                const cells = try self.graph.arena().alloc(NodeId, holes.root_indices.len);
+                for (holes.root_indices, cells) |root_index, *cell| cell.* = roots[root_index];
+                break :hole_cells cells;
+            },
+            .roots = roots,
+            .lowlink = replay_index,
+        });
+        try expansion.enter(replay_index);
+        try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
         try callee_ctx.relateMaterializedEvidenceConstraints(callee_ctx, callee_ctx.evidence.schema.?, edge.vector);
         if (try templateInterfaceIsClosed(callee_view, &template)) {
             // A closed interface is complete once the request is related to
@@ -33673,7 +33750,7 @@ const BodyContext = struct {
         expansion.hole_classes = hole_classes;
         expansion.roots = roots;
         expanding = true;
-        return expansion;
+        return .{ .expanding = expansion };
     }
 
     /// The expansion of a direct callee's interface or of a generalized local
@@ -51743,8 +51820,8 @@ const BodyContext = struct {
                 );
             }
             const local_ty = try self.activeTypeFromCell(local_cell);
-            if (try self.checkedTypeIsClosed(binder_ty) and
-                try self.checkedTypeIsClosed(checked_ty) and
+            if (!try self.checkedTypeVariesByUse(binder_ty) and
+                !try self.checkedTypeVariesByUse(checked_ty) and
                 self.sameType(local_ty, ty))
             {
                 const checked_binder_ty = try self.lowerType(binder_ty);
@@ -51867,6 +51944,13 @@ const BodyContext = struct {
 
     fn checkedTypeIsClosed(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
         return !try self.view.types.rootHasIdentityVariables(ty);
+    }
+
+    /// Whether two specializations, or two occurrences in one, can read `ty`
+    /// as two types: it reaches an identity variable or a quantified tag tail
+    /// (`CheckedTypeStoreView.rootVariesByUse`).
+    fn checkedTypeVariesByUse(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
+        return try self.view.types.rootVariesByUse(ty);
     }
 
     /// The scheme alias task a lookup of `maybe_ref` lowers through at
@@ -52074,7 +52158,7 @@ const BodyContext = struct {
         self: *BodyContext,
         ty: checked.CheckedTypeId,
     ) Allocator.Error!bool {
-        if (try self.checkedTypeIsClosed(ty)) return true;
+        if (!try self.checkedTypeVariesByUse(ty)) return true;
         var visited = collections.DenseMap(checked.CheckedTypeId, void).init(self.allocator);
         defer visited.deinit();
         var pending: std.ArrayListUnmanaged(checked.CheckedTypeId) = .empty;
@@ -52086,7 +52170,8 @@ const BodyContext = struct {
             const payload = checkedPayload(self.view, next);
             switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype sealing scan"),
-                .field_kind, .err, .empty_record, .empty_tag_union => {},
+                .empty_tag_union => if (try self.checkedTypeVariesByUse(next)) return false,
+                .field_kind, .err, .empty_record => {},
                 .flex, .rigid => if (!payload.variableSealsWithoutSpecialization()) return false,
                 .alias => |alias| {
                     try pending.appendSlice(self.allocator, alias.args);
@@ -53166,9 +53251,9 @@ const BodyContext = struct {
         const_locator: checked.ConstLocator,
         any_checked_type: checked.CheckedTypeId,
     ) Allocator.Error!DraftExprId {
-        // A closed type is one type wherever it occurs, so every read of the
-        // constant at it requests one static datum (design.md "Synthesized
-        // Types").
+        // A type no use varies is one type wherever it occurs, so every read
+        // of the constant at it requests one static datum (design.md
+        // "Synthesized Types").
         const checked_type = try type_view.types.canonicalId(any_checked_type);
         if (!moduleBytesEqual(checked.constModuleId(const_locator).bytes, store_view.key.bytes)) {
             Common.invariant("static-data const context referenced a different ConstStore module");
@@ -53299,9 +53384,9 @@ const BodyContext = struct {
         const_locator: checked.ConstLocator,
         any_checked_type: checked.CheckedTypeId,
     ) Allocator.Error!DraftExprId {
-        // A closed type is one type wherever it occurs, so every read of the
-        // constant at it requests one static datum (design.md "Synthesized
-        // Types").
+        // A type no use varies is one type wherever it occurs, so every read
+        // of the constant at it requests one static datum (design.md
+        // "Synthesized Types").
         const checked_type = try type_view.types.canonicalId(any_checked_type);
         if (!moduleBytesEqual(checked.constModuleId(const_locator).bytes, store_view.key.bytes)) {
             Common.invariant("static-data const context referenced a different ConstStore module");
@@ -61664,7 +61749,10 @@ const BodyContext = struct {
     };
 
     /// Whether the evidence being composed is that of a method bound to
-    /// `target_alias` at the types `subst`.
+    /// `target_alias` at the types `subst`. Each composition instantiates
+    /// its alias's quantified tag tails anew, so types that differ only in
+    /// those repeat too: the repeated edge derives its evidence from its own
+    /// substitution, whichever nominal types its unions become.
     fn repeatsAliasComposition(self: *BodyContext, target_alias: TargetAlias, subst: SpecSubstitution) Allocator.Error!bool {
         var next = self.draft.alias_compositions;
         while (next) |open| : (next = open.outer) {
@@ -61672,7 +61760,7 @@ const BodyContext = struct {
             for (open.subst, subst) |opened, repeated| {
                 const same = switch (opened) {
                     .node => |opened_node| switch (repeated) {
-                        .node => |repeated_node| try self.graph.sameType(opened_node, repeated_node),
+                        .node => |repeated_node| try self.graph.equalAsWritten(opened_node, repeated_node),
                         .checked_error => false,
                     },
                     .checked_error => repeated == .checked_error,
