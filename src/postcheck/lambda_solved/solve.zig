@@ -607,8 +607,9 @@ const Solver = struct {
     /// Monotype type other than the root's own, so each such type unifies
     /// with the root's return once however many reads name it.
     comptime_read_tys: std.AutoHashMapUnmanaged(ComptimeReadKey, Type.TypeVarId) = .empty,
-    /// Pairs of Monotypes `containsLift` found free of lifted pairs.
-    lift_free: std.AutoHashMapUnmanaged(MonoPair, void) = .empty,
+    /// Whether each pair of Monotypes `containsLift` has walked contains a
+    /// lifted pair.
+    contains_lift: std.AutoHashMapUnmanaged(MonoPair, bool) = .empty,
     mono_set_pool: collections.DenseMapPool(MonoType.TypeId, void),
     /// Uninhabitedness of lifted Monotypes whose proof never stopped at a
     /// type already on the walk's path. Such a result is a pure function of
@@ -751,7 +752,7 @@ const Solver = struct {
         self.exact_clone_nodes.deinit(self.allocator);
         self.exact_clone_dependencies.deinit(self.allocator);
         self.payload_identities.deinit(self.allocator);
-        self.lift_free.deinit(self.allocator);
+        self.contains_lift.deinit(self.allocator);
         self.tag_row_indexes.deinit(self.allocator);
         self.tag_row_index_entries.deinit(self.allocator);
         var set_indexes = self.lambda_set_indexes.valueIterator();
@@ -4390,65 +4391,132 @@ const Solver = struct {
     }
 
     /// Whether the read's type names a type anywhere its root holds the bare
-    /// structure, or the root does where the read holds it.
+    /// structure, or the root does where the read holds it. One walk settles
+    /// every pair it reaches, so relating a read asks about each pair once.
     fn containsLift(self: *Solver, start: MonoPair) Allocator.Error!bool {
-        var visited: std.AutoHashMapUnmanaged(MonoPair, void) = .empty;
-        defer visited.deinit(self.allocator);
-        var work: std.ArrayList(MonoPair) = .empty;
-        defer work.deinit(self.allocator);
-        try work.append(self.allocator, start);
-        while (work.pop()) |next| {
-            const pair: MonoPair = .{ .read = self.withoutAliases(next.read), .root = self.withoutAliases(next.root) };
-            if (pair.read == pair.root or self.lift_free.contains(pair)) continue;
-            if ((try visited.getOrPut(self.allocator, pair)).found_existing) continue;
-            const read = self.lifted.types.get(pair.read);
-            const root = self.lifted.types.get(pair.root);
+        const start_pair = self.pairWithoutAliases(start);
+        if (start_pair.read == start_pair.root) return false;
+        if (self.contains_lift.get(start_pair)) |known| return known;
+        var walk: LiftWalk = .{ .solver = self };
+        defer walk.deinit();
+        try walk.reach(null, start_pair);
+        var next: u32 = 0;
+        while (next < walk.pairs.count()) : (next += 1) try walk.pushComponents(next);
+        try walk.settle();
+        return self.contains_lift.get(start_pair).?;
+    }
+
+    /// One walk of `containsLift`: every pair reached from its start, and the
+    /// pairs that contain each.
+    const LiftWalk = struct {
+        solver: *Solver,
+        pairs: std.AutoArrayHashMapUnmanaged(MonoPair, Node) = .empty,
+        containers: std.ArrayList(Container) = .empty,
+        /// Pairs known to contain a lift whose containers are not marked yet.
+        lifted: std.ArrayList(u32) = .empty,
+
+        const Node = struct { contains_lift: bool = false, containers: ?u32 = null };
+        /// One pair directly containing another, in the contained pair's list.
+        const Container = struct { pair: u32, next: ?u32 };
+
+        fn deinit(self: *LiftWalk) void {
+            self.pairs.deinit(self.solver.allocator);
+            self.containers.deinit(self.solver.allocator);
+            self.lifted.deinit(self.solver.allocator);
+        }
+
+        fn mark(self: *LiftWalk, index: u32) Allocator.Error!void {
+            const node = &self.pairs.values()[index];
+            if (node.contains_lift) return;
+            node.contains_lift = true;
+            try self.lifted.append(self.solver.allocator, index);
+        }
+
+        /// Reach `next`, a component of the pair at `container`.
+        fn reach(self: *LiftWalk, container: ?u32, next: MonoPair) Allocator.Error!void {
+            const pair = self.solver.pairWithoutAliases(next);
+            if (pair.read == pair.root) return;
+            if (self.solver.contains_lift.get(pair)) |known| {
+                if (known) try self.mark(container.?); // an unknown start has no known answer
+                return;
+            }
+            const entry = try self.pairs.getOrPut(self.solver.allocator, pair);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            const index = container orelse return;
+            try self.containers.append(self.solver.allocator, .{ .pair = index, .next = entry.value_ptr.containers });
+            entry.value_ptr.containers = @intCast(self.containers.items.len - 1);
+        }
+
+        fn reachSpans(self: *LiftWalk, container: u32, read: MonoType.Span, root: MonoType.Span) Allocator.Error!void {
+            if (read.len != root.len) Common.invariant("a constant read has another arity than its root");
+            const types = self.solver.lifted.types;
+            for (types.span(read), types.span(root)) |read_ty, root_ty| {
+                try self.reach(container, .{ .read = read_ty, .root = root_ty });
+            }
+        }
+
+        fn pushComponents(self: *LiftWalk, index: u32) Allocator.Error!void {
+            const solver = self.solver;
+            const types = solver.lifted.types;
+            const pair = self.pairs.keys()[index];
+            const read = types.get(pair.read);
+            const root = types.get(pair.root);
             if ((read == .named) != (root == .named)) {
                 // A type no value has joins any named type whole.
-                if (try self.monoProvenUninhabited(if (read == .named) pair.root else pair.read)) continue;
-                return true;
+                if (!try solver.monoProvenUninhabited(if (read == .named) pair.root else pair.read)) try self.mark(index);
+                return;
             }
             // Unification decides what a pair of other kinds means.
-            if (std.meta.activeTag(read) != std.meta.activeTag(root)) continue;
+            if (std.meta.activeTag(read) != std.meta.activeTag(root)) return;
             switch (read) {
                 .primitive, .erased, .zst, .hole => {},
-                .list => |elem| try work.append(self.allocator, .{ .read = elem, .root = root.list }),
-                .box => |elem| try work.append(self.allocator, .{ .read = elem, .root = root.box }),
-                .tuple => |items| try self.pushMonoPairs(&work, items, root.tuple),
+                .list => |elem| try self.reach(index, .{ .read = elem, .root = root.list }),
+                .box => |elem| try self.reach(index, .{ .read = elem, .root = root.box }),
+                .tuple => |items| try self.reachSpans(index, items, root.tuple),
                 .func => |func| {
-                    try self.pushMonoPairs(&work, func.args, root.func.args);
-                    try work.append(self.allocator, .{ .read = func.ret, .root = root.func.ret });
+                    try self.reachSpans(index, func.args, root.func.args);
+                    try self.reach(index, .{ .read = func.ret, .root = root.func.ret });
                 },
-                .record => |fields| for (self.lifted.types.fieldSpan(fields), self.lifted.types.fieldSpan(root.record)) |read_field, root_field| {
-                    try work.append(self.allocator, .{ .read = read_field.ty, .root = root_field.ty });
+                .record => |fields| for (types.fieldSpan(fields), types.fieldSpan(root.record)) |read_field, root_field| {
+                    try self.reach(index, .{ .read = read_field.ty, .root = root_field.ty });
                     const read_value = read_field.value_ty.get() orelse continue;
                     const root_value = root_field.value_ty.get() orelse continue;
-                    try work.append(self.allocator, .{ .read = read_value, .root = root_value });
+                    try self.reach(index, .{ .read = read_value, .root = root_value });
                 },
-                .tag_union => |tags| for (self.lifted.types.tagSpan(tags)) |read_tag| {
-                    const root_tag = self.monoTag(root.tag_union, read_tag.name) orelse continue;
-                    try self.pushMonoPairs(&work, read_tag.payloads, root_tag.payloads);
+                .tag_union => |tags| for (types.tagSpan(tags)) |read_tag| {
+                    const root_tag = solver.monoTag(root.tag_union, read_tag.name) orelse continue;
+                    try self.reachSpans(index, read_tag.payloads, root_tag.payloads);
                 },
                 // Unification relates two instances of a named type through
                 // their backings, or their arguments when it has none.
                 .named => |named| if (named.backing.get() == null or root.named.backing.get() == null) {
-                    try self.pushMonoPairs(&work, named.args, root.named.args);
+                    try self.reachSpans(index, named.args, root.named.args);
                 } else {
-                    try work.append(self.allocator, .{ .read = self.monoBacking(named), .root = self.monoBacking(root.named) });
+                    try self.reach(index, .{ .read = solver.monoBacking(named), .root = solver.monoBacking(root.named) });
                 },
             }
         }
-        // Every pair this query reached reaches only pairs it reached.
-        var reached = visited.keyIterator();
-        while (reached.next()) |pair| try self.lift_free.put(self.allocator, pair.*, {});
-        return false;
-    }
 
-    fn pushMonoPairs(self: *Solver, work: *std.ArrayList(MonoPair), read: MonoType.Span, root: MonoType.Span) Allocator.Error!void {
-        if (read.len != root.len) Common.invariant("a constant read has another arity than its root");
-        for (self.lifted.types.span(read), self.lifted.types.span(root)) |read_ty, root_ty| {
-            try work.append(self.allocator, .{ .read = read_ty, .root = root_ty });
+        /// Mark every pair containing a lifted one, and record the answer for
+        /// every pair reached: each reaches only pairs this walk reached or
+        /// already knew.
+        fn settle(self: *LiftWalk) Allocator.Error!void {
+            while (self.lifted.pop()) |index| {
+                var next = self.pairs.values()[index].containers;
+                while (next) |at| {
+                    const container = self.containers.items[at];
+                    try self.mark(container.pair);
+                    next = container.next;
+                }
+            }
+            for (self.pairs.keys(), self.pairs.values()) |pair, node| {
+                try self.solver.contains_lift.put(self.solver.allocator, pair, node.contains_lift);
+            }
         }
+    };
+
+    fn pairWithoutAliases(self: *Solver, pair: MonoPair) MonoPair {
+        return .{ .read = self.withoutAliases(pair.read), .root = self.withoutAliases(pair.root) };
     }
 
     fn monoTag(self: *Solver, tags: MonoType.Span, name: Type.names.TagNameId) ?MonoType.Tag {
