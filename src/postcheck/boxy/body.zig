@@ -676,6 +676,8 @@ pub const Declaration = struct {
     const AliasUse = struct {
         first: AliasStep,
         evidence: []const static_dispatch.CheckedEvidence,
+        /// `first`'s scope at the use (`Builder.aliasParamContext`).
+        context: Builder.ParamContext,
         literals: []const Word,
         literal_source: AliasLiterals,
         call_fn: TypeId,
@@ -826,11 +828,11 @@ const AliasLiterals = union(enum) {
 };
 
 /// A walk of an alias chain (`Builder.aliasChainInstance`), entering the
-/// scope of `first`, whose variables take `bound`.
+/// scope of `first`, which is `context` at the use.
 const AliasChain = struct {
     callee: WorkerId,
     first: AliasStep,
-    bound: []const TypeId,
+    context: Builder.ParamContext,
     dicts: []const Word,
     literals: []const Word,
     literal_source: AliasLiterals,
@@ -2099,15 +2101,84 @@ pub const Builder = struct {
     }
 
     /// Bind `target`, of type `to`, to the rest of record `src`, of type
-    /// `from`: `src` itself when the rest has its structure (a later update
-    /// replaces the fields the pattern names), and otherwise the fields
-    /// `adapt` copies by its plan. Lowering never reads a shape's rest field
-    /// (`LIR.ProductShape.positions`): only a take projects it.
+    /// `from`: `src` itself when the rest has its structure (the pattern
+    /// names no field). A record whose shape lists its fields gives the rest
+    /// the ones it keeps by one read each, as an update's base does
+    /// (`finishRecord`), so a dying record moves them. Any other record is
+    /// read whole, by a coercion plan.
     pub fn emitRecordRest(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
-        if (try self.structuralType(from) == try self.structuralType(to)) {
+        const from_structural = try self.structuralType(from);
+        const to_structural = try self.structuralType(to);
+        if (from_structural == to_structural) {
             return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(src), .next = undefined } });
         }
-        try self.emitAdapt(target, src, from, to);
+        const product = self.store.getLocal(src).product;
+        const from_record = switch (self.program.store.get(from_structural)) {
+            .record => |record| record,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return self.emitAdapt(target, src, from, to),
+        };
+        if (product == .none) return self.emitAdapt(target, src, from, to);
+
+        const from_fields = try self.allocator.dupe(types.Field, self.program.store.fieldSpan(from_record.fields));
+        defer self.allocator.free(from_fields);
+        const kept_fields = switch (self.program.store.get(to_structural)) {
+            .record => |record| try self.allocator.dupe(types.Field, self.program.store.fieldSpan(record.fields)),
+            .variable, .empty_record => try self.allocator.alloc(types.Field, 0),
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function => invariant("a record pattern's rest is not a record"),
+        };
+        defer self.allocator.free(kept_fields);
+        var names: std.ArrayList(types.NameId) = .empty;
+        defer names.deinit(self.allocator);
+        var values: std.ArrayList(LocalId) = .empty;
+        defer values.deinit(self.allocator);
+        for (kept_fields) |field| {
+            const index = for (from_fields, 0..) |candidate, index| {
+                if (candidate.name == field.name) break index;
+            } else continue; // The plan reads it from the record's own rest.
+            try names.append(self.allocator, field.name);
+            try values.append(self.allocator, try self.readField(from_structural, src, @intCast(index), try self.program.layouts.fieldStorage(field)));
+        }
+        // Without a row variable, the rest is exactly the fields it names.
+        if (from_record.ext == .none) {
+            const kept = if (kept_fields.len == 0) try self.unitValue() else try self.buildStruct(to, values.items);
+            return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(kept), .next = undefined } });
+        }
+        try self.emitUpdateFromRest(target, src, from_structural, from_fields.len, to, names.items, values.items);
+    }
+
+    /// Build `target`, of the open row's record type `to`, from the fields
+    /// `names` with the values `values` and, for every other field, the rest
+    /// of `base`: a record of type `base_ty` whose shape lists the
+    /// `base_field_count` fields its row names and then that rest.
+    fn emitUpdateFromRest(
+        self: *Builder,
+        target: LocalId,
+        base_local: LocalId,
+        base_ty: TypeId,
+        base_field_count: usize,
+        to: TypeId,
+        names: []const types.NameId,
+        values: []const LocalId,
+    ) Allocator.Error!void {
+        // The rest is the base's own bytes, which its descriptor reads with
+        // the fields the row names as padding, so the plan reads the base's
+        // other fields where the base has them.
+        const shape = self.store.stmtRow(self.store.getLocal(base_local).product);
+        const rest_desc = collections.GuardedList.at(self.store.getLocalSpan(shape.descriptors), @intCast(base_field_count));
+        const rest = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = rest_desc, .storage = .frame } });
+        try self.emitLinear(.{ .assign_ref = .{ .target = rest, .op = LIR.RefOp.field(base_local, @intCast(base_field_count)), .next = undefined } });
+        const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
+            .base = try self.descWord(base_ty),
+            .result = try self.descWord(to),
+            .names = names,
+        } }) });
+        try self.emitDyn(target, .{ .record_update = .{
+            .base = rest,
+            .base_desc = rest_desc,
+            .desc = try self.descOf(to),
+            .plan = plan,
+            .values = try self.store.addLocalSpan(values),
+        } });
     }
 
     /// Convert `src`, of type `from`, into `target`, of type `to`, by their
@@ -3973,7 +4044,7 @@ pub const Builder = struct {
         const worker_id = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
         const worker = self.program.worker(worker_id).*;
         const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = field_ty, .effectful = false } });
-        const bound = try self.boundTypesAt(worker_id, &.{}, fn_ty);
+        const bound = try self.boundTypesAt(worker_id, &.{}, &.{}, fn_ty);
         defer self.allocator.free(bound);
         const inputs = try self.allocator.alloc(Word, bound.len + worker.literal_params);
         defer self.allocator.free(inputs);
@@ -6164,6 +6235,8 @@ pub const Builder = struct {
         if (callee_worker.row_nodes.len != 0) {
             const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ callee_worker.ret, result_ty }}, callee_worker.scheme_vars.len, null, callee_worker.row_nodes, captured);
             self.allocator.free(related);
+            for (bound[row_node_start..]) |*slot| slot.* = try self.program.store.emptyRecord();
+            try self.program.captureThroughTargetRequirements(callee, bound, captured);
         }
         try self.program.fillRowNodes(callee, bound, captured);
         const dictionaries = callee_worker.dictionary_params.len;
@@ -6256,7 +6329,7 @@ pub const Builder = struct {
                 const callee = try self.program.templateRefWorker(self.view.view.checked_procedure_templates.templateRef(self.view.key, template));
                 const wrapper_template = self.view.view.checked_procedure_templates.templates.items()[@backingInt(template)];
                 const sealed_fn = try self.program.converter().convert(self.module, wrapper_template.checked_fn_root, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
-                const owned = try self.boundTypesAt(callee, &.{}, sealed_fn);
+                const owned = try self.boundTypesAt(callee, &.{}, &.{}, sealed_fn);
                 defer self.allocator.free(owned);
                 const bound = try self.program.arena.allocator().dupe(TypeId, owned);
                 try self.enterDerivedFrame(callee, bound);
@@ -6276,7 +6349,7 @@ pub const Builder = struct {
                     .procedure => invoked,
                     .entry_wrapper => try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = invoked, .effectful = false } }),
                 };
-                const owned = try self.boundTypesAt(callee, subst, call_fn);
+                const owned = try self.boundTypesAt(callee, subst, &.{}, call_fn);
                 defer self.allocator.free(owned);
                 const bound = try self.program.arena.allocator().dupe(TypeId, owned);
                 try self.enterDerivedFrame(callee, bound);
@@ -6350,7 +6423,7 @@ pub const Builder = struct {
         const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} }, try self.frameRows(target.module, switch (target.key) {
             .template => |key| .{ .template = key.template },
             .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => null,
-        }, callable));
+        }, evidence, callable));
         const requirements: ParamContext = .{ .module = target.module, .params = if (target.dict_scope_params.len == 0) &.{} else target.dict_scope_params[0], .env = env };
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
         dictionaries.declaring = callee;
@@ -6385,7 +6458,7 @@ pub const Builder = struct {
         var evidence = table.aliasScopeEvidence(node);
         var use_ty = node.instantiation.callableType() orelse invariant("an alias instantiation records no callable");
         while (true) {
-            const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, use_ty));
+            const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, evidence, use_ty));
             const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
             var dictionaries = try self.deferredDictionaries(evidence, context, alias_step.params.len);
             dictionaries.covered = true;
@@ -6429,7 +6502,7 @@ pub const Builder = struct {
     fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const alias_step = self.callableEvalAliasStep(alias.module, alias.template);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, self.useType(site)));
+        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, evidence, self.useType(site)));
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
         const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
@@ -6463,21 +6536,24 @@ pub const Builder = struct {
     }
 
     /// The row nodes of the scheme `source` of `module`, each at the whole
-    /// value an edge of this body instantiating the scheme at `callable`
-    /// gives it (`types.LazySubstitution.rows`).
-    fn frameRows(self: *Builder, module: ModuleIndex, source: ?lower.SchemeSource, callable: DeferredDictionaries.Callable) Allocator.Error!types.Env {
+    /// value an edge of this body instantiating the scheme at `callable`, with
+    /// `evidence` for its requirements, gives it
+    /// (`types.LazySubstitution.rows`).
+    fn frameRows(self: *Builder, module: ModuleIndex, source: ?lower.SchemeSource, evidence: []const static_dispatch.CheckedEvidence, callable: DeferredDictionaries.Callable) Allocator.Error!types.Env {
         const none: types.Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
         const frame = try self.program.frameScheme(module, source orelse return none);
         if (frame.checked_nodes.len == 0) return none;
-        const formal, const actual = switch (callable) {
-            .none => return none,
-            .function => |ty| .{ frame.scope.fn_ty, try self.convert(ty) },
-            .value => |ty| .{ self.program.functionResult(frame.scope.fn_ty), try self.convert(ty) },
-        };
-        const captured = try self.allocator.alloc(lower.Related, frame.scope.row_nodes.len);
+        const scope = &frame.scope;
+        const captured = try self.allocator.alloc(lower.Related, scope.row_nodes.len);
         defer self.allocator.free(captured);
         @memset(captured, .none);
-        self.allocator.free(try self.program.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, frame.scope.vars.len, null, frame.scope.row_nodes, captured));
+        const pair: ?[2]TypeId = switch (callable) {
+            .none => null,
+            .function => |ty| .{ scope.fn_ty, try self.convert(ty) },
+            .value => |ty| .{ self.program.functionResult(scope.fn_ty), try self.convert(ty) },
+        };
+        if (pair) |roots| self.allocator.free(try self.program.relateVariablesCapturing(self.allocator, &.{roots}, scope.vars.len, null, scope.row_nodes, captured));
+        _ = try self.captureThroughEvidence(.{ .module = module, .vars = scope.vars, .row_nodes = scope.row_nodes, .params = frame.params }, evidence, captured);
         const arena = self.program.arena.allocator();
         var nodes: std.ArrayList(checked.CheckedTypeId) = .empty;
         var wholes: std.ArrayList(TypeId) = .empty;
@@ -6492,9 +6568,9 @@ pub const Builder = struct {
     /// `frameRows` of the scheme of alias `alias_step` at a use of type
     /// `use_ty`: an alias bound by a root's entry wrapper is the value the
     /// wrapper returns.
-    fn aliasFrameRows(self: *Builder, alias_step: AliasStep, use_ty: checked.CheckedTypeId) Allocator.Error!types.Env {
-        const source = alias_step.scheme orelse return try self.frameRows(alias_step.module, null, .none);
-        return try self.frameRows(alias_step.module, source, switch (source) {
+    fn aliasFrameRows(self: *Builder, alias_step: AliasStep, evidence: []const static_dispatch.CheckedEvidence, use_ty: checked.CheckedTypeId) Allocator.Error!types.Env {
+        const source = alias_step.scheme orelse return try self.frameRows(alias_step.module, null, evidence, .none);
+        return try self.frameRows(alias_step.module, source, evidence, switch (source) {
             .template => .{ .value = use_ty },
             .scope => .{ .function = use_ty },
         });
@@ -6531,7 +6607,7 @@ pub const Builder = struct {
         const context: ParamContext = .{
             .module = declaring.index,
             .params = scheme.params,
-            .env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, self.env, try self.frameRows(declaring.index, .{ .scope = scope_id }, if (use.use_ty) |ty| .{ .function = ty } else .none)),
+            .env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, self.env, try self.frameRows(declaring.index, .{ .scope = scope_id }, use.evidence, if (use.use_ty) |ty| .{ .function = ty } else .none)),
         };
         const deferred_dicts = try self.deferredDictionaries(use.evidence, context, scheme.dictionaries.len);
         if (use.args.len != scheme.literal_requirements.len) invariant("a local scope's use has no literal arguments for its literal_requirements");
@@ -6963,7 +7039,7 @@ pub const Builder = struct {
             .scheme = scheme,
             .scope = try self.program.rowScope(self.module, self.env.vars, scheme.scheme_vars, scheme.named_row_nodes, self.bodies().exprType(local.expr), scheme.params),
         };
-        const instance = try self.instantiateLocal(&declared, .{ .vars = self.env.vars, .bound = self.env.bound, .row_nodes = self.lexicalRowNodes(holder) }, .{ .use_ty = use_ty, .subst = subst, .site = self.readingScope() });
+        const instance = try self.instantiateLocal(&declared, .{ .vars = self.env.vars, .bound = self.env.bound, .row_nodes = self.lexicalRowNodes(holder) }, .{ .use_ty = use_ty, .subst = subst, .evidence = evidence, .site = self.readingScope() });
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         try self.fillLiteralArgs(null, edge, literals);
         const context = self.localParamContext(scheme, instance);
@@ -7135,7 +7211,7 @@ pub const Builder = struct {
             .vars = declaring.scheme_vars,
             .bound = scope.bound,
             .row_nodes = self.lexicalRowNodes(scope.lexical()),
-        }, .{ .use_ty = use_ty, .subst = subst, .site = recorded_site, .through_requirements = true });
+        }, .{ .use_ty = use_ty, .subst = subst, .evidence = evidence orelse &.{}, .site = recorded_site, .through_requirements = true });
         var captured_scheme = declared_scheme.*;
         captured_scheme.scheme.per_call = false;
         const callee = try self.program.lambdaWorker(scope_worker, lambda_expr, per_call_worker.captures, per_call_worker.capture_types, declared_scheme.scope.fn_ty, captured_scheme, null);
@@ -7191,6 +7267,9 @@ pub const Builder = struct {
         /// The use's checked instantiation of the scheme's variables, when
         /// it recorded one, read in `site`.
         subst: []const checked.CheckedTypeId,
+        /// What the use recorded for the scheme's requirements, read in
+        /// `site`, empty where it recorded nothing.
+        evidence: []const static_dispatch.CheckedEvidence,
         site: ReadingScope,
         /// Whether the scheme's requirements relate variables the use's type
         /// does not.
@@ -7212,30 +7291,59 @@ pub const Builder = struct {
         }
     };
 
+    /// The row nodes a use of a generalized local scheme gives whole values,
+    /// those of the scope declaring it and then the scheme's own, with the
+    /// scheme's requirements, over the positions of both scopes.
+    const LocalRows = struct {
+        requirements: Program.RequirementScope,
+        /// The whole value of each row node, as far as it is known.
+        captured: []lower.Related,
+    };
+
+    /// The row nodes of `declared`, declared in `outer`, which gives its own
+    /// their whole values. Caller frees `captured`.
+    fn localRows(self: *Builder, declared: *const lower.DeclaredScheme, outer: LocalOuter) Allocator.Error!LocalRows {
+        const arena = self.program.arena.allocator();
+        const scope = &declared.scope;
+        const row_nodes = try std.mem.concat(arena, lower.RowNode, &.{ outer.row_nodes, scope.row_nodes });
+        const vars = try std.mem.concat(arena, checked.CheckedTypeId, &.{ outer.vars, scope.vars });
+        const captured = try self.allocator.alloc(lower.Related, row_nodes.len);
+        @memset(captured, .none);
+        for (outer.row_nodes, captured[0..outer.row_nodes.len]) |node, *whole| whole.* = .some(outer.bound[node.index]);
+        return .{
+            .requirements = .{ .module = self.module, .vars = vars, .row_nodes = row_nodes, .params = declared.scheme.params },
+            .captured = captured,
+        };
+    }
+
     /// The scheme `declared`, declared in the scope `outer`, as `use`
     /// instantiates it. Each variable takes what the use's type relates it
     /// to; where that relates nothing, the use's checked instantiation of
     /// it, or, the checker having fixed none, the variable sealed as one no
     /// use relates. Each row node takes the whole type at its position of
-    /// the use's type (`Program.fillRowNodes`).
+    /// the use's type, or, when only the scheme's requirements mention it, of
+    /// what those are at the use, or the plain value (`Program.fillNodes`).
     fn instantiateLocal(self: *Builder, declared: *const lower.DeclaredScheme, outer: LocalOuter, use: LocalUse) Allocator.Error!LocalInstance {
         const scope = &declared.scope;
         const count = outer.vars.len + scope.vars.len;
-        const captured = try self.allocator.alloc(lower.Related, scope.row_nodes.len);
-        defer self.allocator.free(captured);
-        @memset(captured, .none);
-        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, use.use_ty }}, count, null, scope.row_nodes, captured);
+        const rows = try self.localRows(declared, outer);
+        defer self.allocator.free(rows.captured);
+        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, use.use_ty }}, count, null, rows.requirements.row_nodes, rows.captured);
         defer self.allocator.free(related);
+        const decided = Program.allRelated(rows.captured) or blk: {
+            const declared_site = self.readingScope();
+            defer self.setReadingScope(declared_site);
+            self.setReadingScope(use.site);
+            break :blk try self.captureThroughEvidence(rows.requirements, use.evidence, rows.captured);
+        };
         if (use.through_requirements) {
-            const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ outer.vars, scope.vars });
-            defer self.allocator.free(vars);
             // A declaring variable the use's type does not reach, like the
             // type of a numeral only the body's methods fix, takes its
             // declaring type.
             for (related[0..outer.bound.len], outer.bound) |*slot, ty| {
                 if (slot.* == .none) slot.* = .some(ty);
             }
-            try self.program.relateThroughRequirements(self.module, vars, declared.scheme.params, related, scope.row_nodes, captured);
+            try self.program.relateThroughRequirements(rows.requirements, related, rows.captured);
         }
         const bound = try self.program.arena.allocator().alloc(TypeId, count);
         @memcpy(bound[0..outer.bound.len], outer.bound);
@@ -7250,25 +7358,27 @@ pub const Builder = struct {
                 break :blk try self.convert(use.subst[index]);
             } else try self.program.converter().sealedScheme(self.module, variable);
         }
-        return try self.finishLocalInstance(declared, outer, bound, captured);
+        return try self.finishLocalInstance(declared, outer, rows, bound, decided);
     }
 
     /// The scheme `declared`, declared in `outer`, where a use gives its
     /// variables `bound`, which this completes: its kind variables at their
-    /// fields' storage, and its row nodes at the whole values `captured`
-    /// holds.
-    fn finishLocalInstance(self: *Builder, declared: *const lower.DeclaredScheme, outer: LocalOuter, bound: []TypeId, captured: []const lower.Related) Allocator.Error!LocalInstance {
-        const scope = &declared.scope;
+    /// fields' storage, and its row nodes at the whole values `rows` holds.
+    /// Each it leaves out is its plain value where the use has `decided` them
+    /// all, and otherwise what the scheme's requirements relate it to
+    /// (`Program.captureThroughRequirements`).
+    fn finishLocalInstance(self: *Builder, declared: *const lower.DeclaredScheme, outer: LocalOuter, rows: LocalRows, bound: []TypeId, decided: bool) Allocator.Error!LocalInstance {
+        const requirements = rows.requirements;
         for (bound[outer.bound.len + declared.scheme.scheme_vars.len ..]) |*slot| slot.* = try self.program.store.emptyRecord();
-        try self.program.resolveKindSlots(scope.kinds, bound);
+        if (!decided) try self.program.captureThroughRequirements(requirements, bound, rows.captured);
+        try self.program.resolveKindSlots(declared.scope.kinds, bound);
         @memcpy(bound[0..outer.bound.len], outer.bound);
-        try self.program.fillNodes(scope.row_nodes, bound, captured);
-        const arena = self.program.arena.allocator();
+        try self.program.fillNodes(requirements.row_nodes, bound, rows.captured);
         return .{
-            .vars = try std.mem.concat(arena, checked.CheckedTypeId, &.{ outer.vars, scope.vars }),
+            .vars = requirements.vars,
             .bound = bound,
             .own_start = outer.bound.len,
-            .row_nodes = try std.mem.concat(arena, lower.RowNode, &.{ outer.row_nodes, scope.row_nodes }),
+            .row_nodes = requirements.row_nodes,
         };
     }
 
@@ -7599,10 +7709,9 @@ pub const Builder = struct {
         for (declared.scheme.scheme_vars, bound[holder.bound.len..][0..declared.scheme.scheme_vars.len]) |variable, *own_ty| {
             own_ty.* = self.env.lookup(self.module, variable) orelse try self.program.converter().sealedScheme(self.module, variable);
         }
-        const captured = try self.allocator.alloc(lower.Related, scope.row_nodes.len);
-        defer self.allocator.free(captured);
-        @memset(captured, .none);
-        return try self.finishLocalInstance(declared, holder, bound, captured);
+        const rows = try self.localRows(declared, holder);
+        defer self.allocator.free(rows.captured);
+        return try self.finishLocalInstance(declared, holder, rows, bound, true);
     }
 
     /// The literal arguments of `scheme` in the scope `record` of `template`,
@@ -7963,7 +8072,7 @@ pub const Builder = struct {
                 const instance = try self.aliasChainInstance(.{
                     .callee = declaration.worker,
                     .first = alias.first,
-                    .bound = declaration.bound,
+                    .context = alias.context,
                     .dicts = dicts,
                     .literals = alias.literals,
                     .literal_source = alias.literal_source,
@@ -8121,7 +8230,7 @@ pub const Builder = struct {
             .vars = self.program.worker(outer_worker).scheme_vars,
             .bound = outer_bound,
             .row_nodes = self.lexicalRowNodes(outer),
-        }, .{ .use_ty = use.ty, .subst = use.subst, .site = self.readingScope(), .through_requirements = true });
+        }, .{ .use_ty = use.ty, .subst = use.subst, .evidence = use.evidence, .site = self.readingScope(), .through_requirements = true });
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         try self.fillLiteralArgs(null, use.edge, literals);
         const worker = try self.declaredLambdaWorker(outer_worker, lambda_expr, self.bodies().exprType(local.expr), try self.program.siteCaptures(self.module, local.expr));
@@ -8440,7 +8549,7 @@ pub const Builder = struct {
             .vars = self.program.worker(place.declaring).scheme_vars,
             .bound = place.bound,
             .row_nodes = self.lexicalRowNodes(place.lexical()),
-        }, .{ .use_ty = try self.valueType(call.func), .subst = self.siteSubstitution(call.func), .site = self.readingScope() });
+        }, .{ .use_ty = try self.valueType(call.func), .subst = self.siteSubstitution(call.func), .evidence = evidence, .site = self.readingScope() });
         const own_types = instance.ownTypes();
         const fn_ty = try self.program.wholeTypeAt(declared_scheme.scope.fn_ty, instance.row_nodes, instance.bound);
         const params, const ret = switch (self.program.store.get(fn_ty)) {
@@ -9350,7 +9459,7 @@ pub const Builder = struct {
 
     /// `hiddenArgsAt` with the instantiation it computed.
     pub fn callInstanceAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        const owned = try self.boundTypesAt(callee, subst, evidence, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
         return try self.callInstanceBound(callee, bound, evidence, edge);
@@ -9371,7 +9480,7 @@ pub const Builder = struct {
     /// complete scheme, captured codec requirements included (design.md
     /// "Platform/App Relation").
     pub fn requiredInstanceAt(self: *Builder, callee: WorkerId, required: checked.PlatformRequiredProcedureResolvedRef, subst: []const checked.CheckedTypeId, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        const owned = try self.boundTypesAt(callee, subst, &.{}, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
         const span = required.root_evidence orelse return try self.callInstanceFrom(callee, bound, &.{}, null, edge);
@@ -9573,8 +9682,10 @@ pub const Builder = struct {
 
     /// The types the scheme variables of `callee` take at a call: the
     /// checked substitution's, where an erroneous entry takes what the call's
-    /// function type `call_fn` relates it to, or seals.
-    pub fn boundTypesAt(self: *Builder, callee: WorkerId, checked_subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error![]TypeId {
+    /// function type `call_fn` relates it to, or seals. `evidence` is what
+    /// checking recorded for the callee's requirements at the call, empty
+    /// where it recorded none.
+    pub fn boundTypesAt(self: *Builder, callee: WorkerId, checked_subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId) Allocator.Error![]TypeId {
         const target = self.program.worker(callee).*;
         const subst = try self.program.keptSubstitution(callee, checked_subst);
         // A use the checker recorded no instantiation for (a platform's use
@@ -9582,8 +9693,9 @@ pub const Builder = struct {
         // call's function type.
         const recorded = subst.len != 0;
         // The row nodes follow the variables; each takes the type at its
-        // position of the call's function type, or the plain value
-        // (`Program.fillRowNodes`).
+        // position of the call's function type, or, when only the callee's
+        // requirements mention it, of what those are at the call, or the
+        // plain value (`Program.fillRowNodes`).
         const first_node = target.scheme_vars.len - target.row_nodes.len;
         if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
@@ -9631,9 +9743,77 @@ pub const Builder = struct {
             }
             slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
         }
+        if (recorded and !Program.allRelated(captured) and !try self.captureThroughEvidence(self.templateRequirementScope(callee), evidence, captured)) {
+            try self.program.captureThroughTargetRequirements(callee, bound, captured);
+        }
         try self.program.fillRowNodes(callee, bound, captured);
         try self.program.resolveKindSlots(target.kinds, bound);
         return bound;
+    }
+
+    /// Give each row node of `scope`, a scheme this body uses, that `captured`
+    /// leaves out the whole value at its position in what `evidence` says the
+    /// scheme's requirements are at the use: `ss.map(show)` in a callee is
+    /// `List(Secret), (Secret -> Str) -> List(Str)` there. Returns whether
+    /// every row node is decided: those `captured` still leaves out are the
+    /// plain values.
+    fn captureThroughEvidence(self: *Builder, scope: Program.RequirementScope, evidence: []const static_dispatch.CheckedEvidence, captured: []lower.Related) Allocator.Error!bool {
+        if (scope.params.len == 0 or Program.allRelated(captured)) return true;
+        if (evidence.len == 0) return false;
+        if (evidence.len != scope.params.len) invariant("a use's evidence differs from its scheme's requirements");
+        const plain = try self.allocator.alloc(bool, captured.len);
+        defer self.allocator.free(plain);
+        @memset(plain, false);
+        const generic = try self.allocator.alloc(TypeId, scope.vars.len);
+        defer self.allocator.free(generic);
+        for (generic, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
+        const env: types.Env = .{ .module = scope.module, .vars = scope.vars, .bound = generic };
+        for (scope.params, evidence) |param, *entry| {
+            const use = (try self.requirementUse(entry)).get() orelse continue;
+            try self.program.captureWholeValues(scope, try self.program.converter().convert(scope.module, param.callable_ty, env), use, captured, plain);
+            if (Program.allRelated(captured)) return true;
+        }
+        for (captured, plain) |whole, is_plain| {
+            if (whole == .none and !is_plain) return false;
+        }
+        return true;
+    }
+
+    /// What the requirement that `evidence` answers is at the use holding
+    /// the evidence: the method's function type there, naming each value's
+    /// whole type. None where checking recorded no such type: the target
+    /// takes no instantiation, the evidence derives from the use's types, or
+    /// no value reaches the dispatch.
+    fn requirementUse(self: *Builder, evidence: *const static_dispatch.CheckedEvidence) Allocator.Error!lower.Related {
+        switch (evidence.resolution) {
+            .direct => |node_id| {
+                const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
+                return .of(try self.instantiationCallable(node.instantiation));
+            },
+            .structural => |structural| return .some(try self.convert(structural.callable_ty)),
+            .constraint => |constraint| {
+                // A literal chain enters no scope its literal's type is
+                // independent of.
+                if (!self.chainHoldsScope(constraint.index.depth)) return .none;
+                if (self.enteredScope(constraint.index.depth) == null and self.currentWorker().key == .codec) {
+                    const ref_index = self.checkedEvidenceRefIndex(evidence) orelse return .none;
+                    const slot = Codec.codecDictSlot(self.program, self.currentWorker().key.codec, ref_index) orelse return .none;
+                    return .of(slot.fn_ty);
+                }
+                return .some(try self.scopeInterface(constraint.index));
+            },
+            .from_callable, .from_scheme, .checked_error, .unreachable_value => return .none,
+        }
+    }
+
+    /// The evidence of `node`'s target's requirements, empty where the node
+    /// leaves them to its callable.
+    fn nodeEvidence(table: *const static_dispatch.StaticDispatchPlanTable, node: static_dispatch.EvidenceNode) []const static_dispatch.CheckedEvidence {
+        return switch (node.nested) {
+            .resolved => table.nestedEvidence(node),
+            .from_callable, .through_alias => &.{},
+            .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
+        };
     }
 
     /// The worker of a method target: the procedure template the target
@@ -9890,7 +10070,7 @@ pub const Builder = struct {
             defer self.allocator.free(hidden);
             const dictionary = try self.composeDictionary(entry, hidden);
             const expected = interface orelse callable orelse return dictionary;
-            const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
+            const bound = try self.boundTypesAt(wrapper, subst, nodeEvidence(table, node), wrapper_fn);
             defer self.allocator.free(bound);
             return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
         }
@@ -9930,7 +10110,7 @@ pub const Builder = struct {
         // Kinds", "Row Coercion Primitive").
         const expected = interface orelse callable orelse return dictionary;
         const target_worker = self.program.worker(target).*;
-        const bound = try self.boundTypesAt(target, subst, callable);
+        const bound = try self.boundTypesAt(target, subst, nodeEvidence(table, node), callable);
         defer self.allocator.free(bound);
         const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
         return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
@@ -9968,6 +10148,18 @@ pub const Builder = struct {
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.templates.items()[@backingInt(key.template)].evidence_params),
             .env = .{ .module = key.module, .vars = target.scheme_vars, .bound = bound },
             .row_nodes = target.generic_row_nodes,
+        };
+    }
+
+    /// The requirements of the scheme of template worker `callee`, over all
+    /// of its positions.
+    fn templateRequirementScope(self: *Builder, callee: WorkerId) Program.RequirementScope {
+        const target = self.program.worker(callee).*;
+        return .{
+            .module = target.module,
+            .vars = target.scheme_vars,
+            .row_nodes = target.generic_row_nodes,
+            .params = if (target.dict_scope_params.len == 0) &.{} else target.dict_scope_params[0],
         };
     }
 
@@ -10228,11 +10420,12 @@ pub const Builder = struct {
             break :blk .{ .edge = literals };
         } else if (first.literal_requirements.len == 0) .scopes else .derived;
         const call_fn = try self.convert(node.instantiation.alias);
+        const context = try self.aliasParamContext(first, bound, evidence, call_fn);
         return try self.aliasChainInstance(.{
             .callee = callee,
             .first = first,
-            .bound = bound,
-            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }),
+            .context = context,
+            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .context = context, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }),
             .literals = &.{},
             .literal_source = literal_source,
             .call_fn = call_fn,
@@ -10263,6 +10456,7 @@ pub const Builder = struct {
         const use: Declaration.AliasUse = .{
             .first = first,
             .evidence = evidence,
+            .context = try self.aliasParamContext(first, bound, evidence, call_fn),
             .literals = try self.aliasLiteralArgs(first, edge),
             .literal_source = if (edge == .literal) .derived else .scopes,
             .call_fn = call_fn,
@@ -10270,7 +10464,7 @@ pub const Builder = struct {
         return try self.aliasChainInstance(.{
             .callee = alias.target,
             .first = first,
-            .bound = bound,
+            .context = use.context,
             .dicts = try self.aliasUseDictionaries(alias.target, bound, use),
             .literals = use.literals,
             .literal_source = use.literal_source,
@@ -10289,7 +10483,7 @@ pub const Builder = struct {
         return try self.aliasChainInstance(.{
             .callee = alias.target,
             .first = first,
-            .bound = scope.bound,
+            .context = scope.context,
             .dicts = scope.dicts,
             .literals = &.{},
             .literal_source = .derived,
@@ -10300,9 +10494,12 @@ pub const Builder = struct {
     /// The instantiation and dictionaries of the scope of alias `alias_step`
     /// that platform requirement `required` enters. The evidence is the app's,
     /// resolved in its module at the scope's types.
-    fn requiredAliasScope(self: *Builder, alias_step: AliasStep, required: checked.PlatformRequiredProcedureResolvedRef, call_fn: TypeId) Allocator.Error!struct { bound: []const TypeId, dicts: []const Word } {
+    fn requiredAliasScope(self: *Builder, alias_step: AliasStep, required: checked.PlatformRequiredProcedureResolvedRef, call_fn: TypeId) Allocator.Error!struct { context: ParamContext, dicts: []const Word } {
         const bound = try self.aliasScopeBound(alias_step, &.{}, call_fn);
-        const span = required.root_evidence orelse return .{ .bound = bound, .dicts = try self.scopeDictionaries(alias_step, bound, &.{}, call_fn) };
+        const span = required.root_evidence orelse {
+            const context = try self.aliasParamContext(alias_step, bound, &.{}, call_fn);
+            return .{ .context = context, .dicts = try self.scopeDictionaries(context, &.{}) };
+        };
         const owner = self.program.moduleByKey(span.checked_module);
         const saved_module = self.module;
         const saved_view = self.view;
@@ -10318,7 +10515,9 @@ pub const Builder = struct {
         self.view = owner;
         self.env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound };
         self.foreign_scopes = self.alias_scopes.count();
-        return .{ .bound = bound, .dicts = try self.scopeDictionaries(alias_step, bound, owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len], call_fn) };
+        const evidence = owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
+        const context = try self.aliasParamContext(alias_step, bound, evidence, call_fn);
+        return .{ .context = context, .dicts = try self.scopeDictionaries(context, evidence) };
     }
 
     /// The types the variables of alias `alias_step`'s scope take at a use: those
@@ -10366,7 +10565,7 @@ pub const Builder = struct {
         const arena = self.program.arena.allocator();
         const callee = chain.callee;
         var alias_step = chain.first;
-        var bound = chain.bound;
+        var requirements = chain.context;
         var dicts = chain.dicts;
         var literals = chain.literals;
         var literal_source = chain.literal_source;
@@ -10385,7 +10584,6 @@ pub const Builder = struct {
             self.alias_scopes.leaveTo(saved_scopes);
         }
         while (true) {
-            const requirements = try self.aliasParamContext(alias_step, bound, chain.call_fn);
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
             self.env = requirements.env;
@@ -10420,7 +10618,7 @@ pub const Builder = struct {
                     // The procedure the chain reaches: its substitution and
                     // evidence are the lookup's.
                     const target = self.program.worker(callee).*;
-                    const owned_bound = try self.boundTypesAt(callee, lookup_subst, chain.call_fn);
+                    const owned_bound = try self.boundTypesAt(callee, lookup_subst, evidence, chain.call_fn);
                     defer self.allocator.free(owned_bound);
                     const target_bound = try arena.dupe(TypeId, owned_bound);
                     const hidden = try self.allocator.alloc(Word, target_bound.len + target.dictionary_params.len + target.literal_params);
@@ -10448,7 +10646,7 @@ pub const Builder = struct {
             // alias's scope as a use with no recorded instantiation.
             if (lookup_ref == .platform_required_proc) {
                 const scope = try self.requiredAliasScope(next, lookup_ref.platform_required_proc, chain.call_fn);
-                bound = scope.bound;
+                requirements = scope.context;
                 dicts = scope.dicts;
                 literals = &.{};
                 literal_source = .derived;
@@ -10458,12 +10656,12 @@ pub const Builder = struct {
             if (lookup_subst.len != next.vars.len) invariant("an alias's forwarded lookup's substitution differs from the next alias's scope");
             const next_bound = try arena.alloc(TypeId, lookup_subst.len);
             for (lookup_subst, next_bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
-            dicts = try self.scopeDictionaries(next, next_bound, evidence, chain.call_fn);
+            requirements = try self.aliasParamContext(next, next_bound, evidence, chain.call_fn);
+            dicts = try self.scopeDictionaries(requirements, evidence);
             literals = switch (literal_source) {
                 .scopes => try self.aliasLiteralArgs(next, .{ .use = alias_step.lookup }),
                 .edge, .derived => &.{},
             };
-            bound = next_bound;
             alias_step = next;
         }
     }
@@ -10509,8 +10707,6 @@ pub const Builder = struct {
         };
     }
 
-    /// The dictionaries of the scope of alias `alias_step` whose variables
-    /// take `bound`, from `evidence` (one entry per parameter).
     /// The dictionaries of the scope of the first alias of a chain a use
     /// enters (`alias`), whose variables take `bound`, reaching procedure
     /// `target`: built in a declaration context of that scope, since a
@@ -10537,7 +10733,7 @@ pub const Builder = struct {
             .building = building,
             .source = .{ .call = .{
                 .evidence = alias.evidence,
-                .context = try self.aliasParamContext(alias.first, bound, alias.call_fn),
+                .context = alias.context,
                 .owner = null,
                 .site = self.readingScope(),
             } },
@@ -10549,21 +10745,33 @@ pub const Builder = struct {
     }
 
     /// The parameter context of the scope of alias `alias_step`, whose
-    /// variables take `bound`, at a use of function type `call_fn`: an alias
-    /// has the type of the procedure it forwards to, so each row node of its
-    /// scheme takes the whole type at its position there.
-    fn aliasParamContext(self: *Builder, alias_step: AliasStep, bound: []const TypeId, call_fn: TypeId) Allocator.Error!ParamContext {
-        const root = alias_step.fn_ty orelse self.program.module(alias_step.module).bodies().exprType(alias_step.lookup);
-        const at = try self.program.schemeAtUse(alias_step.module, alias_step.vars, alias_step.named_row_nodes, root, alias_step.params, bound, call_fn);
-        return .{ .module = alias_step.module, .params = alias_step.params, .env = at.env, .row_nodes = at.row_nodes };
+    /// variables take `bound`, at a use of function type `call_fn` that
+    /// recorded `evidence` for the scope's requirements: an alias has the type
+    /// of the procedure it forwards to, so each row node of its scheme takes
+    /// the whole type at its position there, or, when only its requirements
+    /// mention it, of what those are at the use.
+    fn aliasParamContext(self: *Builder, alias_step: AliasStep, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId) Allocator.Error!ParamContext {
+        const module = alias_step.module;
+        const params = alias_step.params;
+        const plain: ParamContext = .{ .module = module, .params = params, .env = .{ .module = module, .vars = alias_step.vars, .bound = bound } };
+        if (params.len == 0) return plain;
+        const root = alias_step.fn_ty orelse self.program.module(module).bodies().exprType(alias_step.lookup);
+        const scope = try self.program.rowScope(module, &.{}, alias_step.vars, alias_step.named_row_nodes, root, params);
+        if (scope.row_nodes.len == 0) return plain;
+        const captured = try self.allocator.alloc(lower.Related, scope.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        try self.program.captureUseType(&scope, call_fn, captured);
+        const decided = try self.captureThroughEvidence(.{ .module = module, .vars = scope.vars, .row_nodes = scope.row_nodes, .params = params }, evidence, captured);
+        const at = try self.program.rowScopeAtUse(module, &scope, params, bound, captured, decided);
+        return .{ .module = module, .params = params, .env = at.env, .row_nodes = at.row_nodes };
     }
 
-    /// The dictionaries of the scope of alias `alias_step`, whose variables
-    /// take `bound` at a use of function type `call_fn`, from `evidence`.
-    fn scopeDictionaries(self: *Builder, alias_step: AliasStep, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId) Allocator.Error![]const Word {
-        if (evidence.len != alias_step.params.len) invariant("an alias scope's evidence differs from its requirements");
-        const dicts = try self.program.arena.allocator().alloc(Word, alias_step.params.len);
-        const context = try self.aliasParamContext(alias_step, bound, call_fn);
+    /// The dictionaries of an alias's scope, `context` at a use, from the
+    /// use's `evidence`.
+    fn scopeDictionaries(self: *Builder, context: ParamContext, evidence: []const static_dispatch.CheckedEvidence) Allocator.Error![]const Word {
+        if (evidence.len != context.params.len) invariant("an alias scope's evidence differs from its requirements");
+        const dicts = try self.program.arena.allocator().alloc(Word, context.params.len);
         for (dicts, 0..) |*dict, index| dict.* = try self.paramDictionary(evidence, @intCast(index), context);
         return dicts;
     }
@@ -10587,7 +10795,7 @@ pub const Builder = struct {
 
     /// `callableDerivedHidden` with the instantiation it computed.
     pub fn callableDerivedInstance(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error!CallInstance {
-        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        const owned = try self.boundTypesAt(callee, subst, &.{}, call_fn);
         defer self.allocator.free(owned);
         return try self.typesDerivedInstance(callee, try self.program.arena.allocator().dupe(TypeId, owned));
     }
@@ -10753,7 +10961,8 @@ pub const Builder = struct {
     }
 
     /// `relateVariables` for the scheme of worker `target`, whose row nodes
-    /// take the actual types at their positions (`Worker.row_nodes`).
+    /// take the actual types at their positions, or the whole values its
+    /// requirements relate (`Worker.row_nodes`).
     pub fn relateWorkerVariables(self: *Builder, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error![]TypeId {
         const target_worker = self.program.worker(target).*;
         const captured = try self.allocator.alloc(lower.Related, target_worker.row_nodes.len);
@@ -10765,6 +10974,8 @@ pub const Builder = struct {
         const row_node_start = target_worker.scheme_vars.len - target_worker.row_nodes.len;
         for (related[0..row_node_start], result[0..row_node_start], 0..) |ty, *slot, index| slot.* = ty.get() orelse
             invariantFmt("a related type leaves variable {d} of {d} unrelated", .{ index, related.len });
+        for (result[row_node_start..]) |*slot| slot.* = try self.program.store.emptyRecord();
+        try self.program.captureThroughTargetRequirements(target, result, captured);
         try self.program.fillRowNodes(target, result, captured);
         return result;
     }
@@ -11086,7 +11297,7 @@ pub const Builder = struct {
                 .function => |ty| try self.convert(ty),
                 .value => |ty| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = try self.convert(ty), .effectful = false } }),
             };
-            const owned = try self.boundTypesAt(declaration.worker, deferred.substitution, callable);
+            const owned = try self.boundTypesAt(declaration.worker, deferred.substitution, &.{}, callable);
             defer self.allocator.free(owned);
             break :blk try self.program.arena.allocator().dupe(TypeId, owned);
         };
@@ -11866,7 +12077,8 @@ pub const Builder = struct {
     /// requirement it carried was retired, leaving an erroneous type) seals
     /// as a variable no use relates. A row node, or a field's kind variable,
     /// takes what the checked type of the instance the construction stores
-    /// has at its position.
+    /// has at its position, and a row node only the scheme's requirements
+    /// mention takes what those are at the construction.
     fn constructionInstance(self: *Builder, expr_id: ExprId, declared: *const lower.DeclaredScheme) Allocator.Error!LocalInstance {
         const scope = &declared.scope;
         const variables = declared.scheme.scheme_vars;
@@ -11875,11 +12087,11 @@ pub const Builder = struct {
         const arena = self.program.arena.allocator();
         const outer_count = self.env.vars.len;
         const count = outer_count + scope.vars.len;
-        const captured = try self.allocator.alloc(lower.Related, scope.row_nodes.len);
-        defer self.allocator.free(captured);
-        @memset(captured, .none);
+        const outer: LocalOuter = .{ .vars = self.env.vars, .bound = self.env.bound };
+        const rows = try self.localRows(declared, outer);
+        defer self.allocator.free(rows.captured);
         const related: []lower.Related = if (self.view.view.static_dispatch_plans.siteInstanceType(expr_id)) |instance_ty|
-            try self.program.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, try self.convert(instance_ty) }}, count, null, scope.row_nodes, captured)
+            try self.program.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, try self.convert(instance_ty) }}, count, null, scope.row_nodes, rows.captured)
         else
             try self.allocator.alloc(lower.Related, 0);
         defer self.allocator.free(related);
@@ -11893,8 +12105,8 @@ pub const Builder = struct {
             else
                 try self.program.converter().sealedScheme(self.module, variable);
         }
-        const outer: LocalOuter = .{ .vars = self.env.vars, .bound = self.env.bound };
-        return try self.finishLocalInstance(declared, outer, bound, captured);
+        const decided = try self.captureThroughEvidence(rows.requirements, self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, rows.captured);
+        return try self.finishLocalInstance(declared, outer, rows, bound, decided);
     }
 
     /// The declaration of a local procedure only direct calls reach, when
@@ -12319,9 +12531,7 @@ pub const Builder = struct {
                     try names.append(self.allocator, field.name);
                     try updated.append(self.allocator, local);
                 }
-                var base_ty = try self.valueType(record.ext.?);
-                var base_local = base_value;
-                var base_desc: ?LocalId = null;
+                const base_ty = try self.valueType(record.ext.?);
                 // A base whose shape enumerates its row reads each field its
                 // row names that the update keeps, and builds from the rest of
                 // the record, so the update holds no field the base keeps
@@ -12343,15 +12553,9 @@ pub const Builder = struct {
                         try names.append(self.allocator, field.name);
                         try updated.append(self.allocator, try self.readField(base_structural, base_value, @intCast(index), try self.program.layouts.fieldStorage(field)));
                     }
-                    // The rest is the base's own bytes, which its descriptor
-                    // reads with the fields the row names as padding, so the
-                    // plan reads the base's other fields where the base has them.
-                    const rest_desc = collections.GuardedList.at(self.store.getLocalSpan(self.store.stmtRow(base_product).descriptors), @intCast(base_fields.len));
-                    const rest = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = rest_desc, .storage = .frame } });
-                    try self.emitLinear(.{ .assign_ref = .{ .target = rest, .op = LIR.RefOp.field(base_value, @intCast(base_fields.len)), .next = undefined } });
-                    base_local = rest;
-                    base_desc = rest_desc;
-                    base_ty = base_structural;
+                    const result = try self.localOf(ty, .frame);
+                    try self.emitUpdateFromRest(result, base_value, base_structural, base_fields.len, ty, names.items, updated.items);
+                    return try self.pushValue(result);
                 }
                 const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
                     .base = try self.descWord(base_ty),
@@ -12360,8 +12564,8 @@ pub const Builder = struct {
                 } }) });
                 const result = try self.localOf(ty, .frame);
                 try self.emitDyn(result, .{ .record_update = .{
-                    .base = base_local,
-                    .base_desc = base_desc orelse try self.descOf(base_ty),
+                    .base = base_value,
+                    .base_desc = try self.descOf(base_ty),
                     .desc = try self.descOf(ty),
                     .plan = plan,
                     .values = try self.store.addLocalSpan(updated.items),
@@ -12843,8 +13047,8 @@ pub const Builder = struct {
                 .record_destructure => {
                     const destruct_ids = self.bodies().patternDataOf(item.pattern, .record_destructure);
                     const ty = try self.structuralType(item.ty);
-                    // The rest is read first: a copy of it reads the record
-                    // whole, so the named fields' reads stay their last.
+                    // The rest is read first: a coercion reads the record
+                    // whole, and must not follow a named field's last read.
                     for (destruct_ids) |destruct_id| {
                         const rest = switch (self.bodies().recordDestruct(destruct_id).kind) {
                             .required, .sub_pattern => continue,
@@ -13310,7 +13514,7 @@ pub const Builder = struct {
                     if (try self.program.localScope(self.module, decl.expr)) |scope_id| {
                         const scheme = try self.localScheme(scope_id);
                         const scope = self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
-                        if (std.debug.runtime_safety) std.debug.assert(scope.holds_uncommitted_tag_tail == try self.program.holdsUncommittedTagTail(self.module, self.bodies().exprType(decl.expr)));
+                        if (std.debug.runtime_safety) std.debug.assert(scope.holds_uncommitted_tag_tail == try self.program.holdsUncommittedTagTail(self.module, self.bodies().exprType(decl.expr), self.scopeParams(scope_id)));
                         if (!scheme.isEmpty() or scope.holds_uncommitted_tag_tail) return;
                     }
                 }
