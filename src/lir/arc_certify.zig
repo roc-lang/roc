@@ -4447,7 +4447,8 @@ const Certifier = struct {
         /// The group's partition was refined (and balances re-attributed), a
         /// conditional cell gained a may-already-released fact, a known
         /// variant or discriminant association was dropped, an immortal
-        /// value's balance fell or gave way to a mortal one, or a lender
+        /// value's balance fell or gave way to a mortal one, an entry took a
+        /// weaker proof or was dropped (`weakenToCommonProofs`), or a lender
         /// conjunction grew. The body must be re-walked under the stricter
         /// state. Each of these moves one name strictly down a finite chain.
         refined,

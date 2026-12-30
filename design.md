@@ -35221,8 +35221,9 @@ against the borrow typing rules:
   separate abstractions. A local outside a join's region that one entry had to
   summarize, because a summarized value depended on it, is summarized by every
   later entry too, so a frame local on one path never keeps two entries apart
-- no join discards the lifetime proof of a value that lives by it; a group-count threshold must never
-  discard provenance and manufacture a borrowed entry with no owner. Valid
+- no join discards the lifetime proof of a value that lives by it; a
+  group-count threshold must never discard provenance and manufacture a
+  borrowed entry with no owner. Valid
   incoming paths with different lenders join to a value that needs every one
   of those lenders live, so a read after any of them dies is still rejected.
   A union is taken only when it is exact: the paths share a partition and
