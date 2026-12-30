@@ -7589,7 +7589,7 @@ fn branchJoinedRecordStateWorkerIsGeneric(shape: ProcShape) bool {
         shape.jump_count >= 2;
 }
 
-fn expectRangeMapCollectUsesDirectListLoop(source: []const u8, expected_append_unsafe_count: usize) TestError!void {
+fn expectRangeMapCollectUsesDirectListLoop(source: []const u8) TestError!void {
     const allocator = std.testing.allocator;
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
@@ -7597,15 +7597,18 @@ fn expectRangeMapCollectUsesDirectListLoop(source: []const u8, expected_append_u
 
     try std.testing.expect(!try reachableIterCollectShape(allocator, &optimized.lowered, .specialized));
     try std.testing.expect(!try reachableIterCollectShape(allocator, &optimized.lowered, .generic));
-    // Promotion uses the list length as its fill cursor: it reads the length
-    // on entry, at the grow guard, and after reserve to establish the new fill
-    // limit. The known-length append bumps the fill cursor and keeps the limit.
-    try std.testing.expectEqual(@as(usize, 3), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_len_count"));
+    // One loop runs while the range's remaining length is known and one while
+    // it is not, and each appends at two sites: for an item with a next one,
+    // and for a last item whose next would overflow. Promotion uses the list
+    // length as its fill cursor: it reads the length on entry to each loop, and
+    // at each site at the grow guard and after reserve to establish the new
+    // fill limit. The known-length append bumps the cursor and keeps the limit.
+    try std.testing.expectEqual(@as(usize, 2 + 4 * 2), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_len_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_get_unsafe_count"));
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_with_capacity_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_reserve_count"));
-    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_reserve_for_append_count"));
-    try std.testing.expectEqual(expected_append_unsafe_count, try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_append_unsafe_count"));
+    try std.testing.expectEqual(@as(usize, 4), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_reserve_for_append_count"));
+    try std.testing.expectEqual(@as(usize, 4 * 2), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_append_unsafe_count"));
 }
 
 test "user iter method is not recognized as builtin list cursor" {
@@ -7845,7 +7848,7 @@ test "plant iter pipeline collect uses direct range map list loop" {
         \\
         \\main : () -> List(Plant)
         \\main = || starting_plants()
-    , 2);
+    );
 }
 
 test "direct range map collect uses direct list loop" {
@@ -7860,7 +7863,7 @@ test "direct range map collect uses direct list loop" {
         \\    Iter.collect(
         \\        Iter.map((0.I64..=15).iter(), |i| random_plant(i * 12)),
         \\    )
-    , 2);
+    );
 }
 
 test "non-inlined call list argument keeps let-bound leaves available" {

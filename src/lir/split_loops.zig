@@ -1716,11 +1716,11 @@ pub const TestRun = struct {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         // The joins around each statement, as the chain of their statements.
-        var scopes = std.AutoHashMap(CFStmtId, ?CFStmtId).init(arena.allocator());
-        var outer = std.AutoHashMap(CFStmtId, ?CFStmtId).init(arena.allocator());
+        var scopes = collections.DenseMap(CFStmtId, ?CFStmtId).init(arena.allocator());
+        var outer = collections.DenseMap(CFStmtId, ?CFStmtId).init(arena.allocator());
         const body = store.getProcSpecImmediate(proc).body.get().?;
         try scopes.put(body, null);
-        var values = std.AutoHashMap(LocalId, u64).init(arena.allocator());
+        var values = collections.DenseMap(LocalId, u64).init(arena.allocator());
         var tests: usize = 0;
         var entry_tests: usize = 0;
         var at = body;
