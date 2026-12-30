@@ -14,7 +14,7 @@ fn setupFailed(err: anytype) error{TestUnexpectedResult} {
 }
 
 const source =
-    \\module [parse, parse_ok, outcome, imported_outcome, outcome_good, wrapped, held, kept, tree, many, run, make, unit, ok_unit, listed, apply_one, reader, both_sides, pattern_arg, folded, nested_fn]
+    \\module [parse, parse_ok, outcome, imported_outcome, outcome_good, wrapped, held, kept, tree, many, run, make, unit, ok_unit, listed, apply_one, reader, both_sides, pattern_arg, folded, nested_fn, in_open, in_lifted, in_try, in_closed]
     \\import Shape
     \\Outcome(good, bad) := [Good(good), Bad(bad)]
     \\Wrapped(e) := [Wrapped(Try(U8, e))]
@@ -53,6 +53,17 @@ const source =
     \\pattern_arg = |{ w, h }| w * h
     \\folded = |rs| List.fold(rs, 0, |acc, { w }| acc + w)
     \\nested_fn = |n| [|m| { a: n, b: m }]
+    \\in_open = |n| One(parse(n))
+    \\in_lifted = |n| {
+    \\    made = if Str.is_empty(n) { Two } else { One(parse(n)) }
+    \\    match made {
+    \\        One(_) => made
+    \\        Two => made
+    \\    }
+    \\}
+    \\in_try = |n| if Str.is_empty(n) { Ok(n) } else { Err(Bad(parse(n))) }
+    \\in_closed : Str -> [One(Try(U8, [InvalidU8])), Two]
+    \\in_closed = |n| if Str.is_empty(n) { Two } else { One(parse(n)) }
 ;
 
 test "a template's stored sealed slots match the independent scalar oracle" {
@@ -125,6 +136,19 @@ test "a template's stored sealed slots match the independent scalar oracle" {
     try std.testing.expect(templates.templateEvidenceParams(run).len >= 1);
     try std.testing.expectEqual(@as(usize, 1), templates.templateSealedSlots(run).len);
 
+    // A row inside one a use gives as a whole keeps its descriptor: an open
+    // row, one a match closed, which a use can make a nominal type, and an
+    // open row that is itself inside a `Try`.
+    for ([_][]const u8{ "in_open", "in_lifted", "in_try" }) |name| {
+        const template = findTemplate(artifact, name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), boundedVars(artifact, template));
+        try std.testing.expectEqual(@as(usize, 0), templates.templateSealedSlots(template).len);
+    }
+    // One inside a row that is sealed itself stays sealed.
+    const in_closed = findTemplate(artifact, "in_closed") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), boundedVars(artifact, in_closed));
+    try std.testing.expectEqual(@as(usize, 2), templates.templateSealedSlots(in_closed).len);
+
     // A record's uncommitted tail is sealed in each of these, wherever it
     // sits in the function's type (design.md "Uncommitted Record Tails"): a
     // use only closes it or makes its record a nominal type stored the same
@@ -146,6 +170,20 @@ test "a template's stored sealed slots match the independent scalar oracle" {
         try std.testing.expectEqual(@as(usize, 1), tails);
         try std.testing.expectEqual(@as(usize, 1), sealed_tails);
     }
+}
+
+/// How many of the template's scheme variables are rows an annotation bounds.
+fn boundedVars(artifact: *const CheckedArtifact.CheckedModuleArtifact, template: *const CheckedArtifact.CheckedProcedureTemplate) usize {
+    var count: usize = 0;
+    for (artifact.checked_procedure_templates.templateSchemeVars(template)) |variable| {
+        switch (artifact.checked_types.view().payload(variable)) {
+            .flex => |flex| if (flex.row_tail == .bounded) {
+                count += 1;
+            },
+            .rigid, .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => {},
+        }
+    }
+    return count;
 }
 
 fn findTemplate(artifact: *const CheckedArtifact.CheckedModuleArtifact, name: []const u8) ?*const CheckedArtifact.CheckedProcedureTemplate {

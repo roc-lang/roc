@@ -18627,18 +18627,7 @@ tag union does.
 
 A call fills a row node with the type at its position of
 its actual function type (Bool, primitive or builtin nominal, as
-`[False, True]` for a tag union, whose tags the body builds by position),
-with each row the worker sealed inside it at the worker's own tags
-(`Program.wholeValueAt`). A row node can hold a sealed row on the result's
-conversion reach (Sealed Result Rows): with `c : [Red, Blue]`, a function
-returning `One(c)` has the result `[One([Red, Blue, ..b]), ..a]`, whose outer
-row is a row node and whose inner row is sealed. A use at `[One([Red, Blue,
-Green])]` fills the node with `[One([Red, Blue])]`, the value the worker
-builds, and converts the result to its own type as it converts any sealed
-result. When such a use made the node a nominal type whose declaration holds
-the widened row, the worker's value is not one of that type's, so the node
-takes the tag union, and the use's conversion makes it the nominal type's
-value. A
+`[False, True]` for a tag union, whose tags the body builds by position). A
 use through an exact procedure alias has one too: an alias has the type of
 its forwarded lookup, so the alias's type at the use is the procedure's
 there, whether the use is a call, a value, or a dispatch edge whose
@@ -21952,9 +21941,23 @@ them, which is its result. A value conversion (below) has a fixed CONVERSION
 REACH. Starting from the result type, it reaches:
 
 1. the result's own row, through alias backings;
-2. every tag payload of a reached row, and the row's extension;
+2. every tag payload of a reached row that is closed or itself sealed, and
+   every reached row's extension;
 3. each argument of a named type at a reached position that the type's
    DECLARATION places on this same reach.
+
+Rule 2 leaves out the payloads of a row a use gives as a whole: an open row,
+which each use instantiates at more tags or at a nominal type, and a row
+ending in an uncommitted tag tail, which a use can lift into a nominal type.
+Such a row is a row node of the worker (Methods On Open Rows), described by
+one descriptor of the use's whole type at its position, payloads included. The
+worker builds, inspects, and calls methods on its values as that type's, so it
+must store the payload rows as the use does. With `c : [Red, Blue]`, a
+function returning `One(c)` has the result `[One([Red, Blue, ..b]), ..a]`: a
+use at `[One([Red, Blue, Green])]`, or at a nominal type declared so, numbers
+`Red` by that union's three tags, and the worker writes it by `b`'s
+descriptor. A bounded row that keeps its descriptor is such a row too, so
+whether a row seals follows from whether every row around it does.
 
 Rule 3 is decided once per declaration, from its declared backing
 (`NominalRowReach`). A formal is REACHED when the backing mentions it and
@@ -21979,8 +21982,9 @@ Node(Tree(e))]` reach nothing.
 
 So a bounded variable keeps its descriptor when it occurs anywhere outside
 the result's conversion reach: in an argument, including a callback
-parameter's row that polarity also opens, or under a record, list, box,
-function, or unreached named-type argument in the result
+parameter's row that polarity also opens, or in the result under a record,
+list, box, function, unreached named-type argument, or row a use gives as a
+whole
 (the result-reach traversal of `SealedSchemeSlots`).
 
 The reach is exactly the set of positions a conversion can rebuild, which is
@@ -22055,7 +22059,10 @@ answer on first use and keeps it for the module's other templates. Only argument
 candidates because of a nominal with a callable payload. A type reached in one
 mode remains visitable in another: sharing or recursion must not hide an
 externally involved occurrence. Each `(type, mode)` is expanded at most once
-per template. Scratch is cleared between templates, including after a veto.
+per template. A result row ending in a candidate is remembered with it, and
+its payloads are visited in ordinary reach when the candidate meets a
+disqualifying occurrence. Scratch is cleared between templates, including after
+a veto.
 Argument reach runs before evidence and result reach. Once every distinct
 candidate has a disqualifying occurrence, traversal stops without visiting
 unrelated types. Duplicate scheme slots do not increase the candidate count.

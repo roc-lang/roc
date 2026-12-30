@@ -1212,9 +1212,6 @@ pub const Program = struct {
     /// and interned nodes are immutable, so the rewrite of a type is the
     /// same every time.
     row_node_reads: std.AutoHashMapUnmanaged(RowNodeRead, TypeId) = .empty,
-    /// What `wholeValueAt` made of each pair of a type of a worker's
-    /// signature and a use's type at its position.
-    whole_values: std.AutoHashMapUnmanaged(TypePairKey, TypeId) = .empty,
     /// `declaredScheme` of each scheme asked about.
     declared_schemes: std.AutoHashMapUnmanaged(DeclaredSchemeKey, *const DeclaredScheme) = .empty,
     /// `frameScheme` of each scheme asked about, and `workerRowNodes` of each
@@ -2089,7 +2086,6 @@ pub const Program = struct {
         self.step_slots.deinit(self.allocator);
         self.type_contents.deinit(self.allocator);
         self.row_node_reads.deinit(self.allocator);
-        self.whole_values.deinit(self.allocator);
         self.declared_schemes.deinit(self.allocator);
         self.frame_schemes.deinit(self.allocator);
         self.worker_row_nodes.deinit(self.allocator);
@@ -3653,114 +3649,12 @@ pub const Program = struct {
         return try self.relateVariablesCapturing(allocator, roots, count, row_vars, &.{}, null);
     }
 
-    /// `relateVariablesRows`, also recording in `captured` the whole value
-    /// the actual type gives each of `row_nodes` (`wholeValueAt`): a nominal
-    /// type stays that nominal type (`Worker.row_nodes`).
+    /// `relateVariablesRows`, also recording in `captured` the actual type
+    /// at each of `row_nodes`' positions, as a whole: a nominal type stays
+    /// that nominal type (`Worker.row_nodes`).
     pub fn relateVariablesCapturing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related) Allocator.Error![]Related {
         return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null, .checked) orelse
             invariant("a use's type does not relate to the type it uses, which checking relates");
-    }
-
-    /// The whole value a worker exchanges at a position its signature types
-    /// `own` and a use types `actual`: `actual`, with each row the worker
-    /// closes holding the worker's own tags. The two differ only where the
-    /// use widens a row the worker sealed (design.md "Sealed Result Rows"),
-    /// which it numbers by its own tags and the use converts. Such a row is
-    /// on the result's conversion reach, so only rows, tag payloads, and
-    /// named types' arguments are walked.
-    fn wholeValueAt(self: *Program, own: TypeId, actual: TypeId) Allocator.Error!TypeId {
-        if (own == actual) return actual;
-        const store = &self.store;
-        switch (store.get(own)) {
-            .tag_union, .nominal => {},
-            .primitive, .empty_record, .record, .tuple, .list, .box, .function, .variable => return actual,
-        }
-        const key: TypePairKey = .{ .left = own, .right = actual };
-        if (self.whole_values.get(key)) |known| return known;
-        const whole = switch (store.get(own)) {
-            .nominal => |nominal| blk: {
-                const used = switch (store.get(actual)) {
-                    .nominal => |used| used,
-                    .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => break :blk actual,
-                };
-                if (!std.meta.eql(nominal.decl, used.decl)) break :blk actual;
-                const count = store.nominalArgs(used).len;
-                const args = try self.allocator.alloc(TypeId, count);
-                defer self.allocator.free(args);
-                var differs = false;
-                for (args, 0..) |*arg, index| {
-                    // Each step can intern types, which moves the spans.
-                    const used_arg = store.nominalArgs(used)[index];
-                    arg.* = try self.wholeValueAt(store.nominalArgs(nominal)[index], used_arg);
-                    if (arg.* != used_arg) differs = true;
-                }
-                if (!differs) break :blk actual;
-                break :blk try store.intern(.{ .nominal = .{ .decl = used.decl, .args = args, .name = used.name, .is_opaque = used.is_opaque, .builtin = used.builtin, .has_backing = used.has_backing } });
-            },
-            .tag_union => |tag_union| try self.wholeRowAt(tag_union.tags, tag_union.ext == null, actual),
-            .primitive, .empty_record, .record, .tuple, .list, .box, .function, .variable => unreachable, // returned above
-        };
-        try self.whole_values.put(self.allocator, key, whole);
-        return whole;
-    }
-
-    /// `wholeValueAt` of a tag union of the worker's signature whose own tags
-    /// are `own_tags` and whose row is `closed` or ends in a variable. A
-    /// named type whose own row or payload the use widened is the tag union
-    /// it declares, since the worker's value is not one of that type's.
-    fn wholeRowAt(self: *Program, own_tags: types.TagSpan, closed: bool, actual: TypeId) Allocator.Error!TypeId {
-        const store = &self.store;
-        var row = actual;
-        const used = while (true) switch (store.get(row)) {
-            .tag_union => |used| break used,
-            .nominal => |nominal| {
-                if (!nominal.has_backing) return actual;
-                row = try self.converter().backing(row);
-            },
-            .primitive => |primitive| {
-                if (primitive != .bool) return actual;
-                row = try self.boolUnion();
-            },
-            .empty_record, .record, .tuple, .list, .box, .function, .variable => return actual,
-        };
-        var payloads: std.ArrayList(TypeId) = .empty;
-        defer payloads.deinit(self.allocator);
-        // The use's tag at each kept position.
-        var kept: std.ArrayList(u32) = .empty;
-        defer kept.deinit(self.allocator);
-        var differs = closed and used.ext != null;
-        for (0..used.tags.len) |used_index| {
-            // Each step can intern types, which moves the spans.
-            const used_tag = store.tagSpan(used.tags)[used_index];
-            const own_payloads = for (store.tagSpan(own_tags)) |tag| {
-                if (tag.name == used_tag.name and tag.payloads.len == used_tag.payloads.len) break tag.payloads;
-            } else {
-                if (closed) {
-                    differs = true;
-                    continue;
-                }
-                try kept.append(self.allocator, @intCast(used_index));
-                try payloads.appendSlice(self.allocator, store.span(used_tag.payloads));
-                continue;
-            };
-            try kept.append(self.allocator, @intCast(used_index));
-            for (0..used_tag.payloads.len) |index| {
-                const used_payload = store.span(used_tag.payloads)[index];
-                const payload = try self.wholeValueAt(store.span(own_payloads)[index], used_payload);
-                if (payload != used_payload) differs = true;
-                try payloads.append(self.allocator, payload);
-            }
-        }
-        if (!differs) return actual;
-        const tags = try self.allocator.alloc(types.TagInput, kept.items.len);
-        defer self.allocator.free(tags);
-        var at: usize = 0;
-        for (tags, kept.items) |*tag, used_index| {
-            const used_tag = store.tagSpan(used.tags)[used_index];
-            tag.* = .{ .name = used_tag.name, .payloads = payloads.items[at..][0..used_tag.payloads.len] };
-            at += used_tag.payloads.len;
-        }
-        return try store.intern(.{ .tag_union = .{ .tags = tags, .ext = if (closed) null else used.ext } });
     }
 
     /// What is known of two types `relateVariablesAgreeing` relates.
@@ -3813,7 +3707,7 @@ pub const Program = struct {
             if (captured) |out| {
                 var position = by_type.first(pair[0]);
                 while (position) |at| : (position = by_type.after(at)) {
-                    if (out[at] == .none) out[at] = .some(try self.wholeValueAt(pair[0], pair[1]));
+                    if (out[at] == .none) out[at] = .some(pair[1]);
                 }
             }
             const formal = store.get(pair[0]);

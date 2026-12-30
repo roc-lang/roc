@@ -1,4 +1,4 @@
-BoxySealedRowInRowNodeDep := [].{
+BoxyBoundedRowInOpenRowDep := [].{
 	## A payload an annotation bounds, inside a tag whose row stays open.
 	shade = |n| {
 		color : [Red, Blue]

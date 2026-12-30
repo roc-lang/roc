@@ -1,9 +1,10 @@
-## A function's result can hold a row its annotation bounds inside a row that
-## stays open. The function builds the inner tag by its own tags, and each use
-## that allows more tags there converts the value it gets.
-BoxySealedRowInRowNode := [].{}
+## A function's result can hold a row an annotation bounds inside a row that
+## stays open. Each use decides what the whole value is, so a use that allows
+## more tags in the inner row, or makes the outer one a nominal type, gets the
+## tag the function returned.
+BoxyBoundedRowInOpenRow := [].{}
 
-import BoxySealedRowInRowNodeDep
+import BoxyBoundedRowInOpenRowDep
 
 Named := [One([Red, Blue, Green]), Two]
 
@@ -24,6 +25,29 @@ named : U64 -> Named
 named = |n| wrap(n)
 
 expect Str.inspect(named(1)) == "One(Red)"
+
+## The function inspects its value as the nominal type the use makes it.
+Shown := [One([Red, Blue, Green]), Two].{
+	to_inspect : Shown -> Str
+	to_inspect = |value| match value {
+		One(Red) => "shown red"
+		One(_) => "shown other"
+		Two => "shown two"
+	}
+}
+
+inspected = |n| {
+	color : [Red, Blue]
+	color = if n == 1.U64 { Red } else { Blue }
+	made = One(color)
+	if Str.inspect(made) == "shown red" { made } else { Two }
+}
+
+shown : U64 -> Shown
+shown = |n| inspected(n)
+
+expect Str.inspect(shown(1)) == "shown red"
+expect Str.inspect(shown(2)) == "shown two"
 
 ## The function as a value, and as another function's argument.
 expect {
@@ -119,8 +143,21 @@ local = |n| {
 
 expect Str.inspect(local(1)) == "(One(Red), One(Red))"
 
+## One that uses a value of the function around it.
+capturing : U64, Str -> ([One([Red(Str), Blue, Green])], [One([Red(Str), Blue, Aqua]), Two])
+capturing = |n, text| {
+	inner = |m| {
+		color : [Red(Str), Blue]
+		color = if m == n { Red(text) } else { Blue }
+		One(color)
+	}
+	(inner(n), inner(n + 1))
+}
+
+expect Str.inspect(capturing(1, "a")) == "(One(Red(\"a\")), One(Blue))"
+
 ## A function another module defines.
 imported : U64 -> [Shade([Red, Blue, Green]), Tint]
-imported = |n| BoxySealedRowInRowNodeDep.shade(n)
+imported = |n| BoxyBoundedRowInOpenRowDep.shade(n)
 
 expect Str.inspect(imported(1)) == "Shade(Red)"

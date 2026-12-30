@@ -32656,6 +32656,26 @@ const NominalRowReach = struct {
     }
 };
 
+/// The type a tag row whose extension is `ext` ends in.
+fn tagRowTail(checked_types: *const CheckedTypeStoreView, ext: CheckedTypeId) CheckedTypeId {
+    var tail = ext;
+    while (true) switch (checked_types.payload(tail)) {
+        .alias => |alias| tail = alias.backing,
+        .tag_union => |tag_union| tail = tag_union.ext,
+        .pending, .field_kind, .err, .flex, .rigid, .record, .tuple, .nominal, .function, .empty_record, .empty_tag_union => return tail,
+    };
+}
+
+/// Whether a tag row ending in `tail` is closed and stays the anonymous union
+/// it is at every use: one ending in an uncommitted tag tail may lift into a
+/// nominal type.
+fn committedTagTail(checked_types: *const CheckedTypeStoreView, tail: CheckedTypeId) bool {
+    return switch (checked_types.payload(tail)) {
+        .empty_tag_union => !checked_types.uncommittedTagTail(tail),
+        .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => false,
+    };
+}
+
 /// Compute every sealed scheme-variable slot of one template together. A type
 /// can occur on both a coercible result path and an externally involved path;
 /// the visited key therefore includes the traversal mode.
@@ -32668,12 +32688,17 @@ const SealedSchemeSlots = struct {
     /// Uncommitted record tails (`RowTail.uncommitted_record`)
     /// still eligible to seal.
     record_candidates: collections.DenseMapUnmanaged(CheckedTypeId, bool) = .empty,
+    /// Each tag union of the result whose row ends in a candidate, with that
+    /// candidate: the payloads are on the result's reach only while it is
+    /// eligible.
+    held: std.ArrayList(HeldRow) = .empty,
     seen: collections.DenseMapUnmanaged(CheckedTypeId, u8) = .empty,
     pending: std.ArrayList(Step) = .empty,
     expanded: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     const Mode = enum(u3) { argument, ordinary, result };
     const Step = struct { ty: CheckedTypeId, mode: Mode };
+    const HeldRow = struct { row: CheckedTypeId, tail: CheckedTypeId };
 
     fn init(allocator: Allocator, checked_types: *const CheckedTypeStoreView) SealedSchemeSlots {
         return .{ .allocator = allocator, .types = checked_types.*, .reach = .{ .allocator = allocator, .types = checked_types.* } };
@@ -32683,6 +32708,7 @@ const SealedSchemeSlots = struct {
         self.reach.deinit();
         self.candidates.deinit(self.allocator);
         self.record_candidates.deinit(self.allocator);
+        self.held.deinit(self.allocator);
         self.seen.deinit(self.allocator);
         self.pending.deinit(self.allocator);
     }
@@ -32713,6 +32739,7 @@ const SealedSchemeSlots = struct {
         evidence_params: []const static_dispatch.EvidenceParamRecord,
     ) Allocator.Error!void {
         self.candidates.clearRetainingCapacity();
+        self.held.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
         if (builtin.is_test) self.expanded = 0;
@@ -32751,6 +32778,9 @@ const SealedSchemeSlots = struct {
                     eligible.* = false;
                     remaining -= 1;
                     if (remaining == 0) return;
+                    for (self.held.items) |held| {
+                        if (held.tail == step.ty) try self.pushPayloads(self.types.payload(held.row).tag_union, .ordinary);
+                    }
                 }
                 continue;
             }
@@ -32769,7 +32799,11 @@ const SealedSchemeSlots = struct {
                 .result => switch (payload) {
                     .alias => |alias| try self.push(alias.backing, .result),
                     .tag_union => |tag_union| {
-                        for (0..tag_union.tags.len()) |tag_index| try self.pushSlice(tag_union.tags.get(tag_index).args, .result);
+                        const tail = tagRowTail(&self.types, tag_union.ext);
+                        if (self.candidates.get(tail)) |eligible| {
+                            try self.pushPayloads(tag_union, if (eligible) .result else .ordinary);
+                            if (eligible) try self.held.append(self.allocator, .{ .row = step.ty, .tail = tail });
+                        } else try self.pushPayloads(tag_union, if (committedTagTail(&self.types, tail)) .result else .ordinary);
                         try self.push(tag_union.ext, .result);
                     },
                     .nominal => |nominal| if (try self.reach.of(nominal)) |reached| {
@@ -32803,6 +32837,10 @@ const SealedSchemeSlots = struct {
         if (entry.value_ptr.* & bit != 0) return;
         entry.value_ptr.* |= bit;
         try self.pending.append(self.allocator, .{ .ty = ty, .mode = mode });
+    }
+
+    fn pushPayloads(self: *SealedSchemeSlots, tag_union: CheckedTagUnionType, mode: Mode) Allocator.Error!void {
+        for (0..tag_union.tags.len()) |tag_index| try self.pushSlice(tag_union.tags.get(tag_index).args, mode);
     }
 
     fn pushSlice(self: *SealedSchemeSlots, ids: []const CheckedTypeId, mode: Mode) Allocator.Error!void {
@@ -32846,6 +32884,9 @@ pub const SealedSchemeVarWalk = if (builtin.is_test) struct {
     seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
     reached: std.ArrayList(CheckedTypeId) = .empty,
     reached_seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// The variable asked about, then each variable ending a row of the
+    /// result that holds an earlier one in a payload.
+    enclosing: std.ArrayList(CheckedTypeId) = .empty,
 
     pub fn init(allocator: Allocator, checked_types: *const CheckedTypeStoreView) SealedSchemeVarWalk {
         return .{ .allocator = allocator, .types = checked_types.* };
@@ -32856,16 +32897,29 @@ pub const SealedSchemeVarWalk = if (builtin.is_test) struct {
         self.seen.deinit(self.allocator);
         self.reached.deinit(self.allocator);
         self.reached_seen.deinit(self.allocator);
+        self.enclosing.deinit(self.allocator);
     }
 
     /// Whether scheme variable `variable` of the function type `fn_root` is
     /// sealed: a flex tag-row tail that an annotation bounds, whose row
     /// default is the empty row, and whose constraints closing the row
     /// discharges, and that nothing the worker exchanges with code outside
-    /// it involves.
+    /// it involves, as neither does any variable ending a row around it.
     pub fn sealed(self: *SealedSchemeVarWalk, variable: CheckedTypeId, fn_root: CheckedTypeId, evidence_params: []const static_dispatch.EvidenceParamRecord) Allocator.Error!bool {
+        if (recordTailCandidate(self.types.payload(variable))) return true;
+        self.enclosing.clearRetainingCapacity();
+        try self.enclosing.append(self.allocator, variable);
+        var index: usize = 0;
+        while (index < self.enclosing.items.len) : (index += 1) {
+            if (!try self.sealedAlone(self.enclosing.items[index], fn_root, evidence_params)) return false;
+        }
+        return true;
+    }
+
+    /// `sealed` of the tag tail `variable` when each variable ending a row
+    /// around it is, which this appends to `enclosing`.
+    fn sealedAlone(self: *SealedSchemeVarWalk, variable: CheckedTypeId, fn_root: CheckedTypeId, evidence_params: []const static_dispatch.EvidenceParamRecord) Allocator.Error!bool {
         const payload = self.types.payload(variable);
-        if (recordTailCandidate(payload)) return true;
         const bounded = switch (payload) {
             .flex => |flex| flex.row_tail == .bounded and flex.row_default == .empty_tag_union and payload.variableSealsToRowDefault(),
             .rigid, .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => false,
@@ -32943,11 +32997,20 @@ pub const SealedSchemeVarWalk = if (builtin.is_test) struct {
             switch (self.types.payload(ty)) {
                 .alias => |alias| try self.reached.append(allocator, alias.backing),
                 .tag_union => |tag_union| {
+                    var holds = false;
                     for (0..tag_union.tags.len()) |tag_index| {
                         const tag = tag_union.tags.get(tag_index);
+                        for (tag.args) |arg| holds = holds or try self.mentionsVariable(arg, variable);
                         try self.reached.appendSlice(allocator, tag.args);
                     }
                     try self.reached.append(allocator, tag_union.ext);
+                    // A row around the variable's is the caller's whole value
+                    // unless it is closed or sealed too.
+                    const tail = tagRowTail(&self.types, tag_union.ext);
+                    if (holds and !committedTagTail(&self.types, tail)) {
+                        if (self.types.payload(tail) == .empty_tag_union) return true;
+                        if (std.mem.findScalar(CheckedTypeId, self.enclosing.items, tail) == null) try self.enclosing.append(allocator, tail);
+                    }
                 },
                 .nominal => |nominal| {
                     const declaration = self.conversionDeclaration(nominal);
@@ -46974,6 +47037,40 @@ test "sealed slot batching handles recursive graphs in both reach modes" {
     try f.expectSlots(&.{ a, b, c }, try f.function(&.{right}, left), &.{}, &.{2});
     const evidence_params = [_]static_dispatch.EvidenceParamRecord{try f.evidence(right, c)};
     try f.expectSlots(&.{ a, b, c }, try f.function(&.{}, left), &evidence_params, &.{2});
+}
+
+test "a row inside one a use gives as a whole keeps its slot" {
+    var f = SealedSlotsFixture{};
+    defer f.deinit();
+    const unit = try f.add(.empty_record);
+    const empty = try f.add(.empty_tag_union);
+    const inner = try f.variable();
+    const outer = try f.variable();
+    const open = try f.add(.{ .flex = .{ .row_default = .empty_tag_union } });
+    const named = try f.add(.{ .rigid = .{} });
+    const vars = [_]CheckedTypeId{ inner, outer, open, named };
+    const payload = try f.tag(&.{unit}, inner);
+    // A closed or sealed row around it leaves it on the result's reach.
+    try f.expectSlots(&vars, try f.function(&.{unit}, try f.tag(&.{payload}, empty)), &.{}, &.{ 0, 1 });
+    const under_outer = try f.tag(&.{payload}, outer);
+    try f.expectSlots(&vars, try f.function(&.{unit}, under_outer), &.{}, &.{ 0, 1 });
+    // A row a use supplies does not, however far out it is, or through an
+    // extension row or an alias.
+    for ([_]CheckedTypeId{ open, named }) |tail| {
+        try f.expectSlots(&vars, try f.function(&.{unit}, try f.tag(&.{payload}, tail)), &.{}, &.{1});
+        try f.expectSlots(&vars, try f.function(&.{unit}, try f.tag(&.{under_outer}, tail)), &.{}, &.{});
+        const extended = try f.unionOf(&.{&.{payload}}, try f.alias(&.{}, try f.tag(&.{unit}, tail)));
+        try f.expectSlots(&vars, try f.function(&.{unit}, extended), &.{}, &.{1});
+        // The variable's own row is no row around it.
+        try f.expectSlots(&vars, try f.function(&.{unit}, try f.unionOf(&.{ &.{payload}, &.{try f.tag(&.{unit}, tail)} }, empty)), &.{}, &.{ 0, 1 });
+    }
+    // A bounded row that is not sealed is one a use supplies, wherever its
+    // disqualifying occurrence is met.
+    try f.expectSlots(&vars, try f.function(&.{outer}, under_outer), &.{}, &.{});
+    const beside = try f.unionOf(&.{ &.{try f.record(outer, unit)}, &.{under_outer} }, empty);
+    try f.expectSlots(&vars, try f.function(&.{unit}, beside), &.{}, &.{});
+    const after = try f.unionOf(&.{ &.{under_outer}, &.{try f.record(outer, unit)} }, empty);
+    try f.expectSlots(&vars, try f.function(&.{unit}, after), &.{}, &.{});
 }
 
 test "sealed slot batching visits shared type graphs independently of candidate count" {
