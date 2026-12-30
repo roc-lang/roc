@@ -587,8 +587,10 @@ const Region = struct {
     exit_reached_twice: bool = false,
     /// The unit each local a copy renames belongs to.
     homes: collections.DenseMap(LocalId, u32),
+    /// Each jump to a unit's position in the unit's edges.
+    edge_of: collections.DenseMap(CFStmtId, u32),
     /// Which jump each parameter write belongs to.
-    write_edges: collections.DenseMap(CFStmtId, struct { unit: u32, jump: CFStmtId, param: u32 }),
+    write_edges: collections.DenseMap(CFStmtId, struct { jump: CFStmtId, param: u32 }),
 
     const Start = struct { copy: u32, stmt: CFStmtId };
     const Link = struct { declaration: u32, from: ?u32, to: u32 };
@@ -608,6 +610,7 @@ const Region = struct {
             .entry_targets = collections.DenseMap(CFStmtId, u32).init(arena),
             .outermost = .init(arena),
             .homes = collections.DenseMap(LocalId, u32).init(arena),
+            .edge_of = collections.DenseMap(CFStmtId, u32).init(arena),
             .write_edges = .init(arena),
         };
         for (state) |local| {
@@ -637,9 +640,12 @@ const Region = struct {
                 const nearer = if (unit.parent) |parent| plan.analysis.encloses(plan.joinOf(self.units.items[parent].id).body, outer.stmt) else true;
                 if (nearer) unit.parent = @intCast(outer_index);
             }
-            for (unit.edges) |edge| for (edge.writes, 0..) |write, param| {
-                try self.write_edges.put(write orelse continue, .{ .unit = @intCast(index), .jump = edge.jump, .param = @intCast(param) });
-            };
+            for (unit.edges, 0..) |edge, position| {
+                try self.edge_of.put(edge.jump, @intCast(position));
+                for (edge.writes, 0..) |write, param| {
+                    try self.write_edges.put(write orelse continue, .{ .jump = edge.jump, .param = @intCast(param) });
+                }
+            }
         }
         return self;
     }
@@ -765,9 +771,8 @@ const Region = struct {
         }
     }
 
-    fn edgeOf(_: *const Region, unit: Unit, jump: CFStmtId) Edge {
-        for (unit.edges) |edge| if (edge.jump == jump) return edge;
-        base.invariant("{s}", .{"jump to a split join has no recorded edge"});
+    fn edgeOf(self: *const Region, unit: Unit, jump: CFStmtId) Edge {
+        return unit.edges[self.edge_of.get(jump).?];
     }
 
     fn insideLoop(self: *const Region, id: JoinPointId) bool {
