@@ -955,7 +955,7 @@ test "range prove reads a static list of copies' stated item count as its length
                 // static data.
                 .value = .{ .static_data = .{
                     .id = undefined,
-                    .copies = try store.addOptionalStmtRow(LIR.LiteralExtra, .{
+                    .facts = try store.addOptionalStmtRow(LIR.LiteralExtra, .{
                         .list_len = list_len,
                     }),
                 } },

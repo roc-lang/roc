@@ -7927,6 +7927,19 @@ const Inserter = struct {
         else
             null;
 
+        // The outcome variant of this procedure returns the result as it is:
+        // its caller learns the outcome, and what the callee hands back there
+        // is what this procedure does. The outcome solve admitted the call
+        // only with every such argument given whole.
+        const forwards_outcome = if (call_stmt) |stmt_id|
+            !self.current_sig.outcomes.isEmpty() and self.solution.forwardsOutcome(stmt_id)
+        else
+            false;
+        if (forwards_outcome) {
+            if (!outcome_positions_owned or outcome_refinement != null) arcInvariant("ARC returned call lost the outcome convention its caller hands on");
+            demanded.outcomes = outcome_sig.outcomes;
+        }
+
         // One outcome span is an atomic calling convention. Preflight every
         // position named by any row before changing the call-entry ownership
         // state. Selecting the span for one argument also makes the callee
@@ -8177,6 +8190,12 @@ const Inserter = struct {
             if (restitution) |claim| {
                 if (!can_transfer) arcInvariant("ARC restoring outcome receipt lost its transferable unit");
                 try self.registerOutcomeRestoration(claim.refinement, claim.sig, claim.position, claim.resource);
+            }
+
+            if (forwards_outcome and !can_transfer and position < arc_sig.tracked_param_count and
+                (outcome_mask & arc_sig.paramBit(position).?) != 0)
+            {
+                arcInvariant("ARC returned call kept a unit its callee hands on to the caller");
             }
 
             if (can_transfer) {

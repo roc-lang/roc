@@ -2139,11 +2139,11 @@ pub fn addStmtRowIfPresent(self: *Self, comptime T: type, value: ?T) Allocator.E
     return if (value) |row| self.addStmtRow(T, row) else .none;
 }
 
-/// The list-of-copies facts of a literal read: set only for a static data
-/// read of a compile-time list of copies.
+/// What the producer of a literal read's value knows of it, beyond the
+/// literal itself: set only for a static data read.
 pub fn literalExtra(self: *const Self, value: lir_defs.LiteralValue) lir_defs.LiteralExtra {
     if (value != .static_data) return .{};
-    return self.stmtRowOrDefault(value.static_data.copies);
+    return self.stmtRowOrDefault(value.static_data.facts);
 }
 
 /// Adds the compact form of a reference-count helper for an `incref`,

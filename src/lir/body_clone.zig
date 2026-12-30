@@ -869,9 +869,11 @@ pub fn writtenLocal(stmt: LIR.CFStmt) ?LocalId {
 
 /// The tag a statement constructs, if its discriminant is independent of the
 /// instantiation. A descriptor-backed constructor may have a known tag even
-/// though it cannot know the representation of its payload.
+/// though it cannot know the representation of its payload. A read of a
+/// constant tag union constructs the tag its producer named.
 pub fn constructedDiscriminant(store: *const LirStore, stmt: LIR.CFStmt) ?u32 {
     if (stmt == .assign_tag) return stmt.assign_tag.discriminant;
+    if (stmt == .assign_literal) return store.literalExtra(stmt.assign_literal.value).discriminant;
     if (stmt != .dyn) return null;
     const op = store.stmtRow(stmt.dyn.data);
     if (op != .tag) return null;

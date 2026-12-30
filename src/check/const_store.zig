@@ -651,6 +651,8 @@ pub const ConstImage = struct {
     /// The size of the value at offset 0; the rest of the block is its
     /// allocations.
     root_size: u32,
+    /// The discriminant of the tag a tag union value holds.
+    root_discriminant: collections.OptionalU32,
     /// The type the value was stored at, in `ConstStore.type_store`: the
     /// type its bytes are read through.
     root_type: ConstTypeId,
@@ -1539,6 +1541,7 @@ pub const ConstStore = struct {
         files: []const base.SourceDigest.Range = &.{},
         alignment: u32,
         root_size: u32,
+        root_discriminant: collections.OptionalU32,
         root_type: ConstTypeId,
         layout_digest: [32]u8,
         /// The identity of `root_type` (`ConstTypeStore.identityDigest`).
@@ -1609,6 +1612,7 @@ pub const ConstStore = struct {
             .files = files,
             .alignment = input.alignment,
             .root_size = input.root_size,
+            .root_discriminant = input.root_discriminant,
             .root_type = input.root_type,
             .layout_digest = input.layout_digest,
             .digest = imageDigest(input),
@@ -1688,6 +1692,25 @@ pub const ConstStore = struct {
                 return .{ .tag = tag.name };
             },
             .record, .tuple, .list, .box, .func, .erased, .zst => return null,
+        };
+    }
+
+    /// The tag image `id`'s value holds, as the tag union its root type is,
+    /// through any named types, names it; null for a value of another type.
+    pub fn imageRootTag(self: *const ConstStore, id: ConstImageId) ?names.TagNameId {
+        const stored = self.images.items()[@backingInt(id)];
+        const discriminant = stored.root_discriminant.get() orelse return null;
+        var ty = stored.root_type;
+        while (true) switch (self.type_store.get(ty)) {
+            .named => |named| ty = (named.backing.get() orelse return null).ty,
+            .tag_union => |range| {
+                // A stored tag union lists its tags in the order its
+                // discriminants number them.
+                const tags = self.type_store.tagSpan(range);
+                if (discriminant >= tags.len) constStoreInvariant("an image's discriminant names no tag of its type");
+                return tags[discriminant].name;
+            },
+            .record, .tuple, .primitive, .list, .box, .func, .erased, .zst => return null,
         };
     }
 
@@ -2686,6 +2709,7 @@ test "an image's digest covers its type: equal bytes at unions with other tag na
                 .pointers = &.{},
                 .alignment = 1,
                 .root_size = 1,
+                .root_discriminant = .none,
                 .root_type = ty,
                 .layout_digest = @splat(0x77),
                 .type_digest = try store.identityDigest(std.testing.allocator, store_names, ty),

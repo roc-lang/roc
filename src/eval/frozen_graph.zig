@@ -10,6 +10,7 @@ const std = @import("std");
 const compilerInvariant = @import("base").invariant;
 const base_target = @import("base").target;
 const SourceDigest = @import("base").SourceDigest;
+const collections = @import("collections");
 const layout = @import("layout");
 const lir = @import("lir");
 const static_data = @import("static_data");
@@ -346,6 +347,15 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
         pub fn width(_: *const Self) base_target.TargetUsize {
             return .u64;
+        }
+
+        /// The discriminant of the tag the value of layout `idx` at the start
+        /// of `image` holds; none for a layout that is not a tag union.
+        pub fn rootDiscriminant(self: *const Self, idx: layout.Idx, image: []const u8) collections.OptionalU32 {
+            const layouts = &self.program.layouts;
+            const physical = layouts.getLayout(idx);
+            if (physical.tag != .tag_union) return .none;
+            return .some(layouts.getTagUnionData(physical.getTagUnion().idx).readDiscriminant(image.ptr, self.width()));
         }
 
         pub fn size(self: *const Self, idx: layout.Idx) usize {

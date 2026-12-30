@@ -358,6 +358,10 @@ pub const StaticDataValue = struct {
     /// callable supplies this slot directly.
     initializer: collections.OptionalId(LIR.LirProcSpecId),
     layout_idx: layout.Idx,
+    /// The discriminant of the tag a tag union value holds, when its
+    /// producer names it; every read of the slot carries it
+    /// (`LIR.LiteralExtra.discriminant`).
+    discriminant: collections.OptionalU32 = .none,
     /// The completed ConstStore node frozen directly at its explicit layout
     /// and storage plan, without an initializer procedure.
     stored: ?StoredStaticValue = null,
@@ -390,7 +394,7 @@ pub const StaticDataValue = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StaticDataValue) == 240);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StaticDataValue) == 248);
 }
 
 /// Explicit edges and representation of a completed constant. Children name

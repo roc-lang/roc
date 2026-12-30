@@ -265,6 +265,9 @@ pub const Solution = struct {
     /// Entry-parameter units that escape through this exact return/jump
     /// boundary under a proved outcome, indexed by ownership-neutral stmt.
     restitution_params_by_stmt: []arc_sig.ParamMask,
+    /// The calls whose result an outcome variant of their caller returns as it
+    /// is, with whatever their callee's outcome variant hands back.
+    forwarded_outcome_calls: collections.DenseMapUnmanaged(LIR.CFStmtId, void) = .empty,
     /// Parameter positions whose values can reach a consuming low-level
     /// runtime uniqueness check in this proc's ownership-neutral body.
     unique_seed_masks: []arc_sig.ParamMask,
@@ -377,6 +380,7 @@ pub const Solution = struct {
         self.proc_returns.deinit(self.allocator);
         self.allocator.free(self.available_outcome_spans);
         self.allocator.free(self.restitution_params_by_stmt);
+        self.forwarded_outcome_calls.deinit(self.allocator);
         self.allocator.free(self.unique_seed_masks);
         self.allocator.free(self.own_consumed_params);
         self.allocator.free(self.tail_call_offsets);
@@ -762,6 +766,12 @@ pub const Solution = struct {
                 pending.unset(link);
             }
         }
+    }
+
+    /// Whether an outcome variant of the calling procedure returns `call`'s
+    /// result as it is, handing back whatever the callee's variant does.
+    pub fn forwardsOutcome(self: *const Solution, call: LIR.CFStmtId) bool {
+        return self.forwarded_outcome_calls.contains(call);
     }
 
     pub fn sigTable(self: *const Solution) arc_sig.SigTable {
@@ -1913,7 +1923,7 @@ pub fn solveWithOptions(
     solution.proc_returns = solver.proc_returns;
     solver.proc_returns = .{};
     if (options.prove and options.settle_in_solve) try settleUniquenessWithOptions(allocator, store, layouts, rc_local, &solution, .none, consume_dead_boxes, options);
-    try computeOutcomeRestitution(allocator, store, layouts, rc_local, consume_dead_boxes, &solution, &solver.proc_stmts);
+    try computeOutcomeRestitution(allocator, store, layouts, rc_local, consume_dead_boxes, &solution);
 
     return solution;
 }
@@ -2000,6 +2010,37 @@ fn enterOutcomeWalk(
     heads.set(index, position);
     return false;
 }
+
+/// A procedure whose rows a caller needs.
+const RowWork = struct {
+    proc: LIR.LirProcSpecId,
+    callees_solved: bool,
+};
+
+/// Where a direct call's caller learns which outcome came back.
+const CallContinuation = union(enum) {
+    /// At a switch on the call's result.
+    decided: struct { result_switch: LIR.CFStmtId, rows: arc_sig.OutcomeSpan },
+    /// Never: the caller returns the result as it is, an `OutcomeForward`.
+    forward: u32,
+};
+
+/// A direct call whose result its caller returns. The callee's outcomes are
+/// then the caller's, and what the callee hands back on one goes straight to
+/// the caller's caller.
+const OutcomeForward = struct {
+    call: LIR.CFStmtId,
+    ret: LIR.CFStmtId,
+    rows: arc_sig.OutcomeSpan,
+    reached: bool = false,
+    /// The caller's parameters the call is given, whole or in part.
+    given: arc_sig.ParamMask = 0,
+    /// The caller's parameter each position is given whole.
+    param_at: [arc_sig.tracked_param_count]collections.OptionalU32 = @splat(.none),
+    /// The parameters the caller keeps through the call and hands back on
+    /// every outcome.
+    kept: arc_sig.ParamMask = 0,
+};
 
 const OutcomeAccum = struct {
     remaining_on_all_paths: arc_sig.ParamMask,
@@ -2270,6 +2311,37 @@ const OutcomeFacts = union(enum) {
         };
     }
 
+    fn statementsOf(self: OutcomeFacts, proc: LIR.LirProcSpecId) []const LIR.CFStmtId {
+        return switch (self) {
+            .solver => |solver| solver.proc_stmts.of(@backingInt(proc)),
+            .solution => |solution| solution.procStatements(proc),
+        };
+    }
+
+    fn isPinned(self: OutcomeFacts, proc: LIR.LirProcSpecId) bool {
+        return switch (self) {
+            .solver => |solver| solver.pinned.isSet(@backingInt(proc)),
+            .solution => |solution| solution.isPinnedProc(proc),
+        };
+    }
+
+    /// Whether `proc` is pinned only because its signature is stable.
+    fn isStable(self: OutcomeFacts, proc: LIR.LirProcSpecId) bool {
+        return switch (self) {
+            .solver => |solver| solver.stability_pinned.isSet(@backingInt(proc)),
+            .solution => |solution| solution.stability_pinned.isSet(@backingInt(proc)),
+        };
+    }
+
+    /// Whether the call replaces its caller's frame inside one recursive
+    /// group. A solve still settling its demands does not know yet.
+    fn replacesFrame(self: OutcomeFacts, proc: LIR.LirProcSpecId, call: LIR.CFStmtId) bool {
+        return switch (self) {
+            .solver => false,
+            .solution => |solution| solution.tailCallAt(proc, call) != null,
+        };
+    }
+
     /// The local a pure alias with one definition names, or null for any
     /// other local.
     fn aliasSourceOf(self: OutcomeFacts, local: LIR.LocalId) ?LIR.LocalId {
@@ -2480,6 +2552,15 @@ const OutcomeSolver = struct {
     ambiguous_bindings: std.ArrayList(SameValueBinding) = .empty,
     accum: std.AutoHashMap(u32, OutcomeAccum),
     bit_accum: std.AutoHashMap(u32, OutcomeBitAccum),
+    /// The rows of each procedure solved for its callers, in `outcomes`. A
+    /// procedure still being solved, or one that hands nothing back, has none.
+    rows: collections.DenseMap(LIR.LirProcSpecId, arc_sig.OutcomeSpan),
+    outcomes: std.ArrayList(arc_sig.Outcome) = .empty,
+    row_work: std.ArrayList(RowWork) = .empty,
+    /// How the current procedure's calls continue, where that says what they
+    /// hand back.
+    continuations: collections.DenseMap(LIR.CFStmtId, CallContinuation),
+    forwards: std.ArrayList(OutcomeForward) = .empty,
     stack: std.ArrayList(OutcomeWalkState) = .empty,
     /// The walk states each statement was entered with, chained from that
     /// statement's position in the procedure inventory.
@@ -2501,6 +2582,8 @@ const OutcomeSolver = struct {
             .ambiguous = .init(allocator),
             .accum = .init(allocator),
             .bit_accum = .init(allocator),
+            .rows = .init(allocator),
+            .continuations = .init(allocator),
         };
     }
 
@@ -2518,9 +2601,195 @@ const OutcomeSolver = struct {
         self.ambiguous_bindings.deinit(self.allocator);
         self.accum.deinit();
         self.bit_accum.deinit();
+        self.rows.deinit();
+        self.outcomes.deinit(self.allocator);
+        self.row_work.deinit(self.allocator);
+        self.continuations.deinit();
+        self.forwards.deinit(self.allocator);
         self.stack.deinit(self.allocator);
         self.seen_heads.deinit(self.allocator);
         self.seen_states.deinit(self.allocator);
+    }
+
+    /// Drop the rows solved for callers, which follow the demands settled when
+    /// they were solved.
+    fn forgetRows(self: *OutcomeSolver) void {
+        self.rows.clearRetainingCapacity();
+        self.outcomes.clearRetainingCapacity();
+    }
+
+    /// Solve the rows of every procedure `root`'s own rows depend on, callees
+    /// first. In a recursive group, a call of a procedure still being solved
+    /// hands nothing back. `sink` receives each solved procedure's capability.
+    fn solveCallees(self: *OutcomeSolver, facts: OutcomeFacts, root: LIR.LirProcSpecId, sink: ?*Solution) SolveError!void {
+        const base = self.row_work.items.len;
+        try self.pushCallees(facts, root);
+        while (self.row_work.items.len > base) {
+            const work = self.row_work.pop().?;
+            if (work.callees_solved) {
+                try self.solveRows(facts, work.proc, sink);
+                continue;
+            }
+            const entry = try self.rows.getOrPut(work.proc);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = .empty;
+            try self.row_work.append(self.allocator, .{ .proc = work.proc, .callees_solved = true });
+            try self.pushCallees(facts, work.proc);
+        }
+    }
+
+    /// Whether `proc` can hand a parameter back on some outcome, judged by its
+    /// declaration alone.
+    fn canHandBack(self: *const OutcomeSolver, facts: OutcomeFacts, proc_id: LIR.LirProcSpecId) bool {
+        const proc = self.store.getProcSpec(proc_id);
+        if (proc.external) return true;
+        if (proc.arcBody() == null) return false;
+        if (facts.isPinned(proc_id) and !facts.isStable(proc_id)) return false;
+        if (proc.dyn_result != .none) return true;
+        const ret_layout = self.layouts.getLayout(proc.ret_layout);
+        return ret_layout.tag == .tag_union and self.layouts.getTagUnionInfo(ret_layout).variants.len >= 2;
+    }
+
+    fn pushCallees(self: *OutcomeSolver, facts: OutcomeFacts, proc: LIR.LirProcSpecId) SolveError!void {
+        if (!self.canHandBack(facts, proc) or self.store.getProcSpecImmediate(proc).external) return;
+        for (facts.statementsOf(proc)) |stmt_id| {
+            const stmt = self.store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_call or self.rows.contains(stmt.assign_call.proc)) continue;
+            if (!self.canHandBack(facts, stmt.assign_call.proc)) continue;
+            try self.row_work.append(self.allocator, .{ .proc = stmt.assign_call.proc, .callees_solved = false });
+        }
+    }
+
+    /// Solve `proc`'s rows, whose callees' are solved.
+    fn solveRows(self: *OutcomeSolver, facts: OutcomeFacts, proc_id: LIR.LirProcSpecId, sink: ?*Solution) SolveError!void {
+        const proc = self.store.getProcSpec(proc_id);
+        var span: arc_sig.OutcomeSpan = .empty;
+        if (proc.external) {
+            // Another object defines this procedure and the outcome variant
+            // it publishes; its capability is that variant's outcome table.
+            try appendPublishedOutcomes(self.allocator, self.store, proc, &self.outcomes, &span);
+        } else {
+            if (!self.canHandBack(facts, proc_id)) return;
+            const proc_stmts = facts.statementsOf(proc_id);
+            // A complete table can still return no ownership unit on any path.
+            // Such a convention is identical to the base and cannot be demanded;
+            // do not publish it as a variant capability or duplicate its liveness.
+            if (try self.solveProc(facts, proc_id, proc_stmts, 0) orelse 0 == 0) return;
+            const start = self.outcomes.items.len;
+            var iter = self.accum.iterator();
+            while (iter.next()) |entry| {
+                try self.outcomes.append(self.allocator, .{
+                    .discriminant = entry.key_ptr.*,
+                    .restituted_params = entry.value_ptr.remaining_on_all_paths,
+                });
+            }
+            std.mem.sort(arc_sig.Outcome, self.outcomes.items[start..], {}, outcomeLessThan);
+            span = .{
+                .start = std.math.cast(u32, start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
+                .len = std.math.cast(u32, self.outcomes.items.len - start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
+            };
+            if (sink) |solution| try self.recordEscapes(solution, proc_stmts);
+        }
+        self.rows.getPtr(proc_id).?.* = span;
+        if (sink) |solution| solution.available_outcome_spans[@backingInt(proc_id)] = span;
+    }
+
+    /// Record which parameters each return of the procedure just solved hands
+    /// back.
+    fn recordEscapes(self: *OutcomeSolver, solution: *Solution, proc_stmts: []const LIR.CFStmtId) SolveError!void {
+        if (@import("builtin").mode == .debug) outcome_scratch_entries += self.escape_discriminants.items.len;
+        for (self.escape_discriminants.items, 0..) |maybe_discriminant, stmt_index| {
+            const discriminant = maybe_discriminant.single() orelse continue;
+            const outcome = self.accum.get(@intCast(discriminant)) orelse
+                solveInvariant("ARC outcome escape named an unreturned discriminant");
+            solution.restitution_params_by_stmt[@backingInt(proc_stmts[stmt_index])] = self.escape_masks.items[stmt_index] & outcome.remaining_on_all_paths;
+        }
+        for (self.forwards.items) |forward| {
+            if (!forward.reached) continue;
+            solution.restitution_params_by_stmt[@backingInt(forward.ret)] = forward.kept;
+            try solution.forwarded_outcome_calls.put(self.allocator, forward.call, {});
+        }
+    }
+
+    /// The rows a call from `caller` to `callee` may demand
+    /// (`Solution.outcomeSpanForCall`).
+    fn rowsForCall(self: *const OutcomeSolver, facts: OutcomeFacts, caller: LIR.LirProcSpecId, callee: LIR.LirProcSpecId) arc_sig.OutcomeSpan {
+        const span = self.rows.get(callee) orelse return .empty;
+        if (span.isEmpty()) return .empty;
+        if (facts.isStable(callee) and self.store.getProcSpecImmediate(caller).code_key == null) return .empty;
+        if (!sharesEmissionUnit(self.store, caller, callee)) {
+            const spec = self.store.getProcSpecImmediate(callee);
+            if (!spec.external and (!spec.module_worker or facts.isPinned(callee))) return .empty;
+        }
+        return span;
+    }
+
+    fn rowsOf(self: *const OutcomeSolver, span: arc_sig.OutcomeSpan) []const arc_sig.Outcome {
+        return self.outcomes.items[span.start..][0..span.len];
+    }
+
+    /// Note how the direct call `stmt_id` continues: at the switch that decides
+    /// its result, or by returning it.
+    fn noteContinuation(self: *OutcomeSolver, facts: OutcomeFacts, proc_id: LIR.LirProcSpecId, stmt_id: LIR.CFStmtId) SolveError!void {
+        const call = self.store.getCFStmtImmediate(stmt_id).assign_call;
+        const span = self.rowsForCall(facts, proc_id, call.proc);
+        if (span.isEmpty()) return;
+        const next = self.store.getCFStmtImmediate(call.next);
+        if (next.* == .ret) {
+            if (next.ret.value != call.target or facts.replacesFrame(proc_id, stmt_id)) return;
+            // A result with nothing counted in it carries no receipts.
+            if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(self.store.getLocal(call.target).layout_idx))) return;
+            try self.continuations.put(stmt_id, .{ .forward = @intCast(self.forwards.items.len) });
+            try self.forwards.append(self.allocator, .{ .call = stmt_id, .ret = call.next, .rows = span });
+            return;
+        }
+        const decided = try findResultSwitch(self.allocator, self.store, self.layouts, call.target, call.next, .absent) orelse return;
+        try self.continuations.put(stmt_id, .{ .decided = .{ .result_switch = decided, .rows = span } });
+    }
+
+    /// Settle what each returned call hands back against the procedure's rows.
+    /// The callee's result goes to the caller's caller as it is, so on every
+    /// outcome the procedure must hand back exactly what the callee does, and
+    /// beside it the same parameters whatever the outcome is. False when it
+    /// cannot.
+    fn settleForwards(self: *OutcomeSolver) bool {
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.forwards.items) |*forward| {
+                if (!forward.reached) continue;
+                const rows = self.rowsOf(forward.rows);
+                var on_all: arc_sig.ParamMask = std.math.maxInt(arc_sig.ParamMask);
+                var on_some: arc_sig.ParamMask = 0;
+                for (rows) |row| {
+                    const mask = (self.accum.get(row.discriminant) orelse return false).remaining_on_all_paths & ~forward.given;
+                    on_all &= mask;
+                    on_some |= mask;
+                }
+                forward.kept = on_all;
+                // The call replaces nothing that says which outcome came back,
+                // so a parameter some outcomes keep ends before it.
+                const ends = on_some & ~on_all;
+                if (ends == 0) continue;
+                for (rows) |row| self.accum.getPtr(row.discriminant).?.remaining_on_all_paths &= ~ends;
+                changed = true;
+            }
+        }
+        for (self.forwards.items) |*forward| {
+            if (!forward.reached) continue;
+            for (self.rowsOf(forward.rows)) |row| {
+                var handed_back: arc_sig.ParamMask = 0;
+                var positions = row.restituted_params;
+                while (positions != 0) : (positions &= positions - 1) {
+                    // A unit the callee hands back that the caller was not
+                    // given would be left without an owner.
+                    const param = forward.param_at[@ctz(positions)].get() orelse return false;
+                    handed_back |= arc_sig.paramBit(param).?;
+                }
+                if (self.accum.get(row.discriminant).?.remaining_on_all_paths & forward.given != handed_back) return false;
+            }
+        }
+        return true;
     }
 
     /// Solve the rows of the procedure whose statements are `proc_stmts`, with
@@ -2563,6 +2832,10 @@ const OutcomeSolver = struct {
             if (ret_layout.tag != .tag_union or layouts.getTagUnionInfo(ret_layout).variants.len < 2) return null;
         }
 
+        // Each callee this reaches solves its own callees before itself, so
+        // this enters no solve while its scratch is in use.
+        try self.solveCallees(facts, proc_id, null);
+
         returned_locals.clearRetainingCapacity();
         const dyn_result = proc.dyn_result.get();
         var has_result_constructor = dyn_result == null;
@@ -2594,6 +2867,9 @@ const OutcomeSolver = struct {
             initial |= bit;
         }
         if (initial == 0) return null;
+
+        self.continuations.clearRetainingCapacity();
+        self.forwards.clearRetainingCapacity();
 
         statement_indices.clearRetainingCapacity();
         for (proc_stmts, 0..) |stmt, index| try statement_indices.putNoClobber(stmt, @intCast(index));
@@ -2634,6 +2910,7 @@ const OutcomeSolver = struct {
                 },
                 .local, .discriminant, .list_reinterpret, .nominal => {},
             };
+            if (stmt.* == .assign_call) try self.noteContinuation(facts, proc_id, stmt_id);
             if (stmt.* != .join) continue;
             const join_point = stmt.join;
             const entry = try joins.getOrPut(join_point.id);
@@ -2721,14 +2998,64 @@ const OutcomeSolver = struct {
                     .assign_call => |assign| {
                         const callee_sig = facts.sigOf(assign.proc);
                         const args = store.getLocalSpan(assign.args);
+                        // The positions given the parameter's unit, or what
+                        // was read out of it.
+                        var given: arc_sig.ParamMask = 0;
+                        var operands_from_param: usize = 0;
                         for (0..GuardedList.borrowLen(args)) |position| {
+                            const arg = GuardedList.at(args, position);
+                            const origin = origins.originOf(arg);
+                            const from_param = origin == active_param or origins.isComponentOf(origin, active_param);
+                            operands_from_param += @intFromBool(from_param);
                             if (callee_sig.paramMode(position) != .owned) continue;
-                            if (!active.consume(&next_state.unit, GuardedList.at(args, position))) {
+                            if (from_param) {
+                                // An untracked position hands nothing back.
+                                given |= arc_sig.paramBit(position) orelse 0;
+                                if (arc_sig.paramBit(position) == null) next_state.unit = next_state.unit.meet(.components_spent);
+                            }
+                            if (!active.consume(&next_state.unit, arg)) {
                                 valid = false;
                                 break;
                             }
                         }
                         if (!valid) break;
+                        if (self.continuations.get(current)) |continuation| {
+                            const untracked = GuardedList.borrowLen(args) > arc_sig.tracked_param_count;
+                            const comes_back = given != 0 and walk.unit == .present and !untracked;
+                            switch (continuation) {
+                                .decided => |decided| {
+                                    const rows = self.rowsOf(decided.rows);
+                                    const result_switch = store.getCFStmtImmediate(decided.result_switch).switch_stmt;
+                                    const branches = store.getCFSwitchBranches(result_switch.branches);
+                                    for (0..GuardedList.borrowLen(branches)) |index| {
+                                        const branch = GuardedList.at(branches, index);
+                                        const mask = arc_sig.outcomeMaskForValue(rows, branch.value) orelse 0;
+                                        var arm = next_state;
+                                        if (comes_back and given & ~mask == 0) arm.unit = .present;
+                                        try pushNext(stack, allocator, arm, branch.body);
+                                    }
+                                    const mask = arc_sig.defaultOutcomeMask(rows, branches) orelse 0;
+                                    var arm = next_state;
+                                    if (comes_back and given & ~mask == 0) arm.unit = .present;
+                                    try pushNext(stack, allocator, arm, result_switch.default_branch);
+                                },
+                                .forward => |index| {
+                                    const forward = &self.forwards.items[index];
+                                    forward.reached = true;
+                                    const whole = given != 0 and operands_from_param == 1 and next_state.unit == .spent;
+                                    if (given != 0) {
+                                        forward.given |= param_bit;
+                                        if (whole) forward.param_at[@ctz(given)] = .some(@intCast(param_position));
+                                    }
+                                    for (self.rowsOf(forward.rows)) |row| {
+                                        const unit: EntryUnit = if (comes_back and whole and given & ~row.restituted_params == 0) .present else next_state.unit;
+                                        const entry = try bit_accum.getOrPut(row.discriminant);
+                                        entry.value_ptr.unit = if (entry.found_existing) entry.value_ptr.unit.meet(unit) else unit;
+                                    }
+                                },
+                            }
+                            continue;
+                        }
                     },
                     .assign_call_erased => |assign_stmt| {
                         // An erased call demands its closure's unit and owns
@@ -2977,7 +3304,14 @@ const OutcomeSolver = struct {
             solved_param_count += 1;
         }
 
-        return if (valid and accum.count() != 0) untouched else null;
+        if (!valid or accum.count() == 0) return null;
+        if (self.forwards.items.len != 0) {
+            if (!self.settleForwards()) return null;
+            untouched = 0;
+            var outcomes = accum.valueIterator();
+            while (outcomes.next()) |outcome| untouched |= outcome.remaining_on_all_paths;
+        }
+        return untouched;
     }
 };
 
@@ -2991,58 +3325,18 @@ fn computeOutcomeRestitution(
     rc_local: []const bool,
     consume_dead_boxes: bool,
     solution: *Solution,
-    statements_by_proc: *const ProcRows(LIR.CFStmtId),
 ) SolveError!void {
-    var all_outcomes = std.ArrayList(arc_sig.Outcome).empty;
-    errdefer all_outcomes.deinit(allocator);
-
     var solver = OutcomeSolver.init(allocator, store, layouts, rc_local, consume_dead_boxes);
     defer solver.deinit();
-
     for (0..store.procSpecCount()) |proc_index| {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
-        const proc = store.getProcSpec(proc_id);
-        if (proc.external) {
-            // Another object defines this procedure and the outcome variant
-            // it publishes; its capability is that variant's outcome table.
-            try appendPublishedOutcomes(allocator, store, proc, &all_outcomes, &solution.available_outcome_spans[proc_index]);
-            continue;
-        }
-        if (solution.isPinnedProc(proc_id) and !solution.stability_pinned.isSet(proc_index)) continue;
-        const proc_stmts = statements_by_proc.of(proc_index);
-        _ = try solver.solveProc(.{ .solution = solution }, proc_id, proc_stmts, 0) orelse continue;
-
-        // A complete table can still return no ownership unit on any path.
-        // Such a convention is identical to the base and cannot be demanded;
-        // do not publish it as a variant capability or duplicate its liveness.
-        var restituted_params: arc_sig.ParamMask = 0;
-        var capabilities = solver.accum.valueIterator();
-        while (capabilities.next()) |outcome| restituted_params |= outcome.remaining_on_all_paths;
-        if (restituted_params == 0) continue;
-
-        const start = all_outcomes.items.len;
-        var iter = solver.accum.iterator();
-        while (iter.next()) |entry| {
-            try all_outcomes.append(allocator, .{
-                .discriminant = entry.key_ptr.*,
-                .restituted_params = entry.value_ptr.remaining_on_all_paths,
-            });
-        }
-        std.mem.sort(arc_sig.Outcome, all_outcomes.items[start..], {}, outcomeLessThan);
-        solution.available_outcome_spans[proc_index] = .{
-            .start = std.math.cast(u32, start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
-            .len = std.math.cast(u32, all_outcomes.items.len - start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
-        };
-        if (@import("builtin").mode == .debug) outcome_scratch_entries += solver.escape_discriminants.items.len;
-        for (solver.escape_discriminants.items, 0..) |maybe_discriminant, stmt_index| {
-            const discriminant = maybe_discriminant.single() orelse continue;
-            const outcome = solver.accum.get(@intCast(discriminant)) orelse
-                solveInvariant("ARC outcome escape named an unreturned discriminant");
-            solution.restitution_params_by_stmt[@backingInt(proc_stmts[stmt_index])] = solver.escape_masks.items[stmt_index] & outcome.remaining_on_all_paths;
-        }
+        const entry = try solver.rows.getOrPut(proc_id);
+        if (entry.found_existing) continue;
+        entry.value_ptr.* = .empty;
+        try solver.solveCallees(.{ .solution = solution }, proc_id, solution);
+        try solver.solveRows(.{ .solution = solution }, proc_id, solution);
     }
-
-    solution.outcomes = try all_outcomes.toOwnedSlice(allocator);
+    solution.outcomes = try solver.outcomes.toOwnedSlice(allocator);
 }
 
 /// Append the outcome table an external procedure's object published with
@@ -5631,6 +5925,7 @@ const ReusedArguments = struct {
 /// takes its arguments whole instead, so that each can come back whole, and
 /// each newly demanded argument is appended.
 fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params: *HandedBackParams, outcomes: *OutcomeSolver, demanded: *std.ArrayList(u32)) SolveError!void {
+    outcomes.forgetRows();
     const containers = params.containers.items;
     for (containers) |*container| container.consumed = 0;
     for (params.reads.items) |read| {
@@ -6409,6 +6704,7 @@ const LentPart = struct {
 ///
 /// Returns whether any part was demanded.
 fn demandKeptParts(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult, outcomes: *OutcomeSolver) SolveError!bool {
+    outcomes.forgetRows();
     const allocator = solver.allocator;
     const Site = struct {
         record: u32,

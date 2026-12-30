@@ -3499,12 +3499,76 @@ const Certifier = struct {
         if (self.current_sig.outcomes.isEmpty()) return;
         const discriminant: u32 = witness: {
             if (state.result_witness == returned) if (state.result_discriminant.get()) |witnessed| break :witness witnessed;
+            if (try self.applyForwardedOutcomes(state, returned)) return;
             return self.fail("outcome-specialized return lacked an exact current result discriminant witness", .{});
         };
         const mask = self.restitutedParamsForDiscriminant(discriminant) orelse {
             return self.fail("returned discriminant {d} was absent from the proc's complete ARC outcome signature", .{discriminant});
         };
         try self.seen_outcomes.put(discriminant, {});
+        try self.returnEntryUnits(state, mask, discriminant);
+    }
+
+    /// Settle a return of a direct call's own result, whose callee handed
+    /// arguments back on some outcomes. The caller's caller learns which
+    /// outcome came back, so each of the callee's outcomes is one of this
+    /// procedure's, and hands back the parameters the callee does there and
+    /// the ones this procedure still holds. False when `returned` is no such
+    /// result.
+    fn applyForwardedOutcomes(self: *Certifier, state: *State, returned: LIR.LocalId) CertifyError!bool {
+        if (!self.isRc(returned)) return false;
+        const result = state.valueOf(returned);
+        if (result == no_value) return false;
+        const info = self.values.items[result];
+        if (info.call_outcomes.isEmpty() or info.call_refinement != null) return false;
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
+        var held: ?arc_sig.ParamMask = null;
+        for (self.sigs.outcomesOf(.{ .outcomes = info.call_outcomes })) |outcome| {
+            const mask = self.restitutedParamsForDiscriminant(outcome.discriminant) orelse {
+                return self.fail("returned discriminant {d} was absent from the proc's complete ARC outcome signature", .{outcome.discriminant});
+            };
+            var handed_on: arc_sig.ParamMask = 0;
+            var positions = outcome.restituted_params;
+            while (positions != 0) : (positions &= positions - 1) {
+                const receipt = info.call_restitution[@ctz(positions)];
+                if (receipt.unitless) continue;
+                const param_bit = for (0..GuardedList.borrowLen(params)) |position| {
+                    const bit = arc_sig.paramBit(position) orelse break null;
+                    if (self.values.items[receipt.value].origin == GuardedList.at(params, position)) break bit;
+                } else null;
+                const bit = param_bit orelse
+                    return self.fail("returned call hands back an argument that is no parameter of its caller", .{});
+                if (handed_on & bit != 0 or mask & bit == 0) {
+                    return self.fail("outcome {d} of a returned call hands back a parameter its caller does not", .{outcome.discriminant});
+                }
+                // Exactly the parameter's entry unit moved into the call, and
+                // nothing has touched the parameter since.
+                const whole = receipt.mutations.len == 1 and switch (receipt.mutations[0]) {
+                    .balance => |mutation| mutation.value == receipt.value and mutation.before == 1 and mutation.after == 0,
+                    .claims, .repeat_claims => false,
+                };
+                if (!whole or state.balanceOf(receipt.value) != 0 or
+                    !state.claimsOf(receipt.value).isEmpty() or
+                    state.holderOf(receipt.value) != no_value)
+                {
+                    return self.fail("returned call was not given the exact entry unit of a parameter it hands back", .{});
+                }
+                handed_on |= bit;
+            }
+            const rest = mask & ~handed_on;
+            if (held) |units| {
+                if (units != rest) return self.fail("outcomes of a returned call disagree on the parameters its caller holds", .{});
+            } else {
+                held = rest;
+                try self.returnEntryUnits(state, rest, outcome.discriminant);
+            }
+            try self.seen_outcomes.put(outcome.discriminant, {});
+        }
+        return true;
+    }
+
+    /// Give the caller back the entry units of the parameters in `mask`.
+    fn returnEntryUnits(self: *Certifier, state: *State, mask: arc_sig.ParamMask, discriminant: u32) CertifyError!void {
         if (mask == 0) return;
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
         for (0..GuardedList.borrowLen(params)) |position| {
@@ -3529,6 +3593,17 @@ const Certifier = struct {
                 );
             }
             try state.addBalance(value, -1);
+        }
+    }
+
+    /// Whether the procedure returns `result` from `next` on, past ARC's own
+    /// statements.
+    fn returnsResult(self: *const Certifier, result: LIR.LocalId, next: LIR.CFStmtId) bool {
+        var cursor = next;
+        while (true) {
+            const stmt = self.store.getCFStmtImmediate(cursor);
+            if (stmt.* == .ret) return stmt.ret.value == result;
+            cursor = arc_solve.rcBookkeepingNext(self.store, stmt.*) orelse return false;
         }
     }
 
@@ -8159,9 +8234,11 @@ const Certifier = struct {
                         return self.fail("outcomes reaching one switch arm disagree on returning argument position {d}", .{position});
                     }
                 }
-            } else for (receipts, 0..) |receipt, position| {
-                if ((restitutable_mask & arc_sig.paramBit(position).?) != 0 and !receipt.unitless) {
-                    return self.fail("no switch refines the outcome that returns argument position {d}", .{position});
+            } else if (self.current_sig.outcomes.isEmpty() or !self.returnsResult(target, next)) {
+                for (receipts, 0..) |receipt, position| {
+                    if ((restitutable_mask & arc_sig.paramBit(position).?) != 0 and !receipt.unitless) {
+                        return self.fail("no switch refines the outcome that returns argument position {d}", .{position});
+                    }
                 }
             }
             const info = &self.values.items[target_value];

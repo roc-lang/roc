@@ -4646,7 +4646,8 @@ pub const Program = struct {
     /// (`WorkerKey.inline_literal`) builds the expression once, and static
     /// data materialization freezes what it builds, so a read allocates
     /// nothing and the value's reference count is the static one.
-    pub fn inlineLiteralSlot(self: *Program, module_index: ModuleIndex, expr: ExprId, ty: TypeId) Allocator.Error!LIR.StaticDataId {
+    /// `discriminant` is the tag the value holds, when it is a tag union.
+    pub fn inlineLiteralSlot(self: *Program, module_index: ModuleIndex, expr: ExprId, ty: TypeId, discriminant: collections.OptionalU32) Allocator.Error!LIR.StaticDataId {
         const key: WorkerKey = .{ .inline_literal = .{ .module = module_index, .expr = expr, .ty = ty } };
         if (self.worker_ids.get(key)) |existing| return self.inline_literal_slots.get(existing).?;
         if (!self.store.isClosed(ty)) invariant("a value-form expression a body keeps has an open type");
@@ -4674,6 +4675,7 @@ pub const Program = struct {
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .some(proc),
             .layout_idx = try self.layouts.layoutOf(ty),
+            .discriminant = discriminant,
         });
         try self.inline_literal_slots.put(self.allocator, id, slot);
         return slot;

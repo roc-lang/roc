@@ -1400,9 +1400,8 @@ pub const StrMatchData = struct {
 /// A read of a static data value.
 pub const StaticDataLiteral = struct {
     id: StaticDataId,
-    /// Set only for a read of a compile-time list of copies; `none`
-    /// otherwise.
-    copies: StmtRowId(LiteralExtra) = .none,
+    /// What the value's producer knows of it; `none` when nothing below is.
+    facts: StmtRowId(LiteralExtra) = .none,
 };
 
 /// The reference-count helper of a `CFStmt.incref`, `decref`, or `free`:
@@ -1448,11 +1447,14 @@ pub const TailCallLink = enum(u32) {
 /// `TailCallLink.first_next` fits a `TailCallLink`.
 pub const max_cf_stmt_count: u32 = std.math.maxInt(u32) - 1;
 
-/// The fields of a `LiteralValue.static_data` read set only for a
-/// compile-time list of copies of one value, stored out of line.
+/// What the producer of a `LiteralValue.static_data` value knows of it,
+/// stored out of line.
 pub const LiteralExtra = struct {
     /// The statically known list length, for range proofs.
     list_len: ?u64 = null,
+    /// The discriminant of the tag a tag union value holds. The read is then
+    /// a constructor of that tag, as an `assign_tag` is.
+    discriminant: ?u32 = null,
 };
 
 /// The outer ownership units a `CFStmt.join` transfers to its body and its

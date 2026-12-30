@@ -4802,7 +4802,26 @@ pub const Builder = struct {
             .box, .box_of_zst, .list, .list_of_zst, .struct_, .closure, .erased_callable, .ptr, .hole, .dynamic => false,
         };
         if (immediate) return null;
-        return try self.program.inlineLiteralSlot(self.module, expr_id, ty);
+        const discriminant: collections.OptionalU32 = if (value_layout.tag == .tag_union)
+            try self.valueFormDiscriminant(expr_id, ty)
+        else
+            .none;
+        return try self.program.inlineLiteralSlot(self.module, expr_id, ty, discriminant);
+    }
+
+    /// The discriminant at `ty` of the tag the value-form expression
+    /// `expr_id` constructs, through its nominals and blocks.
+    fn valueFormDiscriminant(self: *Builder, expr_id: ExprId, ty: TypeId) Allocator.Error!collections.OptionalU32 {
+        var current = expr_id;
+        const label = while (true) switch (self.bodies().exprData(current)) {
+            .nominal => |nominal| current = nominal.backing_expr,
+            .block => |block| current = block.final_expr,
+            .tag => |tag| break tag.name,
+            .zero_argument_tag => |tag| break tag.name,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return .none,
+        };
+        const name = try self.program.store.internName(self.view.nameStore().tagLabelText(self.bodies().tagLabel(label)));
+        return .some(try self.program.static_descs.variantPosition(ty, name));
     }
 
     /// The compile-time root of a hoisted constant of this module, or null
@@ -9108,9 +9127,28 @@ pub const Builder = struct {
     /// A read of immutable target data. No runtime constructor exists.
     pub fn staticRead(self: *Builder, slot: LIR.StaticDataId) Allocator.Error!LocalId {
         const local = try self.closedLocal(self.program.result.static_data_values.items[@backingInt(slot)].layout_idx);
-        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
+        const facts = try self.store.addOptionalStmtRow(LIR.LiteralExtra, .{
+            .discriminant = self.program.result.static_data_values.items[@backingInt(slot)].discriminant.get(),
+        });
+        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot, .facts = facts } }, .next = undefined } });
         try self.constant_slots.put(self.allocator, local, slot);
         return local;
+    }
+
+    /// The discriminant of the tag stored constant `node` of `source` holds
+    /// at `ty`, whose representation is closed, when `value_layout` stores it
+    /// as a tag union.
+    fn storedDiscriminant(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId, value_layout: layout.Idx) Allocator.Error!collections.OptionalU32 {
+        if (self.program.result.layouts.getLayout(value_layout).tag != .tag_union) return .none;
+        const const_store = self.program.constStore(source);
+        var current = node;
+        const tag_name = while (true) switch (const_store.get(current)) {
+            .nominal => |nominal| current = nominal.backing,
+            .tag => |tag| break tag.tag_name,
+            .image => |image| break self.program.constNames(source).tagLabelText(const_store.imageRootTag(image) orelse return .none),
+            .pending, .boxy_fn, .fn_value, .crash, .checked_error, .box, .tuple, .record, .list => return .none,
+        };
+        return .some(try self.program.static_descs.variantPosition(ty, try self.program.store.internName(tag_name)));
     }
 
     fn storedDataSlot(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!LIR.StaticDataId {
@@ -9121,6 +9159,7 @@ pub const Builder = struct {
         try self.program.result.static_data_values.append(self.allocator, .{
             .initializer = .none,
             .layout_idx = value_layout,
+            .discriminant = try self.storedDiscriminant(source, node, ty, value_layout),
             .stored = .{ .module = self.program.module(source.module).key, .node = node, .plan = plan },
         });
         return slot;
@@ -9142,6 +9181,7 @@ pub const Builder = struct {
         try self.program.result.static_data_values.append(self.allocator, .{
             .initializer = .none,
             .layout_idx = value_layout,
+            .discriminant = if (kind == .tag and self.program.result.layouts.getLayout(value_layout).tag == .tag_union) .some(kind.tag) else .none,
             .parts = .{ .kind = kind, .children = owned },
         });
         return slot;

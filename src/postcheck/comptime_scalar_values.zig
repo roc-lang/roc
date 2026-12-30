@@ -43,7 +43,10 @@ pub const CompletedScalarValues = struct {
     /// with its bytes: a read lowers as the string's literal, exactly as a
     /// read restoring the stored string does.
     short_strings: StrMap,
-    /// Owns the short-string bytes.
+    /// The name of the tag each completed successful root whose value is a
+    /// tag union holds.
+    tags: StrMap,
+    /// Owns the short-string bytes and the tag names.
     arena: collections.SingleThreadArena,
 
     const Key = struct {
@@ -69,7 +72,7 @@ pub const CompletedScalarValues = struct {
 
     /// No completed values yet.
     pub fn initEmpty(allocator: Allocator) CompletedScalarValues {
-        return .{ .entries = .empty, .short_strings = .empty, .arena = collections.SingleThreadArena.init(allocator) };
+        return .{ .entries = .empty, .short_strings = .empty, .tags = .empty, .arena = collections.SingleThreadArena.init(allocator) };
     }
 
     /// Collects every completed successful root of `program` whose frozen
@@ -101,6 +104,9 @@ pub const CompletedScalarValues = struct {
             if (!slotSucceeded(program, frozen, slot)) continue;
             const data_export = exportOf(frozen, slot) orelse continue;
             const key = Key{ .module = root.module, .root = root.root };
+            if (decodeTag(program, data_export.bytes[data_export.symbol_offset..], root.role.value.plan, entry.layout_idx)) |name| {
+                try self.tags.put(allocator, key, try self.arena.allocator().dupe(u8, name));
+            }
             if (decoder.decodeShortString(data_export, data_export.bytes[data_export.symbol_offset..], data_export.symbol_offset, root.role.value.plan, entry.layout_idx)) |bytes| {
                 try self.short_strings.put(allocator, key, try self.arena.allocator().dupe(u8, bytes));
                 continue;
@@ -114,12 +120,18 @@ pub const CompletedScalarValues = struct {
     pub fn deinit(self: *CompletedScalarValues, allocator: Allocator) void {
         self.entries.deinit(allocator);
         self.short_strings.deinit(allocator);
+        self.tags.deinit(allocator);
         self.arena.deinit();
     }
 
     /// The bytes of the short string a root completed to, when it did.
     pub fn shortStringFor(self: *const CompletedScalarValues, module: checked.ModuleId, root: LIR.ComptimeProducer) ?[]const u8 {
         return self.short_strings.get(.{ .module = module, .root = root });
+    }
+
+    /// The name of the tag a root completed to, when its value is a tag union.
+    pub fn tagFor(self: *const CompletedScalarValues, module: checked.ModuleId, root: LIR.ComptimeProducer) ?[]const u8 {
+        return self.tags.get(.{ .module = module, .root = root });
     }
 
     /// Scalar immediates preserve the completed value without construction.
@@ -136,6 +148,22 @@ fn literalFitsLayout(literal: ScalarLiteral, layout_idx: layout.Idx) bool {
         .f64_literal => layout_idx == .f64,
         .dec_literal => layout_idx == .dec,
     };
+}
+
+/// The name of the tag the tag union `bytes` holds, or null when the value
+/// is of another type or not stored as a tag union itself.
+fn decodeTag(program: *const Program.Result, bytes: []const u8, plan_id: Program.ConstPlanId, layout_idx: layout.Idx) ?[]const u8 {
+    var plan = program.const_plans.items[@backingInt(plan_id)];
+    while (plan == .named) plan = program.const_plans.items[@backingInt(plan.named.backing)];
+    if (plan != .tag_union) return null;
+    const committed = program.layouts.getLayout(layout_idx);
+    if (committed.tag != .tag_union) return null;
+    const discriminant = program.layouts.getTagUnionInfo(committed).readDiscriminant(bytes.ptr);
+    for (plan.tag_union) |variant| {
+        if (variant.discriminant == discriminant) return variant.name;
+    }
+    std.debug.assert(false);
+    unreachable; // a completed tag union's discriminant is one of its plan's variants
 }
 
 const Decoder = struct {

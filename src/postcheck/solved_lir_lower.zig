@@ -6122,6 +6122,7 @@ const Lowerer = struct {
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .some(proc),
             .layout_idx = layout_idx,
+            .discriminant = try self.constructedExprDiscriminant(runtime_expr, ty, layout_idx),
         });
         try self.static_initializer_queue.append(self.allocator, .{
             .expr = runtime_expr,
@@ -6444,6 +6445,7 @@ const Lowerer = struct {
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .none,
             .layout_idx = layout_idx,
+            .discriminant = self.completedRootDiscriminant(value_root, ty, layout_idx),
             .compile_time_root = .{
                 .module = value_root.module,
                 .root = value_root.root,
@@ -6500,7 +6502,7 @@ const Lowerer = struct {
             const slot = try self.comptimeRepresentationSlot(source_slot, ty, declared_ty, self.result.store.getLocal(target).layout_idx, .value);
             return try self.result.store.addCFStmt(.{ .assign_literal = .{
                 .target = target,
-                .value = .{ .static_data = .{ .id = slot } },
+                .value = try self.staticDataRead(slot),
                 .next = next,
             } }, where.source());
         }
@@ -6522,11 +6524,50 @@ const Lowerer = struct {
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .none,
             .layout_idx = layout_idx,
+            .discriminant = self.completedRootDiscriminant(.{ .module = root.module, .root = root.root, .const_locator = root.const_locator }, ty, layout_idx),
             .compile_time_root = root,
             .representation_of = .{ .slot = source, .storage = storage },
         });
         try self.comptime_representations.put(self.allocator, key, slot);
         return slot;
+    }
+
+    /// The discriminant, at type `ty`, of the tag a completed root holds, when
+    /// `layout_idx` stores it as a tag union.
+    fn completedRootDiscriminant(self: *Lowerer, root: Common.ComptimeValueRoot, ty: Type.TypeId, layout_idx: layout.Idx) collections.OptionalU32 {
+        if (self.result.layouts.getLayout(layout_idx).tag != .tag_union) return .none;
+        const values = self.completed_scalar_values orelse return .none;
+        const name = values.tagFor(root.module, root.root) orelse return .none;
+        const tags = self.tagUnionTags(ty);
+        var found: collections.OptionalU32 = .none;
+        for (0..tags.len) |index| {
+            if (!std.mem.eql(u8, self.solved.lifted.names.tagLabelText(GuardedList.at(tags, index).name), name)) continue;
+            // A joined row holding the label at two payload types does not
+            // say which of them the value was built at.
+            if (found != .none) return .none;
+            found = .some(@intCast(index));
+        }
+        return found;
+    }
+
+    /// The discriminant of the tag `expr` constructs at type `ty`, when it is
+    /// a construction of one and `layout_idx` stores it as a tag union.
+    fn constructedExprDiscriminant(self: *Lowerer, expr: Lifted.ExprId, ty: Type.TypeId, layout_idx: layout.Idx) Common.LowerError!collections.OptionalU32 {
+        if (self.result.layouts.getLayout(layout_idx).tag != .tag_union) return .none;
+        var current = self.solved.lifted.getExpr(expr).data;
+        while (current == .nominal) current = self.solved.lifted.getExpr(current.nominal).data;
+        if (current != .tag) return .none;
+        return .some(try self.tagIndexForExpr(ty, current.tag.name, self.solved.lifted.exprSpan(current.tag.payloads)));
+    }
+
+    /// The value of a read of static data slot `slot`.
+    fn staticDataRead(self: *Lowerer, slot: LIR.StaticDataId) Common.LowerError!LIR.LiteralValue {
+        return .{ .static_data = .{
+            .id = slot,
+            .facts = try self.result.store.addOptionalStmtRow(LIR.LiteralExtra, .{
+                .discriminant = self.result.static_data_values.items[@backingInt(slot)].discriminant.get(),
+            }),
+        } };
     }
 
     const ComptimeReadTypes = struct { root: Type.TypeId, read: Type.TypeId };
@@ -6601,10 +6642,7 @@ const Lowerer = struct {
         const id = if (destination_layout == layout_idx) source_slot else try self.comptimeRepresentationSlot(source_slot, ty, declared_ty, destination_layout, .recursive_box);
         return try self.result.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
-            .value = .{ .static_data = .{
-                .id = id,
-                .copies = .none,
-            } },
+            .value = try self.staticDataRead(id),
             .next = next,
         } }, where.source());
     }
@@ -7980,10 +8018,7 @@ const Lowerer = struct {
         };
         return .{ .ret = try self.result.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
-            .value = .{ .static_data = .{
-                .id = try self.lirStaticDataFor(candidate, ty, declared_ty, layout_idx),
-                .copies = .none,
-            } },
+            .value = try self.staticDataRead(try self.lirStaticDataFor(candidate, ty, declared_ty, layout_idx)),
             .next = next,
         } }, where.source()) };
     }
