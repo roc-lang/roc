@@ -4,7 +4,6 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListMut
-import OraclePolicy
 
 ## Point writes and reads: `List.set`, `replace`, `swap`, `update`, `update!`,
 ## `update_try` and `update_try!`, which write in place when the list is
@@ -96,17 +95,13 @@ Updated(a) : {
 	v : U64,
 	fate : Fate,
 	value : Try(List(a), [OutOfBounds, Refused(U64)]),
-	measured : Star.Stats,
+	stats : Star.Stats,
 }
 
 ## Judge an update against the reference. A refusal consumes the input and
 ## the new element and returns no list.
 judge_update! : Updated(a), List(U64), ListMut.Info, ListMut.Kind(a) => ListMut.Next(a) where [a.is_eq : a, a -> Bool]
-judge_update! = |{ label, index, v, fate, value, measured }, values, info, kind| {
-	# Boxy creates and consumes the capturing updater inside the
-	# measurement, in addition to the measurement closure.
-	callback = OraclePolicy.when_boxy(1.U64, 0)
-	stats = { ..measured, allocs: measured.allocs - callback, deallocs: measured.deallocs - callback }
+judge_update! = |{ label, index, v, fate, value, stats }, values, info, kind| {
 	in_bounds = index < values.len()
 	match value {
 		Ok(result) => {
@@ -221,11 +216,7 @@ step! = |{ shape, op }, values, carried, kind| {
 			# nothing inside it.
 			witness = (kind.make)(if (i < n) ListMut.at_or_crash(values, i) else v)
 			transform = |item| if (i < n and item == witness) fresh else crash "update applied its function to the wrong element"
-			{ value, stats: measured } = Star.measure!("update", || list.update(i, transform))
-			# Boxy creates and consumes the capturing transform inside
-			# the measurement, in addition to the measurement closure.
-			callback = OraclePolicy.when_boxy(1.U64, 0)
-			stats = { ..measured, allocs: measured.allocs - callback, deallocs: measured.deallocs - callback }
+			{ value, stats } = Star.measure!("update", || list.update(i, transform))
 			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update witness")
 			if i < n {
 				result = value ?? crash "update rejected an index inside the list"
@@ -253,13 +244,13 @@ step! = |{ shape, op }, values, carried, kind| {
 				Star.mark!("update! ran")
 				if (i < n and item == witness) fresh else crash "update! applied its function to the wrong element"
 			}
-			{ value, stats: measured } = Star.measure!("update!", || list.update!(i, transform!))
+			{ value, stats } = Star.measure!("update!", || list.update!(i, transform!))
 			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update! witness")
 			widened = match value {
 				Ok(result) => Ok(result)
 				Err(OutOfBounds) => Err(OutOfBounds)
 			}
-			judge_update!({ label: "update!", index: i, v, fate: Accept, value: widened, measured }, values, info, kind)
+			judge_update!({ label: "update!", index: i, v, fate: Accept, value: widened, stats }, values, info, kind)
 		}
 		UpdateTry(pos, v, fate) => {
 			i = ListMut.resolve(pos, n)
@@ -273,9 +264,9 @@ step! = |{ shape, op }, values, carried, kind| {
 			} else {
 				Ok(fresh)
 			}
-			{ value, stats: measured } = Star.measure!("update_try", || list.update_try(i, transform))
+			{ value, stats } = Star.measure!("update_try", || list.update_try(i, transform))
 			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update_try witness")
-			judge_update!({ label: "update_try", index: i, v, fate, value, measured }, values, info, kind)
+			judge_update!({ label: "update_try", index: i, v, fate, value, stats }, values, info, kind)
 		}
 		UpdateTryEffect(pos, v, fate) => {
 			i = ListMut.resolve(pos, n)
@@ -292,9 +283,9 @@ step! = |{ shape, op }, values, carried, kind| {
 					Ok(fresh)
 				}
 			}
-			{ value, stats: measured } = Star.measure!("update_try!", || list.update_try!(i, transform!))
+			{ value, stats } = Star.measure!("update_try!", || list.update_try!(i, transform!))
 			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update_try! witness")
-			judge_update!({ label: "update_try!", index: i, v, fate, value, measured }, values, info, kind)
+			judge_update!({ label: "update_try!", index: i, v, fate, value, stats }, values, info, kind)
 		}
 		Swap(p, q) => {
 			i = ListMut.resolve(p, n)
