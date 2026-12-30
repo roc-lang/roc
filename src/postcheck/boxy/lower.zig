@@ -3634,36 +3634,36 @@ pub const Program = struct {
     /// the row's heads list, and the variable's other occurrences, such as
     /// that method's requirement, need every tag of its instance.
     pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
-        const own_tags: []const types.Tag, const own_ext: ?TypeId = switch (self.store.get(row)) {
-            .tag_union => |tag_union| .{ self.store.tagSpan(tag_union.tags), tag_union.ext },
+        // The instance usually repeats no tag, and is the remainder itself.
+        if (row == other) return row;
+        const store = &self.store;
+        const own_tags: []const types.Tag, const own_ext: ?TypeId = switch (store.get(row)) {
+            .tag_union => |tag_union| .{ store.tagSpan(tag_union.tags), tag_union.ext },
             // A caller's own row variable lists no tag and ends the row.
             .variable => .{ &.{}, row },
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder is not a tag row"),
         };
-        const extra = switch (self.store.get(other)) {
-            .tag_union => |tag_union| tag_union,
+        const other_tags = switch (store.get(other)) {
+            .tag_union => |tag_union| store.tagSpan(tag_union.tags),
             // A caller's own row variable lists no tag.
             .variable => return row,
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a row variable's checked instance is not a tag row"),
         };
-        const extra_tags = self.store.tagSpan(extra.tags);
+        // Both rows list their tags in label order, and so does the merged one.
         var tags: std.ArrayList(types.TagInput) = .empty;
         defer tags.deinit(self.allocator);
-        for (extra_tags) |tag| {
-            const listed = for (own_tags) |known| {
-                if (known.name == tag.name and known.payloads.len == tag.payloads.len) break true;
-            } else false;
-            if (!listed) try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
-        }
-        if (tags.items.len == 0) return row;
-        for (own_tags) |tag| try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
-        const store = &self.store;
-        std.mem.sort(types.TagInput, tags.items, store, struct {
-            fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
-                return s.nameLessThan(a.name, b.name);
+        try tags.ensureTotalCapacityPrecise(self.allocator, own_tags.len + other_tags.len);
+        var next: usize = 0;
+        for (other_tags) |tag| {
+            while (next < own_tags.len and own_tags[next].name != tag.name and store.nameLessThan(own_tags[next].name, tag.name)) : (next += 1) {
+                tags.appendAssumeCapacity(.{ .name = own_tags[next].name, .payloads = store.span(own_tags[next].payloads) });
             }
-        }.lessThan);
-        return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own_ext } });
+            if (next < own_tags.len and own_tags[next].name == tag.name) continue;
+            tags.appendAssumeCapacity(.{ .name = tag.name, .payloads = store.span(tag.payloads) });
+        }
+        for (own_tags[next..]) |tag| tags.appendAssumeCapacity(.{ .name = tag.name, .payloads = store.span(tag.payloads) });
+        if (tags.items.len == own_tags.len) return row;
+        return try store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own_ext } });
     }
 
     /// Bool's tags: the tag union `[False, True]` it is.

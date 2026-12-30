@@ -16794,8 +16794,9 @@ which lists no tag: `[Tb, ..err]` called at `[Tb, ..c]` with `err` instantiated
 at `[Tb, ..c]` binds `err` to that whole row, not to `c`. It holds alike for a
 template's call, a generalized local function's use, and codec evidence
 (`Program.rowWithTagsOf`).
-Substituting such a binding into the open row lists the repeated tag once, so
-the word's layout is still the actual row's. A `where` result
+Substituting such a binding into the open row, or converting the checked row in
+a scope that holds it, merges the binding's tags into the row and lists the
+repeated tag once, so the word's layout is still the actual row's. A `where` result
 opened per use is such an open row. A ground value that flows into an
 open-row destination of a generic body is re-tagged by tag name into the
 layout of the destination's descriptor (Row Coercion Primitive).

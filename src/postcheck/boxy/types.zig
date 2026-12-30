@@ -1265,6 +1265,7 @@ pub const Store = struct {
                     for (record.fields[0..record.fields.len -| 1], record.fields[@min(1, record.fields.len)..]) |prev, next| {
                         std.debug.assert(self.nameLessThan(prev.name, next.name));
                     }
+                    if (record.ext) |ext| std.debug.assert(self.get(ext) == .variable);
                 }
                 try self.keyU32(@intCast(record.fields.len));
                 for (record.fields) |field| {
@@ -1300,6 +1301,15 @@ pub const Store = struct {
                 for (items) |item| closed = closed and self.isClosed(item);
             },
             .tag_union => |tag_union| {
+                // A tag's position is its discriminant, and equal rows are
+                // equal types, so a row lists each tag once, in label order,
+                // with its remainder's tags among its own.
+                if (std.debug.runtime_safety) {
+                    for (tag_union.tags[0..tag_union.tags.len -| 1], tag_union.tags[@min(1, tag_union.tags.len)..]) |prev, next| {
+                        std.debug.assert(self.nameLessThan(prev.name, next.name));
+                    }
+                    if (tag_union.ext) |ext| std.debug.assert(self.get(ext) == .variable);
+                }
                 try self.keyU32(@intCast(tag_union.tags.len));
                 for (tag_union.tags) |tag| {
                     try self.keyU32(@backingInt(tag.name));
@@ -2068,14 +2078,14 @@ pub const Converter = struct {
                     .empty_record => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
-                // A remainder that converted to a closed record joins this
-                // row. A label both name is listed once (design.md "Hidden Row
+                // A remainder that converted to a record joins this row. A
+                // label both name is listed once (design.md "Hidden Row
                 // Instances"), and the row's own sorts first.
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .empty_record => ext = null,
-                    .record => |ext_record| if (ext_record.ext == .none) {
+                    .record => |ext_record| {
                         try fields.appendSlice(allocator, self.store.fieldSpan(ext_record.fields));
-                        ext = null;
+                        ext = ext_record.ext.get();
                     },
                     .variable => {},
                     .primitive, .tuple, .tag_union, .list, .box, .nominal, .function => invariant("a record row's remainder converted to a non-record type"),
@@ -2127,16 +2137,15 @@ pub const Converter = struct {
                     .empty_tag_union => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => children[child_index],
                 };
-                var ext_payload_copies: std.ArrayList(TypeId) = .empty;
-                defer ext_payload_copies.deinit(allocator);
+                // A remainder that converted to a tag union joins this row. A
+                // tag both name is listed once (design.md "Row Union
+                // Normalization"), and the row's own sorts first.
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .tag_union => |ext_union| {
-                        if (ext_union.ext == null) {
-                            for (self.store.tagSpan(ext_union.tags)) |tag| {
-                                try tags.append(allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
-                            }
-                            ext = null;
+                        for (self.store.tagSpan(ext_union.tags)) |tag| {
+                            try tags.append(allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
                         }
+                        ext = ext_union.ext;
                     },
                     .variable => {},
                     .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder converted to a non-tag type"),
@@ -2147,6 +2156,13 @@ pub const Converter = struct {
                         return s.nameLessThan(a.name, b.name);
                     }
                 }.lessThan);
+                var unique: usize = 0;
+                for (tags.items) |tag| {
+                    if (unique != 0 and tags.items[unique - 1].name == tag.name) continue;
+                    tags.items[unique] = tag;
+                    unique += 1;
+                }
+                tags.shrinkRetainingCapacity(unique);
                 return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = ext, .tail_node = self.tailNodeOf(module, ty, env) } });
             },
             .nominal => |nominal| return try self.nominalNode(module, nominal, children),
@@ -2905,6 +2921,45 @@ test "Boxy literal substitution shares conversion row flattening and binds field
         // whereas a root bound to a whole value consumes that value directly.
         try std.testing.expectEqual(try converter.convert(module, whole, concrete), try converter.convert(module, whole, substituted));
         try std.testing.expectEqual(try converter.convert(module, row, concrete), try converter.convert(module, row, substituted));
+    }
+}
+
+test "Boxy conversion merges a row's remainder into the row, listing a repeated tag once" {
+    const a = std.testing.allocator;
+    var canonical_names = names.CanonicalNameStore.init(a);
+    defer canonical_names.deinit();
+    const label = try canonical_names.internTagLabel("Tb");
+    var checked_store = try errorTestStore(a);
+    defer checked_store.deinit(a);
+    const tail = try checked_store.reserveSyntheticTypeRoot(a);
+    try checked_store.declareIdentityInstance(a, tail);
+    try checked_store.fillSyntheticTypeRoot(a, tail, .{ .flex = .{} });
+    const row = try checked_store.appendSyntheticPayloadRoot(a, .{ .tag_union = .{
+        .tags = try a.dupe(checked.CheckedTag, &.{.{ .name = label }}),
+        .ext = tail,
+    } });
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
+    var modules = Modules{ .allocator = a };
+    defer modules.deinit();
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+    modules.views.items[@backingInt(module)].view.canonical_names = &canonical_names;
+    var store = Store.init(a);
+    defer store.deinit();
+    const converter: Converter = .{ .store = &store, .modules = &modules };
+
+    const ta: TagInput = .{ .name = try store.internName("Ta"), .payloads = &.{} };
+    const tb: TagInput = .{ .name = try store.internName("Tb"), .payloads = &.{} };
+    const tc: TagInput = .{ .name = try store.internName("Tc"), .payloads = &.{try store.emptyRecord()} };
+    // The row is `[Tb, ..tail]`.
+    for ([_]?TypeId{ null, try store.variable(3) }) |ext| {
+        const whole = try store.intern(.{ .tag_union = .{ .tags = &.{ ta, tb, tc }, .ext = ext } });
+        const residual = try store.intern(.{ .tag_union = .{ .tags = &.{ ta, tc }, .ext = ext } });
+        for ([_]TypeId{ whole, residual }) |bound| {
+            const env: Env = .{ .module = module, .vars = &.{tail}, .bound = &.{bound} };
+            try std.testing.expectEqual(whole, try converter.convert(module, row, env));
+        }
     }
 }
 
