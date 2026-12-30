@@ -9421,7 +9421,6 @@ const Builder = struct {
             null,
             null,
             .queued,
-            null,
             self.root_demand,
         );
     }
@@ -9961,7 +9960,7 @@ const Builder = struct {
             if (dev_diagnostics.isSet(.spec_census)) {
                 const proc_base = view.names.procBase(template_ref.proc_base);
                 const name: []const u8 = if (proc_base.export_name.get()) |e| view.names.exportNameText(e) else "?";
-                std.debug.print("CENSUS_KEY\t{s}\t{x}\tev={x}\tcodec={x}\treq={x}\tcallable={s}\n", .{ name, key.bytes[0..8], spec_identity.evidence_digest.bytes[0..6], spec_identity.codec_contract_digest.bytes[0..6], spec_identity.request_fn_ty_digest.bytes[0..6], @tagName(spec_identity.callable) });
+                std.debug.print("CENSUS_KEY\t{s}\t{x}\tev={x}\treq={x}\tcallable={s}\n", .{ name, key.bytes[0..8], spec_identity.evidence_digest.bytes[0..6], spec_identity.request_fn_ty_digest.bytes[0..6], @tagName(spec_identity.callable) });
             }
         }
         resolution_profile.enter(.evidence_copy);
@@ -11125,7 +11124,6 @@ const Builder = struct {
         const identity = self.templateSpecIdentity(
             spec.template_ref,
             draft_fn.source.evidence_digest,
-            null,
             request_fn_ty,
             self.specializationTypeDigestIn(&request.types, &request.names, request_fn_ty),
         );
@@ -14474,7 +14472,6 @@ const Builder = struct {
             null,
             null,
             .queued,
-            null,
             self.root_demand,
         );
         return .{ .local = self.defFnId(def) };
@@ -18793,7 +18790,7 @@ const DraftTemplateSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftTemplateSpec) == 736);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftTemplateSpec) == 688);
 }
 
 /// Coordinator intent retained after the request graph is destroyed.
@@ -18830,7 +18827,7 @@ const SealedTemplateSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SealedTemplateSpec) == 312);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SealedTemplateSpec) == 152);
 }
 
 /// Seal a draft request's substitution with the graph sealer that seals its
@@ -19181,7 +19178,7 @@ const DraftDeferredStoredCodecRestore = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftDeferredStoredCodecRestore) == 1296);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftDeferredStoredCodecRestore) == 1280);
 }
 
 const DraftCodecLocalProcContext = struct {
@@ -20371,7 +20368,7 @@ const DraftNestedSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftNestedSpec) == 496);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftNestedSpec) == 448);
 }
 
 /// Coordinator intent for one fully graph-sealed nested specialization.

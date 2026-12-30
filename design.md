@@ -11713,8 +11713,7 @@ specialization's parameters (`lowerCallsiteIntrinsicWrapperAtNode`); Boxy
 lowers the wrapper's worker through `Codec.lowerIntrinsic`. The
 specialization's request is the callable request, so the body defers exactly
 as a call's does. A `ParseTagUnionSpec.parse` body reads its payload parsers
-from the spec value, so it lowers the same in any specialization, with or
-without a codec contract.
+from the spec value, so it lowers the same in any specialization.
 Direct-call result queries apply the intrinsic's declared result source to the
 same callable request used by call-site lowering. They do not draft the wrapper's
 placeholder body to obtain a result type.
@@ -11911,12 +11910,18 @@ Monotype consumes the same checked method shape when generating callbacks. It
 must never assume that the two state types are equal or reconstruct one from
 the other.
 
-Container format methods receive their value writers as ordinary callable
-arguments. Those generated writers retain their own prepared codec plans;
-the format method itself needs only its checked callable type and evidence,
-so its specialization does not inherit the enclosing generated-codec contract.
-Calls from that method to ordinary helpers share specializations with calls
-from scalar format methods at the same type and evidence.
+A generated-codec contract belongs to the derived body it was recorded for,
+and is never part of a callee's specialization. Everything a callee needs from
+the derived body reaches it as an ordinary argument or as evidence: a container
+format method receives its value writers as callables, `parse_tag_union`
+receives its payload parsers inside the `ParseTagUnionSpec` value, and a
+hand-written `parser_for` or `encoder_for` receives the format's methods as
+dispatch evidence. A callee that itself contains a derived codec instantiates
+that derivation's own contract. So a format method specializes by its checked
+callable type and evidence alone, and the helpers it calls are shared with
+every other caller at the same type and evidence: decoding another tag union
+type adds specializations of the procedures whose types mention it, not another
+copy of the format's string and whitespace helpers.
 
 Canonicalization records each recognized associated underscore opt-in as an
 `e_derived_method` CIR expression carrying its exact derived-method kind and the
@@ -12647,10 +12652,6 @@ boundary's components are the subjects of the contract it activates. A
 graph instantiates a contract at boundary classes it has already
 instantiated it at once: nested bodies of one derived codec share that
 instantiation unless it consulted enclosing evidence.
-Queued specialization contexts retain both the constructor and the explicit
-public value shape. Both participate in specialization identity. A constructor
-may use the structural generated-body representation, so restoring the contract
-consumes the retained public shape to preserve its nominal boundary.
 While the specialization graph is mutable, codec preparation relates the
 contract's source and frozen constructor roles to that boundary, instantiates
 both its public value shape and its explicitly checker-authored generated-body
@@ -12788,14 +12789,10 @@ transition must be marked consumed (modulo that skipped-tag exception on
 and nested transition must be consumed modulo that same skipped-tag exception on
 `.encoder` and optional compile-time `rename_field` calls omitted when
 compile-time evaluation elided source field names. A format procedure's
-specialization identity does not name the individual call edge that first reached
-it: equivalent checked call edges share one specialization, while the ordinary
-request type and checked evidence distinguish genuinely different targets. Static
-dispatch for a request type has one resolution, so every contract that prepares
-a codec-anchored call at an equal request type supplies equal edges; draft
-specialization identity for such a request is its request type, checked
-evidence, lexical context, and codec kind. Release compiler builds omit all
-consumption bits and debug audits.
+specialization identity names neither the call edge nor the contract that
+reached it: equivalent checked call edges share one specialization, while the
+ordinary request type and checked evidence distinguish genuinely different
+targets. Release compiler builds omit all consumption bits and debug audits.
 
 `GeneratedParserDefAddress` and `GeneratedEncoderDefAddress` are keyed by both
 the checked cursor `(contract_view, contract_derivation, cursor_checked_ty)`
@@ -24971,8 +24968,8 @@ that lane an early body instead: a request of a finished, unaccepted body,
 copied out of the requester's lane domain into a store of its own and shaped
 by demand exactly as acceptance shapes it. A request that depends on its
 requester's lexical context, carries evidence naming its requester's draft,
-uses a codec contract, completes on the coordinator, or may already have a
-specialization is not lowered early. The early body names its own function by
+completes on the coordinator, or may already have a specialization is not
+lowered early. The early body names its own function by
 a placeholder id. When acceptance later queues a job, the job adopts the early
 body for the same template whose request type, substitution, evidence,
 source key and demand are exactly equal, and commit maps the placeholder to
@@ -25379,9 +25376,7 @@ A template specialization miss whose open interface has dispatch or
 specialization relations applies them through the same procedure dependency
 summary an interface dependency uses, keyed by its specialization evidence, so
 independent roots requesting one template at equal interfaces expand its
-relations once. A requesting body with an instantiated codec contract relates
-the template's relations in that body instead, because the contract is part of
-their input.
+relations once.
 
 Interface summaries are immutable constraints over explicit input roots. They
 preserve unresolved variables and their defaults, row tails, variable and
@@ -26525,8 +26520,7 @@ as an immutable specialization identity.
 
 Draft commit indexes sealed specialization records by their explicit draft
 function ids, and indexes prior retained identities by the same digest bucket
-as the durable specialization store. Exact type, codec-contract, and evidence
-equality remain collision authorities. Suppressed lexical children never enter
+as the durable specialization store. Exact type and evidence equality remain collision authorities. Suppressed lexical children never enter
 that index, and equal retained identities keep the first assigned function
 slot. Commit work does not scan earlier functions or specialization tables for
 each new lambda.
@@ -26543,7 +26537,6 @@ lowering a body. A specialization request is identified by:
 const SpecIdentity = struct {
     callable: CallableIdentity,
     evidence_digest: EvidenceDigest,
-    codec_contract_digest: TypeDigest,
     request_fn_ty_digest: TypeDigest,
     request_fn_ty: TypeId,
 };
@@ -26581,16 +26574,14 @@ const SpecRecord = struct {
 ```
 
 `evidence_digest` accelerates lookup of the exact retained
-dispatch-evidence topology, and `codec_contract_digest` the exact
-lowering-only context a generated codec body requires. `request_fn_ty_digest`
+dispatch-evidence topology. `request_fn_ty_digest`
 records the closed function type REQUESTED by the call site that reserved the
 record. The digests make lookup fast, but they are not the only correctness
 check. When a digest match is found, the store must also verify the checked
-callable identity, exact evidence topology, exact codec
-contract, and exact structural equality of the closed Monotype function type.
+callable identity, exact evidence topology, and exact structural equality of the closed Monotype function type.
 Digest collisions are therefore harmless.
 
-Request, solved-view, and codec constructor/shape digests use the cached
+Request and solved-view digests use the cached
 `typeEql` equivalence. Equal types must reach the same lookup bucket even when
 their checked type ids, checked tag labels, or transparent alias paths differ.
 Full stored-type and public-interface identity digests retain their existing
@@ -26620,7 +26611,7 @@ function type. (Monotype does retain some alias-named types; what is required
 here is the sealed request type, whatever shape it has.)
 
 Two requests that agree on the checked callable, exact evidence topology,
-codec contract, and closed Monotype function type lower the same body and
+and closed Monotype function type lower the same body and
 must reuse one record. Caller provenance must not split them in the durable
 store or draft-commit index. Every content identity derived from a
 specialization obeys the same rule. A record keeps whichever requester
@@ -26894,7 +26885,7 @@ identity digest, its lookup, and its body all follow the shaped type, and two
 requests that agree on everything their body demands reuse one
 specialization. A request is not shaped when a slot is a checking error, when
 its function is also used as a value (a value's type is the program's), when
-its identity depends on its lexical context or a codec contract, when it has
+its identity depends on its lexical context, when it has
 more parameters than ARC tracks modes for (`max_demand_shaped_params`, past which
 every position is owned, while a parameter holding a hole must be borrowed), or
 when the shaped signature would hold, anywhere in an argument or the result, a
@@ -27499,9 +27490,8 @@ can resolve one, or evidence naming a local procedure) also belongs to its
 lexical owner and lexical context, so the O(1) memo never records it; each
 repeated request takes the template lookup, which reuses it only from inside
 its lexical owner and only at an equal lexical context. Only a visible local
-method makes structural evidence caller-owned: structural derivation and
-generated codec contracts select methods by type, and a local procedure that
-is not a method is reachable only through evidence that names it. The lexical
+method makes structural evidence caller-owned: structural derivation
+selects methods by type, and a local procedure that is not a method is reachable only through evidence that names it. The lexical
 context a template body inherits is the visible local procedure declaration
 contexts and any restored-function scope, never the caller's value binders: a
 template body names none of them, and each local procedure it reaches installs
@@ -41469,7 +41459,7 @@ still be open, so components that settle to one type only later can hold
 separate drafts. A specialization is keyed by its sealed request interface:
 deferred emission calls one prepared callee per sealed type and requires every
 other callee prepared for that type to be a draft of the same template, with
-equal evidence, codec contract and lexical context, whose request seals to the
+equal evidence and lexical context, whose request seals to the
 same type. Deferred emission adds nothing to the frozen graph: the generated
 recursive helper of a derived inspection, equality or hash has a callee type
 built over the sealed types emission runs at, so it is a final store type, and

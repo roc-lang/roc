@@ -292,3 +292,64 @@ test "closed specialization identity: an alias annotation lowers no extra templa
         aliased_diagnostics.specialization.nested_misses,
     );
 }
+
+/// A program that parses JSON into `types[0..count]`, one after another.
+fn jsonParsingApp(comptime declarations: []const u8, comptime types: []const []const u8, comptime count: usize) []const u8 {
+    comptime {
+        var src: []const u8 = declarations ++ "main! = |args| {\n    json = Str.join_with(args, \"\")\n";
+        for (types[0..count], 0..) |ty, index| {
+            src = src ++ std.fmt.comptimePrint(
+                "    v{d} : Try({s}, _)\n    v{d} = Json.parse(json)\n    echo!(Str.inspect(v{d}.is_ok()))\n",
+                .{ index, ty, index, index },
+            );
+        }
+        return src ++ "    Ok({})\n}\n";
+    }
+}
+
+/// The template specializations each program after the first reserves beyond
+/// the program before it, where program `n` parses the first `n` types.
+fn expectEachParsedTypeAddsAtMost(
+    comptime declarations: []const u8,
+    comptime types: []const []const u8,
+    limit: u64,
+) !void {
+    var previous: ?u64 = null;
+    inline for (1..types.len + 1) |count| {
+        const misses = (try monotypeCounters(comptime jsonParsingApp(declarations, types, count))).specialization.template_misses;
+        if (previous) |before| {
+            try std.testing.expect(misses > before);
+            if (misses - before > limit) {
+                std.debug.print("parsing type {d} added {d} specializations ({d} to {d}); the limit is {d}\n", .{ count, misses - before, before, misses, limit });
+                return error.FormatHelpersSpecializedPerParsedType;
+            }
+        }
+        previous = misses;
+    }
+}
+
+test "closed specialization identity: parsing another tag union reuses the format's helpers" {
+    // Each type adds its own `Json.parse`, `parse_tag_union` and the few
+    // procedures whose types mention it. The format's string and whitespace
+    // helpers have the same types whichever tag union is parsed.
+    try expectEachParsedTypeAddsAtMost("", &.{ "[Red, Green(U64)]", "[Up, Down(U64)]", "[Cat, Dog(U64)]" }, 12);
+}
+
+test "closed specialization identity: parsing another hand-written codec's type reuses the format's helpers" {
+    try expectEachParsedTypeAddsAtMost(
+        \\First := { raw : Str }.{
+        \\    parser_for = |encoding| |state| {
+        \\        parsed = Json.parse_str(encoding, state)?
+        \\        Ok({ value: First.{ raw: parsed.value }, rest: parsed.rest })
+        \\    }
+        \\}
+        \\Second := { raw : Str }.{
+        \\    parser_for = |encoding| |state| {
+        \\        parsed = Json.parse_str(encoding, state)?
+        \\        Ok({ value: Second.{ raw: parsed.value }, rest: parsed.rest })
+        \\    }
+        \\}
+        \\
+        \\
+    , &.{ "{ item : First }", "{ item : Second }" }, 12);
+}
