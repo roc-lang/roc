@@ -2455,8 +2455,10 @@ const Certifier = struct {
     }
 
     /// A value is live when it decides so itself, or through any of: its
-    /// holder, or all of its (nonempty) lenders. `seen` holds the values on
-    /// the current path, so a cycle is not live through itself.
+    /// holder, or all of its (nonempty) lenders. A value read out of a
+    /// container lives through its lenders only while the container still
+    /// stores it (`storedUnitGone`). `seen` holds the values on the current
+    /// path, so a cycle is not live through itself.
     ///
     /// A `false` can rest on `seen`, but a `true` never does, so each value
     /// found live is recorded for the state's liveness id. A chain of borrows
@@ -2487,12 +2489,13 @@ const Certifier = struct {
             }
             errdefer self.seen.unset(value_index);
             const holder = self.state.holderOf(value);
-            if (holder == no_value and info.lenders.len == 0) {
+            const lent = info.lenders.len != 0 and !try certifier.storedUnitGone(self.state, value);
+            if (holder == no_value and !lent) {
                 self.seen.unset(value_index);
                 return .{ .value = false };
             }
             if (holder != no_value) try items.add(holder);
-            if (info.lenders.len != 0) {
+            if (lent) {
                 try items.group(.all, info.lenders.len);
                 for (info.lenders) |lender| try items.add(lender);
             }
@@ -2505,6 +2508,57 @@ const Certifier = struct {
             if (live orelse false) self.certifier.proven_live.items[value_index] = self.state.liveness;
         }
     };
+
+    /// Whether `value` was read out of a container that no longer stores it:
+    /// every unit the container holds gave the value's slots away, and so did
+    /// every container the container itself was read out of. The value then
+    /// lives only by its own units or a holder, and can claim nothing through
+    /// the read. A container that lives by a lender or holder outside its
+    /// payload chain may still store the value there, so it counts as storing.
+    fn storedUnitGone(self: *Certifier, state: *const State, value: ValueId) Allocator.Error!bool {
+        var info = self.values.items[value];
+        // The slots a view's read addresses in the view's parent, once the
+        // walk has passed through that view.
+        var carried: ?SlotRange = null;
+        while (info.payload_source != no_value) {
+            const container = info.payload_source;
+            const container_info = self.values.items[container];
+            if (info.payload_projection.isNone() or container_info.always_live) return false;
+            const range = carried orelse self.readSlotRange(container, info.payload_projection, info.origin);
+            carried = null;
+            if (self.viewParent(state, container) orelse self.unionViewParent(state, container)) |view| {
+                carried = .{ .first = view.first + range.first, .count = range.count };
+            } else {
+                if (state.claimsOf(container).isEmpty()) return false;
+                const required = try self.requiredClaims(container) orelse return false;
+                // A claimed container keeps a conceptual unit even when its
+                // explicit balance is zero.
+                const units: u32 = @intCast(@max(state.balanceOf(container), 1));
+                var stored = false;
+                for (range.first..range.first + range.count) |slot| {
+                    const field: u32 = @intCast(slot);
+                    if (required.contains(field) and state.claimCount(container, field) < units) return false;
+                    stored = stored or required.contains(field);
+                }
+                if (!stored) return false;
+                if (state.holderOf(container) != no_value) return false;
+                if (container_info.payload_source == no_value) return container_info.lenders.len == 0;
+            }
+            info = container_info;
+        }
+        return false;
+    }
+
+    /// The ownership slots of `container` that a payload read into `target`
+    /// addresses.
+    fn readSlotRange(self: *Certifier, container: ValueId, projection: arc_dismantle.Projection, target: LIR.LocalId) SlotRange {
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[container].origin) orelse
+            return .{ .first = 0, .count = 1 };
+        return .{
+            .first = fields.slotBase(projection.first),
+            .count = self.layouts.ownershipSlotCount(self.store.getLocal(target).layout_idx),
+        };
+    }
 
     /// Records the dead value's lender/holder chain in the diagnostic for
     /// panic context.
@@ -3785,8 +3839,10 @@ const Certifier = struct {
 
         // Preserve only currently valid proof alternatives. A dead lender is
         // irrelevant while an explicit unit exists and cannot make the value
-        // live after that unit is spent.
-        var lenders_live = info.lenders.len != 0;
+        // live after that unit is spent. Neither can a container that gave
+        // the value's stored unit away, and it has nothing left to claim.
+        const unit_gone = try self.storedUnitGone(state, value);
+        var lenders_live = info.lenders.len != 0 and !unit_gone;
         for (info.lenders) |lender| {
             if (!try self.valueIsLive(state, lender)) {
                 lenders_live = false;
@@ -3806,7 +3862,7 @@ const Certifier = struct {
             _ = try self.appendSummaryDependencyReprs(state, holder, &self.provenance_holder_scratch);
         }
 
-        const payload_source: OptionalU32 = if (info.payload_source == no_value or !try self.valueIsLive(state, info.payload_source))
+        const payload_source: OptionalU32 = if (info.payload_source == no_value or unit_gone or !try self.valueIsLive(state, info.payload_source))
             .none
         else
             .of(self.repr_scratch.get(info.payload_source));
@@ -5245,8 +5301,10 @@ const Certifier = struct {
             if (seen.found_existing) continue;
             if (self.domain_values_scratch.contains(current)) return true;
             const info = self.values.items[current];
-            try self.value_reach_stack.appendSlice(self.allocator, info.lenders);
-            try self.value_reach_stack.append(self.allocator, info.payload_source);
+            if (!try self.storedUnitGone(state, current)) {
+                try self.value_reach_stack.appendSlice(self.allocator, info.lenders);
+                try self.value_reach_stack.append(self.allocator, info.payload_source);
+            }
             try self.value_reach_stack.append(self.allocator, state.holderOf(current));
         }
         return false;
@@ -5346,10 +5404,11 @@ const Certifier = struct {
                 const value = state.valueAtDense(dense);
                 if (value == no_value) continue;
                 const info = self.values.items[value];
-                if (info.payload_source != no_value and try self.valueIsLive(state, info.payload_source)) {
+                const unit_gone = try self.storedUnitGone(state, value);
+                if (info.payload_source != no_value and !unit_gone and try self.valueIsLive(state, info.payload_source)) {
                     try self.markSummaryDependencyRelevant(state, info.payload_source);
                 }
-                var lenders_live = info.lenders.len != 0;
+                var lenders_live = info.lenders.len != 0 and !unit_gone;
                 for (info.lenders) |lender| {
                     if (!try self.valueIsLive(state, lender)) {
                         lenders_live = false;
@@ -5548,9 +5607,11 @@ const Certifier = struct {
     /// cannot absorb a stored unit, so when its chain stores one every carrier
     /// on the chain joins the relevant bound positions too; otherwise the
     /// stored unit would cross the join with no local naming it. A chain of
-    /// plain borrows stores nothing and gains no carriers. At an entry jump
-    /// such a carrier lands in the frame or the summary domain by the same
-    /// region rule as every other relevant position.
+    /// plain borrows stores nothing and gains no carriers. Neither does a
+    /// selection whose stored unit is gone (`storedUnitGone`): its chain has
+    /// nothing left to pay for it. At an entry jump such a carrier lands in the
+    /// frame or the summary domain by the same region rule as every other
+    /// relevant position.
     fn addProvenanceCarriers(self: *Certifier, state: *const State) Allocator.Error!void {
         self.provenance_carrier_scratch.clearRetainingCapacity();
         self.repr_scratch.clearRetainingCapacity();
@@ -5563,6 +5624,7 @@ const Certifier = struct {
         var index: usize = 0;
         while (index < self.relevant_bound_scratch.items.len) : (index += 1) {
             const value = state.valueAtDense(self.relevant_bound_scratch.items[index]);
+            if (try self.storedUnitGone(state, value)) continue;
             const reaches_carried = reach: {
                 var link = self.values.items[value].payload_source;
                 while (link != no_value) : (link = self.values.items[link].payload_source) {
@@ -5603,6 +5665,7 @@ const Certifier = struct {
             if (value == no_value or self.values.items[value].payload_source == no_value) continue;
             if (!self.holdsNoOwnership(state, value)) continue;
             if (!self.payloadChainStoresOwnership(state, value)) continue;
+            if (try self.storedUnitGone(state, value)) continue;
             var reaches_carried = false;
             var probe = self.values.items[value].payload_source;
             while (probe != no_value) : (probe = self.values.items[probe].payload_source) {
@@ -7518,11 +7581,7 @@ const Certifier = struct {
     ) CertifyError!bool {
         try self.settleNegativeClaims(state);
         var container = read_container;
-        const read_fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[container].origin);
-        var range: SlotRange = if (read_fields) |fields| .{
-            .first = fields.slotBase(projection.first),
-            .count = self.layouts.ownershipSlotCount(self.store.getLocal(target).layout_idx),
-        } else .{ .first = 0, .count = 1 };
+        var range = self.readSlotRange(container, projection, target);
         var steps: usize = 0;
         while (self.viewParent(state, container) orelse self.unionViewParent(state, container)) |view| {
             steps += 1;
@@ -12515,6 +12574,44 @@ test "certify flags a double take of one field" {
     const body = try fieldReadStmt(&f, first, pair, 0, read_again);
     _ = try f.addProc(&.{pair}, body, .i64);
     try testing.expectError(error.Certification, f.certify());
+}
+
+/// Takes one field of a pair and releases it, reading it before or after that
+/// release while the pair still holds its other field. With `across_join`, the
+/// release and the read are in the body of a join.
+fn certifyTakenFieldRead(read: enum { before_release, after_release }, across_join: bool) CertifyError!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const pair = try f.local(f.pair_str);
+    const taken = try f.local(.str);
+    const sibling = try f.local(.str);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+    const result_assign = try f.assignI64(result, try f.ret(result));
+    var body = try takeFieldStmt(&f, sibling, pair, 1, try f.decrefStmt(sibling, .str, result_assign));
+    if (read == .after_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = taken, .next = body } }, .test_fixture);
+    body = try f.decrefStmt(taken, .str, body);
+    if (read == .before_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = taken, .next = body } }, .test_fixture);
+    if (across_join) {
+        const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        body = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = LIR.LocalSpan.empty(),
+            .body = body,
+            .remainder = try takeFieldStmt(&f, taken, pair, 0, jump),
+        } }, .test_fixture);
+    } else {
+        body = try takeFieldStmt(&f, taken, pair, 0, body);
+    }
+    _ = try f.addProc(&.{pair}, body, .i64);
+    try f.certify();
+}
+
+test "certify rejects reading a taken field after its release" {
+    for ([_]bool{ false, true }) |across_join| {
+        try certifyTakenFieldRead(.before_release, across_join);
+        try testing.expectError(error.Certification, certifyTakenFieldRead(.after_release, across_join));
+    }
 }
 
 test "certify accepts a take consumed by an owned call argument" {

@@ -35202,6 +35202,14 @@ against the borrow typing rules:
   exact ownership path when the enclosing loop is summarized again. Copying
   reachable frame values therefore also copies the carrier bindings of their
   payload sources, including field reads defined inside an exited region.
+- a value read out of a container lives through that container only while the
+  container still stores it. Once every unit of the container has given the
+  value's slots away, and the containers it was itself read out of have too,
+  the value lives only by its own units or a holder: reading it after its own
+  release is a use after death even while sibling fields keep the container
+  alive. A join summary therefore records no lender or payload source for it,
+  so a field taken on one path and a default built on the other reach the join
+  in one state, and consecutive defaulted fields do not double the entry states
 - no join discards a lifetime proof; a group-count threshold must never
   discard provenance and manufacture a borrowed entry with no owner. Valid
   incoming paths with different lenders join to a value that needs every one
