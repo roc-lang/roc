@@ -13693,9 +13693,9 @@ a single procedure-body boundary. Each emitted inline body binds its own LIR
 locals; two specializations can read the same lifted binder at different
 callable representations. Only its explicit arguments and captures import
 values from the caller. A body whose loop control is not owned by a loop
-inside it remains a procedure. A body that holds a `return`, as every use of `?` leaves one, inlines like any other: the
-`return` delivers the call's result (`Plan.bodyReturns`, below), and lowering
-the body once copies nothing. A
+inside it remains a procedure. A body that holds a `return`, as every use of
+`?` leaves one, inlines like any other: the `return` delivers the call's
+result (`Plan.bodyReturns`, below), and lowering the body once copies nothing. A
 cycle of direct calls among closed candidate bodies (a strongly connected
 component of that call graph, or a body that calls itself) is kept from
 inlining without bound, decided before lowering: leaving one member a
@@ -13774,13 +13774,12 @@ since functions that lower alike keep one procedure.
 
 A crossing call stays a call when it is cold or demand-shaped, when the callee
 is already being inlined around it (recursion), when the callee's body holds a
-`return` or is a layout-resolved Builtin wrapper, when the body has more than `200` lifted
-expressions, or when the bodies crossing calls copy into one procedure would
-exceed `65536` expressions together. Both sizes count as the single-use bounds
-do. The body of a crossing call is one of
-several copies, so a body the program calls once is not inlined beneath it for
-being called once, which would lower that body once per copy; it can still
-cross there itself.
+`return` or is a layout-resolved Builtin wrapper, when the body has more than
+`200` lifted expressions, or when the bodies crossing calls copy into one
+procedure would exceed `65536` expressions together. Both sizes count as the
+single-use bounds do. The body of a crossing call is one of several copies, so
+a body the program calls once is not inlined beneath it for being called once,
+which would lower that body once per copy; it can still cross there itself.
 
 The call graph's components come from Lambda Solved (`fn_groups`). A body is
 indexed for crossing queries when a query first reads it, so a procedure whose
