@@ -4024,8 +4024,8 @@ fn resultRowIsOpen(graph: *InstGraph, ret: NodeId) Allocator.Error!bool {
 }
 
 /// Relate a procedure's checked root to a request for it, and return the node
-/// its specialization has: the root, or, when the request's result row is
-/// wider than the root's own closed one, the root at the request's result
+/// its specialization has: the root, or, when the request's result is wider
+/// than the root's own at a closed row, the root at the request's result
 /// (design.md "Closed Result Rows At Template Boundaries"). A request carrying
 /// generated-private evidence is related through its checked-source interface
 /// first, so a slot the checked signature leaves polymorphic takes its public
@@ -18234,8 +18234,8 @@ const DraftCallableBindingCallee = struct {
     template: checked.CallableEvalTemplateId,
     fn_node: NodeId,
     /// The node the value is restored at: the request, or the binding's own
-    /// function type when the request's result row is wider than the
-    /// binding's own closed one (design.md "Closed Result Rows At Template
+    /// function type when the request's result is wider than the binding's
+    /// own at a closed row (design.md "Closed Result Rows At Template
     /// Boundaries").
     value_fn_node: NodeId,
     evidence: []const SpecEvidence,
@@ -18722,7 +18722,7 @@ fn runtimeDemandGuardFrameSetsEql(
 
 /// Whether a recursive reference's request joins the interface of the
 /// specialization in progress it names. A reference at the function's own
-/// closed result row, inside a specialization that returns a wider one,
+/// result, inside a specialization that returns a wider one at a closed row,
 /// requests the function at its own row instead (design.md "Closed Result
 /// Rows At Template Boundaries").
 fn recursiveRequestJoins(graph: *InstGraph, active_fn: NodeId, request_fn: NodeId) Allocator.Error!bool {
@@ -23982,6 +23982,7 @@ const BodyRowCopy = struct {
                 .expect,
                 => continue,
             };
+            if (expr.data != .typed_boundary and !Ast.returnedValueArrives(self, value)) continue;
             const destination = if (expr.data == .return_) expr.data.return_.target else expr.ty;
             try self.row_join_edges.append(allocator, .{ .value = self.copiedExprType(value), .destination = destination });
         }
@@ -23997,7 +23998,9 @@ const BodyRowCopy = struct {
         }
         for (0..self.counts.stmts) |index| {
             switch (rowAt(rows.stmts, index)) {
-                .return_ => |ret| try self.row_join_edges.append(allocator, .{ .value = self.copiedExprType(ret.value), .destination = ret.target }),
+                .return_ => |ret| if (Ast.returnedValueArrives(self, ret.value)) {
+                    try self.row_join_edges.append(allocator, .{ .value = self.copiedExprType(ret.value), .destination = ret.target });
+                },
                 .uninitialized,
                 .let_,
                 .expr,
@@ -24012,11 +24015,16 @@ const BodyRowCopy = struct {
 
     /// The type of one of this copy's expressions.
     fn copiedExprType(self: *const BodyRowCopy, id: Ast.ExprId) Type.TypeId {
+        return self.getExpr(id).ty;
+    }
+
+    /// One of this copy's expressions, once every row is in place.
+    pub fn getExpr(self: *const BodyRowCopy, id: Ast.ExprId) Ast.Expr {
         const index = @backingInt(id) -% self.ids.expr_start;
         if (index >= self.counts.exprs + self.nominal_backing_exprs) {
             Common.invariant("Monotype body copy join edge read an expression outside its body");
         }
-        return rowAt(self.rows.exprs, index).ty;
+        return rowAt(self.rows.exprs, index);
     }
 
     fn copyPatData(ids: *const FinalIdOffsets, data: DraftPatData, tape: *Tape) Ast.PatData {
@@ -43085,8 +43093,8 @@ const BodyContext = struct {
         // contain unresolved payload cells here, so materializing it as a
         // Monotype TypeId would emit an incomplete output.
         //
-        // A direct call whose callee's closed result row the expected row
-        // includes is requested at the expected result, so the callee is
+        // A direct call whose callee's result holds a closed row that the
+        // expected row includes is requested at the expected result, so the callee is
         // specialized at the row its result flows into (design.md "Closed
         // Result Rows At Template Boundaries").
         const widens_closed_result = try self.directCallWidensClosedResult(checked_expr, call, expected_node);
@@ -45463,8 +45471,8 @@ const BodyContext = struct {
 
     /// Relate a procedure template's checked function type to the Monotype
     /// type a specialization requests, and return the specialization's
-    /// function node. Its result is the request's when that row is wider than
-    /// the template's own closed one (design.md "Closed Result Rows At
+    /// function node. Its result is the request's when that is wider than the
+    /// template's own at a closed row (design.md "Closed Result Rows At
     /// Template Boundaries").
     fn relateCheckedFunctionToRequest(
         self: *BodyContext,

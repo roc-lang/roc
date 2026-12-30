@@ -226,11 +226,14 @@ const Joins = struct {
     }
 
     /// Relate the children of two classes' structures, as unification of
-    /// one instance of each relates them.
+    /// one instance of each relates them. Unification relates only two types of
+    /// one kind, so an edge between values that both exist joins nothing else.
     fn relateStructure(self: *Joins, merged: *Class, left: Class, right: Class) Allocator.Error!void {
         const left_content = self.content(left.rep);
         const right_content = self.content(right.rep);
-        if (std.meta.activeTag(left_content) != std.meta.activeTag(right_content)) return;
+        if (std.meta.activeTag(left_content) != std.meta.activeTag(right_content)) {
+            Common.invariant("a row join edge related Monotypes of two kinds");
+        }
         const view = self.types.view();
         switch (left_content) {
             .primitive, .zst, .hole, .erased => {},

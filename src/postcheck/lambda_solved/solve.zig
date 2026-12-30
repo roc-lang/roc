@@ -58,6 +58,7 @@ const check = @import("check");
 
 const Common = @import("../common.zig");
 const RowJoins = @import("row_joins.zig");
+const Mono = @import("../monotype/ast.zig");
 const AnyAll = collections.AnyAll;
 const WriteFirstSlice = collections.WriteFirstSlice;
 const MonoType = @import("../monotype/type.zig");
@@ -2768,19 +2769,13 @@ const Solver = struct {
         return null;
     }
 
-    /// Terminal expressions retain their checked type for structural consumers,
-    /// but produce no value that can flow into a return destination. That
-    /// includes a block SpecConstr terminated: its final `unreachable` follows
-    /// a statement that never completes. Every other returned value is
-    /// unified with its destination: a tag row the value carries and the row
-    /// it flows into become one row holding both rows' tags, so the value
-    /// already has the destination's representation and nothing converts it
-    /// (design.md "Row Joins").
+    /// Every returned value that reaches its destination
+    /// (`Mono.returnedValueArrives`) is unified with it: a tag row the value
+    /// carries and the row it flows into become one row holding both rows'
+    /// tags, so the value already has the destination's representation and
+    /// nothing converts it (design.md "Row Joins").
     fn relateReturnedExpr(self: *Solver, value: Lifted.ExprId, target: Type.TypeVarId) Allocator.Error!void {
-        const data = self.lifted.exprs[@backingInt(value)].data;
-        const tag = std.meta.activeTag(data);
-        if (tag == .crash or tag == .checked_error or tag == .comptime_exhaustiveness_failed or tag == .@"unreachable") return;
-        if (tag == .block and self.lifted.exprs[@backingInt(data.block.final_expr)].data == .@"unreachable") return;
+        if (!Mono.returnedValueArrives(&self.lifted, value)) return;
         try self.unify(self.inferredExpr(value), target);
     }
 
@@ -8287,6 +8282,52 @@ test "a program solves its bodies once whether or not a row join can change a ro
         try std.testing.expectEqual(joins, solver.row_joined.isSet(@backingInt(narrow)));
         try std.testing.expectEqual(@as(usize, if (joins) 2 else 1), (try solver.shapeContent(solver.inferredExpr(value))).tag_union.count());
     }
+}
+
+test "a rejected value returned into a row joins nothing to it" {
+    // design.md "Row Joins": a value that never arrives makes no edge, so its
+    // type does not stand for its destination's, and an edge into that same
+    // destination still joins the rows inside its payloads.
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    var lifted_owned = true;
+    errdefer if (lifted_owned) lifted.deinit();
+    const first = try lifted.names.internTagLabel("First");
+    const second = try lifted.names.internTagLabel("Second");
+    const outer = try lifted.names.internTagLabel("Outer");
+    const narrow = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = first, .checked_name = first, .payloads = .empty() },
+    }) });
+    const wide = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = first, .checked_name = first, .payloads = .empty() },
+        .{ .name = second, .checked_name = second, .payloads = .empty() },
+    }) });
+    const narrow_outer = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = outer, .checked_name = outer, .payloads = try lifted.types.addSpan(&.{narrow}) },
+    }) });
+    const wide_outer = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = outer, .checked_name = outer, .payloads = try lifted.types.addSpan(&.{wide}) },
+    }) });
+    const unit = try lifted.types.add(.zst);
+    var symbols: Common.SymbolGen = .{};
+    const rejected = try lifted.addExpr(.{ .ty = unit, .data = .{ .checked_error = try lifted.addStringLiteral("rejected") } });
+    const rejected_return = try lifted.addExpr(.{ .ty = wide_outer, .data = .{ .return_ = .{ .value = rejected, .target = wide_outer } } });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = rejected_return }, .ret = wide_outer });
+    // Only type flow is under test; no execution reads this value.
+    const value = try lifted.addExpr(.{ .ty = narrow_outer, .data = .uninitialized });
+    const widened = try lifted.addExpr(.{ .ty = wide_outer, .data = .{ .row_widen = .{ .value = value } } });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = widened }, .ret = wide_outer });
+    var program = Ast.Program.init(allocator, lifted);
+    lifted_owned = false;
+    lifted = undefined;
+    defer program.deinit();
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
+    var solver = try solveProgram(allocator, &program, .binding_groups, null, null);
+    defer solver.deinit();
+    for ([_]MonoType.TypeId{ narrow, wide, narrow_outer, wide_outer }) |ty| {
+        try std.testing.expect(solver.row_joined.isSet(@backingInt(ty)));
+    }
+    try std.testing.expect(!solver.row_joined.isSet(@backingInt(unit)));
 }
 
 test "expressions and patterns no function body reaches share one type per Monotype" {

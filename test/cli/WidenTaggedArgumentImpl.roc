@@ -98,6 +98,12 @@ closed = |c| {
 	}
 }
 
+# The matched argument itself.
+keep = |c| match c {
+	Red => c
+	Blue => c
+}
+
 # Through another such function.
 through = |c| wrap(c)
 
@@ -141,6 +147,28 @@ wide_closed = |c| closed(c)
 
 wide_through : [Red, Blue] -> [One([Red, Blue, Green]), Three(U64)]
 wide_through = |c| through(c)
+
+# The call is itself a payload of the tag that is returned.
+wide_slot : [Red, Blue] -> [Out([One([Red, Blue, Green]), Three(U64)]), More]
+wide_slot = |c| Out(wrap(c))
+
+wide_slot_keep : [Red, Blue] -> [Out([Red, Blue, Green])]
+wide_slot_keep = |c| Out(keep(c))
+
+wide_slot_deep : [Red, Blue] -> [Out([In([One([Red, Blue, Green])]), More])]
+wide_slot_deep = |c| Out(In(wrap(c)))
+
+wide_slot_try : [Red, Blue] -> Try([One([Red, Blue, Green])], [Bad])
+wide_slot_try = |c| Ok(wrap(c))
+
+wide_slot_method : Held -> [Out([One([Red, Blue, Green]), Two])]
+wide_slot_method = |h| Out(h.status())
+
+wide_slot_local : [Red, Blue] -> [Out([One([Red, Blue, Green])])]
+wide_slot_local = |c| {
+	local = |x| wrap(x)
+	Out(local(c))
+}
 
 describe : a -> [One([Red, Blue, Green]), Three(U64), Two] where [a.status : a -> [One([Red, Blue]), Two]]
 describe = |x| x.status()
@@ -204,6 +232,18 @@ expect show(wide_through(Blue)) == "One(Blue)"
 expect show(direct_status(held)) == "One(Blue)"
 
 expect show(describe(held)) == "One(Blue)"
+
+expect Str.inspect(wide_slot(Blue)) == "Out(One(Blue))"
+
+expect Str.inspect(wide_slot_keep(Blue)) == "Out(Blue)"
+
+expect Str.inspect(wide_slot_deep(Blue)) == "Out(In(One(Blue)))"
+
+expect Str.inspect(wide_slot_try(Blue)) == "Ok(One(Blue))"
+
+expect Str.inspect(wide_slot_method(held)) == "Out(One(Blue))"
+
+expect Str.inspect(wide_slot_local(Blue)) == "Out(One(Blue))"
 
 # The same functions at a nominal type, beside the wider uses.
 expect Str.inspect(wrap(paint)) == "One(paint blue)"

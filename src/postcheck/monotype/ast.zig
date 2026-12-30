@@ -2271,7 +2271,8 @@ pub const ProgramView = struct {
 /// One relation between a value's Monotype and its destination's that may
 /// relate two different Monotypes, so a row join may change a row through it
 /// (design.md "Row Joins"): a row widening, a typed boundary, a `return` and
-/// its function's result, and a nominal expression's or pattern's backing and
+/// its function's result, unless the value never arrives
+/// (`returnedValueArrives`), and a nominal expression's or pattern's backing and
 /// its named type's backing. Every program records one for each of these it
 /// holds when it creates or rewrites it, and Lambda Solved finds the
 /// row-joined Monotypes from them (`RowJoins.joinedTypes`).
@@ -2280,13 +2281,81 @@ pub const RowJoinEdge = struct {
     destination: Type.TypeId,
 };
 
+/// Whether a widened or returned value reaches its destination. A terminal
+/// expression keeps its checked type for structural consumers but produces no
+/// value, so its type need not agree with the destination's and the two are
+/// never related. That includes a block SpecConstr terminated: its final
+/// `unreachable` follows a statement that never completes. `exprs` reads an
+/// expression by id (`getExpr`).
+pub fn returnedValueArrives(exprs: anytype, value: ExprId) bool {
+    return switch (exprs.getExpr(value).data) {
+        .crash, .checked_error, .comptime_exhaustiveness_failed, .@"unreachable" => false,
+        .block => |block| exprs.getExpr(block.final_expr).data != .@"unreachable",
+        .local,
+        .unit,
+        .int_lit,
+        .frac_f32_lit,
+        .frac_f64_lit,
+        .dec_lit,
+        .str_lit,
+        .bytes_lit,
+        .static_data_candidate,
+        .comptime_value,
+        .list,
+        .tuple,
+        .record,
+        .record_update,
+        .tag,
+        .nominal,
+        .let_,
+        .lambda,
+        .def_ref,
+        .fn_def,
+        .fn_ref,
+        .call_value,
+        .call_proc,
+        .low_level,
+        .field_access,
+        .tuple_access,
+        .structural_eq,
+        .structural_hash,
+        .match_,
+        .if_,
+        .uninitialized,
+        .uninitialized_payload,
+        .if_initialized_payload,
+        .try_sequence,
+        .try_record_sequence,
+        .loop_,
+        .break_,
+        .continue_,
+        .join_point,
+        .jump,
+        .return_,
+        .typed_boundary,
+        .row_widen,
+        .dbg,
+        .expect_err,
+        .literal_rejected,
+        .expect,
+        => true,
+    };
+}
+
+/// The edge between a widened or returned value and its destination, if the
+/// value reaches it.
+fn returnedValueJoinEdge(program: anytype, value: ExprId, destination: Type.TypeId) ?RowJoinEdge {
+    if (!returnedValueArrives(program, value)) return null;
+    return .{ .value = program.getExpr(value).ty, .destination = destination };
+}
+
 /// The join edge `expr` makes, reading its children's types from `program`
 /// (a Monotype or lifted program).
 pub fn exprRowJoinEdge(program: anytype, expr: Expr) ?RowJoinEdge {
     return switch (expr.data) {
-        .row_widen => |widen| .{ .value = program.getExpr(widen.value).ty, .destination = expr.ty },
+        .row_widen => |widen| returnedValueJoinEdge(program, widen.value, expr.ty),
         .typed_boundary => |boundary| .{ .value = program.getExpr(boundary.value).ty, .destination = expr.ty },
-        .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
+        .return_ => |ret| returnedValueJoinEdge(program, ret.value, ret.target),
         // A nominal value is solved against its named type's backing; a
         // named type without one, and a compiler-generated `Fields` or
         // `Field` backing, leave it unrelated.
@@ -2375,7 +2444,7 @@ pub fn patRowJoinEdge(program: anytype, pat: Pat) ?RowJoinEdge {
 /// The join edge `stmt` makes.
 pub fn stmtRowJoinEdge(program: anytype, stmt: Stmt) ?RowJoinEdge {
     return switch (stmt) {
-        .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
+        .return_ => |ret| returnedValueJoinEdge(program, ret.value, ret.target),
         .uninitialized,
         .let_,
         .expr,

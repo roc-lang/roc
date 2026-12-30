@@ -16738,7 +16738,10 @@ Monotype to a different destination Monotype only at the join edges named
 above, which the lifted program holds explicitly: a `row_widen` and its
 value, a `typed_boundary` and its value, a `return` and its function's
 result, and a nominal expression's or pattern's backing and its named type's
-backing. Every other relation relates two occurrences of one Monotype, or two
+backing. A widened or returned value that never arrives, such as a call the
+checker rejected, makes no edge and is not unified with its destination
+(`returnedValueArrives`), because its type need not agree with it. Every other
+relation relates two occurrences of one Monotype, or two
 types an edge already relates. A named type meeting a type that is not named
 relates through its backing (as does a transparent alias), and its rows are
 its backing's, so only the backing's relation can join a row. Every pass
@@ -17590,9 +17593,10 @@ and `lir_inline_test.zig` executes both lowering strategies with leak checking.
 
 ### Closed Result Rows At Template Boundaries
 
-A procedure template whose checked result row is CLOSED may be requested at a
-row that INCLUDES it: the same tags with usable payloads, plus others, at the
-result itself or at a tag payload under it. The template is specialized once
+A procedure template whose checked result holds a CLOSED row may be requested
+at a row that INCLUDES it: the same tags with usable payloads, plus others. The
+closed row is the result itself or a tag payload under it, whether or not the
+rows around it are closed. The template is specialized once
 per distinct row its result flows into, and the specialization returns the
 REQUEST's row while everything else in it keeps the template's own
 (`functionAtRequestResult`): its function type is the checked root's
@@ -17648,7 +17652,9 @@ row like any other value. A construction builds only
 its own row: each payload whose type is not already the destination's slot
 for it must take that slot by the same rule, so `Err(tag)` forwarding a
 parameter whose row the `?` result widens is not lowered at the result's
-cell. A value that is not such a call—a read of a value, whose row every use
+cell. When every payload does, relating the construction to the destination
+keeps a payload call's request at its own row, apart from the wider slot the
+call is then lowered at (`directCallTakesWiderNode`). A value that is not such a call—a read of a value, whose row every use
 shares, or a call through a function value—keeps its own row and is widened
 into the destination by a `row_widen`, which Lambda Solved joins (Row Joins).
 
