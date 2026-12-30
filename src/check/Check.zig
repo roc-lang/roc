@@ -12751,7 +12751,7 @@ fn isListedRowLabel(occurrences: []const RowLabelOccurrence, part: u32, index: u
 fn redirectEmptiedRowPart(self: *Self, part_var: Var, ext: Var) Allocator.Error!void {
     const part_rank = self.types.resolveVar(part_var).desc.rank;
     const ext_resolved = self.types.resolveVar(ext);
-    try self.types.setDescRank(ext_resolved.desc_idx, part_rank.min(ext_resolved.desc.rank));
+    try self.types.lowerClassRank(ext_resolved.desc_idx, part_rank);
     try self.types.dangerousSetVarRedirect(.row_union_normalization, part_var, ext);
 }
 
@@ -28119,9 +28119,7 @@ fn publishBoundaryPredeclaredSchemes(self: *Self, roots: []const BoundaryRoot) v
 /// through a reference back to it, has no scheme until that group's boundary
 /// quantifies the variable, which then relates the member's uses too.
 fn relateGroupPredeclaredUses(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!bool {
-    // Ranks settle before they say which boundary quantifies a slot.
     const leads_out = self.topGroupLeadsOut();
-    if (leads_out and env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
 
     var related = false;
     for (roots) |root| {
@@ -30040,7 +30038,7 @@ fn pinVarAtRank(self: *Self, obligation_var: Var, boundary_rank: Rank, env: *Env
     if (resolved.desc.rank != .generalized and
         @backingInt(resolved.desc.rank) > @backingInt(boundary_rank))
     {
-        try self.types.setDescRank(resolved.desc_idx, boundary_rank);
+        try self.types.lowerClassRank(resolved.desc_idx, boundary_rank);
         try env.var_pool.addVarToRank(resolved.var_, boundary_rank);
     }
 }
@@ -57836,13 +57834,6 @@ fn defaultBoundaryPoolLiterals(
     env: *Env,
     start: usize,
 ) std.mem.Allocator.Error!usize {
-    // A literal this boundary's pool holds at its own rank may still belong
-    // to an enclosing scope: unification lowers only the rank of the class
-    // it merges, so a literal passed to a captured function keeps this rank
-    // until the enclosing structure's rank reaches it. Propagate those ranks
-    // first, so only literals the boundary will quantify are defaulted here.
-    if (env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
-
     // Capture can add scheme requirement relations, so the protection set is
     // collected again for defaulting.
     try self.collectBoundaryReachableVars(roots);
@@ -69254,8 +69245,8 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env) Allocator.Error!void {
 }
 
 /// A row no binding reaches is still supplied by the enclosing scope if it
-/// escaped through a capture. Only the current pool's adjusted, owned rows
-/// can be bounded here (design.md "Methods On Open Rows").
+/// escaped through a capture. Only the rows the current pool owns can be
+/// bounded here (design.md "Methods On Open Rows").
 fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
     if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return;
     std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
@@ -69285,7 +69276,6 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
 
     // Numeric ranks alone do not identify a pool. Another definition can
     // be suspended at the same rank; decide only members of this boundary.
-    try self.generalizer.adjustEscapes(&env.var_pool);
     var decided = false;
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const row = self.types.resolveVarWord(pool_var);

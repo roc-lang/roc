@@ -7326,14 +7326,27 @@ node's original inner-scope rank. The child-rank reduction cannot move a capture
 type back into an inner scope. Independent inner-scope variables remain eligible
 for generalization; captured variables wait for their owning boundary.
 
-Unification lowers the rank of the class it merges, not of that class's
-children, so until rank adjustment runs a variable can sit at a boundary's
-rank while an enclosing scope's type reaches it: in `|f| { k = || f(1) ... }`
-the literal's type is the parameter of the captured `f`, yet it was created
-in `k`'s scope. Every decision a boundary makes about the variables it owns
-therefore propagates the enclosing scopes' ranks first
-(`Generalizer.adjustEscapes`): literal defaulting defaults only literals the
-boundary will quantify, and open-row decisions decide only rows it owns.
+Ranks never increase going deeper: a variable belongs to the outermost scope
+whose type reaches it. In `|f| { k = || f(1) ... }` the literal's type is
+created in `k`'s scope but is the parameter of the captured `f`, so it belongs
+to the enclosing function. Every write that lowers a class therefore lowers the
+parts of its type with it, before anything reads them (`Store.lowerPartRanks`).
+A merge does so when either side belongs to an outer scope, and the merged class
+takes the lowest rank the two classes hold when they merge, which relating
+their parts can have lowered first when a type reaches itself. The walk stops at
+a part whose rank is already low enough, so a class is visited once for each
+scope its variable moves out through.
+
+A boundary's decision about a variable of its own rank is thus about a variable
+no enclosing scope's type reaches: whether a record tail closes, which value a
+literal defaults to, what a method call, a tuple access or a destructured field
+on an undecided type means. An enclosing scope's variable waits for that scope,
+where a later use can still decide it. Every generalization asserts the rule in
+debug builds (`Store.debugAssertPartRanks`). It has two exceptions. A rigid
+keeps its annotation's rank until a boundary's rank adjustment, since that rank
+says which annotation chose it. A scheme's rank lowers nothing: a scheme
+already quantifies every variable it means to, and a part at an ordinary rank is
+one its uses share.
 
 A rank is 13 bits, so `Rank.deepest` is 8,191 and source can nest at most
 8,190 generalization scopes below the outermost rank. A scope the checker
@@ -18922,16 +18935,15 @@ innermost enclosing root still prospective, or to none. At the owner's
 generalization boundary,
 `captureSchemeDispatchRequirements` moves each still-open relation on an
 outer-rank receiver into the scheme. A receiver created at the boundary's own
-rank is undecided until generalization adjusts ranks—it escapes exactly when
-it unified with an enclosing-scope variable, which only rank adjustment
-proves—so the capture before generalization leaves such candidates owned by
+rank is undecided until the boundary's last unification—it escapes exactly when
+it unified with an enclosing-scope variable, which committing the boundary's
+rows can still do—so the capture before generalization leaves such candidates owned by
 their root and `captureEscapedSchemeDispatchRequirements` decides them right
 after `generalize`: an escaped receiver is captured, a quantified one carries
 its own constraint into every instantiation. A generated codec relation waits
 the same way while one of its inputs is at the boundary's own rank. In
 `f = |h| { g = |_| Json.to_str({ y: h(0) }); g({}) }` the codec's input is what
-`h` returns, which belongs to `f`, so `g`'s scheme takes the relation once
-adjustment proves it. This is explicit producer data; no later
+`h` returns, which belongs to `f`, so `g`'s scheme takes the relation. This is explicit producer data; no later
 pass may recover ownership from reachability, creation order, rank shape, or
 source syntax. An explicit owner index lets each boundary consume only its own
 candidates instead of rescanning module-wide dispatch sites; the backing arena

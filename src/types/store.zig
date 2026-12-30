@@ -605,6 +605,9 @@ pub const Store = struct {
     /// Advances whenever a slot write can change which class a var resolves
     /// to, so a caller that indexed resolved classes knows when to re-index.
     slot_generation: u64 = 0,
+    /// Classes a rank-lowering walk has lowered and whose parts it still has
+    /// to visit (`lowerPartRanks`); empty between walks.
+    rank_lowering_scratch: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
     /// The checking step that closed each uncommitted tag tail class a match
     /// closed (`TagTailClosing`), sorted by class descriptor so lookups
     /// binary-search. Like the tail's mark, a merge keeps it, a member
@@ -1587,6 +1590,8 @@ pub const Store = struct {
         self.function_free_descs = .{};
         self.minted_alias_views.deinit(self.gpa);
         self.minted_alias_views = .empty;
+        self.rank_lowering_scratch.deinit(self.gpa);
+        self.rank_lowering_scratch = .empty;
         self.detach_members_scratch.deinit(self.gpa);
         self.detach_members_scratch = .empty;
         self.undo_log.deinit(self.gpa);
@@ -4500,11 +4505,6 @@ pub const Store = struct {
         return self.setDescRankWith(.plain, desc_idx, rank);
     }
 
-    /// `setDescRank` written by the unifier (see `WriteFamily`).
-    pub inline fn unifierSetDescRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
-        return self.setDescRankWith(.unifier, desc_idx, rank);
-    }
-
     inline fn setDescRankWith(self: *Self, comptime family: WriteFamily, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
         self.debugAssertUnsealed();
         var word = self.descs.getWord(desc_idx);
@@ -4514,6 +4514,118 @@ pub const Store = struct {
         std.debug.assert(rank != .generalized or !openUncommittedTail(word));
         word.rank = rank;
         try self.setDescWord(family, desc_idx, word);
+    }
+
+    /// Lower the class `desc_idx` describes to `rank`, and every part of its
+    /// type with it (`lowerPartRanks`). Never raises a rank, and a scheme's
+    /// rank lowers nothing: a scheme already quantifies every variable it
+    /// means to, and a part at an ordinary rank is one its uses share.
+    pub fn lowerClassRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        return self.lowerClassRankWith(.plain, desc_idx, rank);
+    }
+
+    /// `lowerClassRank` written by the unifier (see `WriteFamily`).
+    pub fn unifierLowerClassRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        return self.lowerClassRankWith(.unifier, desc_idx, rank);
+    }
+
+    /// Lower the parts of a class just created at the rank of its type.
+    pub fn unifierLowerPartRanks(self: *Self, desc_idx: DescStore.Idx) Allocator.Error!void {
+        if (self.descs.getWord(desc_idx).rank == .generalized) return;
+        return self.lowerPartRanks(.unifier, desc_idx);
+    }
+
+    fn lowerClassRankWith(self: *Self, comptime family: WriteFamily, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        if (rank == .generalized or @backingInt(self.descs.getWord(desc_idx).rank) <= @backingInt(rank)) return;
+        try self.setDescRankWith(family, desc_idx, rank);
+        try self.lowerPartRanks(family, desc_idx);
+    }
+
+    /// Lower every part of the type `root` describes to `root`'s rank, after
+    /// that rank was lowered: a part belongs to the outermost scope whose type
+    /// reaches it (design.md "Def Checking Order"). The walk stops at a part
+    /// whose rank is already low enough, since everything it holds is too.
+    ///
+    /// A rigid keeps the rank its annotation gave it, which says which
+    /// annotation chose it, until the boundary that reaches it adjusts ranks.
+    fn lowerPartRanks(self: *Self, comptime family: WriteFamily, root: DescStore.Idx) Allocator.Error!void {
+        const rank = self.descs.getWord(root).rank;
+        std.debug.assert(rank != .generalized);
+        const pending = &self.rank_lowering_scratch;
+        std.debug.assert(pending.items.len == 0);
+        errdefer pending.clearRetainingCapacity();
+        try pending.append(self.gpa, root);
+        const Lowering = struct {
+            store: *Self,
+            rank: Rank,
+
+            fn visit(lowering: @This(), parts: []const Var) Allocator.Error!void {
+                const store = lowering.store;
+                for (parts) |part| {
+                    const desc_idx = store.resolveDescIdx(part);
+                    const word = store.descs.getWord(desc_idx);
+                    if (@backingInt(word.rank) <= @backingInt(lowering.rank) or word.kind == .rigid) continue;
+                    try store.setDescRankWith(family, desc_idx, lowering.rank);
+                    if (!kindIsLeaf(word.kind)) try store.rank_lowering_scratch.append(store.gpa, desc_idx);
+                }
+            }
+        };
+        while (pending.pop()) |desc_idx| try self.visitRankedParts(desc_idx, Lowering{ .store = self, .rank = rank });
+    }
+
+    /// Assert that no part of the type `desc_idx` describes belongs to a scope
+    /// inside the one the type belongs to (`lowerPartRanks`). A scheme's own
+    /// rank says nothing about its parts.
+    pub fn debugAssertPartRanks(self: *Self, desc_idx: DescStore.Idx) void {
+        if (builtin.mode != .debug) return;
+        const Ownership = struct {
+            store: *Self,
+            rank: Rank,
+
+            fn visit(ownership: @This(), parts: []const Var) error{}!void {
+                for (parts) |part| {
+                    const word = ownership.store.descs.getWord(ownership.store.resolveDescIdx(part));
+                    std.debug.assert(@backingInt(word.rank) <= @backingInt(ownership.rank) or word.kind == .rigid);
+                }
+            }
+        };
+        const rank = self.descs.getWord(desc_idx).rank;
+        if (rank == .generalized) return;
+        self.visitRankedParts(desc_idx, Ownership{ .store = self, .rank = rank }) catch |err| switch (err) {};
+    }
+
+    /// Hand `visitor` the parts of the type `desc_idx` describes that
+    /// generalization adjusts ranks through (`Generalizer`): the arguments of
+    /// an alias or a nominal type stand for its backing, and a variable's
+    /// constraints are no part of it.
+    fn visitRankedParts(self: *Self, desc_idx: DescStore.Idx, visitor: anytype) !void {
+        switch (self.descs.getWord(desc_idx).kind) {
+            .flex, .rigid, .field_presence, .err, .empty_record, .empty_tag_union => {},
+            .alias => try visitor.visit(self.sliceAliasAllArgs(self.aliasAt(desc_idx))),
+            .tuple => try visitor.visit(self.sliceVars(self.tupleAt(desc_idx).elems)),
+            .nominal_type => try visitor.visit(self.sliceNominalArgs(self.nominalAt(desc_idx))),
+            .fn_pure, .fn_effectful, .fn_unbound => {
+                const func = self.funcAt(desc_idx);
+                try visitor.visit(self.sliceVars(func.args));
+                try visitor.visit(self.sliceVars(func.effect_deps));
+                try visitor.visit(&.{func.ret});
+            },
+            .record => {
+                const record = self.recordAt(desc_idx);
+                for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                    try visitor.visit(&.{presence.typeVar()});
+                    if (presence.presenceVar()) |presence_var| try visitor.visit(&.{presence_var});
+                }
+                try visitor.visit(&.{record.ext});
+            },
+            .tag_union => {
+                const tag_union = self.tagUnionAt(desc_idx);
+                for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                    try visitor.visit(self.sliceVars(args));
+                }
+                try visitor.visit(&.{tag_union.ext});
+            },
+        }
     }
 
     /// Quantify a class at its definition's boundary: set its rank to
@@ -5097,8 +5209,19 @@ pub const Store = struct {
         a_word: Desc.Word,
         b_data: StorageRoot,
         b_word: Desc.Word,
-        merged_row: Desc.Row,
+        stated_row: Desc.Row,
     ) Allocator.Error!void {
+        // The merged class belongs to the outermost scope either class
+        // belongs to now: relating the two types' parts, after the caller
+        // read the rank it states, can have lowered one of the classes when
+        // its type reaches itself.
+        var merged_row = stated_row;
+        merged_row.word.rank = stated_row.word.rank.min(a_word.rank).min(b_word.rank);
+        const rank = merged_row.word.rank;
+        // A part of the content can belong to any scope the ranks above name.
+        const lowers_parts = rank != .generalized and !kindIsLeaf(merged_row.word.kind) and
+            (stated_row.word.rank != rank or a_word.rank != rank or b_word.rank != rank);
+
         if ((kindIsLeaf(merged_row.word.kind) and
             (!kindIsLeaf(a_word.kind) or !kindIsLeaf(b_word.kind))) or
             !sameCopiedFlags(merged_row.word.flags(), a_word.flags()) or
@@ -5111,6 +5234,7 @@ pub const Store = struct {
 
         if (a_data.storage_var == b_data.storage_var) {
             try self.setDescRow(family, a_data.desc_idx, merged_row);
+            if (lowers_parts) try self.lowerPartRanks(family, a_data.desc_idx);
             return;
         }
 
@@ -5131,6 +5255,7 @@ pub const Store = struct {
         try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
         try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
+        if (lowers_parts) try self.lowerPartRanks(family, b_data.desc_idx);
     }
 
     /// The content a merge states for the merged class, decoded or as a class
@@ -5219,7 +5344,7 @@ pub const Store = struct {
         const frozen_root = if (b_frozen) b.storage_var else a.storage_var;
         const merged_rank = Rank.min(other_word.rank, frozen_word.rank);
         if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
-            return self.setDesc(family, other.desc_idx, .{
+            return self.setKeptApartDesc(family, other.desc_idx, .{
                 .content = try self.rowHoldingPartsOf(other.storage_var, frozen_root, merged_content.decode(self), merged_rank),
                 .rank = merged_rank,
                 .flags = merged,
@@ -5233,7 +5358,7 @@ pub const Store = struct {
             const args = try self.namedOwnParts(func.args, frozen_func.args, merged_rank);
             const ret = try self.namedOwnPart(func.ret, frozen_func.ret, merged_rank);
             const decided: types.Func = .{ .args = args, .ret = ret };
-            return self.setDesc(family, other.desc_idx, .{
+            return self.setKeptApartDesc(family, other.desc_idx, .{
                 .content = .{
                     .structure = switch (frozen_word.kind) {
                         .fn_pure => .{ .fn_pure = decided },
@@ -5251,7 +5376,21 @@ pub const Store = struct {
         row.word.setFlags(merged);
         row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
         row.word.rank = merged_rank;
-        try self.setDescRow(family, other.desc_idx, row);
+        try self.setKeptApartRow(family, other.desc_idx, row);
+    }
+
+    /// Describe the class a merge keeps apart from a frozen one. The frozen
+    /// class belongs to the outermost scope, so the class kept apart, and
+    /// with it each part of its own, belongs there too.
+    fn setKeptApartRow(self: *Self, comptime family: WriteFamily, desc_idx: DescStore.Idx, row: Desc.Row) Allocator.Error!void {
+        const own_rank = self.descs.getWord(desc_idx).rank;
+        try self.setDescRow(family, desc_idx, row);
+        if (own_rank != row.word.rank and !kindIsLeaf(row.word.kind)) try self.lowerPartRanks(family, desc_idx);
+    }
+
+    /// `setKeptApartRow` for a descriptor.
+    fn setKeptApartDesc(self: *Self, comptime family: WriteFamily, desc_idx: DescStore.Idx, desc: Desc) Allocator.Error!void {
+        return self.setKeptApartRow(family, desc_idx, try self.encodeDesc(desc));
     }
 
     /// The part a class kept apart from a frozen one holds for `own`, where
@@ -6992,6 +7131,94 @@ fn expectFrozenEmptyRecord(store: *const Store, var_: Var) error{ TestExpectedEq
     try std.testing.expectEqual(Rank.outermost, resolved.desc.rank);
 }
 
+const enclosing_scope: Rank = @fromBackingInt(2);
+const nested_scope: Rank = @fromBackingInt(3);
+
+fn rankOfVar(store: *const Store, var_: Var) Rank {
+    return store.resolveVar(var_).desc.rank;
+}
+
+/// A one-element tuple of `elem` at `rank`.
+fn tupleAtRank(store: *Store, elem: Var, rank: Rank) Allocator.Error!Var {
+    return store.freshFromContentWithRank(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{elem}) } } }, rank);
+}
+
+test "a merge lowers every part of the merged type to the rank of the enclosing side" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const leaf = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, nested_scope);
+    const rigid = try store.freshFromContentWithRank(.{ .rigid = Rigid.init(@bitCast(@as(u32, 0))) }, nested_scope);
+    const pair = try store.freshFromContentWithRank(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ leaf, rigid }) } } }, nested_scope);
+    var nested = pair;
+    for (0..10_000) |_| nested = try tupleAtRank(&store, nested, nested_scope);
+    const unrelated = try tupleAtRank(&store, try store.freshFromContentWithRank(.{ .flex = Flex.init() }, nested_scope), nested_scope);
+    const captured = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, enclosing_scope);
+
+    try store.union_(captured, nested, .{ .content = store.resolveVar(nested).desc.content, .rank = enclosing_scope });
+
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, nested));
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, pair));
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, leaf));
+    // Its annotation's rank says which annotation chose a rigid.
+    try std.testing.expectEqual(nested_scope, rankOfVar(&store, rigid));
+    try std.testing.expectEqual(nested_scope, rankOfVar(&store, unrelated));
+}
+
+test "a merge does not raise a class lowered after the merge's rank was read" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const a = try tupleAtRank(&store, try store.fresh(), nested_scope);
+    const b = try tupleAtRank(&store, try store.fresh(), nested_scope);
+    const holder = try tupleAtRank(&store, a, nested_scope);
+    const read_rank = Rank.min(rankOfVar(&store, a), rankOfVar(&store, b));
+    try store.lowerClassRank(store.resolveDescIdx(holder), enclosing_scope);
+
+    const part = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, read_rank);
+    try store.union_(a, b, .{ .content = .{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{part}) } } }, .rank = read_rank });
+
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, b));
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, part));
+    store.debugAssertPartRanks(store.resolveDescIdx(holder));
+}
+
+test "a merge at a scheme's rank leaves a part its uses share at its own rank" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const shared = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, enclosing_scope);
+    const scheme = try tupleAtRank(&store, shared, .generalized);
+    const use = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, nested_scope);
+    try store.union_(use, scheme, .{ .content = store.resolveVar(scheme).desc.content, .rank = .generalized });
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, shared));
+}
+
+test "closing a probe gives back every rank a merge lowered in it" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const leaf = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, nested_scope);
+    const nested = try tupleAtRank(&store, try tupleAtRank(&store, leaf, nested_scope), nested_scope);
+    const captured = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, enclosing_scope);
+    var copy = try store.testCopy();
+    defer copy.deinit(gpa);
+
+    const mark = store.beginProbe();
+    const unifier_entry = store.enterUnifier();
+    defer store.leaveUnifier(unifier_entry);
+    try store.unifierUnionKeepingContent(captured, nested, .b, enclosing_scope);
+    try std.testing.expectEqual(enclosing_scope, rankOfVar(&store, leaf));
+    store.endProbeNo(&mark);
+
+    try std.testing.expectEqual(nested_scope, rankOfVar(&store, leaf));
+    try store.expectRestoredTo(&copy);
+}
+
 test "a merge with a frozen class keeps its descriptor and its identity" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
@@ -7561,7 +7788,7 @@ test "a discarded probe leaves the store byte-for-byte as it was" {
         try store.unifierUnion(fresh1, fresh2, .{ .content = .err, .rank = Rank.outermost });
         try store.unifierSetVarContent(a, .{ .flex = Flex.init() });
         try store.unifierSetVarContent(a, .err);
-        if (run % 2 == 0) try store.unifierSetDescRank(store.resolveVar(b).desc_idx, Rank.outermost);
+        if (run % 2 == 0) try store.unifierLowerClassRank(store.resolveVar(b).desc_idx, Rank.outermost);
         _ = store.unifierResolveVarWord(a);
 
         store.endProbeNo(&mark);

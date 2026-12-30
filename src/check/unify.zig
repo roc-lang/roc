@@ -793,13 +793,13 @@ const Unifier = struct {
         return var_;
     }
 
-    /// A fresh node holding existing children: `content`'s direct children
-    /// may come from the younger operand, so each is lowered to the node's
-    /// rank. Ranks never increase going deeper (design.md "Def Checking
-    /// Order"); a younger child left under this older node would be reached by
-    /// no variable its own generalization visits, and would be quantified
-    /// while the older node still refers to it. A node at generalized rank
-    /// lowers nothing (`lowerRankTo`).
+    /// A fresh node holding existing children: `content`'s children may come
+    /// from the younger operand, so each is lowered to the node's rank. Ranks
+    /// never increase going deeper (design.md "Def Checking Order"); a younger
+    /// child left under this older node would be reached by no variable its
+    /// own generalization visits, and would be quantified while the older node
+    /// still refers to it. A node at generalized rank lowers nothing
+    /// (`lowerRankTo`).
     fn freshParent(self: *Self, vars: *const ResolvedVarDescs, content: Content) std.mem.Allocator.Error!Var {
         return self.freshParentAtRank(Rank.min(vars.a.desc.rank, vars.b.desc.rank), content);
     }
@@ -807,33 +807,7 @@ const Unifier = struct {
     /// `freshParent` for a pair whose merged rank is `rank`.
     fn freshParentAtRank(self: *Self, rank: Rank, content: Content) std.mem.Allocator.Error!Var {
         const var_ = try self.freshAtRank(rank, content);
-        switch (content) {
-            .flex, .rigid, .field_presence, .err => {},
-            .alias => |alias| for (self.types_store.sliceAliasAllArgs(alias)) |arg| try self.lowerRankTo(arg, rank),
-            .structure => |flat_type| switch (flat_type) {
-                .empty_record, .empty_tag_union => {},
-                .tuple => |tuple| for (self.types_store.sliceVars(tuple.elems)) |elem| try self.lowerRankTo(elem, rank),
-                .nominal_type => |nominal| for (self.types_store.sliceNominalArgs(nominal)) |arg| try self.lowerRankTo(arg, rank),
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    for (self.types_store.sliceVars(func.args)) |arg| try self.lowerRankTo(arg, rank);
-                    for (self.types_store.sliceVars(func.effect_deps)) |dep| try self.lowerRankTo(dep, rank);
-                    try self.lowerRankTo(func.ret, rank);
-                },
-                .record => |record| {
-                    for (self.types_store.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try self.lowerRankTo(presence.typeVar(), rank);
-                        if (presence.presenceVar()) |presence_var| try self.lowerRankTo(presence_var, rank);
-                    }
-                    try self.lowerRankTo(record.ext, rank);
-                },
-                .tag_union => |tag_union| {
-                    for (self.types_store.getTagsSlice(tag_union.tags).items(.args)) |args| {
-                        for (self.types_store.sliceVars(args)) |arg| try self.lowerRankTo(arg, rank);
-                    }
-                    try self.lowerRankTo(tag_union.ext, rank);
-                },
-            },
-        }
+        try self.types_store.unifierLowerPartRanks(self.types_store.resolveDescIdx(var_));
         return var_;
     }
 
@@ -844,11 +818,7 @@ const Unifier = struct {
     /// and making that child generalized would quantify a variable no
     /// generalization chose. So a generalized node lowers nothing.
     fn lowerRankTo(self: *Self, var_: Var, rank: Rank) std.mem.Allocator.Error!void {
-        if (rank == .generalized) return;
-        const resolved = self.types_store.resolveVar(var_);
-        if (@backingInt(resolved.desc.rank) > @backingInt(rank)) {
-            try self.types_store.unifierSetDescRank(resolved.desc_idx, rank);
-        }
+        try self.types_store.unifierLowerClassRank(self.types_store.resolveDescIdx(var_), rank);
     }
 
     /// Record a deferred constraint check for later verification.
