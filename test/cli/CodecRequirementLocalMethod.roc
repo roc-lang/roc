@@ -103,6 +103,27 @@ at_two_types = |x, y| {
 expect at_two_types(Pair.{ a: 1, b: 2 }, Name.Name("n")) == (Ok("x0"), Ok("y0"))
 expect at_two_types(Name.Name("n"), Pair.{ a: 1, b: 2 }) == (Ok("x0"), Ok("y0"))
 
+# Sibling records of one shape at different types, in each order.
+in_siblings : a, b -> (Try(Str, []), Try(Str, []), Try(Str, [])) where [a.status : a -> Str, b.status : b -> Str]
+in_siblings = |x, y| {
+	Local(t) := [L(t)].{
+		text : Local(t) -> Str where [t.status : t -> Str]
+		text = |L(v)| {
+			empty : List(a)
+			empty = []
+			"${v.status()}${List.len(empty).to_str()}"
+		}
+	}
+	(
+		run({ one: { sub: Holder.H(Local.L(x)) }, two: { sub: Holder.H(Local.L(y)) } }),
+		run({ one: { sub: Holder.H(Local.L(y)) }, two: { sub: Holder.H(Local.L(x)) } }),
+		run({ one: { sub: Holder.H(Local.L(x)) }, two: { sub: Holder.H(Local.L(x)) } }),
+	)
+}
+
+expect in_siblings(Pair.{ a: 1, b: 2 }, Name.Name("n")) == (Ok("pair 1 2;0name n;0"), Ok("name n;0pair 1 2;0"), Ok("pair 1 2;0pair 1 2;0"))
+expect in_siblings(Name.Name("n"), Pair.{ a: 1, b: 2 }) == (Ok("name n;0pair 1 2;0"), Ok("pair 1 2;0name n;0"), Ok("name n;0name n;0"))
+
 # One requirement a local method supplies beside one the caller supplies.
 beside_caller : a, b -> Try(Str, []) where [a.status : a -> Str, b.status : b -> Str]
 beside_caller = |x, y| {
