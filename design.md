@@ -14263,10 +14263,15 @@ has one `break`, the step above puts what follows the loop there.
 Before that phase, `StaticReads` (`src/lir/static_reads.zig`) decides matches
 on static data. The initializer of a constant record, tuple or tag is
 straight-line LIR that names every tag, field and number in it, so reading a
-discriminant, a number or a payload-free tag out of the constant is a literal,
-and a switch on such a discriminant takes its one arm. It looks through the
-records and tags the procedure itself puts the constant in, as a call with
-defaulted options does. The shapes of all static data are computed once from
+discriminant, a number, an empty list or a payload-free tag out of the constant
+is a literal, and a switch on such a discriminant takes its one arm. It looks
+through the records and tags the procedure itself puts the constant in, as a
+call with defaulted options does. A constant that a join parameter receives,
+such as a loop's initial state, is built from its parts when the parameter is
+read by parts: what the initializer states becomes literals and the rest stays
+reads of the constant. Fusion and join scalarization then see the constructor
+on that edge as they do on the others, and an empty list in the state is one
+the loop owns alone. The shapes of all static data are computed once from
 the initializers, which no pass rewrites, before the procedures are
 dispatched, so the phase reads nothing outside its own procedure. A selected
 root's value is what compile-time evaluation produced rather than what its
@@ -30767,6 +30772,10 @@ the loop again. That is a loop handing its finished state to a call or to its
 result: the build moves the fields, once, and every iteration keeps them
 separate. A read inside the loop, or in a join that is no loop, keeps the
 parameter whole, as does a whole-value use of the parameter itself.
+
+A local tag that one statement builds is taken apart too, when every use of it
+reads its discriminant or the payload of the variant it was built as: the
+discriminant is a literal and the payload is the value it was built from.
 
 A parameter that is only handed on whole to another join's parameter is not
 split on its own account, since it would be rebuilt at once. If the parameter
