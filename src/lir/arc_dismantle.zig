@@ -2668,7 +2668,8 @@ const OperandReads = struct {
                 if (assign.op.kind == .local) return;
                 if (!rc_local[@backingInt(assign.target)]) return self.look(gpa, rc_local, assign.op.source, stmt_id);
                 if (assign.op.kind != .field or !rc_local[@backingInt(assign.op.source)]) return;
-                if (solution.multiple_definitions.isSet(@backingInt(assign.target)) or solution.isJoinParam(assign.target)) return;
+                if (solution.isJoinParam(assign.target)) return;
+                if (solution.multiple_definitions.isSet(@backingInt(assign.target)) and solution.isBorrowed(assign.target)) return;
                 self.holding[@backingInt(assign.op.source)] -= 1;
                 try self.looks.append(gpa, .{
                     .local = assign.op.source,

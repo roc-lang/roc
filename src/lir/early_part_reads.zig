@@ -394,14 +394,10 @@ const Pass = struct {
             if (!try self.canPrecede(&region, record, result_switch, read.stmt)) region.arms.items[read.arm].needs_record = true;
         }
         const can_hand_back = self.canHandBack(record.place.root);
-        var kept = false;
-        var gains = false;
         for (region.arms.items) |arm| {
-            if (arm.needs_record) kept = true;
-            if (arm.needs_record or (can_hand_back and !arm.uses_record)) gains = true;
-        }
-        if (!gains) return false;
-        const reads_record = kept and try self.sharesRecord(record, call.call);
+            if (arm.needs_record or (can_hand_back and !arm.uses_record)) break;
+        } else return false;
+        const reads_record = try self.sharesRecord(record, call.call);
 
         var moving = std.ArrayList(u32).empty;
         defer moving.deinit(self.allocator);

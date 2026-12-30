@@ -2476,7 +2476,6 @@ const OutcomeParam = struct {
             const carried = self.origins.ambiguous.get(origin) orelse 0;
             return (carried & self.bit) == 0;
         }
-        if (unit.* == .spent) return false;
         unit.* = .spent;
         return true;
     }
