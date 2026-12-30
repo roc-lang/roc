@@ -14273,7 +14273,9 @@ consumes it, and a list in it is copied each iteration. The rewrite is exact:
   so the new jump is in scope;
 - nothing the exit executes, following its jumps into join bodies, reads a
   definition the threaded path skips or observes a value that differs because
-  a parameter the edge would have changed does. Parameters the edge passes
+  a parameter the edge would have changed does, before that local is written
+  again. An exit that continues an enclosing loop comes back to the flag's own
+  loop, but entering that loop writes the flag first. Parameters the edge passes
   their own current value are unchanged. A pure alias, field read, or
   descriptor-free struct build only carries a differing value into its
   target, field by field for a struct, so an exit that packs the loop state
@@ -14282,10 +14284,9 @@ consumes it, and a list in it is copied each iteration. The rewrite is exact:
   parameter, whose readers in that join's body observe it, so an exit that
   carries every loop variable into a join after the loop and reads only the
   unchanged ones there (as `.boxy` lowering builds a loop's exit) observes
-  nothing. A join parameter is written on every edge into its join, so the
-  walk repeats until no write marks another parameter differing, and reads
-  are checked against that complete set; every other statement observes
-  what it reads.
+  nothing. A local can be written on several paths, so its difference is the
+  union over them, and a write that widens the union has the local's readers
+  checked again; every other statement observes what it reads.
 
 The rewritten edge keeps its statements except the parameter writes and the
 definitions no remaining statement reads, then jumps to the exit. Any other
@@ -14301,6 +14302,25 @@ known to be bound once, which can only reject an edge. Because a rewrite can
 make an edge the round already rejected threadable, rounds repeat until one
 rewrites nothing. The lexical-scope check searches back from the edge through
 structural predecessors and stops at the exit's declaration.
+
+What an exit observes is looked up, never walked, so checking an edge does not
+cost time in the size of the code its exit runs. The round's first check
+indexes the procedure over the positions of its dominator tour, in which the
+statements a statement dominates are one range: each local's readers, and the
+edges into each join body and shared statement. A local's reads lie in the
+range of its home, the body of the one join that takes it as a parameter or
+its one definition. An exit outside that range reads nothing stale, because
+control enters the range only through the home, which writes the local. An exit
+inside it reaches its own range and those of the join bodies and shared
+statements along its dominator path up to the home that some edge enters from
+a range already reached. A jump that passes a parameter back without writing
+it, as a self tail call's identity arguments do, reenters the home with the old
+value, so the index counts which of a join's jumps write each parameter instead
+of assuming all do. A local without a home counts every read the exit reaches.
+Each rewrite removes the reads it deletes and moves the jump it redirects, so
+the index stays exact for the round's later edges. An answer that an exit does
+not observe a parameter holds for the rest of the round, because rewrites only
+delete reads and paths; an answer that it does holds until the next rewrite.
 
 Known-switch folding finishes the phase, after threading, for a tag that
 reaches its match without any edge: `x = Ok(list.append(item))` followed by `x
