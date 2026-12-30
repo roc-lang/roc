@@ -14558,6 +14558,48 @@ test "RC join param whose source is bound inside its own join stays owned" {
     try testing.expect(f.countRc(state, .decref) >= 1);
 }
 
+test "RC loop state owned through its entry value takes its own rewrapped payload back" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const again = try f.local(.i64);
+    const first = try f.local(.str);
+    const wrapped = try f.local(f.tag_str);
+    const state = try f.local(f.tag_str);
+    const payload = try f.local(.str);
+    const rewrapped = try f.local(f.tag_str);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // first = make()
+    // join j(state) {
+    //     switch again { payload = state.1; rewrapped = Tag(payload); state = rewrapped; jump j } default { ret 0 }
+    // }
+    // remainder: wrapped = Tag(first); state = wrapped; jump j
+    const finish = try f.assignI64(result, 0, try f.ret(result));
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, rewrapped, .initialize_join_param, back_jump);
+    const rewrap = try f.assignTag(rewrapped, 1, payload, rebind);
+    const read_payload = try f.assignTagPayload(payload, state, rewrap);
+    const body = try f.switchStmt(again, read_payload, finish, null);
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, wrapped, .initialize_join_param, entry_jump);
+    const remainder = try f.assignTag(wrapped, 1, first, init_state);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{state}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+
+    _ = try f.addProc(&.{again}, try f.assignFreshStr(first, join), .i64);
+    try f.run();
+    // `wrapped` takes the unit of `first`, whose last use it is, so the state
+    // owns its value. The back edge then moves that one unit out of the state
+    // and back into it, and only leaving the loop releases it.
+    try f.expectRc(state, 0, 1, 0);
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+}
+
 /// Asserts `start` is the call that writes `param`, followed immediately by
 /// the param's release and then the jump into its join.
 fn expectReleasedRightAfterCall(f: *const ArcTest, start: LIR.CFStmtId, param: LIR.LocalId) ArcTest.ExpectError!void {
@@ -20696,6 +20738,78 @@ test "RC a consuming operation keeps a list that its other operand borrows from 
     }
 }
 
+test "RC outcome restitution refines a call past the release of a partly taken container" {
+    // `match f(list, held.1) { Ok(_) => ..., Err(_) => list }`, after `held.0`
+    // was taken. The call reads `held` last, so ARC releases the field `held`
+    // still owns between the call and its refining switch: a record reads
+    // that field, and a tag union first dispatches on its discriminant.
+    for ([_]bool{ false, true }) |held_in_tag| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const zst = try f.layouts.ensureZstLayout();
+        const try_list = try f.layouts.putTagUnion(&.{ zst, f.list_str });
+
+        const param = try f.local(f.list_str);
+        const lent_param = try f.local(.str);
+        const choose_success = try f.local(.i64);
+        const changed = try f.local(f.list_str);
+        const callee_result = try f.local(try_list);
+        const success_tag = try f.assignTag(callee_result, 1, changed, try f.ret(callee_result));
+        const mutate = try f.assignLowLevel(changed, &.{param}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), success_tag);
+        const failure_tag = try f.assignTag(callee_result, 0, null, try f.ret(callee_result));
+        const choose = try f.switchStmt(choose_success, mutate, failure_tag, null);
+        const callee = try f.addProc(&.{ param, lent_param, choose_success }, try f.expectStmt(lent_param, choose), try_list);
+
+        const list = try f.local(f.list_str);
+        const caller_choose = try f.local(.i64);
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const pair = try f.local(f.pair_str);
+        const taken = try f.local(.str);
+        const lent = try f.local(.str);
+        const sink = try f.local(.i64);
+        const result = try f.local(try_list);
+        const discriminant = try f.local(.u8);
+        const output = try f.local(.i64);
+        const success_body = try f.assignI64(output, 1, try f.ret(output));
+        const failure_body = try f.expectStmt(list, try f.assignI64(output, 0, try f.ret(output)));
+        const refine = try f.switchStmt(discriminant, success_body, failure_body, null);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try f.span(&.{ list, lent, caller_choose }),
+            .next = try f.assignDiscriminant(discriminant, result, refine),
+        } }, .test_fixture);
+
+        const fields = if (held_in_tag) try f.local(f.pair_str) else pair;
+        const read_lent = try f.assignRefField(lent, fields, 1, call);
+        const take = try f.assignRefField(taken, fields, 0, try f.assignCall(sink, &.{taken}, read_lent));
+        const held = if (held_in_tag) held: {
+            const tag_layout = try f.layouts.putTagUnion(&.{ zst, f.pair_str });
+            const held = try f.local(tag_layout);
+            const held_discriminant = try f.local(.u8);
+            const view = try f.store.addCFStmt(.{ .assign_ref = .{
+                .target = fields,
+                .op = .tagPayloadStruct(held, 1, 1),
+                .next = take,
+            } }, .test_fixture);
+            const other = try f.assignI64(output, 2, try f.ret(output));
+            const dispatch = try f.switchStmt(held_discriminant, view, other, null);
+            break :held try f.assignTag(held, 1, pair, try f.assignDiscriminant(held_discriminant, held, dispatch));
+        } else take;
+        const make_pair = try f.assignFreshStr(first, try f.assignFreshStr(second, try f.assignStruct(pair, &.{ first, second }, held)));
+        _ = try f.addProc(&.{caller_choose}, try f.assignList(list, &.{}, make_pair), .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        // Insertion certifies every procedure it rewrites.
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+        // The call demands the restituting variant, and neither the list nor
+        // a field of the container is retained.
+        try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+        for ([_]LIR.LocalId{ list, taken, lent }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
+}
+
 test "RC outcome restitution refuses an arm whose outcomes disagree on returning the argument" {
     // `match f(list) { Skip => list, _ => ... }`, where `_` covers one outcome
     // that hands the list back and one that consumed it. The arm cannot tell
@@ -25960,6 +26074,51 @@ test "ARC descriptor-backed outcome requires a tracked result at its call site" 
         const read = try f.assignDiscriminant(disc, result, refine);
         const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, read, .{ .start = 0, .len = 2 }, .absent);
         try testing.expectEqual(if (payload == .u64) null else @as(?LIR.CFStmtId, refine), actual);
+    }
+}
+
+test "ARC outcome refinement is found past the release of a partly taken container, and past nothing else" {
+    // The statements between a call and its result's discriminant read.
+    const Between = enum { nothing, field_release, union_release, union_release_that_returns, field_of_result, effect };
+    for (std.enums.values(Between)) |between| {
+        for ([_]arc_solve.RefinementRcStatements{ .absent, .skipped }) |rc_statements| {
+            var f = try ArcTest.init(testing.allocator);
+            defer f.deinit();
+            const zst = try f.layouts.ensureZstLayout();
+            const result = try f.local(try f.layouts.putTagUnion(&.{ zst, f.list_i64 }));
+            const held = try f.local(f.pair_str);
+            const held_union = try f.local(try f.layouts.putTagUnion(&.{ zst, f.pair_str }));
+            const field = try f.local(.str);
+            const discriminant = try f.local(.u32);
+            const held_discriminant = try f.local(.u32);
+            const ret = try f.ret(result);
+            const refine = try f.switchStmt(discriminant, ret, ret, null);
+            const read = try f.assignDiscriminant(discriminant, result, refine);
+            const release = try f.store.addCFStmt(.{ .decref = .{
+                .value = field,
+                .rc = try f.store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+                .next = read,
+            } }, .test_fixture);
+            const start = switch (between) {
+                .nothing => read,
+                .field_release => try f.assignRefField(field, held, 1, release),
+                .union_release, .union_release_that_returns => try f.assignDiscriminant(held_discriminant, held_union, try f.switchStmt(
+                    held_discriminant,
+                    try f.assignRefField(field, held, 1, release),
+                    if (between == .union_release) read else ret,
+                    read,
+                )),
+                .field_of_result => try f.assignRefField(field, result, 1, release),
+                .effect => try f.expectStmt(discriminant, read),
+            };
+            const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, start, .{ .start = 0, .len = 2 }, rc_statements);
+            const found = switch (between) {
+                .nothing => true,
+                .field_release, .union_release => rc_statements == .skipped,
+                .union_release_that_returns, .field_of_result, .effect => false,
+            };
+            try testing.expectEqual(if (found) @as(?LIR.CFStmtId, refine) else null, actual);
+        }
     }
 }
 

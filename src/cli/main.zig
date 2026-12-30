@@ -211,6 +211,7 @@ comptime {
         std.testing.refAllDecls(coff_patch_link);
         std.testing.refAllDecls(run_image_link);
         std.testing.refAllDecls(@import("patch_fanout.zig"));
+        std.testing.refAllDecls(@import("debug_link.zig"));
         std.testing.refAllDecls(@import("link_output.zig"));
         std.testing.refAllDecls(patch_link);
         std.testing.refAllDecls(wasm_link);
@@ -1066,7 +1067,7 @@ fn createExecutableSharedMemory(io: std.Io, page_size: usize) error{ CreateFileM
 
 /// Create an invocation-owned scratch directory.
 /// Returns the path to the directory (allocated from arena, no need to free).
-pub fn createUniqueTempDir(ctx: *CliCtx) (Allocator.Error || std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError || error{ FailedToCreateUniqueTempDir, NoHomeDirectory })![]const u8 {
+pub fn createUniqueTempDir(ctx: *CliCtx) (Allocator.Error || std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError || error{FailedToCreateUniqueTempDir} || compile.config.CacheDirError)![]const u8 {
     const config = CacheConfig{ .roc_ctx = ctx.coreCtx() };
     const root = try config.getEffectiveCacheDir(ctx.arena);
     var scratch = compile.artifacts.Scratch.create(ctx.gpa, ctx.io.std_io, root) catch |err| switch (err) {
@@ -1380,6 +1381,11 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
     ctx.initIo(); // Must be called after ctx is at its final stack location
     defer ctx.deinit(); // deinit flushes I/O
 
+    if (commandUsesCache(parsed_args)) requireAbsoluteXdgCacheHome(&ctx) catch |err| {
+        try ctx.renderProblemsTo(ctx.io.stderr());
+        return err;
+    };
+
     (switch (parsed_args) {
         .run => |run_args| run_blk: {
             if (std.mem.eql(u8, run_args.path, "main.roc")) {
@@ -1471,6 +1477,26 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
         if (ctx.hasErrors()) {
             return error.CliError;
         }
+    }
+}
+
+/// Whether a command resolves a cache location: the build cache and its
+/// scratch directory, or the package cache.
+fn commandUsesCache(args: cli_args.CliArgs) bool {
+    return switch (args) {
+        // An installed tool is a prebuilt executable that needs no cache.
+        .run => |run_args| install_store.classifySourceRef(run_args.path) != .shorthand,
+        .check, .build, .test_cmd, .repl, .glue, .docs, .deps, .loc, .bump, .install, .experimental_lsp => true,
+        .fmt, .bundle, .unbundle, .version, .help, .licenses, .problem => false,
+    };
+}
+
+/// Report a relative `XDG_CACHE_HOME` before a command starts any work, so the
+/// command never runs without the cache its environment meant to name.
+fn requireAbsoluteXdgCacheHome(ctx: *CliCtx) (CliError || Allocator.Error)!void {
+    switch (try compile.config.XdgBaseDir.read(ctx.coreCtx(), ctx.arena, compile.config.xdg_cache_home_env_var)) {
+        .unset, .absolute => {},
+        .relative => |value| return ctx.fail(.{ .relative_xdg_dir = .{ .location = .cache, .value = value } }),
     }
 }
 
@@ -2297,16 +2323,26 @@ const ResolvedInstalledEntry = struct {
     url: []const u8,
 };
 
-/// Resolve a shorthand to its published install entry, validating the
-/// manifest and the presence of the built artifact. Missing or corrupt state
-/// is an explicit error—never a fallback to a cache entry or a redownload.
-fn resolveInstalledEntry(ctx: *CliCtx, name: []const u8) (CliError || Allocator.Error)!ResolvedInstalledEntry {
-    const root = install_store.installRootDir(ctx.coreCtx(), ctx.arena) catch |err| switch (err) {
+/// The directory installed tools live under, reporting an environment that
+/// names no usable one.
+fn resolveInstallRoot(ctx: *CliCtx) (CliError || Allocator.Error)![]const u8 {
+    const root = install_store.installRoot(ctx.coreCtx(), ctx.arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHomeDirectory => return ctx.fail(.{ .install_dir_unavailable = .{
             .reason = "No home directory could be determined",
         } }),
     };
+    return switch (root) {
+        .dir => |dir| dir,
+        .relative_xdg_data_home => |value| ctx.fail(.{ .relative_xdg_dir = .{ .location = .install, .value = value } }),
+    };
+}
+
+/// Resolve a shorthand to its published install entry, validating the
+/// manifest and the presence of the built artifact. Missing or corrupt state
+/// is an explicit error—never a fallback to a cache entry or a redownload.
+fn resolveInstalledEntry(ctx: *CliCtx, name: []const u8) (CliError || Allocator.Error)!ResolvedInstalledEntry {
+    const root = try resolveInstallRoot(ctx);
     const version_dir = try install_store.versionDir(ctx.arena, root);
     const entry = try install_store.entryPaths(ctx.arena, version_dir, name);
 
@@ -7779,12 +7815,7 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
     }
     const parsed_url = try validateBundleUrl(ctx, args.url);
 
-    const root = install_store.installRootDir(ctx.coreCtx(), ctx.arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoHomeDirectory => return ctx.fail(.{ .install_dir_unavailable = .{
-            .reason = "No home directory could be determined",
-        } }),
-    };
+    const root = try resolveInstallRoot(ctx);
     const version_dir = try install_store.versionDir(ctx.arena, root);
     const entry = try install_store.entryPaths(ctx.arena, version_dir, args.shorthand);
 
@@ -7908,6 +7939,9 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
 
     switch (install_kind) {
         .executable => {
+            if (linker.percentFolder(staging.exe_path)) |folder| {
+                return failPercentFolder(ctx, folder, .install);
+            }
             try ctx.io.stdout().print("Building {s} with --opt=speed ...\n", .{args.shorthand});
             ctx.io.flush();
 
@@ -9284,6 +9318,7 @@ fn buildLinkAbi(target: RocTarget, synthetic_default_platform: bool) linker.Targ
 
 /// Write an Archive output: a static archive of the platform's pre inputs,
 /// the compiled objects, and the post inputs, with input archives flattened.
+/// It is written beside its destination and installed whole.
 fn writeArchiveOutput(
     ctx: *CliCtx,
     target: RocTarget,
@@ -9298,13 +9333,16 @@ fn writeArchiveOutput(
     inputs.appendSliceAssumeCapacity(link_inputs.platform_files_pre);
     inputs.appendSliceAssumeCapacity(object_files);
     inputs.appendSliceAssumeCapacity(link_inputs.platform_files_post);
-    builder.writeStaticArchive(ctx.gpa, final_output_path, inputs.items, target) catch |err| switch (err) {
+    var publication = try BuildOutputPublication.init(ctx, final_output_path);
+    defer publication.deinit();
+    builder.writeStaticArchive(ctx.gpa, publication.path, inputs.items, target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ArchiveWriteFailed, error.LLVMNotAvailable => return ctx.fail(.{ .linker_failed = .{
             .err = err,
             .target = link_inputs.target_name,
         } }),
     };
+    try publication.publish();
 }
 
 fn rejectRequiredExecutableOutput(ctx: *CliCtx, selected: target_selection.SelectedTarget) error{ UnsupportedTarget, WriteFailed } {
@@ -10589,33 +10627,61 @@ fn buildOutputBasePath(ctx: *CliCtx, args: cli_args.BuildArgs) Allocator.Error![
 }
 
 /// Records a failed link as a CLI problem. A link that failed on undefined
-/// compiler symbols has already recorded the compiler bug it is.
+/// compiler symbols has already recorded the compiler bug it is. A build's own
+/// output folder is checked before it compiles (`prepareBuildOutput`), so a
+/// folder the linker cannot write into is one of the cache's.
 fn failLink(ctx: *CliCtx, err: linker.LinkError, target: []const u8) CliError {
     return switch (err) {
         error.UndefinedCompilerSymbols => error.CliError,
+        error.PercentInOutputFolder => for (ctx.scratch.items) |*scratch| {
+            // The scratch directory's own name is a random hex number.
+            const folder = linker.percentFolder(scratch.path()) orelse continue;
+            // The report outlives the scratch directory.
+            const owned = ctx.arena.dupe(u8, folder) catch |oom| break ctx.fail(.{ .linker_failed = .{ .err = oom, .target = target } });
+            break failPercentFolder(ctx, owned, .cache);
+        } else base.invariant("link invariant violated: an output folder with a percent sign in its name was not rejected before the build", .{}),
         error.LinkFailed,
         error.OutOfMemory,
         error.InvalidArguments,
         error.LLVMNotAvailable,
-        => ctx.fail(.{ .linker_failed = .{
-            .err = err,
+        => |link_err| ctx.fail(.{ .linker_failed = .{
+            .err = link_err,
             .target = target,
         } }),
     };
 }
 
+fn failPercentFolder(ctx: *CliCtx, folder: []const u8, chosen_by: cli_problem.OutputFolderChoice) CliError {
+    return ctx.fail(.{ .percent_in_output_folder = .{ .folder = folder, .chosen_by = chosen_by } });
+}
+
+/// Who writes a build's output: LLVM, which cannot write into every folder
+/// (`linker.percentFolder`), or roc itself.
+const OutputWriter = enum { llvm, roc };
+
 /// Validate the destination without deleting another invocation's completed
 /// output. Failed builds report failure and leave the last publication intact.
-fn prepareBuildOutput(ctx: *CliCtx, final_output_path: []const u8) CliError!void {
+fn prepareBuildOutput(ctx: *CliCtx, final_output_path: []const u8, writer: OutputWriter) CliError!void {
     const parent = std.fs.path.dirname(final_output_path) orelse ".";
     var dir = std.Io.Dir.cwd().openDir(ctx.io.std_io, parent, .{}) catch |err|
         return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = err } });
     dir.close(ctx.io.std_io);
+    switch (writer) {
+        .roc => {},
+        .llvm => if (linker.percentFolder(final_output_path)) |folder| {
+            // A program built only to be run is linked in a scratch directory.
+            for (ctx.scratch.items) |*scratch| {
+                if (std.mem.startsWith(u8, final_output_path, scratch.path())) return failPercentFolder(ctx, folder, .cache);
+            }
+            return failPercentFolder(ctx, folder, .output);
+        },
+    }
 }
 
-/// A private link destination on the output filesystem. Rename is the only
-/// operation that modifies the user-visible name; the last complete publisher
-/// wins. The linker never opens a competing build's executable for writing.
+/// A private destination on the output filesystem for a linked binary or a
+/// static archive. Rename is the only operation that modifies the user-visible
+/// name; the last complete publisher wins. No build opens a competing build's
+/// output for writing.
 const BuildOutputPublication = struct {
     ctx: *CliCtx,
     destination: []const u8,
@@ -10660,17 +10726,17 @@ test "build output preparation reports a missing parent directory" {
 
     // https://github.com/roc-lang/roc/issues/12476: an absent parent must be
     // reported as an output-path failure before compilation or linking.
-    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path));
+    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path, .roc));
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
     const problem = ctx.problems.items[0].file_write_failed;
     try testing.expectEqualStrings(output_path, problem.path);
     try testing.expectEqual(error.FileNotFound, problem.err);
 
     try tmp.dir.createDir(testing.io, "missing", .default_dir);
-    try prepareBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path, .roc);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "missing/app", .data = "old output" });
-    try prepareBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path, .roc);
     try tmp.dir.access(testing.io, "missing/app", .{});
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
 }
@@ -10694,7 +10760,7 @@ test "native output publication isolates concurrent writers and preserves comple
     try testing.expect(!std.mem.eql(u8, first.path, second.path));
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first.path, .data = "first complete" });
     try first.publish();
-    try prepareBuildOutput(&ctx, destination);
+    try prepareBuildOutput(&ctx, destination, .roc);
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = second.path, .data = "second partial" });
     const before = try std.Io.Dir.cwd().readFileAlloc(testing.io, destination, arena.allocator(), .limited(128));
     try testing.expectEqualStrings("first complete", before);
@@ -11730,7 +11796,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     }
 
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try prepareBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path, if (link_type == .archive) .roc else .llvm);
 
     build_env.setTarget(target);
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
@@ -12108,7 +12174,7 @@ const WasmFastLink = struct {
                     .host => wasm_host_image.convertHost(ctx, &self.spec, self.job.host_key, manager, scratch_dir, &unsupported),
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| return failLink(ctx, link_err, target_name),
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols, error.PercentInOutputFolder => |link_err| return failLink(ctx, link_err, target_name),
                     error.UnsupportedObject => switch (kind) {
                         .host => return ctx.fail(.{ .wasm_host_unsupported = .{ .reason = unsupported.?.describe(), .target = target_name } }),
                         .support => base.invariant("wasm fast dev link invariant violated: the compiler's support objects do not convert: {s}", .{unsupported.?.describe()}),
@@ -12650,7 +12716,7 @@ const FastDevLink = struct {
                 reporter.fail();
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols, error.PercentInOutputFolder => |link_err| failLink(ctx, link_err, target_name),
                 };
             };
         }
@@ -12666,7 +12732,7 @@ const FastDevLink = struct {
                 reporter.fail();
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols, error.PercentInOutputFolder => |link_err| failLink(ctx, link_err, target_name),
                     error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
                         std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
                         break :failed failLink(ctx, error.LinkFailed, target_name);
@@ -12857,7 +12923,14 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     const code_generation_phase_name = devBackendPhaseName(target);
 
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try prepareBuildOutput(ctx, final_output_path);
+    const links_fast = fastDevLinkApplies(target, link_type, args);
+    const links_wasm_fast = wasmFastLinkApplies(target, args);
+    try prepareBuildOutput(ctx, final_output_path, switch (link_type) {
+        .archive => .roc,
+        .exe => if (links_fast or links_wasm_fast) .roc else .llvm,
+        // LLVM writes the import library beside a DLL.
+        .shared => if (links_wasm_fast or (links_fast and target.toOsTag() != .windows)) .roc else .llvm,
+    });
     const build_scratch_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
     };
@@ -12866,14 +12939,14 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     // A dev executable of a `.boxy` program for a target with a fast dev
     // link format is linked by a fast dev link, whose output file and host
     // job start before any compile work.
-    const fast_link: ?*FastDevLink = if (fastDevLinkApplies(target, link_type, args))
+    const fast_link: ?*FastDevLink = if (links_fast)
         try FastDevLink.start(ctx, args, &build_env, platform_dir, target, link_type, final_output_path, build_scratch_dir)
     else
         null;
     defer if (fast_link) |fast| fast.deinit(ctx.gpa);
     // A `.boxy` dev build of a wasm target is linked by composing images,
     // whose output file and image job start before any compile work too.
-    const wasm_fast_link: ?*WasmFastLink = if (wasmFastLinkApplies(target, args))
+    const wasm_fast_link: ?*WasmFastLink = if (links_wasm_fast)
         try WasmFastLink.start(ctx, &build_env, platform_dir, target, link_type, final_output_path, args.no_cache)
     else
         null;
@@ -13328,7 +13401,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     const target_arch = target.toCpuArch();
     const target_os = target.toOsTag();
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try prepareBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path, if (link_type == .archive) .roc else .llvm);
 
     build_env.setTarget(target);
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
@@ -15838,7 +15911,7 @@ fn runCheckedArtifactTests(
     max_workers: ?usize,
     source_modules: *const CliTestSourceModuleMap,
     outcome_store: ?*CacheManager,
-) (Allocator.Error || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!CliTestRunSummary {
+) (Allocator.Error || lir.CheckedPipeline.HostedBindingError || compile.config.CacheDirError)!CliTestRunSummary {
     const module = planned.module;
     var lowered_module = try lowerPlannedTestModule(ctx, shared, 0, planned, plan_entries);
     defer lowered_module.deinit(ctx.gpa);
@@ -16389,7 +16462,7 @@ fn runCompiledTestPlan(
     source_modules: *const CliTestSourceModuleMap,
     native_options: ?eval.Inspected.DevTestOptions,
     outcome_store: ?*CacheManager,
-) (ReportRenderError || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!void {
+) (ReportRenderError || lir.CheckedPipeline.HostedBindingError || compile.config.CacheDirError)!void {
     const mode = cliTestExecutionMode(opt);
     switch (mode) {
         .llvm_size, .llvm_speed, .dev => {},
@@ -16981,7 +17054,7 @@ fn runUnitImageTestPlan(
     total: *CliTestRunSummary,
     source_modules: *const CliTestSourceModuleMap,
     outcome_store: ?*CacheManager,
-) (ReportRenderError || error{NoHomeDirectory})!void {
+) (ReportRenderError || compile.config.CacheDirError)!void {
     const mode = cliTestExecutionMode(opt);
     std.debug.assert(mode == .dev);
     const summaries = try ctx.gpa.alloc(CliTestRunSummary, test_plan.modules.len);
@@ -17109,7 +17182,7 @@ const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Ti
 const WatchCommandError = error{UnsupportedWatchMode} || WatchInputsPathError || WatchSpawnChildError || WatchCollectPathsError || WatchRefreshError || WatchReadInputsError || WatchChangeError || WatchChildOutputError || CliOutputWriteError;
 const ReportRenderError = Allocator.Error || CliOutputWriteError;
 const CheckFileWithBuildEnvPreservedError = compile.build.InitError || compile.build.BuildError || compile.build.CompileDiscoveredError || compile.build.BuildWithMainError || Allocator.Error || std.Io.Dir.RealPathFileAllocError || error{ ExpectedAppHeader, InvalidPackageName, NativeCompilationFailed };
-const RocTestError = lir.CheckedPipeline.HostedBindingError || WatchCommandError || compile.build.InitError || compile.build.BuildError || compile.build.CompileDiscoveredError || compile.build.BuildWithMainError || WatchWriteInputsError || ReportRenderError || std.Io.Dir.RealPathFileAllocError || SourceRefResolveError || error{ CompilationFailed, TestsFailed, NoHomeDirectory };
+const RocTestError = lir.CheckedPipeline.HostedBindingError || WatchCommandError || compile.build.InitError || compile.build.BuildError || compile.build.CompileDiscoveredError || compile.build.BuildWithMainError || WatchWriteInputsError || ReportRenderError || std.Io.Dir.RealPathFileAllocError || SourceRefResolveError || compile.config.CacheDirError || error{ CompilationFailed, TestsFailed };
 const RocCheckError = WatchCommandError || CheckFileWithBuildEnvPreservedError || WatchWriteInputsError || ReportRenderError || CliError || std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError || SourceRefResolveError || error{CheckFailed};
 
 const WatchEventSignal = struct {
@@ -18571,6 +18644,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
             error.NetworkNotFound,
             error.NoDevice,
             error.NoHomeDirectory,
+            error.RelativeXdgCacheHome,
             error.NoSpaceLeft,
             error.NotDir,
             error.PathAlreadyExists,
@@ -21403,7 +21477,7 @@ fn demandCounters(demand: lir.CheckedPipeline.DemandMetrics) [13]progress.Counte
     };
 }
 
-fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [28]progress.Counter {
+fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [29]progress.Counter {
     const counters = diagnostics.specialization;
     return .{
         .{ .name = "Template requests", .count = counters.template_requests },
@@ -21426,6 +21500,7 @@ fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnost
         .{ .name = "Interface replay digest node misses", .count = counters.interface_replay_digest_node_misses },
         .{ .name = "Interface relation requests", .count = counters.interface_relation_requests },
         .{ .name = "Interface replay hits", .count = counters.interface_replay_hits },
+        .{ .name = "Interface signature-decided requests", .count = counters.interface_signature_decided_requests },
         .{ .name = "Interface closed expansions", .count = counters.interface_closed_expansions },
         .{ .name = "Template dispatch relation replays", .count = counters.template_dispatch_relation_replays },
         .{ .name = "Evidence contract relations", .count = counters.evidence_contract_relations },
@@ -22710,6 +22785,7 @@ fn checkFileWithBuildEnvPreserved(
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
     track_watch_inputs: bool,
+    record_derived_needs: bool,
     synthetic_default_app: ?SyntheticDefaultAppMapping,
     reporter: ?*progress.Reporter,
 ) CheckFileWithBuildEnvPreservedError!CheckResultWithBuildEnv {
@@ -22732,6 +22808,7 @@ fn checkFileWithBuildEnvPreserved(
     });
 
     errdefer build_env.deinit();
+    build_env.setRecordDerivedNeeds(record_derived_needs);
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
     buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
@@ -22959,6 +23036,7 @@ fn rocCheckDefaultAppPreserved(
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
         track_watch_inputs,
+        false,
         app.mapping,
         reporter,
     );
@@ -23055,6 +23133,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             resolutionConfigFromLimits(args.resolve_limits),
             null,
             true,
+            false,
             null,
             &reporter,
         ) catch |err| {
@@ -23424,6 +23503,7 @@ fn bumpCheckSide(
         resolutionConfigFromLimits(args.resolve_limits),
         null,
         false,
+        true,
         null,
         null,
     ) catch |err| {
@@ -23731,7 +23811,7 @@ fn rocLoc(ctx: *CliCtx, args: cli_args.LocArgs) CliMainError!void {
     };
     const package_cache = compile.build.packagesCacheDir(fs, ctx.arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoCacheDir => null,
+        error.NoCacheDir, error.RelativeXdgCacheHome => null,
     };
     var fetcher: compile.package_resolution.CtxFetcher = .{ .fs = fs, .gpa = ctx.gpa, .cache_packages_dir = package_cache };
     var resolver = compile.package_resolution.Resolver.init(ctx.gpa, fetcher.fetcher(), resolutionConfigFromLimits(args.resolve_limits));
@@ -23753,6 +23833,7 @@ fn rocLoc(ctx: *CliCtx, args: cli_args.LocArgs) CliMainError!void {
     };
     defer resolved.deinit();
     var manager = CacheManager.init(ctx.gpa, .{ .enabled = !args.no_cache, .roc_ctx = fs }, fs);
+    defer manager.deinit();
     var graph = compile.source_graph.Graph.init(ctx.gpa, fs, &manager, &resolved);
     defer graph.deinit();
     graph.run() catch |err| {
@@ -24024,6 +24105,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         null, // max_threads: use default (single-threaded for now)
         resolutionConfigFromLimits(args.resolve_limits),
         null,
+        false,
         false,
         null,
         null,
