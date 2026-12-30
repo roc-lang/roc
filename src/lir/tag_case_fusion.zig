@@ -1453,21 +1453,11 @@ const EarlierMatch = struct {
         var readers = collections.DenseMap(LIR.LocalId, u32).init(allocator);
         defer readers.deinit();
         for (arms.items) |arm| {
-            var walk = try body_clone.ReachableStmts.initWithAllocator(store, arm, allocator);
-            defer walk.deinit();
-            var reads: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+            var reads = ArmReads.init(store, allocator);
             defer reads.deinit();
-            var defs: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
-            defer defs.deinit();
-            while (try walk.next()) |stmt_id| {
-                const stmt = store.getCFStmtImmediate(stmt_id);
-                try body_clone.addStmtReads(store, &reads, stmt.*);
-                try body_clone.addStmtDefs(store, &defs, stmt.*);
-            }
-            var entries = reads.counts.constIterator();
-            while (entries.next()) |entry| {
-                const local = entry.key_ptr.*;
-                if (entry.value_ptr.* == 0 or defs.get(local) != 0) continue;
+            try reads.collect(arm);
+            for (reads.whole.keys()) |local| {
+                if (reads.writers.contains(local)) continue;
                 if (!layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(local).layout_idx))) continue;
                 const reader = try readers.getOrPut(local);
                 reader.value_ptr.* = if (reader.found_existing) reader.value_ptr.* + 1 else 1;
@@ -1549,6 +1539,122 @@ const EarlierMatch = struct {
         var stmt = store.getCFStmt(stmt_id);
         body_clone.setLinearNext(&stmt, next);
         return store.addCFStmt(stmt, fusionOrigin(store.stmtOrigin(stmt_id)));
+    }
+};
+
+/// The locals an arm reads. Building a record or tag, naming a value again and
+/// reading a part out of one read nothing themselves: only what something else
+/// reads of the result counts, and of a record only the fields it reads.
+const ArmReads = struct {
+    store: *const LirStore,
+    allocator: Allocator,
+    /// The locals the arm defines or writes, and the last statement in `links`
+    /// that gives each one its value.
+    writers: collections.DenseMap(LIR.LocalId, ?u32),
+    links: std.ArrayList(Writer) = .empty,
+    /// The locals read, in the order they were found.
+    whole: std.AutoArrayHashMapUnmanaged(LIR.LocalId, void) = .empty,
+    /// The fields read of locals.
+    fields: std.AutoArrayHashMapUnmanaged(Field, void) = .empty,
+
+    const Writer = struct { stmt: LIR.CFStmtId, earlier: ?u32 };
+    const Field = struct { local: LIR.LocalId, index: u32 };
+
+    fn init(store: *const LirStore, allocator: Allocator) ArmReads {
+        return .{ .store = store, .allocator = allocator, .writers = .init(allocator) };
+    }
+
+    fn deinit(self: *ArmReads) void {
+        self.writers.deinit();
+        self.links.deinit(self.allocator);
+        self.whole.deinit(self.allocator);
+        self.fields.deinit(self.allocator);
+    }
+
+    fn collect(self: *ArmReads, arm: LIR.CFStmtId) ResourceError!void {
+        const store = self.store;
+        var direct: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(self.allocator) };
+        defer direct.deinit();
+        var defs: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(self.allocator) };
+        defer defs.deinit();
+        var walk = try body_clone.ReachableStmts.initWithAllocator(store, arm, self.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            if (passesOn(stmt)) |target| {
+                const entry = try self.writers.getOrPut(target);
+                try self.links.append(self.allocator, .{ .stmt = stmt_id, .earlier = if (entry.found_existing) entry.value_ptr.* else null });
+                entry.value_ptr.* = @intCast(self.links.items.len - 1);
+                continue;
+            }
+            try body_clone.addStmtReads(store, &direct, stmt);
+            try body_clone.addStmtDefs(store, &defs, stmt);
+        }
+        var defined = defs.counts.constIterator();
+        while (defined.next()) |entry| {
+            const writer = try self.writers.getOrPut(entry.key_ptr.*);
+            if (!writer.found_existing) writer.value_ptr.* = null;
+        }
+        var read = direct.counts.constIterator();
+        while (read.next()) |entry| try self.whole.put(self.allocator, entry.key_ptr.*, {});
+
+        var next_whole: usize = 0;
+        var next_field: usize = 0;
+        while (true) {
+            if (next_whole < self.whole.count()) {
+                try self.follow(self.whole.keys()[next_whole], null);
+                next_whole += 1;
+            } else if (next_field < self.fields.count()) {
+                const field = self.fields.keys()[next_field];
+                try self.follow(field.local, field.index);
+                next_field += 1;
+            } else break;
+        }
+    }
+
+    /// What `stmt` defines, where it only passes on what it reads.
+    fn passesOn(stmt: LIR.CFStmt) ?LIR.LocalId {
+        return switch (stmt) {
+            .assign_ref => |assign| assign.target,
+            .assign_struct => |assign| assign.target,
+            .assign_tag => |assign| assign.target,
+            else => null,
+        };
+    }
+
+    /// Note what gives `local`, or its field `index`, its value.
+    fn follow(self: *ArmReads, local: LIR.LocalId, index: ?u32) ResourceError!void {
+        const last = self.writers.get(local) orelse {
+            // The arm reads part of a value from before it.
+            return self.whole.put(self.allocator, local, {});
+        };
+        var link = last;
+        while (link) |position| {
+            const writer = self.links.items[position];
+            link = writer.earlier;
+            switch (self.store.getCFStmt(writer.stmt)) {
+                .assign_ref => |assign| {
+                    const source = assign.op.source;
+                    if (assign.op.kind == .field) {
+                        try self.fields.put(self.allocator, .{ .local = source, .index = assign.op.index }, {});
+                    } else if (index != null and assign.op.kind == .local) {
+                        try self.fields.put(self.allocator, .{ .local = source, .index = index.? }, {});
+                    } else {
+                        try self.whole.put(self.allocator, source, {});
+                    }
+                },
+                .assign_struct => |assign| {
+                    const fields = self.store.getLocalSpan(assign.fields);
+                    if (index) |field| {
+                        try self.whole.put(self.allocator, GuardedList.at(fields, field), {});
+                    } else for (0..fields.len) |field| {
+                        try self.whole.put(self.allocator, GuardedList.at(fields, field), {});
+                    }
+                },
+                .assign_tag => |assign| if (assign.payload) |held| try self.whole.put(self.allocator, held, {}),
+                else => unreachable, // `passesOn` names every statement in `links`
+            }
+        }
     }
 };
 

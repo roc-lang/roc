@@ -31,7 +31,7 @@
 //! A read moves only where the place it reads holds one value from there to
 //! the read. Where paths that do not pass the call join the way to the read, as
 //! when two calls' results lead to the same arm, those paths make the read
-//! themselves just before they join it.
+//! themselves as they join it.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -152,10 +152,9 @@ const Region = struct {
     nested: std.ArrayList(PartRead) = .empty,
     /// Reads that only name the record, what holds it, or a part of it.
     names: std.ArrayList(PartRead) = .empty,
-    /// The jumps by which paths that do not pass the call join the way to one
-    /// of the reads.
-    entries: collections.DenseMap(CFStmtId, void),
-    entry_order: std.ArrayList(CFStmtId) = .empty,
+    /// Where paths that do not pass the call join the way to one of the reads,
+    /// in the order they were found.
+    entries: std.AutoArrayHashMapUnmanaged(Entry, void) = .empty,
 
     fn deinit(self: *Region, allocator: Allocator) void {
         self.members.deinit();
@@ -166,9 +165,21 @@ const Region = struct {
         self.changed.deinit(allocator);
         self.nested.deinit(allocator);
         self.names.deinit(allocator);
-        self.entries.deinit();
-        self.entry_order.deinit(allocator);
+        self.entries.deinit(allocator);
     }
+
+    /// Whether going from `from` on to `to` joins the way at an entry.
+    fn entersAt(self: *const Region, from: CFStmtId, to: CFStmtId) bool {
+        return self.entries.contains(.{ .from = from, .to = null }) or self.entries.contains(.{ .from = from, .to = to });
+    }
+};
+
+/// Where a path joins the way to a read.
+const Entry = struct {
+    from: CFStmtId,
+    /// The statement on the way that `from` goes on to. Null where `from` is a
+    /// jump, which goes nowhere else.
+    to: ?CFStmtId,
 };
 
 /// What the statements between a call and the switch on its result read of the
@@ -514,7 +525,7 @@ const Pass = struct {
     fn moveReads(self: *Pass, call: Call, result_switch: CFStmtId) Allocator.Error!bool {
         const store = self.store;
         const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .changed = call.changed, .holds_root = self.holdsRoot(call.record) };
-        var region = Region{ .members = .init(self.allocator), .arm = .init(self.allocator), .entries = .init(self.allocator) };
+        var region = Region{ .members = .init(self.allocator), .arm = .init(self.allocator) };
         defer region.deinit(self.allocator);
         var on_the_way = OnTheWay{};
         defer on_the_way.deinit(self.allocator);
@@ -543,7 +554,6 @@ const Pass = struct {
         var moving = std.ArrayList(u32).empty;
         defer moving.deinit(self.allocator);
         region.entries.clearRetainingCapacity();
-        region.entry_order.clearRetainingCapacity();
         if (gains) for ([_][]const PartRead{ region.reads.items, region.nested.items }) |reads| {
             for (reads) |read| {
                 if (region.arms.items[read.arm].needs_record) continue;
@@ -556,7 +566,7 @@ const Pass = struct {
             if (try self.canPrecede(&region, record, result_switch, read)) try moving.append(self.allocator, read);
         };
         for (moving.items) |read| {
-            if (try self.targetIsFree(&region, call.taker, read)) continue;
+            if (try self.targetIsFree(&region, call.taker, read) and self.agreesWith(moving.items, read)) continue;
             moving.clearRetainingCapacity();
             break;
         }
@@ -575,8 +585,8 @@ const Pass = struct {
             try moved.dropUnread(store.getCFStmtImmediate(@fromBackingInt(name)).assign_ref.target);
         };
         if (moved.next.count() == 0 and !reads_record) return false;
-        if (moving.items.len == 0) region.entry_order.clearRetainingCapacity();
-        try moved.commit(call.taker, region.entry_order.items, reads_record);
+        if (moving.items.len == 0) region.entries.clearRetainingCapacity();
+        try moved.commit(call.taker, region.entries.keys(), reads_record);
         return true;
     }
 
@@ -767,13 +777,12 @@ const Pass = struct {
 
     /// Whether the read `stmt` can be made before the call instead. Every way
     /// to it either passes the switch, and then no write of the record's root,
-    /// or joins such a way by a jump, which is then one of the region's
+    /// or joins such a way at a statement, which is then one of the region's
     /// entries.
     fn canPrecede(self: *Pass, region: *Region, record: Record, result_switch: CFStmtId, stmt: u32) Allocator.Error!bool {
-        const first_entry = region.entry_order.items.len;
+        const first_entry = region.entries.count();
         if (try self.findEntries(region, record, result_switch, stmt)) return true;
-        for (region.entry_order.items[first_entry..]) |entry| _ = region.entries.remove(entry);
-        region.entry_order.shrinkRetainingCapacity(first_entry);
+        region.entries.shrinkRetainingCapacity(first_entry);
         return false;
     }
 
@@ -788,12 +797,12 @@ const Pass = struct {
             for (preds) |pred| {
                 if (pred == @backingInt(result_switch)) continue;
                 const writes = region.members.get(@fromBackingInt(pred)) orelse {
-                    const entry: CFStmtId = @fromBackingInt(pred);
+                    const from: CFStmtId = @fromBackingInt(pred);
+                    const jumps = self.store.getCFStmtImmediate(from).* == .jump;
+                    const entry = Entry{ .from = from, .to = if (jumps) null else @fromBackingInt(stmt_id) };
                     if (region.entries.contains(entry)) continue;
-                    if (self.store.getCFStmtImmediate(entry).* != .jump) return false;
                     if (!try self.isWrittenBefore(pred, record.place.root)) return false;
-                    try region.entries.put(entry, {});
-                    try region.entry_order.append(self.allocator, entry);
+                    try region.entries.put(self.allocator, entry, {});
                     continue;
                 };
                 if (writes) return false;
@@ -875,17 +884,57 @@ const Pass = struct {
 
     /// Whether the local the read `stmt` defines can take its value at `taker`
     /// and at every entry instead: nothing reads an earlier value of it from
-    /// there on, and nothing between there and the read gives it another.
-    fn targetIsFree(self: *Pass, region: *const Region, taker: CFStmtId, stmt: u32) Allocator.Error!bool {
+    /// there on, and nothing on the way from there to the read gives it another.
+    /// Another arm may give it a value of its own.
+    fn targetIsFree(self: *Pass, region: *Region, taker: CFStmtId, stmt: u32) Allocator.Error!bool {
         const target = BodyClone.writtenLocal(self.store.getCFStmtImmediate(@fromBackingInt(stmt)).*).?;
         const definitions = self.order.topology.defs_of.row(target);
-        if (definitions.len == 1 and region.entry_order.items.len == 0) return true;
-        for (definitions) |definition| {
-            if (definition != stmt and region.members.contains(@fromBackingInt(definition))) return false;
-        }
+        if (definitions.len == 1 and region.entries.count() == 0) return true;
+        if (definitions.len != 1 and try self.isWrittenOnTheWay(region, taker, stmt, target)) return false;
         if (try self.order.usesAfter(@backingInt(taker), target)) return false;
-        for (region.entry_order.items) |entry| {
-            if (try self.order.usesAfter(@backingInt(entry), target)) return false;
+        for (region.entries.keys()) |entry| {
+            const to: u32 = @backingInt(entry.to orelse {
+                if (try self.order.usesAfter(@backingInt(entry.from), target)) return false;
+                continue;
+            });
+            if (self.order.reads(to, target)) return false;
+            if (!self.order.defines(to, target) and try self.order.usesAfter(to, target)) return false;
+        }
+        return true;
+    }
+
+    /// Whether some statement between `taker` or an entry and the read `stmt`
+    /// defines `target`.
+    fn isWrittenOnTheWay(self: *Pass, region: *Region, taker: CFStmtId, stmt: u32, target: LocalId) Allocator.Error!bool {
+        region.arm.clearRetainingCapacity();
+        region.work.clearRetainingCapacity();
+        try region.work.append(self.allocator, stmt);
+        while (region.work.pop()) |stmt_id| {
+            for (self.order.topology.preds.rowAt(stmt_id)) |pred| {
+                const id: CFStmtId = @fromBackingInt(pred);
+                if (id == taker or region.entersAt(id, @fromBackingInt(stmt_id)) or (try region.arm.getOrPut(id)).found_existing) continue;
+                if (self.order.defines(pred, target)) return true;
+                try region.work.append(self.allocator, pred);
+            }
+        }
+        return false;
+    }
+
+    /// Whether every read of `moving` into the same local as `stmt` reads the
+    /// same part, so that one read in front of the call serves them all.
+    fn agreesWith(self: *const Pass, moving: []const u32, stmt: u32) bool {
+        const read = self.store.getCFStmtImmediate(@fromBackingInt(stmt));
+        const target = BodyClone.writtenLocal(read.*).?;
+        if (self.order.topology.defs_of.row(target).len == 1) return true;
+        for (moving) |other_id| {
+            if (other_id == stmt) continue;
+            const other = self.store.getCFStmtImmediate(@fromBackingInt(other_id));
+            if (BodyClone.writtenLocal(other.*).? != target) continue;
+            if (read.* != .assign_ref or other.* != .assign_ref or read.assign_ref.op.kind != .field or other.assign_ref.op.kind != .field) return false;
+            if (read.assign_ref.op.index != other.assign_ref.op.index) return false;
+            const place = self.places.get(read.assign_ref.op.source).?;
+            const other_place = self.places.get(other.assign_ref.op.source).?;
+            if (place.root != other_place.root or !std.mem.eql(u32, self.path(place), self.path(other_place))) return false;
         }
         return true;
     }
@@ -906,6 +955,13 @@ const Moved = struct {
     /// read for the call.
     next: collections.DenseMap(CFStmtId, CFStmtId),
 
+    /// The entries that are not jumps, each with the first of its reads in
+    /// `joining_reads`. An entry's reads end where the next one's begin.
+    joining: std.ArrayList(Joining) = .empty,
+    joining_reads: std.ArrayList(LIR.CFStmt) = .empty,
+
+    const Joining = struct { from: CFStmtId, to: CFStmtId, reads: u32 };
+
     /// `local` holds field `index` of `source`.
     const Part = struct { source: LocalId, index: u32, local: LocalId };
 
@@ -914,6 +970,8 @@ const Moved = struct {
         self.parts.deinit(self.pass.allocator);
         self.added.deinit(self.pass.allocator);
         self.entry_locals.deinit(self.pass.allocator);
+        self.joining.deinit(self.pass.allocator);
+        self.joining_reads.deinit(self.pass.allocator);
         self.next.deinit();
     }
 
@@ -929,6 +987,10 @@ const Moved = struct {
         const assign = pass.store.getCFStmtImmediate(stmt_id).assign_ref;
         const source = try self.readBefore(assign.op.source);
         if (self.partAt(source, assign.op.index)) |part| {
+            if (part == assign.target) {
+                try self.next.put(stmt_id, assign.next);
+                return self.dropUnread(assign.op.source);
+            }
             var stmt = pass.store.getCFStmt(stmt_id);
             if (stmt.assign_ref.op.kind == .local and stmt.assign_ref.op.source == part) return;
             stmt.assign_ref.op = LIR.RefOp.local(part);
@@ -1047,10 +1109,9 @@ const Moved = struct {
         try store.replaceCFStmt(call, stmt, store.stmtOrigin(call));
     }
 
-    /// Make every moved read in front of `entry`, starting from the root of the
-    /// record's place: the locals the call's reads start from may have no value
-    /// there.
-    fn readAtEntry(self: *Moved, entry: CFStmtId) Allocator.Error!void {
+    /// Make every moved read at `entry`, starting from the root of the record's
+    /// place: the locals the call's reads start from may have no value there.
+    fn readAtEntry(self: *Moved, entry: Entry) Allocator.Error!void {
         const pass = self.pass;
         const allocator = pass.allocator;
         var reads = std.ArrayList(LIR.CFStmt).empty;
@@ -1079,7 +1140,10 @@ const Moved = struct {
             try own.put(target, stmt.assign_ref.target);
             try reads.append(allocator, stmt);
         }
-        try self.insert(entry, &reads);
+        const to = entry.to orelse return self.insert(entry.from, &reads);
+        if (reads.items.len == 0) return;
+        try self.joining.append(allocator, .{ .from = entry.from, .to = to, .reads = @intCast(self.joining_reads.items.len) });
+        try self.joining_reads.appendSlice(allocator, reads.items);
     }
 
     /// A local holding what `holder` does, read out of `from`: a local `holder`
@@ -1113,23 +1177,51 @@ const Moved = struct {
     /// Put `reads` in front of `stmt`.
     fn insert(self: *Moved, stmt: CFStmtId, reads: *std.ArrayList(LIR.CFStmt)) Allocator.Error!void {
         if (reads.items.len == 0) return;
-        const store = self.pass.store;
-        const origin = store.stmtOrigin(stmt);
-        var head = stmt;
-        while (reads.pop()) |added| {
-            var stmt_before = added;
-            BodyClone.setLinearNext(&stmt_before, head);
-            head = try store.addCFStmt(stmt_before, origin);
-        }
-        try self.next.put(stmt, head);
+        try self.next.put(stmt, try self.inFrontOf(reads.items, stmt, self.pass.store.stmtOrigin(stmt)));
     }
 
-    fn commit(self: *Moved, taker: CFStmtId, entries: []const CFStmtId, reads_record: bool) Allocator.Error!void {
+    /// Add `reads` in a row in front of `last`. The first of them.
+    fn inFrontOf(self: *Moved, reads: []const LIR.CFStmt, last: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+        var head = last;
+        var remaining = reads.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            var stmt_before = reads[remaining];
+            BodyClone.setLinearNext(&stmt_before, head);
+            head = try self.pass.store.addCFStmt(stmt_before, origin);
+        }
+        return head;
+    }
+
+    /// Put the reads of each entry that is not a jump between the statement the
+    /// path comes from and the one it joins the way at.
+    fn joinWay(self: *Moved) Allocator.Error!void {
+        const store = self.pass.store;
+        for (self.joining.items, 0..) |joining, index| {
+            const end = if (index + 1 == self.joining.items.len) self.joining_reads.items.len else self.joining.items[index + 1].reads;
+            const to = self.resolve(joining.to);
+            const head = try self.inFrontOf(self.joining_reads.items[joining.reads..end], to, store.stmtOrigin(joining.from));
+            BodyClone.redirectSuccessors(store, joining.from, Rejoin{ .from = to, .to = head }, Rejoin.resolve);
+        }
+    }
+
+    /// Go on to `to` where a statement went on to `from`.
+    const Rejoin = struct {
+        from: CFStmtId,
+        to: CFStmtId,
+
+        fn resolve(self: Rejoin, successor: CFStmtId) CFStmtId {
+            return if (successor == self.from) self.to else successor;
+        }
+    };
+
+    fn commit(self: *Moved, taker: CFStmtId, entries: []const Entry, reads_record: bool) Allocator.Error!void {
         const store = self.pass.store;
         for (entries) |entry| try self.readAtEntry(entry);
         if (reads_record) try self.readRecord(taker);
         try self.insert(taker, &self.before);
         for (self.pass.stmts.items) |stmt_id| BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
+        try self.joinWay();
         const proc_id = self.pass.proc;
         const bodies = store.getJoinPointSpanMut(store.getProcSpecImmediate(proc_id).join_points);
         for (0..bodies.len) |index| {

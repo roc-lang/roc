@@ -7165,13 +7165,13 @@ const Lowerer = struct {
 
     /// Where one branch of a value join whose parameter is `target` computes
     /// its value, and the statement that follows that computation; `jump` is
-    /// the branch's jump to the join. A result that can hold refcounted data is
-    /// computed into a branch-local and written to the parameter by an explicit
-    /// `initialize_join_param`, the definition form that tells ARC which value
-    /// each branch gives the parameter. That lets it take a list out of a dying
-    /// record in the branch that gives the list, and take the fields of a dying
-    /// joined record, instead of retaining each one and releasing the record
-    /// whole. Any other result is computed straight into the parameter.
+    /// the branch's jump to the join. A struct result holding refcounted
+    /// fields is computed into a branch-local and written to the parameter by
+    /// an explicit `initialize_join_param`, the definition form that lets ARC
+    /// take the fields of the dying joined record instead of retaining each
+    /// one and releasing the record whole. Any other result is computed
+    /// straight into the parameter; one that is an existing value is written
+    /// the same explicit way (`assignExisting`).
     fn valueJoinBranchWrite(
         self: *Lowerer,
         where: LowerSite,
@@ -7180,7 +7180,7 @@ const Lowerer = struct {
         jump: LIR.CFStmtId,
     ) Common.LowerError!BranchWrite {
         const target_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
-        if (!self.result.layouts.layoutContainsRefcounted(target_layout)) {
+        if (target_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(target_layout)) {
             return .{ .target = target, .next = jump };
         }
         const branch_value = try self.addTemp(result_ty);
@@ -7269,24 +7269,27 @@ const Lowerer = struct {
     fn valueJoinFor(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ValueJoin {
         const stmt = self.result.store.getCFStmtImmediate(next);
         if (stmt.* == .ret and stmt.ret.value == target) return .returns;
-        if (stmt.* == .jump) {
-            // Each consumer's join is minted after every consumer below it was
-            // pushed, so the stack ascends by join id.
-            const wanted = @backingInt(stmt.jump.target);
-            const consumers = self.value_consumers.items;
-            var low: usize = 0;
-            var high: usize = consumers.len;
-            while (low < high) {
-                const mid = low + (high - low) / 2;
-                const found = @backingInt(consumers[mid].join_id);
-                if (found == wanted) {
-                    if (consumers[mid].target != target) break;
-                    return .{ .enclosing = consumers[mid].join_id };
-                }
-                if (found < wanted) low = mid + 1 else high = mid;
-            }
-        }
+        if (self.enclosingValueJoin(next, target)) |id| return .{ .enclosing = id };
         return .{ .own = self.freshJoinPointId() };
+    }
+
+    /// The value join `next` jumps to, when its parameter is `target`.
+    fn enclosingValueJoin(self: *const Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ?LIR.JoinPointId {
+        const stmt = self.result.store.getCFStmtImmediate(next);
+        if (stmt.* != .jump) return null;
+        // Each consumer's join is minted after every consumer below it was
+        // pushed, so the stack ascends by join id.
+        const wanted = @backingInt(stmt.jump.target);
+        const consumers = self.value_consumers.items;
+        var low: usize = 0;
+        var high: usize = consumers.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const found = @backingInt(consumers[mid].join_id);
+            if (found == wanted) return if (consumers[mid].target == target) consumers[mid].join_id else null;
+            if (found < wanted) low = mid + 1 else high = mid;
+        }
+        return null;
     }
 
     /// Wrap `remainder` in the value join a form delivers through, when the
@@ -9559,7 +9562,7 @@ const Lowerer = struct {
             if (args.len != 2) Common.invariant("list_prefetched reached LIR lowering with the wrong arity");
             const lowered = try self.lowerExprsToTemps(args);
             defer lowered.deinit(self.allocator);
-            const alias = try self.addAssignRef(where.source(), target, .local(lowered.ids[0]), next);
+            const alias = try self.assignExisting(where, target, .local(lowered.ids[0]), next);
             const hint = try self.result.store.addCFStmt(.{ .assign_low_level = .{
                 .target = try self.addLocalForLayout(.zst),
                 .op = .list_prefetch,
@@ -14035,7 +14038,7 @@ const Lowerer = struct {
                 const target_layout = self.result.store.getLocal(task.target).layout_idx;
                 if (target_layout == task.storage_layout) {
                     if (self.isZstLocal(task.target)) return .{ .ret = try self.assignZst(where, task.target, task.next) };
-                    return .{ .ret = try self.addAssignRef(where.source(), task.target, task.op, task.next) };
+                    return .{ .ret = try self.assignExisting(where, task.target, task.op, task.next) };
                 }
                 frame.first = try self.addLocalForLayout(task.storage_layout);
                 return .{ .call = .{ .box = .{ .target = task.target, .source = frame.first, .source_layout = task.storage_layout, .next = task.next } } };
@@ -15058,7 +15061,28 @@ const Lowerer = struct {
                 Common.invariant("local assignment representations differed without an explicit boundary");
             }
         }
-        return try self.addAssignRef(where.source(), target, .local(source), next);
+        return try self.assignExisting(where, target, .local(source), next);
+    }
+
+    /// Give `target` an existing value: another local's, or a part of one. A
+    /// branch of a value join that ends here writes the join's parameter with
+    /// an explicit `initialize_join_param` where the value can hold refcounted
+    /// data, which tells ARC which value the branch gives the parameter: it can
+    /// then take a list out of a dying record in the branch that gives the list.
+    fn assignExisting(self: *Lowerer, where: LowerSite, target: LIR.LocalId, op: LIR.RefOp, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        const layout_idx = self.result.store.getLocal(target).layout_idx;
+        if (self.enclosingValueJoin(next, target) == null or !self.result.layouts.layoutContainsRefcounted(self.result.layouts.getLayout(layout_idx))) {
+            return try self.addAssignRef(where.source(), target, op, next);
+        }
+        const value = if (op.kind == .local) op.source else try self.addLocalForLayout(layout_idx);
+        self.noteErasedOwnerDefinition(target, null);
+        const write = try self.result.store.addCFStmt(.{ .set_local = .{
+            .target = target,
+            .value = value,
+            .mode = .initialize_join_param,
+            .next = next,
+        } }, where.source());
+        return if (op.kind == .local) write else try self.addAssignRef(where.source(), value, op, write);
     }
 
     fn assignZst(self: *Lowerer, where: LowerSite, target: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {

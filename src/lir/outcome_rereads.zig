@@ -145,6 +145,7 @@ fn runProc(
         .layouts = layouts,
         .definitions = definitions,
         .is_between = .init(allocator),
+        .changed_switches = .init(allocator),
         .place = .{ .allocator = allocator },
         .edit_arena = .init(allocator),
         .order = try UseOrder.initFromStore(allocator, store, builds[0].proc),
@@ -256,6 +257,8 @@ const Pass = struct {
     result_switch: CFStmtId = undefined, // set for each site
     /// Whether uses were changed since `order` was built.
     is_stale: bool = false,
+    /// The switches that go to an arm added since `order` was built.
+    changed_switches: collections.DenseMap(CFStmtId, void),
     /// Locals added to the procedure.
     added: std.ArrayList(LocalId) = .empty,
 
@@ -264,6 +267,7 @@ const Pass = struct {
         self.aliases.deinit(self.allocator);
         self.between.deinit(self.allocator);
         self.is_between.deinit();
+        self.changed_switches.deinit();
         self.reread.deinit(self.allocator);
         self.before.deinit(self.allocator);
         self.within.deinit(self.allocator);
@@ -326,7 +330,7 @@ const Pass = struct {
     }
 
     fn rereadAt(self: *Pass, site: Site) Allocator.Error!void {
-        if (self.is_stale) {
+        if (self.is_stale or self.changed_switches.contains(site.result_switch)) {
             const order = try UseOrder.initFromStore(self.allocator, self.store, site.build.proc);
             self.order.deinit();
             self.order = order;
@@ -334,6 +338,7 @@ const Pass = struct {
             self.aliases.clearRetainingCapacity();
             try self.collectAliases(site.build.proc);
             self.is_stale = false;
+            self.changed_switches.clearRetainingCapacity();
         }
         self.result_switch = site.result_switch;
         if (!try self.collectBetween(site)) return;
@@ -352,6 +357,7 @@ const Pass = struct {
             try self.applyEdits(site.build.proc, arm);
             const head = try self.chainStmts(self.before.items, arm, self.store.stmtOrigin(site.build.call));
             BodyClone.redirectSuccessors(self.store, site.result_switch, Redirect{ .from = arm, .to = head }, Redirect.resolve);
+            try self.changed_switches.put(site.result_switch, {});
         }
     }
 
@@ -979,4 +985,50 @@ test "a value a call never changes keeps its own name" {
     _, const failed = try program.arms(program.bodyOf(update.proc));
     try std.testing.expectEqual(update.a, program.store.getCFStmt(try program.first(failed, .ret)).ret.value);
     try std.testing.expectEqual(0, try program.countFrom(failed, .assign_ref));
+}
+
+test "values used again are read back out of each record a call was given" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const pair = try program.record(&.{ program.list, program.list });
+    const outcome_layout = try program.result(pair);
+    const change = callee: {
+        const left = try program.local(pair);
+        const right = try program.local(pair);
+        const fails = try program.local(.u64);
+        const a = try program.local(program.list);
+        const c = try program.local(program.list);
+        const new_a = try program.local(program.list);
+        const new_c = try program.local(program.list);
+        const both = try program.local(pair);
+        const done = try program.local(outcome_layout);
+        const failed = try program.local(outcome_layout);
+        var body = try program.build(both, &.{ new_a, new_c }, try program.tag(done, both, try program.ret(done)));
+        body = try program.lowLevel(new_a, .list_reverse, &.{a}, try program.lowLevel(new_c, .list_reverse, &.{c}, body));
+        body = try program.field(a, left, 0, try program.field(c, right, 0, body));
+        body = try program.branch(fails, try program.tag(failed, null, try program.ret(failed)), body);
+        break :callee try program.proc(&.{ left, right, fails }, body, outcome_layout);
+    };
+    // `match change({ a, b }, { a: c, b: d }, fails) { Ok(r) => r, Err(_) => { a, b: c } }`.
+    const a = try program.local(program.list);
+    const b = try program.local(program.list);
+    const c = try program.local(program.list);
+    const d = try program.local(program.list);
+    const fails = try program.local(.u64);
+    const left = try program.local(pair);
+    const right = try program.local(pair);
+    const outcome = try program.local(outcome_layout);
+    const changed = try program.local(pair);
+    const kept = try program.local(pair);
+    var body = try program.match(outcome, try program.payload(changed, outcome, try program.ret(changed)), try program.build(kept, &.{ a, c }, try program.ret(kept)));
+    body = try program.call(outcome, change, &.{ left, right, fails }, body);
+    body = try program.build(left, &.{ a, b }, try program.build(right, &.{ c, d }, body));
+    const proc = try program.proc(&.{ a, b, c, d, fails }, body, pair);
+    try UnreadStores.runTest(&program, &.{proc});
+    _, const failed = try program.arms(program.bodyOf(proc));
+    const again = program.store.getCFStmt(try program.first(failed, .assign_struct)).assign_struct;
+    for ([_]LocalId{ left, right }, 0..) |record, index| {
+        const field = GuardedList.at(program.store.getLocalSpan(again.fields), index);
+        try program.expectField(failed, field, record, 0);
+    }
 }
