@@ -1562,7 +1562,12 @@ pub const Store = struct {
         // preserves content, so retain the digests computed before truncation.
         // Safety builds independently verify that contract before copying.
         // Children before parents, so each safety recomputation reads its
-        // children's digests from the cache instead of re-walking them.
+        // children's digests from the cache instead of re-walking them. They
+        // also verify that this store had already recorded every recursive
+        // group it commits a member of, since only the record identifies a
+        // rolled-out copy: a recomputation that records a group found a member
+        // whose digest was set without it.
+        const recorded_members = self.recursive_digests.memberCount();
         for (order) |offset| {
             const original: TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(mark_.types_len + offset))));
             if (interned_original[offset] != original) continue;
@@ -1575,6 +1580,9 @@ pub const Store = struct {
                 }
             }
             try self.setCachedDigest(durable, .full, digest);
+        }
+        if (std.debug.runtime_safety and self.recursive_digests.memberCount() != recorded_members) {
+            Common.compilerBug("recursive transaction committed a recursive type whose group its store had not recorded");
         }
         for (representatives.items, 0..) |original, representative_index| {
             const durable: TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(mark_.types_len + representative_index))));

@@ -158,6 +158,11 @@ pub const Settled = struct {
         return self.member_of.contains(digest);
     }
 
+    /// How many positions the settled recursive groups have.
+    pub fn memberCount(self: *const Settled) usize {
+        return self.member_of.count();
+    }
+
     /// Canonical digest of one acyclic node whose children are all already
     /// settled. Matches `Graph.resolve` for a single non-self-referential
     /// node with only `.settled` children.
