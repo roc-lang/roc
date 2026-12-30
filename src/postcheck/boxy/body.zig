@@ -1011,6 +1011,8 @@ pub const Builder = struct {
     /// Set by a call task whose expression is in `result_exprs`, for the
     /// call it finishes next.
     hand_on_armed: bool = false,
+    /// The result of the direct call emitted last.
+    last_call_result: ?LocalId = null,
     /// The procedure's calls and joins as emitted, for its tail calls.
     tail_calls: lir_core.TailCallBuilder,
     /// The statement emitted last, while nothing follows it.
@@ -3470,13 +3472,24 @@ pub const Builder = struct {
     /// `value` of the closed type `from` converted to the closed type `to`,
     /// whose rows widen `from`'s (design.md "Sealed Result Rows"): itself
     /// when the two types commit one layout, otherwise the result of this
-    /// module's conversion worker for the pair.
+    /// module's conversion worker for the pair. A direct call's own result is
+    /// converted in place, so that its switch sees which outcome the callee
+    /// returned.
     pub fn convertRows(self: *Builder, value: LocalId, from: TypeId, to: TypeId) Allocator.Error!LocalId {
         if (try self.program.layouts.layoutOf(from) == try self.program.layouts.layoutOf(to)) return value;
+        if (self.last_call_result == value and !try self.hasNoValue(from)) return try self.convertValue(value, from, to);
         const worker = try self.program.convertWorker(self.module, from, to);
         const target = try self.localOf(to, .frame);
         try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(worker).proc, .args = try self.store.addLocalSpan(&.{value}), .next = undefined } });
         return target;
+    }
+
+    /// Whether `ty` is a tag union without a tag.
+    fn hasNoValue(self: *Builder, ty: TypeId) Allocator.Error!bool {
+        return switch (self.program.store.get(try self.structuralType(ty))) {
+            .tag_union => |tag_union| self.program.store.tagSpan(tag_union.tags).len == 0,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => false,
+        };
     }
 
     /// A conversion worker's body (`WorkerKey.convert`): its one parameter
@@ -8535,6 +8548,7 @@ pub const Builder = struct {
             .extra = try self.store.addOptionalStmtRow(LIR.CallExtra, .{ .param_slots = try self.store.addU32Span(groups.items) }),
             .next = undefined,
         } });
+        self.last_call_result = target;
     }
 
     /// Append to `groups` where the ownership slots of `arg`, a value of

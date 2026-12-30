@@ -271,7 +271,7 @@ pub const Solution = struct {
     forwarded_outcome_calls: collections.DenseMapUnmanaged(LIR.CFStmtId, void) = .empty,
     /// The records each restitution boundary hands back, whose units are the
     /// parameters they were built of.
-    restitution_records: collections.DenseMapUnmanaged(LIR.CFStmtId, std.ArrayList(LIR.LocalId)) = .empty,
+    restitution_records: collections.DenseMapUnmanaged(LIR.CFStmtId, RestitutionPlaces) = .empty,
     /// Parameter positions whose values can reach a consuming low-level
     /// runtime uniqueness check in this proc's ownership-neutral body.
     unique_seed_masks: []arc_sig.ParamMask,
@@ -386,7 +386,7 @@ pub const Solution = struct {
         self.allocator.free(self.restitution_params_by_stmt);
         self.forwarded_outcome_calls.deinit(self.allocator);
         var records = self.restitution_records.valueIterator();
-        while (records.next()) |list| list.deinit(self.allocator);
+        while (records.next()) |places| places.deinit(self.allocator);
         self.restitution_records.deinit(self.allocator);
         self.allocator.free(self.unique_seed_masks);
         self.allocator.free(self.own_consumed_params);
@@ -841,11 +841,29 @@ pub const Solution = struct {
         return true;
     }
 
-    /// The records `stmt` hands back beside `restitutionParamsAt`, each of
-    /// which is some of the procedure's other parameters.
-    pub fn restitutionRecordsAt(self: *const Solution, stmt: LIR.CFStmtId) []const LIR.LocalId {
-        const records = self.restitution_records.get(stmt) orelse return &.{};
-        return records.items;
+    /// The records `stmt` hands back beside `restitutionParamsAt`, whole or in
+    /// part, and the parameters it hands back the rest of.
+    pub fn restitutionPlacesAt(self: *const Solution, stmt: LIR.CFStmtId) []const LIR.LocalId {
+        const places = self.restitution_records.get(stmt) orelse return &.{};
+        return places.locals.items;
+    }
+
+    /// Which slots of those places `stmt` hands back.
+    pub fn restitutionPartsAt(self: *const Solution, stmt: LIR.CFStmtId) []const RestitutionPart {
+        const places = self.restitution_records.get(stmt) orelse return &.{};
+        return places.parts.items;
+    }
+
+    /// The ownership slots of `local` that `stmt` hands back as one of
+    /// `restitutionPlacesAt`, or null when it is none of them or handed back
+    /// whole.
+    pub fn restitutionSlotsAt(self: *const Solution, stmt: LIR.CFStmtId, local: LIR.LocalId) ?u64 {
+        var slots: ?u64 = null;
+        for (self.restitutionPartsAt(stmt)) |part| {
+            if (part.record == local) slots = (slots orelse 0) | (part.record_slots orelse return null);
+            if (part.param == local) slots = part.rest;
+        }
+        return slots;
     }
 
     /// The parameters `stmt` hands back themselves.
@@ -1943,6 +1961,29 @@ pub fn solveWithOptions(
     return solution;
 }
 
+/// Slots of a record that hold units of a parameter a statement hands back.
+pub const RestitutionPart = struct {
+    record: LIR.LocalId,
+    /// Null when the record is handed back whole.
+    record_slots: ?u64,
+    /// The parameter, its slots that lie there, and the refcounted ones that
+    /// lie in no record. Meaningful when `record_slots` is present.
+    param: LIR.LocalId,
+    param_slots: u64 = 0,
+    rest: u64 = 0,
+};
+
+/// What a statement hands back that is no whole parameter.
+const RestitutionPlaces = struct {
+    locals: std.ArrayList(LIR.LocalId) = .empty,
+    parts: std.ArrayList(RestitutionPart) = .empty,
+
+    fn deinit(self: *RestitutionPlaces, allocator: Allocator) void {
+        self.locals.deinit(allocator);
+        self.parts.deinit(allocator);
+    }
+};
+
 /// What a path has done with one entry parameter's unit.
 const EntryUnit = enum(u8) {
     /// The exact unit is untouched and can be handed back.
@@ -1950,8 +1991,9 @@ const EntryUnit = enum(u8) {
     /// Components read out of the parameter moved on, and their units with
     /// them, so the unit can no longer be handed back whole.
     components_spent,
-    /// The unit is in a record the procedure built out of nothing but its own
-    /// parameters, which can be handed back whole as theirs.
+    /// The unit is in a record the procedure built, whole or in part, and the
+    /// rest of it still in the parameter. Handing back those slots of the two
+    /// hands the parameter back.
     carried,
     /// The unit itself moved on.
     spent,
@@ -2116,8 +2158,7 @@ const OutcomeForward = struct {
     kept: arc_sig.ParamMask = 0,
 };
 
-/// A return, or a jump to one, where a record made of parameters still holds
-/// `params`, some or all of them.
+/// A return, or a jump to one, where a record still holds units of `params`.
 const RecordEscape = struct {
     stmt: LIR.CFStmtId,
     discriminant: u32,
@@ -2532,6 +2573,7 @@ const OutcomeParam = struct {
     origins: *const OutcomeOrigins,
     records: *const ParamRecords,
     local: LIR.LocalId,
+    position: usize,
     bit: arc_sig.ParamMask,
 
     /// Applies a consumption of `local` to the parameter's ownership row.
@@ -2541,7 +2583,7 @@ const OutcomeParam = struct {
     fn consume(self: *const OutcomeParam, state: *OutcomeWalkState, local: LIR.LocalId) bool {
         const origin = self.origins.originOf(local);
         const is_param = origin == self.local;
-        const in_param = !is_param and self.origins.isComponentOf(origin, self.local);
+        const in_param = !is_param and (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin));
         switch (state.unit) {
             .present, .components_spent => if (is_param) {
                 state.unit = .spent;
@@ -2550,7 +2592,7 @@ const OutcomeParam = struct {
             },
             // The parameter itself then moves on with a further unit, which it
             // retained when the record took its own.
-            .carried => if (in_param or self.reads(state, origin)) {
+            .carried => if (in_param or self.reads(state, origin) or (is_param and self.isSplit(state))) {
                 state.unit = .spent;
                 state.record = .none;
             },
@@ -2561,17 +2603,38 @@ const OutcomeParam = struct {
         return (carried & self.bit) == 0;
     }
 
-    /// Whether `origin` is the value that holds the parameter's unit, or was
-    /// read out of it.
+    /// Whether `origin` is a name for part of the parameter that a record's part
+    /// is read back into, which no one read says it was read by.
+    fn isNamedPart(self: *const OutcomeParam, origin: LIR.LocalId) bool {
+        if (self.origins.component_source.contains(origin) or self.records.isRecord(origin)) return false;
+        return self.records.holdsParam(origin, self.position);
+    }
+
+    /// Whether the record that holds the parameter's unit may hold only some of
+    /// its slots, or hold them in several places.
+    fn isSplit(self: *const OutcomeParam, state: *const OutcomeWalkState) bool {
+        if (state.unit != .carried) return false;
+        const record: LIR.LocalId = @fromBackingInt(state.record.get().?);
+        var count: usize = 0;
+        for (self.records.partsOf(record)) |part| {
+            if (part.position != self.position) continue;
+            count += 1;
+            if (part.from.first != 0 or !self.records.isWhole(part)) return true;
+        }
+        return count != 1;
+    }
+
+    /// Whether `origin` is a value that holds the parameter's unit or some of
+    /// it, or was read out of one.
     fn reads(self: *const OutcomeParam, state: *const OutcomeWalkState, origin: LIR.LocalId) bool {
         const holder: LIR.LocalId = if (state.unit == .carried) @fromBackingInt(state.record.get().?) else self.local;
-        if (origin == holder) return true;
+        if (origin == holder or self.isNamedPart(origin)) return true;
+        if (self.isSplit(state) and self.origins.isComponentOf(origin, self.local)) return true;
         // What was read out of the record under another parameter's part of it
         // is none of this one.
         var part = origin;
         while (self.origins.component_source.get(part)) |source| {
-            const stored = self.records.paramsIn(part);
-            if (stored != 0 and stored & self.bit == 0) return false;
+            if (self.records.partsOf(part).len != 0 and !self.records.holdsParam(part, self.position)) return false;
             part = self.origins.originOf(source);
             if (part == holder) return true;
         }
@@ -2827,7 +2890,7 @@ const OutcomeSolver = struct {
                 .start = std.math.cast(u32, start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
                 .len = std.math.cast(u32, self.outcomes.items.len - start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
             };
-            if (sink) |solution| try self.recordEscapes(solution, proc_stmts);
+            if (sink) |solution| try self.recordEscapes(solution, proc_stmts, self.store.getProcSpecImmediate(proc_id).args);
         }
         self.rows.getPtr(proc_id).?.* = span;
         if (sink) |solution| solution.available_outcome_spans[@backingInt(proc_id)] = span;
@@ -2835,7 +2898,7 @@ const OutcomeSolver = struct {
 
     /// Record which parameters each return of the procedure just solved hands
     /// back.
-    fn recordEscapes(self: *OutcomeSolver, solution: *Solution, proc_stmts: []const LIR.CFStmtId) SolveError!void {
+    fn recordEscapes(self: *OutcomeSolver, solution: *Solution, proc_stmts: []const LIR.CFStmtId, params: LIR.LocalSpan) SolveError!void {
         if (@import("builtin").mode == .debug) outcome_scratch_entries += self.escape_discriminants.items.len;
         for (self.escape_discriminants.items, 0..) |maybe_discriminant, stmt_index| {
             const discriminant = maybe_discriminant.single() orelse continue;
@@ -2844,17 +2907,52 @@ const OutcomeSolver = struct {
             solution.restitution_params_by_stmt[@backingInt(proc_stmts[stmt_index])] = self.escape_masks.items[stmt_index] & outcome.remaining_on_all_paths;
         }
         for (self.record_escapes.items) |escape| {
-            const outcome = self.accum.get(escape.discriminant).?;
-            if (escape.params & ~outcome.remaining_on_all_paths != 0) continue;
+            const kept = escape.params & self.accum.get(escape.discriminant).?.remaining_on_all_paths;
+            if (kept == 0) continue;
             const entry = try solution.restitution_records.getOrPut(self.allocator, escape.stmt);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(self.allocator, escape.record);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            const places = entry.value_ptr;
+            try places.locals.append(self.allocator, escape.record);
+            if (arc_read_slots.trackedSlotCount(self.store, self.layouts, escape.record) == null) {
+                try places.parts.append(self.allocator, .{ .record = escape.record, .record_slots = null, .param = escape.record });
+                continue;
+            }
+            for (0..arc_sig.tracked_param_count) |position| {
+                if (kept & arc_sig.paramBit(position).? != 0) try self.keepParts(places, params, escape.record, position);
+            }
         }
         for (self.forwards.items) |forward| {
             if (!forward.reached) continue;
             solution.restitution_params_by_stmt[@backingInt(forward.ret)] = forward.kept;
             try solution.forwarded_outcome_calls.put(self.allocator, forward.call, {});
         }
+    }
+
+    /// Add the parts of the parameter at `position` that `record` holds, and the
+    /// parameter itself when it holds the rest.
+    fn keepParts(self: *OutcomeSolver, places: *RestitutionPlaces, params: LIR.LocalSpan, record: LIR.LocalId, position: usize) SolveError!void {
+        const param = GuardedList.at(self.store.getLocalSpan(params), position);
+        const parts = self.records.partsOf(record);
+        var rest: u64 = 0;
+        if (arc_read_slots.trackedSlotCount(self.store, self.layouts, param) != null) {
+            rest = try arc_read_slots.refcountedSlots(self.allocator, self.store, self.layouts, param);
+            for (parts) |part| {
+                if (part.position == position) rest &= ~part.from.mask();
+            }
+        }
+        for (parts) |part| {
+            if (part.position != position) continue;
+            try places.parts.append(self.allocator, .{
+                .record = record,
+                .record_slots = part.at.mask(),
+                .param = param,
+                // A parameter of more slots than a mask holds lies in the
+                // record whole.
+                .param_slots = part.from.mask(),
+                .rest = rest,
+            });
+        }
+        if (rest != 0) try places.locals.append(self.allocator, param);
     }
 
     /// The rows a call from `caller` to `callee` may demand
@@ -2896,41 +2994,83 @@ const OutcomeSolver = struct {
         try self.continuations.put(stmt_id, .{ .decided = .{ .result_switch = decided, .rows = span } });
     }
 
-    /// The parameters whose units the record `local` is made of, or zero when
-    /// it is no such record or lives off its operands' units.
-    fn madeOf(self: *const OutcomeSolver, facts: OutcomeFacts, owned: arc_sig.ParamMask, local: LIR.LocalId) arc_sig.ParamMask {
-        const made_of = self.records.madeOf(local);
-        return if (made_of & ~owned != 0 or facts.isLent(local)) 0 else made_of;
-    }
-
-    /// Where building `record` took the unit of the parameter `param_bit`, and
-    /// the record is made of parameters alone, the record holds that unit from
-    /// then on.
+    /// Where building `record` out of `fields` took units of `active`, the
+    /// record holds them from then on.
     fn carryIn(
         self: *const OutcomeSolver,
         facts: OutcomeFacts,
         owned: arc_sig.ParamMask,
+        active: *const OutcomeParam,
         before: *const OutcomeWalkState,
         after: *OutcomeWalkState,
         record: LIR.LocalId,
-        param_bit: arc_sig.ParamMask,
+        fields: anytype,
     ) void {
-        if (!before.unit.handedBack() or after.unit != .spent) return;
-        if (self.madeOf(facts, owned, record) & param_bit == 0) return;
-        after.unit = .carried;
-        after.record = .some(@backingInt(record));
+        if (!before.unit.handedBack() or after.unit.handedBack()) return;
+        // A record that lives off its operands' units holds none.
+        if (facts.isLent(record) or !self.records.holdsParam(record, active.position)) return;
+        for (0..GuardedList.borrowLen(fields)) |index| {
+            const field = GuardedList.at(fields, index);
+            const origin = active.origins.originOf(field);
+            const takes_from = origin == active.local or active.origins.isComponentOf(origin, active.local) or active.reads(before, origin);
+            if (takes_from and !self.records.holdsParam(field, active.position)) return;
+        }
+        const parts = self.records.partsOf(record);
+        const next: OutcomeWalkState = .{
+            .stmt = after.stmt,
+            .unit = .carried,
+            .record = .some(@backingInt(record)),
+            .discriminant = after.discriminant,
+            .witness = after.witness,
+        };
+        if (arc_read_slots.trackedSlotCount(self.store, self.layouts, record) == null) {
+            // Its slots cannot be told apart, so it is handed back whole.
+            const made_of = self.records.madeOf(record);
+            if (made_of == 0 or made_of & ~owned != 0) return;
+        } else {
+            if (active.isSplit(&next) and arc_read_slots.trackedSlotCount(self.store, self.layouts, active.local) == null) return;
+            for (parts) |part| {
+                if (part.position != active.position) continue;
+                for (parts) |other| {
+                    if (other.at.first == part.at.first and owned & arc_sig.paramBit(other.position).? == 0) return;
+                }
+            }
+        }
+        // Whatever another record held of it is in this one now.
+        if (before.unit == .carried) {
+            for (self.records.partsOf(@fromBackingInt(before.record.get().?))) |held| {
+                if (held.position != active.position) continue;
+                for (parts) |part| {
+                    if (part.position == held.position and part.from.first <= held.from.first and part.from.end() >= held.from.end()) break;
+                } else return;
+            }
+        }
+        after.* = next;
     }
 
-    /// A record handed back at a return hands back every parameter it is made
-    /// of, so each outcome keeps all of them or none. Returns whether an
-    /// outcome lost one.
+    /// Parameters that lie in one slot of a record are handed back together,
+    /// as is everything in a record whose slots cannot be told apart, so each
+    /// outcome keeps all of them or none. Returns whether an outcome lost one.
     fn settleRecordEscapes(self: *OutcomeSolver) bool {
         var changed = false;
         for (self.record_escapes.items) |escape| {
             const remaining = &self.accum.getPtr(escape.discriminant).?.remaining_on_all_paths;
-            if (escape.params & remaining.* == 0) continue;
-            if (escape.params & remaining.* == self.records.madeOf(escape.record)) continue;
-            remaining.* &= ~escape.params;
+            const kept = escape.params & remaining.*;
+            if (kept == 0) continue;
+            var lost: arc_sig.ParamMask = 0;
+            if (arc_read_slots.trackedSlotCount(self.store, self.layouts, escape.record) == null) {
+                if (kept != self.records.madeOf(escape.record)) lost = kept;
+            } else {
+                const parts = self.records.partsOf(escape.record);
+                for (parts) |part| {
+                    if (kept & arc_sig.paramBit(part.position).? != 0) continue;
+                    for (parts) |other| {
+                        if (other.at.first == part.at.first) lost |= kept & arc_sig.paramBit(other.position).?;
+                    }
+                }
+            }
+            if (lost == 0) continue;
+            remaining.* &= ~lost;
             changed = true;
         }
         return changed;
@@ -3148,7 +3288,7 @@ const OutcomeSolver = struct {
         }
 
         self.record_escapes.clearRetainingCapacity();
-        try self.records.collect(store, proc_stmts, proc.args, rc_local);
+        try self.records.collect(store, layouts, proc_stmts, proc.args, rc_local);
 
         accum.clearRetainingCapacity();
         var valid = true;
@@ -3158,7 +3298,7 @@ const OutcomeSolver = struct {
             const param_bit = arc_sig.paramBit(param_position) orelse break;
             if ((initial & param_bit) == 0) continue;
             const active_param = GuardedList.at(params, param_position);
-            const active: OutcomeParam = .{ .origins = &origins, .records = &self.records, .local = active_param, .bit = param_bit };
+            const active: OutcomeParam = .{ .origins = &origins, .records = &self.records, .local = active_param, .position = param_position, .bit = param_bit };
             @memset(bit_escape_discriminants, .none);
             @memset(bit_escape_units, .spent);
             if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_units.len;
@@ -3293,10 +3433,13 @@ const OutcomeSolver = struct {
                                     // A record kept through the call has no
                                     // place to be handed back at.
                                     if (next_state.unit == .carried) next_state.unit = .spent;
-                                    const whole = given != 0 and operands_from_param == 1 and next_state.unit == .spent;
+                                    // A record that holds anything else would
+                                    // come back with it.
+                                    const arg_params = if (given == 0) 0 else if (walk.unit == .carried) self.records.paramsIn(given_arg.?) else param_bit;
+                                    const whole = arg_params != 0 and operands_from_param == 1 and next_state.unit == .spent;
                                     if (given != 0) {
                                         forward.given |= param_bit;
-                                        if (whole) forward.params_at[@ctz(given)] = if (walk.unit == .carried) self.records.paramsIn(given_arg.?) else param_bit;
+                                        if (whole) forward.params_at[@ctz(given)] = arg_params;
                                     }
                                     for (self.rowsOf(forward.rows)) |row| {
                                         const unit: EntryUnit = if (comes_back and whole and given & ~row.restituted_params == 0) .present else next_state.unit;
@@ -3370,7 +3513,7 @@ const OutcomeSolver = struct {
                             valid = false;
                             break;
                         }
-                        self.carryIn(facts, initial, &walk, &next_state, body_clone.writtenLocal(stmt.*).?, param_bit);
+                        self.carryIn(facts, initial, &active, &walk, &next_state, body_clone.writtenLocal(stmt.*).?, store.getLocalSpan(assign.fields));
                     },
                     .assign_tag => |assign| {
                         if (assign.payload) |payload| {
@@ -3383,7 +3526,7 @@ const OutcomeSolver = struct {
                             valid = false;
                             break;
                         }
-                        self.carryIn(facts, initial, &walk, &next_state, assign.target, param_bit);
+                        if (assign.payload) |payload| self.carryIn(facts, initial, &active, &walk, &next_state, assign.target, @as([]const LIR.LocalId, &.{payload}));
                     },
                     .store_tag => |assign| {
                         if (assign.payload) |payload| {

@@ -3558,7 +3558,7 @@ const Certifier = struct {
                     return self.fail("returned call was not given the exact entry unit of a parameter it hands back", .{});
                 }
                 // Nor has anything touched the parameters inside the record.
-                if (!self.onlyInRecord(state, given)) {
+                if (!try self.onlyInRecord(state, given)) {
                     return self.fail("a parameter still has a unit outside the record a returned call hands back", .{});
                 }
                 handed_on |= given;
@@ -3585,20 +3585,21 @@ const Certifier = struct {
             if (origin == GuardedList.at(params, position)) return if (self.param_records.keepsValue(origin)) bit else 0;
         }
         for (self.param_records.records.items) |record| {
-            if (state.valueOf(record.local) == value) return record.made_of;
+            if (record.made_of != 0 and state.valueOf(record.local) == value) return record.made_of;
         }
         return self.param_records.paramsIn(origin);
     }
 
     /// Whether no unit of the parameters in `mask` is left outside the record
     /// that was built of them.
-    fn onlyInRecord(self: *const Certifier, state: *const State, mask: arc_sig.ParamMask) bool {
+    fn onlyInRecord(self: *Certifier, state: *const State, mask: arc_sig.ParamMask) Allocator.Error!bool {
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
         for (0..GuardedList.borrowLen(params)) |position| {
             const bit = arc_sig.paramBit(position) orelse break;
             if (mask & bit == 0) continue;
             const value = state.valueOf(GuardedList.at(params, position));
-            if (value != no_value and (state.balanceOf(value) != 0 or !state.claimsOf(value).isEmpty())) return false;
+            if (value == no_value or try self.claimsSpendUnit(state, value)) continue;
+            if (state.balanceOf(value) != 0 or !state.claimsOf(value).isEmpty()) return false;
         }
         return true;
     }
@@ -3611,9 +3612,9 @@ const Certifier = struct {
         // holds all of theirs.
         for (self.param_records.records.items) |record| {
             const value = state.valueOf(record.local);
-            if (value == no_value or record.made_of & ~mask != 0 or
+            if (value == no_value or record.made_of == 0 or record.made_of & ~mask != 0 or
                 state.balanceOf(value) != 1 or !state.claimsOf(value).isEmpty() or
-                state.holderOf(value) != no_value or !self.onlyInRecord(state, record.made_of)) continue;
+                state.holderOf(value) != no_value or !try self.onlyInRecord(state, record.made_of)) continue;
             for (0..arc_sig.tracked_param_count) |position| {
                 if (record.made_of & arc_sig.paramBit(position).? != 0 and self.current_sig.paramMode(position) != .owned) {
                     return self.fail("outcome restitution named non-owned parameter position {d}", .{position});
@@ -3622,6 +3623,9 @@ const Certifier = struct {
             try state.addBalance(value, -1);
             mask &= ~record.made_of;
         }
+        // The slots of records that several parameters share are given up once.
+        var given_up = std.ArrayList(struct { record: ValueId, slot: u32 }).empty;
+        defer given_up.deinit(self.allocator);
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
         for (0..GuardedList.borrowLen(params)) |position| {
             const bit = arc_sig.paramBit(position) orelse break;
@@ -3633,6 +3637,7 @@ const Certifier = struct {
             if (!self.isRc(param)) {
                 return self.fail("outcome restitution named non-refcounted parameter position {d}", .{position});
             }
+            if (try self.returnParts(state, returned, position, param, &given_up)) continue;
             const value = try self.requireLive(state, param);
             const kept = self.values.items[value].origin == param and self.param_records.keepsValue(param) and
                 state.claimsOf(value).isEmpty() and state.holderOf(value) == no_value;
@@ -3647,6 +3652,70 @@ const Certifier = struct {
             }
             try state.addBalance(value, -1);
         }
+    }
+
+    /// Give the caller back the unit of a parameter some slots of which lie in
+    /// records built here: those give up theirs, and the parameter the rest.
+    /// False, changing nothing, when no record that holds any is needed.
+    fn returnParts(self: *Certifier, state: *State, returned: arc_sig.ParamMask, position: usize, param: LIR.LocalId, given_up: anytype) CertifyError!bool {
+        if (!self.param_records.keepsValue(param)) return false;
+        const value = state.valueOf(param);
+        if (value == no_value or self.values.items[value].origin != param) return false;
+        const claims = state.claimsOf(value);
+        const balance = state.balanceOf(value);
+        if (balance != 0 and state.holderOf(value) != no_value) return false;
+        if (balance > 1 or (balance == 1 and claims.isEmpty())) return false;
+        const arena = self.claim_arena.allocator();
+        // A value that is no struct has one slot.
+        const is_struct = arc_dismantle.ProductFields.of(self.store, self.layouts, param) != null;
+        var missing: ClaimSet = if (balance == 1) claims else .{};
+        const required: ClaimSet = if (is_struct) (try self.requiredClaims(value)).? else .{ .low = 1 };
+        if (balance == 0) missing = required;
+        const Found = struct { record: ValueId, part: ParamRecords.Part };
+        var found = std.ArrayList(Found).empty;
+        defer found.deinit(self.allocator);
+        for (self.param_records.records.items) |record| {
+            const holder = state.valueOf(record.local);
+            if (holder == no_value or state.balanceOf(holder) != 1 or state.holderOf(holder) != no_value) continue;
+            for (self.param_records.partsOf(record.local)) |part| {
+                if (part.position != position) continue;
+                const slots = try self.claimsInRange(required, .{ .first = part.from.first, .count = part.from.count });
+                if (slots.isEmpty() or !missing.containsAll(slots)) continue;
+                const held = try self.claimsInRange((try self.requiredClaims(holder)).?, .{ .first = part.at.first, .count = part.at.count });
+                const is_given_up = for (given_up.items) |entry| {
+                    if (entry.record == holder and entry.slot == part.at.first) break true;
+                } else false;
+                if (!is_given_up and state.claimsOf(holder).intersects(held)) continue;
+                missing = try missing.withoutAll(arena, slots);
+                try found.append(self.allocator, .{ .record = holder, .part = part });
+            }
+        }
+        if (found.items.len == 0) return false;
+        if (!missing.isEmpty()) return self.fail("a return hands back parameter position {d} without some of its slots", .{position});
+        for (found.items) |entry| {
+            // What shares the slot goes back with it.
+            for (self.param_records.records.items) |record| {
+                if (state.valueOf(record.local) != entry.record) continue;
+                for (self.param_records.partsOf(record.local)) |other| {
+                    if (other.at.first == entry.part.at.first and returned & arc_sig.paramBit(other.position).? == 0) {
+                        return self.fail("a return hands back parameter position {d} with one it does not hand back", .{position});
+                    }
+                }
+            }
+            const is_given_up = for (given_up.items) |earlier| {
+                if (earlier.record == entry.record and earlier.slot == entry.part.at.first) break true;
+            } else false;
+            if (is_given_up) continue;
+            try given_up.append(self.allocator, .{ .record = entry.record, .slot = entry.part.at.first });
+            const held = try self.claimsInRange((try self.requiredClaims(entry.record)).?, .{ .first = entry.part.at.first, .count = entry.part.at.count });
+            try self.claimContainerField(state, entry.record, held, state.claimsOf(entry.record), null);
+        }
+        if (balance == 1) {
+            // What the records did not hold, the parameter still does.
+            const rest = try required.withoutAll(arena, claims);
+            if (!rest.isEmpty()) try self.claimContainerField(state, value, rest, claims, null);
+        }
+        return true;
     }
 
     /// Whether the procedure returns `result` from `next` on, past ARC's own
@@ -4812,7 +4881,7 @@ const Certifier = struct {
             defer walk.deinit();
             while (try walk.next()) |stmt| try stmts.append(self.allocator, stmt);
         }
-        try self.param_records.collect(self.store, stmts.items, proc.args, self.rc_local);
+        try self.param_records.collect(self.store, self.layouts, stmts.items, proc.args, self.rc_local);
     }
 
     fn collectProcLocals(self: *Certifier, proc: LIR.LirProcSpec, body: LIR.CFStmtId) CertifyError!void {

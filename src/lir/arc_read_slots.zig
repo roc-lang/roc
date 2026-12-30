@@ -472,7 +472,12 @@ pub const Summary = struct {
             for (solution.procStatements(proc)) |stmt| {
                 try walk.visit(gpa, store.getCFStmtImmediate(stmt), context);
                 // A restitution boundary hands each restituted parameter back
-                // to the caller whole.
+                // to the caller whole, wherever its units are by then.
+                for (solution.restitutionPartsAt(stmt)) |part| {
+                    for (entries) |*entry| {
+                        if (GuardedList.at(params, entry.position) == part.param) entry.readsAll();
+                    }
+                }
                 const restituted = solution.restitutionParamsAt(stmt);
                 if (restituted == 0) continue;
                 for (entries) |*entry| {

@@ -2431,6 +2431,12 @@ const ReleaseDecision = union(enum) {
         pieces: u64,
         choice: SlotChoice,
     },
+    /// Release the slots of a record that a restitution boundary does not hand
+    /// back with the others.
+    unkept: struct {
+        record: LIR.LocalId,
+        slots: u64,
+    },
 };
 
 /// Which stored units of a product an operation on part of it covers: every
@@ -2449,14 +2455,19 @@ const SlotChoice = packed struct(u32) {
     const every: SlotChoice = .{};
 };
 
-/// The ownership slots a `SlotChoice` of a product names.
+/// The ownership slots a `SlotChoice` of a product names, or `only` them.
 const SlotSet = struct {
+    /// Every slot when null.
+    only: ?u64 = null,
     /// Every slot when null.
     pieces: ?struct { container: arc_dismantle.Container, mask: u64 } = null,
     /// Every slot when null.
     call: ?struct { position: CallSlots, read: bool, slot_base: u32 } = null,
 
     fn has(self: SlotSet, store: *const LirStore, slot: u32) bool {
+        if (self.only) |only| {
+            if (only & (@as(u64, 1) << @intCast(slot)) == 0) return false;
+        }
         if (self.pieces) |pieces| {
             const piece = pieces.container.pieceOf(slot) orelse arcInvariant("ARC container pieces missed a refcounted slot");
             if ((pieces.mask & (@as(u64, 1) << piece)) == 0) return false;
@@ -3152,6 +3163,7 @@ const Inserter = struct {
                 next,
             ),
             .slots => |partial| try self.releaseSlots(partial.source, partial.source, self.chosenSlots(partial.source, partial.choice, partial.pieces, cause.stmt), cause, next),
+            .unkept => |unkept| try self.releaseSlots(unkept.record, unkept.record, .{ .only = unkept.slots }, cause, next),
         };
     }
 
@@ -3800,6 +3812,7 @@ const Inserter = struct {
                     const owned = if (metadata.terminal_state) |*state| state else arcInvariant("ARC terminal plan lacked its exact state");
                     if (metadata.terminal_keep) |*keep| {
                         try self.collectReleaseDifferenceInto(&terminal.releases, owned, keep);
+                        try self.releaseUnkept(&terminal.releases, terminal.stmt, owned);
                     } else {
                         try self.collectReleaseAllInto(&terminal.releases, owned);
                     }
@@ -4658,12 +4671,7 @@ const Inserter = struct {
         keep: *OwnedSet,
     ) ResourceError!void {
         if (self.current_sig.outcomes.isEmpty()) return;
-        for (self.solution.restitutionRecordsAt(stmt)) |record| {
-            if (!owned.contains(record) or owned.residualMask(record) != owned.fullResidualMask(record)) {
-                arcInvariant("ARC restitution boundary did not carry the whole unit of a record it hands back");
-            }
-            try keep.copyResourceFrom(owned, record);
-        }
+        for (self.solution.restitutionPartsAt(stmt)) |part| try self.keepRestitutionPart(part, owned, keep);
         const mask = self.solution.restitutionParamsAt(stmt);
         if (mask == 0) return;
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
@@ -4681,6 +4689,75 @@ const Inserter = struct {
                 arcInvariant("ARC restitution boundary carried a parameter with a field taken out of it");
             }
             try keep.copyResourceFrom(owned, param);
+        }
+    }
+
+    /// Keep what `part` hands back. The parameter still holds slots whose take
+    /// into the record this emission declined; the record's are then further
+    /// units, which end here.
+    fn keepRestitutionPart(self: *Inserter, part: arc_solve.RestitutionPart, owned: *const OwnedSet, keep: *OwnedSet) ResourceError!void {
+        const record_slots = part.record_slots orelse {
+            if (!owned.contains(part.record) or owned.residualMask(part.record) != owned.fullResidualMask(part.record)) {
+                arcInvariant("ARC restitution boundary did not carry the whole unit of a record it hands back");
+            }
+            return keep.copyResourceFrom(owned, part.record);
+        };
+        if (part.rest != 0) {
+            try self.keepSlots(part.param, part.rest, owned, keep);
+            if (self.holdsSlots(part.param, part.param_slots, owned)) return self.keepSlots(part.param, part.param_slots, owned, keep);
+        }
+        if (!self.holdsSlots(part.record, record_slots, owned)) {
+            arcInvariant("ARC restitution boundary did not carry the slots of a record it hands back");
+        }
+        try self.keepSlots(part.record, record_slots, owned, keep);
+    }
+
+    /// Whether `local` holds a unit in every refcounted slot in `slots`.
+    fn holdsSlots(self: *const Inserter, local: LIR.LocalId, slots: u64, owned: *const OwnedSet) bool {
+        if (!owned.contains(local)) return false;
+        const container = self.dismantleFor(local) orelse return true;
+        const pieces = piecesIn(container, slots);
+        return owned.residualMask(local) & pieces == pieces;
+    }
+
+    /// Keep the pieces of `local` in `slots`. A local without pieces is kept
+    /// under its whole unit, whose other slots `releaseUnkept` releases.
+    fn keepSlots(self: *const Inserter, local: LIR.LocalId, slots: u64, owned: *const OwnedSet, keep: *OwnedSet) ResourceError!void {
+        const container = self.dismantleFor(local) orelse return keep.copyResourceFrom(owned, local);
+        const pieces = piecesIn(container, slots);
+        if (owned.residualMask(local) & pieces != pieces) arcInvariant("ARC restitution boundary did not carry a slot it hands back");
+        try keep.setWithResidual(local, keep.residualMask(local) | pieces);
+    }
+
+    fn piecesIn(container: arc_dismantle.Container, slots: u64) u64 {
+        var pieces: u64 = 0;
+        for (container.pieces, 0..) |piece, index| {
+            if (piece.mask() & slots != 0) pieces |= @as(u64, 1) << @intCast(index);
+        }
+        return pieces;
+    }
+
+    /// Release the slots of each record `stmt` hands back that it does not keep,
+    /// where the record has no pieces of its own.
+    fn releaseUnkept(self: *Inserter, releases: *std.ArrayList(ReleaseDecision), stmt: LIR.CFStmtId, owned: *const OwnedSet) ResourceError!void {
+        if (self.current_sig.outcomes.isEmpty()) return;
+        const parts = self.solution.restitutionPartsAt(stmt);
+        for (parts, 0..) |part, index| {
+            if (part.record_slots == null or self.dismantleFor(part.record) != null) continue;
+            const is_first = for (parts[0..index]) |earlier| {
+                if (earlier.record == part.record) break false;
+            } else true;
+            if (!is_first) continue;
+            var kept: u64 = 0;
+            for (parts[index..]) |other| {
+                if (other.record != part.record) continue;
+                if (other.rest != 0 and self.holdsSlots(other.param, other.param_slots, owned)) continue;
+                kept |= other.record_slots.?;
+            }
+            // A record none of which is kept ends whole, like any other.
+            if (kept == 0) continue;
+            const unkept = try arc_read_slots.refcountedSlots(self.solve_allocator, self.store, self.layouts, part.record) & ~kept;
+            if (unkept != 0) try releases.append(self.solve_allocator, .{ .unkept = .{ .record = part.record, .slots = unkept } });
         }
     }
 
@@ -4731,7 +4808,7 @@ const Inserter = struct {
         reads: *Row,
         stmt: LIR.CFStmtId,
     ) ResourceError!void {
-        for (self.solution.restitutionRecordsAt(stmt)) |record| try self.noteLivenessUseLocal(reads, record);
+        for (self.solution.restitutionPlacesAt(stmt)) |place| try self.noteLivenessUseLocal(reads, place);
         const mask = self.solution.restitutionParamsAt(stmt);
         if (mask == 0) return;
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_source_proc).args);
@@ -4752,6 +4829,7 @@ const Inserter = struct {
         var keep = cloneOwnedSet(body_keep);
         try self.addRestitutionKeep(stmt, owned, &keep);
         try self.collectReleaseDifferenceInto(releases, owned, &keep);
+        try self.releaseUnkept(releases, stmt, owned);
     }
 
     fn updateJoinArrivalPlan(self: *Inserter, summary: *JoinSummary, plan_index: u32, stmt: LIR.CFStmtId, owned: *const OwnedSet) ResourceError!void {
@@ -5912,7 +5990,7 @@ const Inserter = struct {
         var restituted_records = std.ArrayList(LIR.LocalId).empty;
         for (self.solution.procStatements(proc)) |stmt| {
             restituted |= self.solution.restitutionParamsAt(stmt);
-            try restituted_records.appendSlice(scratch, self.solution.restitutionRecordsAt(stmt));
+            try restituted_records.appendSlice(scratch, self.solution.restitutionPlacesAt(stmt));
             const root = self.dismantles.completeTakeRoot(stmt) orelse continue;
             const assign = self.store.getCFStmtImmediate(stmt).assign_ref;
             if (self.isBindingBorrowed(assign.target)) continue;

@@ -2,11 +2,13 @@
 //!
 //! A procedure often gathers parameters into a record for a callee, or wraps
 //! one in a tag, and the callee may hand that value back. Both are called
-//! records here. The record's unit is then the parameters' units, and
-//! handing it to the procedure's own caller hands back each of them (design.md
-//! "Outcome-Conditioned Argument Restitution"). ARC's outcome solve and its
-//! certifier both ask here which parameters a record is made of; each decides
-//! for itself where the units are.
+//! records here. The record's stored units are then the parameters', and
+//! keeping them for the procedure's own caller hands those parameters back
+//! (design.md "Outcome-Conditioned Argument Restitution"). A record can also
+//! hold only some fields of a parameter, or a field's value beside other ones,
+//! so the answers say which of its ownership slots are which of a parameter's.
+//! ARC's outcome solve and its certifier both ask here; each decides for itself
+//! where the units are.
 //!
 //! The answers hold wherever a value is in scope. A name counts only while
 //! nothing gives it a second value: it has one definition, and any other only
@@ -16,7 +18,9 @@
 const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
+const layout_mod = @import("layout");
 const body_clone = @import("body_clone.zig");
+const arc_dismantle = @import("arc_dismantle.zig");
 const arc_sig = @import("arc_sig.zig");
 
 const LIR = core.LIR;
@@ -26,6 +30,8 @@ const Allocator = std.mem.Allocator;
 const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 const ParamMask = arc_sig.ParamMask;
+const ProductFields = arc_dismantle.ProductFields;
+const SlotRange = arc_dismantle.SlotRange;
 
 const ParamRecords = @This();
 
@@ -38,11 +44,30 @@ bindings: std.ArrayList(CFStmtId) = .empty,
 /// The records made of parameters, in the order they were settled: each after
 /// the ones inside it.
 records: std.ArrayList(Record) = .empty,
+/// Every name's parts, each name's together.
+part_pool: std.ArrayList(Part) = .empty,
+/// How many ownership slots each tracked parameter has.
+param_slots: [arc_sig.tracked_param_count]u32 = @splat(0),
+/// Scratch for the refcounted slots of one parameter.
+rc_slots: std.ArrayList(layout_mod.Store.RcSlot) = .empty,
 
-/// A record built of nothing counted but parameters of its procedure.
+/// A record that holds units of its procedure's parameters.
 pub const Record = struct {
     local: LocalId,
+    /// The parameters whose every unit it holds, when it holds no other.
+    /// Otherwise zero.
     made_of: ParamMask,
+};
+
+/// Slots of a value that hold units of one parameter of the procedure.
+pub const Part = struct {
+    /// The parameter's position.
+    position: u8,
+    /// Its slots.
+    from: SlotRange,
+    /// Where the value has them: as many slots in the same order, or the one
+    /// slot of a tag that holds them all.
+    at: SlotRange,
 };
 
 const Name = struct {
@@ -54,16 +79,30 @@ const Name = struct {
         none,
         fields: LIR.LocalSpan,
         payload: struct { local: LocalId, variant_index: u32 },
+        /// It is a constant or an empty list, which holds no unit.
+        unowned,
     } = .none,
     /// The record built here that the name's value is, by the name it was
     /// built under, and what it was read from under another name.
     record: ?LocalId = null,
     read_from: ?LocalId = null,
-    /// The name of the same value it was read from, when that is known.
-    stored_as: ?LocalId = null,
-    /// The parameters whose units the value is, or zero when it holds anything
-    /// else that is counted.
+    /// Whether what the value holds was found.
+    is_settled: bool = false,
+    /// Which of its slots hold units of parameters.
+    first_part: u32 = 0,
+    part_count: u32 = 0,
+    /// Whether it may also hold a unit of something else.
+    holds_others: bool = false,
+    /// The parameters whose units the value is, or zero when it is only some
+    /// of a parameter's, or holds others.
     made_of: ParamMask = 0,
+
+    fn isRecord(self: *const Name) bool {
+        return switch (self.parts) {
+            .fields, .payload => true,
+            .none, .unowned => false,
+        };
+    }
 };
 
 pub fn init(allocator: Allocator) ParamRecords {
@@ -75,15 +114,25 @@ pub fn deinit(self: *ParamRecords) void {
     self.names.deinit();
     self.bindings.deinit(self.allocator);
     self.records.deinit(self.allocator);
+    self.part_pool.deinit(self.allocator);
+    self.rc_slots.deinit(self.allocator);
 }
 
 /// Find the records the procedure with the statements `stmts` and the
 /// parameters `params` builds. `counted` says by local id which locals hold a
 /// reference count.
-pub fn collect(self: *ParamRecords, store: *const LirStore, stmts: []const CFStmtId, params: LIR.LocalSpan, counted: []const bool) Allocator.Error!void {
+pub fn collect(
+    self: *ParamRecords,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    stmts: []const CFStmtId,
+    params: LIR.LocalSpan,
+    counted: []const bool,
+) Allocator.Error!void {
     self.names.clearRetainingCapacity();
     self.bindings.clearRetainingCapacity();
     self.records.clearRetainingCapacity();
+    self.part_pool.clearRetainingCapacity();
     var builds_record = false;
     for (stmts) |stmt_id| switch (store.getCFStmtImmediate(stmt_id).*) {
         .assign_struct => |build| if (!build.borrowed and isCounted(counted, build.target)) {
@@ -105,7 +154,13 @@ pub fn collect(self: *ParamRecords, store: *const LirStore, stmts: []const CFStm
             },
             .discriminant, .list_reinterpret, .nominal => {},
         },
-        .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .set_local, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+        .assign_literal => |literal| if (isCounted(counted, literal.target)) {
+            (try self.nameOf(literal.target)).parts = .unowned;
+        },
+        .assign_list => |list| if (list.elems.len == 0 and isCounted(counted, list.target)) {
+            (try self.nameOf(list.target)).parts = .unowned;
+        },
+        .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .set_local, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
     };
     if (!builds_record) {
         self.names.clearRetainingCapacity();
@@ -118,7 +173,11 @@ pub fn collect(self: *ParamRecords, store: *const LirStore, stmts: []const CFStm
         if (!isCounted(counted, param)) continue;
         const name = try self.nameOf(param);
         name.definitions += 1;
-        name.made_of = arc_sig.paramBit(position) orelse 0;
+        const bit = arc_sig.paramBit(position) orelse continue;
+        const slots: SlotRange = .{ .first = 0, .count = slotCount(store, layouts, param) };
+        self.param_slots[position] = slots.count;
+        try self.setParts(name, &.{.{ .position = @intCast(position), .from = slots, .at = slots }});
+        name.made_of = bit;
     }
     for (stmts) |stmt_id| body_clone.forEachStmtDef(store, store.getCFStmtImmediate(stmt_id).*, self, countDefinition);
     self.nameRecords(store);
@@ -141,35 +200,273 @@ pub fn collect(self: *ParamRecords, store: *const LirStore, stmts: []const CFStm
         }
     }
 
-    // Each pass settles what is built of, or read out of, settled names.
-    settled = false;
-    while (!settled) {
+    // Each pass settles what is built of, or read out of, settled names. What
+    // no pass settles was read out of something that is no parameter's.
+    var gives_up = false;
+    while (true) {
         settled = true;
         for (self.bindings.items) |stmt_id| {
             const target = body_clone.writtenLocal(store.getCFStmtImmediate(stmt_id).*).?;
             const name = self.names.getPtr(target).?;
-            if (name.definitions != 1 or name.made_of != 0) continue;
-            switch (name.parts) {
-                .fields => |fields| name.made_of = self.madeOfFields(store, fields, counted),
-                .payload => |payload| if (self.valueNamed(payload.local)) |value| {
-                    name.made_of = self.names.get(value).?.made_of;
-                },
-                .none => if (self.valueRead(store, store.getCFStmtImmediate(stmt_id).assign_ref.op, target)) |value| {
-                    name.stored_as = value;
-                    name.made_of = self.names.get(value).?.made_of;
-                },
-            }
-            if (name.parts != .none and name.made_of != 0) try self.records.append(self.allocator, .{ .local = target, .made_of = name.made_of });
-            if (name.made_of != 0) settled = false;
+            if (name.definitions != 1 or name.is_settled or self.putsBack(store, stmt_id) != null) continue;
+            if (!try self.settle(store, layouts, args, stmt_id, target, counted, gives_up)) continue;
+            if (name.isRecord() and name.part_count != 0) try self.records.append(self.allocator, .{ .local = target, .made_of = name.made_of });
+            settled = false;
+        }
+        if (!settled) {
+            gives_up = false;
+        } else {
+            if (gives_up) break;
+            gives_up = true;
         }
     }
+}
+
+/// Find what the value `stmt` defines `target` as holds. False while something
+/// it was built of, or read out of, is not settled; `gives_up` takes that as
+/// holding no unit of a parameter.
+fn settle(
+    self: *ParamRecords,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    params: anytype,
+    stmt: CFStmtId,
+    target: LocalId,
+    counted: []const bool,
+    gives_up: bool,
+) Allocator.Error!bool {
+    var parts = std.ArrayList(Part).empty;
+    defer parts.deinit(self.allocator);
+    var holds_others = false;
+    switch (self.names.get(target).?.parts) {
+        .fields => |span| {
+            const product = ProductFields.of(store, layouts, target);
+            const fields = store.getLocalSpan(span);
+            for (0..GuardedList.borrowLen(fields)) |index| {
+                const field = GuardedList.at(fields, index);
+                if (!isCounted(counted, field)) continue;
+                const value = switch (self.valueOf(field, gives_up)) {
+                    .waiting => return false,
+                    .other => {
+                        holds_others = true;
+                        continue;
+                    },
+                    .unowned => continue,
+                    .known => |value| value,
+                };
+                const at = if (product) |shape| fieldRange(store, layouts, shape, @intCast(index), field) else null;
+                if (at == null or at.?.count != slotCount(store, layouts, field)) {
+                    holds_others = true;
+                    continue;
+                }
+                holds_others = holds_others or value.holds_others;
+                for (self.partsOfName(&value)) |part| {
+                    try parts.append(self.allocator, .{ .position = part.position, .from = part.from, .at = .{ .first = at.?.first + part.at.first, .count = part.at.count } });
+                }
+            }
+            if (dropRepeated(&parts)) holds_others = true;
+        },
+        .payload => |payload| switch (self.valueOf(payload.local, gives_up)) {
+            .waiting => return false,
+            .other, .unowned => holds_others = true,
+            // The tag has one slot for whatever it holds, so what is not all
+            // of a parameter's has no slot of its own.
+            .known => |value| if (value.made_of != 0) {
+                for (self.partsOfName(&value)) |part| {
+                    // Once for a parameter that lies in several places.
+                    const is_first = for (parts.items) |earlier| {
+                        if (earlier.position == part.position) break false;
+                    } else true;
+                    if (!is_first) continue;
+                    try parts.append(self.allocator, .{
+                        .position = part.position,
+                        .from = .{ .first = 0, .count = self.param_slots[part.position] },
+                        .at = .{ .first = 0, .count = 1 },
+                    });
+                }
+            } else {
+                holds_others = true;
+            },
+        },
+        .none => {
+            const op = store.getCFStmtImmediate(stmt).assign_ref.op;
+            switch (op.kind) {
+                .local => switch (self.valueOf(op.source, gives_up)) {
+                    .waiting => return false,
+                    .other, .unowned => holds_others = true,
+                    .known => |value| {
+                        holds_others = value.holds_others;
+                        try parts.appendSlice(self.allocator, self.partsOfName(&value));
+                    },
+                },
+                .field => switch (self.valueOf(op.source, gives_up)) {
+                    .waiting => return false,
+                    .other, .unowned => holds_others = true,
+                    .known => |value| {
+                        const product = ProductFields.of(store, layouts, op.source);
+                        const range = if (product) |shape| fieldRange(store, layouts, shape, op.index, target) else null;
+                        if (range == null or range.?.count != slotCount(store, layouts, target)) {
+                            holds_others = true;
+                        } else {
+                            holds_others = value.holds_others;
+                            for (self.partsOfName(&value)) |part| {
+                                const read = partWithin(part, range.?) orelse continue;
+                                try parts.append(self.allocator, read);
+                                if (read.at.count == range.?.count) holds_others = false;
+                            }
+                        }
+                    },
+                },
+                .tag_payload, .tag_payload_struct => if (self.partRead(store, op, target)) |stored| {
+                    switch (self.valueOf(stored, gives_up)) {
+                        .waiting => return false,
+                        .other, .unowned => holds_others = true,
+                        .known => |value| {
+                            holds_others = value.holds_others;
+                            try parts.appendSlice(self.allocator, self.partsOfName(&value));
+                        },
+                    }
+                } else {
+                    holds_others = true;
+                },
+                .discriminant, .list_reinterpret, .nominal => holds_others = true,
+            }
+        },
+        .unowned => {},
+    }
+    const made_of = if (holds_others) 0 else try self.wholeParams(store, layouts, params, parts.items);
+    const name = self.names.getPtr(target).?;
+    try self.setParts(name, parts.items);
+    name.holds_others = holds_others;
+    name.made_of = made_of;
+    return true;
+}
+
+/// What is known of the value of `local`.
+const Value = union(enum) {
+    /// Not settled yet.
+    waiting,
+    /// It is no parameter's.
+    other,
+    /// It holds no unit.
+    unowned,
+    known: Name,
+};
+
+fn valueOf(self: *const ParamRecords, local: LocalId, gives_up: bool) Value {
+    const name = self.names.get(local) orelse return .other;
+    if (name.definitions != 1) return .other;
+    if (name.parts == .unowned) return .unowned;
+    if (!name.is_settled) return if (gives_up) .other else .waiting;
+    return if (name.part_count == 0) .other else .{ .known = name };
+}
+
+/// The parameters `parts` hold every unit of, when that is so of each one they
+/// hold any of. Otherwise zero.
+fn wholeParams(self: *ParamRecords, store: *const LirStore, layouts: *const layout_mod.Store, params: anytype, parts: []const Part) Allocator.Error!ParamMask {
+    var whole: ParamMask = 0;
+    for (parts) |part| {
+        const bit = arc_sig.paramBit(part.position).?;
+        if (whole & bit != 0) continue;
+        if (!self.isWhole(part)) {
+            const param = GuardedList.at(params, part.position);
+            self.rc_slots.clearRetainingCapacity();
+            try ProductFields.of(store, layouts, param).?.appendRcSlots(self.allocator, &self.rc_slots);
+            for (self.rc_slots.items) |rc_slot| {
+                for (parts) |other| {
+                    if (other.position == part.position and other.from.contains(rc_slot.slot)) break;
+                } else return 0;
+            }
+        }
+        whole |= bit;
+    }
+    return whole;
+}
+
+/// Drop every part of a parameter some unit of which `parts` hold twice: one of
+/// the two is a further unit. Returns whether there was one.
+fn dropRepeated(parts: *std.ArrayList(Part)) bool {
+    var repeated: ParamMask = 0;
+    for (parts.items, 0..) |part, index| {
+        for (parts.items[index + 1 ..]) |other| {
+            if (part.position == other.position and part.from.first < other.from.end() and other.from.first < part.from.end()) {
+                repeated |= arc_sig.paramBit(part.position).?;
+            }
+        }
+    }
+    if (repeated == 0) return false;
+    var kept: usize = 0;
+    for (parts.items) |part| {
+        if (repeated & arc_sig.paramBit(part.position).? != 0) continue;
+        parts.items[kept] = part;
+        kept += 1;
+    }
+    parts.shrinkRetainingCapacity(kept);
+    return true;
+}
+
+/// What of `part` lies in the slots `range` of its value, numbered from there.
+fn partWithin(part: Part, range: SlotRange) ?Part {
+    const first = @max(part.at.first, range.first);
+    const end = @min(part.at.end(), range.end());
+    if (first >= end) return null;
+    const at: SlotRange = .{ .first = first - range.first, .count = end - first };
+    if (part.at.count != part.from.count) return .{ .position = part.position, .from = part.from, .at = at };
+    return .{ .position = part.position, .from = .{ .first = part.from.first + first - part.at.first, .count = end - first }, .at = at };
+}
+
+/// The slots of the field `index` of `product`, whose value `field` holds.
+fn fieldRange(store: *const LirStore, layouts: *const layout_mod.Store, product: ProductFields, index: u32, field: LocalId) SlotRange {
+    const first = product.slotBase(index);
+    return .{ .first = first, .count = if (product.shape != null) product.slotBase(index + 1) - first else slotCount(store, layouts, field) };
+}
+
+fn slotCount(store: *const LirStore, layouts: *const layout_mod.Store, local: LocalId) u32 {
+    return if (ProductFields.of(store, layouts, local)) |product| product.slotCount() else 1;
+}
+
+fn setParts(self: *ParamRecords, name: *Name, parts: []const Part) Allocator.Error!void {
+    name.first_part = @intCast(self.part_pool.items.len);
+    name.part_count = @intCast(parts.len);
+    name.is_settled = true;
+    try self.part_pool.appendSlice(self.allocator, parts);
+}
+
+fn partsOfName(self: *const ParamRecords, name: *const Name) []const Part {
+    return self.part_pool.items[name.first_part..][0..name.part_count];
+}
+
+/// Which slots of the value of `local`, a parameter, a record, or what was read
+/// out of one, hold units of parameters.
+pub fn partsOf(self: *const ParamRecords, local: LocalId) []const Part {
+    const name = self.names.get(local) orelse return &.{};
+    return if (name.definitions == 1) self.partsOfName(&name) else &.{};
+}
+
+/// Whether `part` is all of its parameter's slots.
+pub fn isWhole(self: *const ParamRecords, part: Part) bool {
+    return part.from.count == self.param_slots[part.position];
+}
+
+/// Whether `local` is a record or tag built here.
+pub fn isRecord(self: *const ParamRecords, local: LocalId) bool {
+    const name = self.names.get(local) orelse return false;
+    return name.isRecord();
+}
+
+/// Whether the value of `local` holds units of the parameter at `position`.
+pub fn holdsParam(self: *const ParamRecords, local: LocalId, position: usize) bool {
+    for (self.partsOf(local)) |part| {
+        if (part.position == position) return true;
+    }
+    return false;
 }
 
 /// The parameters whose units the record `local` is made of, or zero when it
 /// is no such record.
 pub fn madeOf(self: *const ParamRecords, local: LocalId) ParamMask {
     const name = self.names.get(local) orelse return 0;
-    return if (name.parts != .none and name.definitions == 1) name.made_of else 0;
+    return if (name.isRecord() and name.definitions == 1) name.made_of else 0;
 }
 
 /// The parameters whose units the value of `local` is, as a parameter, a record
@@ -210,7 +507,7 @@ fn nameRecords(self: *ParamRecords, store: *const LirStore) void {
             const target = body_clone.writtenLocal(store.getCFStmtImmediate(stmt_id).*).?;
             const name = self.names.getPtr(target).?;
             if (name.record != null) continue;
-            if (name.parts != .none) {
+            if (name.isRecord()) {
                 name.record = target;
             } else {
                 const read = store.getCFStmtImmediate(stmt_id).assign_ref.op;
@@ -241,7 +538,7 @@ fn namesOneRecord(self: *const ParamRecords, local: LocalId) bool {
 fn partRead(self: *const ParamRecords, store: *const LirStore, op: LIR.RefOp, target: LocalId) ?LocalId {
     const source = self.names.get(op.source) orelse return null;
     switch (self.names.get(source.record orelse return null).?.parts) {
-        .none => return null,
+        .none, .unowned => return null,
         .fields => |fields| return if (op.kind == .field) GuardedList.at(store.getLocalSpan(fields), op.index) else null,
         .payload => |payload| {
             if (op.variant_index != payload.variant_index) return null;
@@ -258,33 +555,6 @@ fn partRead(self: *const ParamRecords, store: *const LirStore, op: LIR.RefOp, ta
             }
         },
     }
-}
-
-/// The parameter or record `op` reads whole into `target`, by its first name.
-fn valueRead(self: *const ParamRecords, store: *const LirStore, op: LIR.RefOp, target: LocalId) ?LocalId {
-    const source = self.valueNamed(op.source) orelse return null;
-    if (op.kind == .local) return source;
-    return self.valueNamed(self.partRead(store, op, target) orelse return null);
-}
-
-fn valueNamed(self: *const ParamRecords, local: LocalId) ?LocalId {
-    const name = self.names.get(local) orelse return null;
-    if (name.definitions != 1 or name.made_of == 0) return null;
-    return name.stored_as orelse local;
-}
-
-fn madeOfFields(self: *const ParamRecords, store: *const LirStore, span: LIR.LocalSpan, counted: []const bool) ParamMask {
-    const fields = store.getLocalSpan(span);
-    var made_of: ParamMask = 0;
-    for (0..GuardedList.borrowLen(fields)) |index| {
-        const field = GuardedList.at(fields, index);
-        if (!isCounted(counted, field)) continue;
-        const value = self.valueNamed(field) orelse return 0;
-        const inner = self.names.get(value).?.made_of;
-        if (made_of & inner != 0) return 0;
-        made_of |= inner;
-    }
-    return made_of;
 }
 
 fn countDefinition(self: *ParamRecords, local: LocalId) void {

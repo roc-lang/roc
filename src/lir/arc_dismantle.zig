@@ -282,6 +282,13 @@ pub const SlotRange = struct {
     pub fn contains(self: SlotRange, slot: u32) bool {
         return slot >= self.first and slot < self.end();
     }
+
+    /// Its slots below 64 as a mask.
+    pub fn mask(self: SlotRange) u64 {
+        if (self.count == 0 or self.first >= 64) return 0;
+        const width = @min(self.count, 64 - self.first);
+        return arc_read_slots.allSlots(width) << @intCast(self.first);
+    }
 };
 
 /// Committed field-place domain for one dismantlable container. Its places
@@ -4381,8 +4388,8 @@ fn appendSpanLocals(store: *const LirStore, gpa: Allocator, uses: *std.ArrayList
     for (0..GuardedList.borrowLen(locals)) |index| try uses.append(gpa, GuardedList.at(locals, index));
 }
 
-/// Appends the parameters of `proc`, and the records built of them, that the
-/// restitution boundary `stmt` hands back.
+/// Appends the parameters of `proc`, and the records holding units of them,
+/// that the restitution boundary `stmt` hands back, whole or in part.
 pub fn appendRestitutionParams(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
@@ -4391,7 +4398,7 @@ pub fn appendRestitutionParams(
     gpa: Allocator,
     uses: *std.ArrayList(LIR.LocalId),
 ) Allocator.Error!void {
-    try uses.appendSlice(gpa, solution.restitutionRecordsAt(stmt));
+    try uses.appendSlice(gpa, solution.restitutionPlacesAt(stmt));
     const mask = solution.restitutionParamsAt(stmt);
     if (mask == 0) return;
     const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
@@ -5267,17 +5274,12 @@ fn maskRange(pieces: []const SlotRange, mask: u64) SlotRange {
     return .{ .first = first, .count = pieces[63 - @clz(mask)].end() - first };
 }
 
-fn slotRangeMask(range: SlotRange) u64 {
-    if (range.count == 0 or range.first >= 64) return 0;
-    const width = @min(range.count, 64 - range.first);
-    return arc_read_slots.allSlots(width) << @intCast(range.first);
-}
-
 /// The slots of container `local` a whole use of it reads, or null when it
 /// may read every slot: a direct call reads the slots its callee reads of
 /// each position it passes the container to (design.md "Borrowed Read
 /// Slots"). A frame-replacing call moves every argument out of the frame it
-/// replaces, so it reads every slot.
+/// replaces, so it reads every slot. A restitution boundary keeps the slots it
+/// hands back.
 fn wholeUseReads(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
@@ -5289,6 +5291,11 @@ fn wholeUseReads(
     stmt: LIR.CFStmtId,
 ) ?u64 {
     const node = store.getCFStmtImmediate(stmt);
+    if (node.* == .jump) return solution.restitutionSlotsAt(stmt, local);
+    if (node.* == .ret) {
+        if (analysis.resolveRoot(node.ret.value) == local) return null;
+        return solution.restitutionSlotsAt(stmt, local);
+    }
     if (node.* != .assign_call) return null;
     const call = &node.assign_call;
     if (solution.tailCallAt(owner, stmt) != null) return null;
@@ -5340,7 +5347,7 @@ fn partObservation(read_slots: u64, slot_base: u32, pieces: []const SlotRange, m
     while (remaining != 0) : (remaining &= remaining - 1) {
         const index: u6 = @intCast(@ctz(remaining));
         const piece = pieces[index];
-        if (slotRangeMask(.{ .first = piece.first - slot_base, .count = piece.count }) & read_slots != 0) observed |= @as(u64, 1) << index;
+        if ((SlotRange{ .first = piece.first - slot_base, .count = piece.count }).mask() & read_slots != 0) observed |= @as(u64, 1) << index;
     }
     return observed;
 }
@@ -5393,7 +5400,7 @@ fn wholeUseObservation(read_slots: ?u64, pieces: []const SlotRange, rc_mask: u64
     const slots = read_slots orelse return ~@as(u64, 0);
     var observed = ~rc_mask;
     for (pieces, 0..) |piece, index| {
-        if (slotRangeMask(piece) & slots != 0) observed |= @as(u64, 1) << @intCast(index);
+        if (piece.mask() & slots != 0) observed |= @as(u64, 1) << @intCast(index);
     }
     return observed;
 }
@@ -5449,7 +5456,7 @@ fn dismantleArrivingParam(
 ) Error!void {
     if (containers.getPtr(param)) |container| {
         for (container.pieces, 0..) |piece, index| {
-            if (slotRangeMask(piece) & held == 0) container.full_mask &= ~(@as(u64, 1) << @intCast(index));
+            if (piece.mask() & held == 0) container.full_mask &= ~(@as(u64, 1) << @intCast(index));
         }
         return;
     }
@@ -5459,7 +5466,7 @@ fn dismantleArrivingParam(
     var remaining = refcounted;
     for (pieces, 0..) |*piece, index| {
         piece.* = .{ .first = @ctz(remaining), .count = 1 };
-        if (slotRangeMask(piece.*) & held != 0) full_mask |= @as(u64, 1) << @intCast(index);
+        if (piece.mask() & held != 0) full_mask |= @as(u64, 1) << @intCast(index);
         remaining &= remaining - 1;
     }
     try containers.put(param, .{ .layout_idx = store.getLocal(param).layout_idx, .pieces = pieces, .full_mask = full_mask });
@@ -5872,9 +5879,10 @@ fn computeInto(
             try classifyStatement(&analysis, store, &operand_reads, carrying_stmt, &direct_call_position_by_arg, current);
             // A restitution boundary hands each restituted parameter's exact
             // entry unit back to the caller, so it is a whole use of that
-            // parameter, as it is of a record it hands back: no field take may
-            // run before it on any path.
-            for (solution.restitutionRecordsAt(current)) |record| try analysis.useWholeAt(record, current);
+            // parameter: no field take may run before it on any path. It uses a
+            // record it hands back too, and a parameter partly in one, of which
+            // it may keep only some slots (`wholeUseReads`).
+            for (solution.restitutionPlacesAt(current)) |place| try analysis.useWholeAt(place, current);
             const restituted = solution.restitutionParamsAt(current);
             if (restituted == 0) continue;
             for (0..GuardedList.borrowLen(proc_params)) |position| {
