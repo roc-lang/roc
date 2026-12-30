@@ -4,7 +4,6 @@
 //! returns its own argument returns that argument unchanged, under both
 //! specialization strategies: `g(src("y"))` is `Ok("y")`.
 const std = @import("std");
-const base = @import("base");
 const eval = @import("eval");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
