@@ -23820,6 +23820,12 @@ as it finds calls to them:
   operands. So does everything the host holds: whatever it is passed or
   returned is one value, and it may call any function value in there with
   anything in there.
+- The calls of an unknown part of a node's values, and the parts, meet at one
+  pair of nodes: every call's arguments, and every part's result. Any of those
+  calls may reach any of those parts, so meeting there decides exactly what
+  pairing them would, and costs an edge for each call and each part instead of
+  one for each pair. The words read from an unknown type table, and the values
+  an unknown descriptor describes, meet the same way.
 
 Each approximation only adds shapes, so a worker the analysis does not enter
 is one no execution enters. Every function value of such a worker then names
