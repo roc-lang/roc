@@ -8008,7 +8008,13 @@ changes a layout, so neither costs anything at run time.
 A constant is stored at its own type, and a use of it may lift a record or tag
 union of that type, so under `.lss` a value of the bare structure meets its
 nominal type in Lambda Solved, which relates the two through the nominal's
-backing (`Solver.liftedPairBacking`). An opaque type's module lifts its own
+backing (`Solver.liftedPairBacking`). The read's Monotype and the constant's
+are two copies of one checked type, so a read walks them together
+(`Solver.relateLiftedRead`): a part no lift is in unifies whole, while a lifted
+part, and everything containing one, relates component by component and stays
+two types, so the constant keeps the type it is stored at. The two static
+types also say which variant each side means where a join put one label in a
+row twice. An opaque type's module lifts its own
 records and tag unions into it as any nominal type's does, so an opaque type
 relates to those two structures the same way: visibility was checking's to
 decide, and the relation only carries callable flow between two values of one
@@ -16748,7 +16754,8 @@ rewrite) records the edge's two Monotypes in the program's
 `row_join_edges` as it does so, and a debug build checks before solving that
 every edge form in the lifted program was recorded. Lambda Solved relates
 each recorded edge's two Monotypes the way unification relates two instances
-of them, with one union-find class per Monotype: tag rows merge by label and relate payloads,
+of them, with one union-find class per Monotype: tag rows merge by label and
+payload identity (One label, two payload types, below) and relate payloads,
 and every other structure relates child by child. Sharing a node only adds
 relations, so every pair of different Monotypes that solving relates lies in
 one class. Every Monotype of a class holding two structurally different
@@ -16798,26 +16805,51 @@ layout of the destination's descriptor (Row Coercion Primitive).
 **One label, two payload types.** A join unites rows that may name one tag
 at two payload types: a value of `[Shared]` forwarded into both
 `[Shared, Conflict({ a : U64 })]` and `[Shared, Conflict({ b : Str })]`
-puts both `Conflict`s in one row. The merge (`Solver.mergeTags`) pairs two
-same-label tags only when their payloads could unify without a structural
-conflict (`Solver.typesCompatible`, which asks ahead of time exactly what
-`unifyRoots` would raise an invariant on: a different kind of type, a
-different primitive, records with different fields, a different arity, a
-named type that no lift relates to the bare structure (Uncommitted Record
-Tails), as an opaque `Id :: U64` against `U64`); otherwise both stay, as two variants
-of one label. That is sound because a
-label names one variant within any static type: a constructor or pattern is
-written at one static type, which lists the label once, and its own payload
-types pick the variant (`Solver.tagPayloadsSpanFor`,
-`Lowerer.tagIndexForPayloads`); a value carries the variant it was built with
-and flows only to positions whose static type lists that variant, so no
-reader ever sees the other one. A `match` is exhaustive once every LABEL of
-its scrutinee's row has an arm (`tagVariantCount`), since the other variant
-of a repeated label cannot reach it. Variants of one label are ordered by the
-digests of their payload types when the row is lowered
-(`Lowerer.orderRepeatedLabels`), so two rows holding the same variants are one
-Lambda Mono type. A compile-time value follows the same rule: its const plan
-is built from its program type and its static type together
+puts both `Conflict`s in one row, as two variants of one label. That is sound
+because a label names one variant within any static type: a constructor or
+pattern is written at one static type, which lists the label once; a value
+carries the variant it was built with and flows only to positions whose static
+type lists that variant, so no reader ever sees the other one.
+
+Which variant a tag is follows from its *payload identity*
+(`lambda_solved/payload_identity.zig`): everything about the Monotypes of its
+payloads except the two things a join changes, which tags each tag union
+lists and which functions each function value may hold. A named type is its
+declaration and its arguments' identities, a transparent alias is its backing,
+and every other structure is its kind and its children's identities. Two tags
+of one label are one variant exactly when their payload identities are equal.
+Three properties make this the right question. It is an equivalence, so
+which variants a row holds does not depend on the order its joins happen in;
+asking whether two payloads *could unify* is not one, because a bare
+`[Ok(Str)]` can be lifted into `Try(Str, Str)` and into `Try(Str, U64)`, which
+are two types. It is a function of the static type alone, so a join never
+changes it. And it separates every pair unification cannot relate: a nominal
+type and the bare structure it is declared over are two payload types, as
+`Bool` is not `[Blue, Green, Red]` and `Id :: U64` is not `U64`.
+
+Every tag of a Lambda Solved row carries the Monotype payloads it was lowered
+from (`Type.Tag.static_payloads`), so nothing compares solved types to find a
+variant. `Solver.mergeTags` and the pre-solve join walk (`Joins.mergeTag`) pair
+tags by identity, `Solver.tagPayloadsSpanFor` selects the variant a static type
+constructs or matches by it, and `Solver.addLabelOrderedTags` orders one
+label's variants by it, so two rows holding the same variants are one type.
+Lowering keeps that order and records the identity of each variant of a
+repeated label (`Tag.variant` in Lambda Mono), by which `Lowerer.tagIndex` and
+`Lowerer.variantIndex` select. Two rows usually meet at the same payload
+Monotypes, which are one variant without computing anything; an identity is
+computed once per Monotype, when two different ones meet under one label.
+
+A value and the destination it flows into agree on the identity of every label
+they share. Debug builds check this for every join edge before solving
+(`verifyEdgeVariants`): an edge that broke it would build a value as one
+variant and read it as another. The one place a tag's payload is bare on one
+side and named on the other is a constant read at a type its own type lifts
+to, which is not a join edge and has its own relation (Uncommitted Record
+Tails).
+
+A `match` is exhaustive once every LABEL of its scrutinee's row has an arm (`tagVariantCount`), since the other variant
+of a repeated label cannot reach it. A compile-time value follows the same
+rule: its const plan is built from its program type and its static type together
 (`Lowerer.constPlanOfType`), and where a row repeats a label the plan lists
 only the variants the static type names, each at its discriminant in the
 joined row. Every const plan therefore names a label once, and storing,
@@ -26493,9 +26525,7 @@ its previous assumptions as results about the resulting graph.
 
 Proof ownership ends with the body context; no results cross a graph reset,
 worker boundary or specialization. Shared subproofs are retained once, and
-scratch is reused between queries. Lambda Solved compatibility has its own
-truth conditions and lifetime described below; no completion or inhabitation
-truth is inferred from a compatibility proof.
+scratch is reused between queries.
 
 ### Row, Nominal, Alias, And Opaque Authority
 
@@ -29340,43 +29370,25 @@ agrees with itself. Solving a chain of nested lambdas therefore relates each
 lambda's function type to its body's in constant work, however deep the chain
 is.
 
-Tag-payload compatibility uses these same lazy-leaf identity proofs before
-materializing shapes. A query must not expand a clone that the following
-unification can join directly; doing so would discard the proof and duplicate
-large payload graphs merely to check that they can join.
+Pairing the tags of two joined rows reads only their static payloads' identities
+(One label, two payload types), so it never expands a lazy leaf that the
+following unification can join directly.
 
-Compatibility traversal scratch belongs to one solver invocation. Deterministic
-work counters distinguish compatibility queries and structural pairs from lazy
-expansion, unification, member merging and final ordering. The developer-only
-`ROC_LAMBDA_SOLVE_STATS` diagnostic reports one record per invocation, including
-its required roots and functions and how many times it solved its bodies
-(`body_solves`, two when a row join made it solve them again; the other
-counters count the solve it kept);
-pre-evaluation solving and normalization from stored values remain separate
-invocations. No diagnostic state or solved compatibility proofs cross those
-boundaries.
+Deterministic work counters distinguish lazy expansion, unification, member
+merging and final ordering. The developer-only `ROC_LAMBDA_SOLVE_STATS`
+diagnostic reports one record per invocation, including its required roots and
+functions and how many times it solved its bodies (`body_solves`, two when a
+row join made it solve them again; the other counters count the solve it
+kept); pre-evaluation solving and normalization from stored values remain
+separate invocations. No diagnostic state crosses those boundaries.
 
-Compatibility means that structural unification would encounter no conflict;
-it is neither type equality nor a transitive equivalence relation. Unbound
-variables and compatible nominal views are not permission to equate arbitrary
-third parties. Function compatibility checks arguments and results, while
-callable slots still flow through the subsequent unification.
-
-Compatibility proofs belong to the function currently being solved and are
-released at its completion, including on failure. Queries outside a function
-belong to the enclosing solver operation and end with it. Within that scope,
-interleaved queries retain disjoint completed proofs, including counterexamples.
-Each completed traversal commits only newly examined pairs in one certificate,
-referring to earlier
-certificates it consumed rather than copying their subgraphs. Storage is
-O(P + E) for the distinct demanded pairs and dependency edges of the live
-producer scope, never the Cartesian product of all types of the invocation.
-The same bound applies to Monotype's body-owned relation graph. Certificates
-and dependency arrays are freed on invalidation or scope exit; hash/worklist
-capacity is reused. This is an ownership boundary, not a timed or size-based
-eviction policy. Pair relations can inherently require quadratic work inside
-one scope; the implementation does not retain those pairs across completed
-function bodies or specializations.
+Monotype's completion and inhabitation proofs belong to the body-owned relation
+graph. Each completed traversal commits only newly examined nodes in one
+certificate, referring to earlier certificates it consumed rather than copying
+their subgraphs. Storage is linear in the distinct demanded results and
+dependency edges of the live producer scope. Certificates and dependency arrays
+are freed on invalidation or scope exit; hash/worklist capacity is reused. This
+is an ownership boundary, not a timed or size-based eviction policy.
 
 A certificate records every normalized node it reads and references to earlier
 certificates. Each dependency owns a reverse link. Producers record checked
@@ -29391,45 +29403,30 @@ The graph's index occupies one pointer per node. There is no mutation history fo
 each body-local observer to scan. Unrelated writes do not visit those observers.
 Validation costs affected dependency edges and retired results, independent of
 unrelated graph writes. Path compression
-directly shortens existing links without recording a checked mutation. Lazy expansion or joining representatives during a
-query prevents commit of that traversal. The special untouched-leaf
-shortcut also reads mutable clone-context ownership; it remains a direct
-answer and does not commit a structural certificate with missing dependencies.
-No other traversal commits provisional cycle assumptions. A late conflict
-prevents all successful pairs of that walk from being committed; only the
-requested false result may be retained, with its counterexample dependencies.
+directly shortens existing links without recording a checked mutation. Lazy
+expansion or joining representatives during a query prevents commit of that
+traversal, and no traversal commits provisional cycle assumptions. Lambda
+Solved's exact clone proofs use the same certificates.
 
-Counters separate queries, structural walks, pair expansions, repeat visits,
-reuse hits, invalidations, lazy expansion and unification. Peak result counts and
+Counters separate queries, structural walks, repeat visits, reuse hits,
+invalidations, lazy expansion and unification. Peak result counts and
 payload bytes account for certificate arrays and table payload capacity (allocator
 metadata and table control bytes are excluded); allocator tests separately
 assert that warmed repetition performs no allocation.
-On x86_64, the issue 12616 interleaving fixtures settle five completion pairs and six
+On x86_64, the issue 12616 interleaving fixture settles five completion pairs and six
 inhabitation nodes into 12 results (3,224 accounted proof bytes; 5,608 total
-query-owned bytes including scratch, across 38 initial allocations), and three
-compatibility pairs into three results (1,216 accounted proof bytes; 1,756 total
-query-owned bytes across 14 initial allocations). Repeating A/B 512 times adds
-no expansions, allocations or retained bytes. These are small deterministic
-graph measurements, not an attribution of the entire compiler phase's time.
-`ROC_FRESH_TYPE_ANALYSIS`, available only through developer diagnostics, starts
-each top-level completion, inhabitation and compatibility query with empty
+query-owned bytes including scratch, across 38 initial allocations). Repeating
+A/B 512 times adds no expansions, allocations or retained bytes. These are small
+deterministic graph measurements, not an attribution of the entire compiler
+phase's time. `ROC_FRESH_TYPE_ANALYSIS`, available only through developer
+diagnostics, starts each top-level completion and inhabitation query with empty
 proofs. CLI differential tests compare observations, diagnostics and failures
 with retained and fresh analyses, cold and warm persistent caches, after an
 edit, and with one or four workers. It does not change persistence policy.
-Compatibility still only chooses which payloads can relate. Unification runs
-every required payload relation and propagates callable members and erasure.
 
-The focused regression builds two recursive callable graphs, each a function
-returning a chain of D singleton tuples back to itself, then relates two rows
-whose W distinct tags all carry those graphs. `mergeTags` asks
-`payloadsCompatible` about each tag before scheduling any payload unification.
-Without retention, each `typesCompatible` call would rebuild its worklist and
-visited set and process the same D+1 structural pairs: W*(D+1) pairs in all.
-Retaining the completed traversal reduces this to D+1 pairs and W-1 reuse hits,
-with D+1 retained proven pairs. At W=64 and D=64 that is 4,160 pairs without
-retention and 65 with it, while all 131 unification pairs still run. The graphs
-carry overlapping lambda sets and a shared capture span; final member ordering,
-capture identity and their union remain part of the regression.
+Two joined rows whose W tags all carry one recursive callable graph relate that
+graph once: pairing each tag compares two identities, each computed once per
+Monotype, and unification meets the shared payload pair already joined.
 
 A positional leaf may inherit a named type’s argument scope without reaching
 any of its bindings. Its expansion is still unobservable in that case: the

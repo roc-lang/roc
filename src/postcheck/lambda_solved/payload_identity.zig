@@ -204,3 +204,73 @@ fn writeBytes(hasher: *base.TypeDigestHasher, bytes: []const u8) void {
     writeU32(hasher, @intCast(bytes.len));
     hasher.update(bytes);
 }
+
+test "a payload identity ignores tag rows and aliases, and nothing else" {
+    const allocator = std.testing.allocator;
+    var name_store = names.NameStore.init(allocator);
+    defer name_store.deinit();
+    var types = MonoType.Store.init(allocator);
+    defer types.deinit();
+    const ok = try name_store.internTagLabel("Ok");
+    const err = try name_store.internTagLabel("Err");
+    const field = try name_store.internRecordFieldLabel("value");
+    const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0x51))));
+    const type_name = try name_store.internTypeName("Outcome");
+    const str = try types.add(.{ .primitive = .str });
+    const u64_ty = try types.add(.{ .primitive = .u64 });
+    const ok_tag: MonoType.Tag = .{ .name = ok, .checked_name = ok, .payloads = try types.addSpan(&.{str}) };
+    const err_tag: MonoType.Tag = .{ .name = err, .checked_name = err, .payloads = try types.addSpan(&.{u64_ty}) };
+    const narrow = try types.add(.{ .tag_union = try types.addTags(&.{ok_tag}) });
+    const wide = try types.add(.{ .tag_union = try types.addTags(&.{ err_tag, ok_tag }) });
+
+    const Fixture = struct {
+        types: *MonoType.Store,
+        name_store: *names.NameStore,
+        def: MonoType.TypeDef,
+        field: names.RecordFieldNameId,
+
+        fn named(self: @This(), kind: MonoType.NamedKind, backing: MonoType.TypeId, args: []const MonoType.TypeId) Allocator.Error!MonoType.TypeId {
+            return try self.types.add(.{ .named = .{
+                .named_type = .{ .module = .{} },
+                .def = self.def,
+                .kind = kind,
+                .args = try self.types.addSpan(args),
+                .backing = .some(.{ .ty = backing, .use = if (kind == .@"opaque") .runtime_layout_only else .inspectable }),
+            } });
+        }
+
+        fn inRecord(self: @This(), ty: MonoType.TypeId) Allocator.Error!MonoType.TypeId {
+            return try self.types.add(.{ .record = try self.types.addRecordFields(self.name_store, &.{
+                .{ .name = self.field, .ty = ty, .default = .none },
+            }) });
+        }
+    };
+    const fixture: Fixture = .{ .types = &types, .name_store = &name_store, .def = .{ .module = module, .type_name = type_name }, .field = field };
+
+    const Expected = struct { left: MonoType.TypeId, right: MonoType.TypeId, same: bool };
+    const nominal = try fixture.named(.nominal, wide, &.{str});
+    const str_fn = try types.add(.{ .func = .{ .args = try types.addSpan(&.{str}), .ret = str } });
+    const u64_fn = try types.add(.{ .func = .{ .args = try types.addSpan(&.{u64_ty}), .ret = str } });
+    const cases = [_]Expected{
+        .{ .left = narrow, .right = wide, .same = true },
+        .{ .left = try fixture.inRecord(narrow), .right = try fixture.inRecord(wide), .same = true },
+        .{ .left = try fixture.named(.alias, wide, &.{}), .right = wide, .same = true },
+        .{ .left = nominal, .right = try fixture.named(.@"opaque", wide, &.{str}), .same = true },
+        .{ .left = nominal, .right = wide, .same = false },
+        .{ .left = nominal, .right = try fixture.named(.nominal, wide, &.{u64_ty}), .same = false },
+        .{ .left = str, .right = u64_ty, .same = false },
+        .{ .left = try fixture.inRecord(str), .right = try fixture.inRecord(u64_ty), .same = false },
+        .{ .left = str_fn, .right = u64_fn, .same = false },
+    };
+    var identities: Identities = .{};
+    defer identities.deinit(allocator);
+    for (cases) |case| {
+        const left = try types.addSpan(&.{case.left});
+        const right = try types.addSpan(&.{case.right});
+        const view = types.view();
+        try std.testing.expectEqual(case.same, try identities.samePayloads(allocator, view, &name_store, left, right));
+        const left_identity = try identities.ofPayloads(allocator, view, &name_store, left);
+        const right_identity = try identities.ofPayloads(allocator, view, &name_store, right);
+        try std.testing.expectEqual(case.same, std.mem.eql(u8, &left_identity.bytes, &right_identity.bytes));
+    }
+}

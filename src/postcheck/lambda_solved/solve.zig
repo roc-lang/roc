@@ -89,18 +89,6 @@ const UnifyPair = struct {
     }
 };
 
-/// Compatibility walks check one visited pair per structural step, so the
-/// pair sets hash the two variable ids directly.
-const UnifyPairContext = struct {
-    pub fn hash(_: UnifyPairContext, pair: UnifyPair) u64 {
-        return std.hash.int((@as(u64, @backingInt(pair.first)) << 32) | @backingInt(pair.second));
-    }
-
-    pub fn eql(_: UnifyPairContext, a: UnifyPair, b: UnifyPair) bool {
-        return a.first == b.first and a.second == b.second;
-    }
-};
-
 /// The expansion query reads only which Monotypes this scope binds. A new
 /// binding invalidates its memo; updating a binding's destination does not.
 /// No solved-graph mutation can change the immutable Monotype reachability.
@@ -130,8 +118,6 @@ const ArgumentScope = struct {
 
 const ExactClonePair = struct { mono: MonoType.TypeId, solved: Type.TypeVarId };
 const ExactCloneProofs = @import("../proofs.zig").Cache(ExactClonePair, Type.TypeVarId);
-
-const UnifyPairSet = std.HashMap(UnifyPair, void, UnifyPairContext, std.hash_map.default_max_load_percentage);
 
 /// The pairs a unification walk has begun and not yet retired. A pair begun
 /// after another retires first, because its retiring frame sits above the
@@ -7248,7 +7234,7 @@ test "generated-private evidence traverses a public inspectable named backing" {
 
     const field_name = try program.lifted.names.internRecordFieldLabel("step");
     const tag_name = try program.lifted.names.internTagLabel("Done");
-    const tags = try program.types.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = .empty() }});
+    const tags = try program.types.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = .empty(), .static_payloads = .empty() }});
     const public_ret = try program.types.add(.{ .tag_union = tags });
     const private_ret = try program.types.add(.{ .tag_union = tags });
     const public_callable = try program.types.add(.unbound);
@@ -7521,7 +7507,7 @@ test "an opaque type relates to a bare record or tag union, the structures check
             const func = try types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = try types.add(.zst) } });
             return switch (shape) {
                 .record => try types.add(.{ .record = try types.addFields(&.{.{ .name = self.field, .ty = func, .default = .none }}) }),
-                .tag_union => try types.add(.{ .tag_union = try types.addTags(&.{.{ .name = self.tag, .checked_name = self.tag, .payloads = try types.addSpan(&.{func}) }}) }),
+                .tag_union => try types.add(.{ .tag_union = try types.addTags(&.{.{ .name = self.tag, .checked_name = self.tag, .payloads = try types.addSpan(&.{func}), .static_payloads = .empty() }}) }),
             };
         }
 
@@ -7547,90 +7533,71 @@ test "an opaque type relates to a bare record or tag union, the structures check
         const bare = try fixture.structure(shape, bare_callable);
         const opaque_ty = try fixture.opaqueOver(try fixture.structure(shape, opaque_callable), .checked_public);
 
-        try std.testing.expect(try solver.typesCompatible(opaque_ty, bare));
-        try std.testing.expect(try solver.typesCompatible(bare, opaque_ty));
         try solver.unify(opaque_ty, bare);
         try std.testing.expectEqual(program.types.rootCompressed(opaque_ty), program.types.rootCompressed(bare));
         try std.testing.expectEqual(program.types.rootCompressed(opaque_callable), program.types.rootCompressed(bare_callable));
         try std.testing.expect(program.types.rootContent(bare) == .named);
     }
 
-    const u64_ty = try program.types.add(.{ .primitive = .u64 });
     const opaque_u64 = try fixture.opaqueOver(try program.types.add(.{ .primitive = .u64 }), .checked_public);
-    try std.testing.expect(!try solver.typesCompatible(opaque_u64, u64_ty));
-    const record = try fixture.structure(.record, try program.types.add(.unbound));
+    try std.testing.expectEqual(@as(?Type.TypeVarId, null), Solver.liftedPairBacking(program.types.rootContent(opaque_u64), .primitive));
     const private = try fixture.opaqueOver(try fixture.structure(.record, try program.types.add(.unbound)), .generated_private);
-    try std.testing.expect(!try solver.typesCompatible(private, record));
+    try std.testing.expectEqual(@as(?Type.TypeVarId, null), Solver.liftedPairBacking(program.types.rootContent(private), .record));
 }
 
-test "root-slot read unification shares callables without joining a lifted pair" {
+test "a constant read shares callables with its root without joining a lifted pair" {
+    // The root holds a bare record of a function in `Value`, beside a second
+    // variant of `Value` a join put in its row; the read names the record.
     const allocator = std.testing.allocator;
     var lifted = emptyLiftedProgramForTest(allocator);
-    var program = Ast.Program.init(allocator, lifted);
-    lifted = undefined;
-    defer program.deinit();
-
-    const field_name = try program.lifted.names.internRecordFieldLabel("step");
-    const ret_ty = try program.types.add(.zst);
-    const read_callable = try program.types.add(.unbound);
-    const root_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
-        .lambda = @fromBackingInt(@intCast(1)),
-        .captures = .empty(),
-        .inst = Ast.Polymorphism.identity(0),
-    }}) });
-    const read_fn = try program.types.add(.{ .func = .{
-        .args = .empty(),
-        .callable = read_callable,
-        .ret = ret_ty,
-    } });
-    const root_fn = try program.types.add(.{ .func = .{
-        .args = .empty(),
-        .callable = root_callable,
-        .ret = ret_ty,
-    } });
-    const read_backing = try program.types.add(.{ .record = try program.types.addFields(&.{.{
-        .name = field_name,
-        .ty = read_fn,
-        .default = .none,
-    }}) });
-    const root_record = try program.types.add(.{ .record = try program.types.addFields(&.{.{
-        .name = field_name,
-        .ty = root_fn,
-        .default = .none,
-    }}) });
-    const read_named = try program.types.add(.{ .named = .{
-        .named_type = undefined,
-        .def = undefined,
+    const step = try lifted.names.internRecordFieldLabel("step");
+    const value_name = try lifted.names.internTagLabel("Value");
+    const module = try lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0x3F))));
+    const type_name = try lifted.names.internTypeName("Stepper");
+    const u64_ty = try lifted.types.add(.{ .primitive = .u64 });
+    const step_fn = try lifted.types.add(.{ .func = .{ .args = .empty(), .ret = u64_ty } });
+    const record = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
+        .{ .name = step, .ty = step_fn, .default = .none },
+    }) });
+    const stepper = try lifted.types.add(.{ .named = .{
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = type_name },
         .kind = .nominal,
         .args = .empty(),
-        .backing = .some(.{ .ty = read_backing, .use = .inspectable }),
+        .backing = .some(.{ .ty = record, .use = .inspectable }),
     } });
-    const tag_name = try program.lifted.names.internTagLabel("Value");
-    const read_tags = try program.types.add(.{ .tag_union = try program.types.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = try program.types.addSpan(&.{read_named}) }}) });
-    const root_tags = try program.types.add(.{ .tag_union = try program.types.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = try program.types.addSpan(&.{root_record}) }}) });
-    const read_list = try program.types.add(.{ .list = read_tags });
-    const root_list = try program.types.add(.{ .list = root_tags });
-
+    var rows: [3]MonoType.TypeId = undefined;
+    for (&rows, [_]MonoType.TypeId{ stepper, record, u64_ty }) |*row, payload| {
+        row.* = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+            .{ .name = value_name, .checked_name = value_name, .payloads = try lifted.types.addSpan(&.{payload}) },
+        }) });
+    }
+    const read_mono = try lifted.types.add(.{ .list = rows[0] });
+    const root_mono = try lifted.types.add(.{ .list = rows[1] });
+    var program = Ast.Program.init(allocator, lifted);
+    defer program.deinit();
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
-    solver.preserving_lifted_roots = true;
-    try solver.unify(read_list, root_list);
-    solver.preserving_lifted_roots = false;
 
+    const read = try solver.lowerTypeFresh(read_mono);
+    const root = try solver.lowerTypeFresh(root_mono);
+    const read_row = (try solver.shapeContent(read)).list;
+    const root_row = (try solver.shapeContent(root)).list;
+    try solver.unify(root_row, try solver.lowerTypeFresh(rows[2]));
+    try solver.relateLiftedRead(.{ .read_mono = read_mono, .root_mono = root_mono, .read_ty = read, .root_ty = root });
+
+    const read_payload = program.types.spanItem(try solver.tagPayloadsSpanFor(read_row, value_name, rows[0]), 0);
+    const root_payload = program.types.spanItem(try solver.tagPayloadsSpanFor(root_row, value_name, rows[1]), 0);
     // The function beneath the lift is one type with one callable slot.
+    const read_fn = program.types.fieldItem((try solver.shapeContent(read_payload)).record, 0).ty;
+    const root_fn = program.types.fieldItem((try solver.shapeContent(root_payload)).record, 0).ty;
     try std.testing.expectEqual(program.types.rootCompressed(read_fn), program.types.rootCompressed(root_fn));
-    try std.testing.expectEqual(program.types.rootCompressed(read_callable), program.types.rootCompressed(root_callable));
-    // The lifted pair and the list containing it keep their own types.
-    try std.testing.expect(program.types.rootCompressed(read_named) != program.types.rootCompressed(root_record));
-    try std.testing.expect(program.types.rootCompressed(read_backing) != program.types.rootCompressed(root_record));
-    try std.testing.expect(program.types.rootCompressed(read_tags) != program.types.rootCompressed(root_tags));
-    try std.testing.expect(program.types.rootCompressed(read_list) != program.types.rootCompressed(root_list));
-    try std.testing.expect(program.types.rootContent(root_record) == .record);
-    try std.testing.expectEqual(program.types.rootCompressed(root_tags), program.types.rootContent(root_list).list);
-
-    // Ordinary unification of the same pair joins the record into the nominal.
-    try solver.unify(read_named, root_record);
-    try std.testing.expectEqual(program.types.rootCompressed(read_named), program.types.rootCompressed(root_record));
+    // The lifted pair and everything containing it keep their own types.
+    try std.testing.expect(program.types.rootCompressed(read_payload) != program.types.rootCompressed(root_payload));
+    try std.testing.expect(program.types.rootCompressed(read_row) != program.types.rootCompressed(root_row));
+    try std.testing.expect(program.types.rootCompressed(read) != program.types.rootCompressed(root));
+    try std.testing.expect(program.types.rootContent(root_payload) == .record);
+    try std.testing.expect(program.types.rootContent(read_payload) == .named);
 }
 
 test "lambda solved solve declarations are referenced" {
@@ -7795,14 +7762,13 @@ pub fn emptyLiftedProgramForTest(allocator: Allocator) Lifted.Program {
     );
 }
 
-test "issue 12595 shared recursive row payload compatibility work" {
+test "issue 12595 rows sharing one recursive payload relate it once" {
     // Vary row width independently from the depth of its shared payload.
     // Each graph has `depth` tuples ending in a recursive callable. Every
     // tag relates those same two graphs before mergeTags schedules unification.
     for ([_]usize{ 1, 16, 64 }) |width| {
         for ([_]usize{ 1, 16, 64 }) |depth| {
-            var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-            const allocator = allocations.allocator();
+            const allocator = std.testing.allocator;
             var lifted = emptyLiftedProgramForTest(allocator);
             var left_tags: std.ArrayList(Type.Tag) = .empty;
             defer left_tags.deinit(allocator);
@@ -7811,7 +7777,7 @@ test "issue 12595 shared recursive row payload compatibility work" {
             for (0..width) |index| {
                 var buf: [32]u8 = undefined;
                 const name = try lifted.names.internTagLabel(try std.fmt.bufPrint(&buf, "Tag{d:0>4}", .{index}));
-                try left_tags.append(allocator, .{ .name = name, .checked_name = name, .payloads = .empty() });
+                try left_tags.append(allocator, .{ .name = name, .checked_name = name, .payloads = .empty(), .static_payloads = .empty() });
             }
             var program = Ast.Program.init(allocator, lifted);
             defer program.deinit();
@@ -7848,9 +7814,7 @@ test "issue 12595 shared recursive row payload compatibility work" {
             }
             const left_row = try types.add(.{ .tag_union = try types.addTags(left_tags.items) });
             const right_row = try types.add(.{ .tag_union = try types.addTags(right_tags.items) });
-            const before = allocations.alloc_index;
             try solver.unify(left_row, right_row);
-            const used = allocations.alloc_index - before;
             try solver.canonicalizeCallableMemberOrder();
             try std.testing.expectEqual(types.root(left_row), types.root(right_row));
             try std.testing.expectEqual(width, types.rootContent(left_row).tag_union.count());
@@ -7859,108 +7823,14 @@ test "issue 12595 shared recursive row payload compatibility work" {
             try std.testing.expectEqual(@as(usize, 3), members.len);
             for (members, 1..) |member, symbol| try std.testing.expectEqual(symbol, @backingInt(member.lambda));
             try std.testing.expectEqual(captures, members[2].captures);
-            if (diagnostics.isSet(.lambda_solve_stats)) std.debug.print("12595 width={d} depth={d} queries={d} pairs={d} cycles={d} unify={d} allocations={d}\n", .{
-                width, depth, counts.compatibility_queries, counts.compatibility_pairs, counts.compatibility_cycles, counts.unify_pairs, used,
-            });
-            try std.testing.expectEqual(width, counts.compatibility_queries);
-            try std.testing.expectEqual(depth + 1, counts.compatibility_pairs);
-            try std.testing.expectEqual(width - 1, counts.compatibility_hits);
-            try std.testing.expectEqual(@as(u64, 1), counts.compatibility_cycles);
-            try std.testing.expectEqual(depth + 1, counts.compatibility_peak_entries);
+            // The row, each tag's payload, the two functions, their results'
+            // tuples and their callable slots: no pair is walked per tag.
+            try std.testing.expectEqual(width + depth + 3, counts.unify_pairs);
         }
     }
 }
 
-test "issue 12595 compatibility proofs invalidate on mutation but not compression" {
-    var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const allocator = allocations.allocator();
-    var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
-    defer program.deinit();
-    var solver = try Solver.init(allocator, &program);
-    defer solver.deinit();
-    var counts: WorkCounters = .{};
-    solver.counters = &counts;
-    const types = &program.types;
-    const left = try types.add(.{ .primitive = .u64 });
-    const right = try types.add(.unbound);
-    const a = try types.add(.{ .list = left });
-    const b = try types.add(.{ .list = right });
-    try std.testing.expect(try solver.typesCompatible(a, b));
-    const pairs = counts.compatibility_pairs;
-    const before = allocations.alloc_index;
-    for (0..100) |_| try std.testing.expect(try solver.typesCompatible(b, a));
-    try std.testing.expectEqual(before, allocations.alloc_index);
-    try std.testing.expectEqual(pairs, counts.compatibility_pairs);
-
-    // Allocating fresh nodes and compressing links preserve old meanings.
-    const alias = try types.add(.{ .link = a });
-    const alias2 = try types.add(.{ .link = alias });
-    _ = types.rootCompressed(alias2);
-    try std.testing.expect(try solver.typesCompatible(alias2, b));
-    try std.testing.expectEqual(@as(u64, 0), counts.compatibility_invalidations);
-
-    // A previously unconstrained payload can become incompatible.
-    try types.set(right, .{ .primitive = .str });
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    try std.testing.expectEqual(@as(u64, 1), counts.compatibility_invalidations);
-    try std.testing.expectEqual(@as(u2, 0), solver.compatibility_proofs.get(UnifyPair.init(a, b)).?.value);
-    try types.set(right, .{ .primitive = .u64 });
-    try std.testing.expect(try solver.typesCompatible(a, b));
-    const string = try types.add(.{ .primitive = .str });
-    try types.setLink(right, string);
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    try std.testing.expectEqual(@as(u64, 3), counts.compatibility_invalidations);
-}
-
-test "issue 12595 failed cyclic compatibility retains no assumptions" {
-    const allocator = std.testing.allocator;
-    var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
-    defer program.deinit();
-    var solver = try Solver.init(allocator, &program);
-    defer solver.deinit();
-    var counts: WorkCounters = .{};
-    solver.counters = &counts;
-    const types = &program.types;
-    const number = try types.add(.{ .primitive = .u64 });
-    const string = try types.add(.{ .primitive = .str });
-    const a = try types.add(.unbound);
-    const b = try types.add(.unbound);
-    const a_list = try types.add(.{ .list = a });
-    const b_list = try types.add(.{ .list = b });
-    try types.set(a, .{ .tuple = try types.addSpan(&.{ number, a_list }) });
-    try types.set(b, .{ .tuple = try types.addSpan(&.{ string, b_list }) });
-    // The LIFO walk cuts the cycle before finding the conflicting sibling.
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    try std.testing.expectEqual(@as(u64, 1), counts.compatibility_cycles);
-    try std.testing.expectEqual(@as(usize, 1), solver.compatibility_proofs.proven.count());
-    try std.testing.expectEqual(@as(u2, 0), solver.compatibility_proofs.get(UnifyPair.init(a, b)).?.value);
-    try std.testing.expect(!solver.compatibility_proofs.proven.contains(UnifyPair.init(a_list, b_list)));
-    try std.testing.expect(!try solver.typesCompatible(a_list, b_list));
-    try std.testing.expectEqual(@as(u64, 1), counts.compatibility_hits);
-}
-
-test "issue 12595 compatibility that expands lazy types retains no proofs" {
-    const allocator = std.testing.allocator;
-    var lifted = emptyLiftedProgramForTest(allocator);
-    const mono_number = try lifted.types.add(.{ .primitive = .u64 });
-    const mono_list = try lifted.types.add(.{ .list = mono_number });
-    var program = Ast.Program.init(allocator, lifted);
-    defer program.deinit();
-    var solver = try Solver.init(allocator, &program);
-    defer solver.deinit();
-    var counts: WorkCounters = .{};
-    solver.counters = &counts;
-    const number = try program.types.add(.{ .primitive = .u64 });
-    const materialized = try program.types.add(.{ .list = number });
-    const lazy = try solver.lowerTypeFresh(mono_list);
-    try std.testing.expect(try solver.typesCompatible(lazy, materialized));
-    try std.testing.expect(counts.expansions > 0);
-    try std.testing.expectEqual(@as(usize, 0), solver.compatibility_proofs.proven.count());
-    try std.testing.expect(try solver.typesCompatible(lazy, materialized));
-    try std.testing.expect(solver.compatibility_proofs.proven.count() > 0);
-}
-
-test "issue 12616 completed compatibility retains disjoint proofs and still propagates erasure" {
+test "issue 12616 unifying a function with an erased one erases its callable set" {
     const allocator = std.testing.allocator;
     var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
     defer program.deinit();
@@ -7968,13 +7838,6 @@ test "issue 12616 completed compatibility retains disjoint proofs and still prop
     defer solver.deinit();
     const types = &program.types;
     const number = try types.add(.{ .primitive = .u64 });
-    // Independent live queries retain their own proofs within the function scope.
-    for (0..100) |index| {
-        const a = try types.add(.{ .list = number });
-        const b = try types.add(.{ .list = number });
-        try std.testing.expect(try solver.typesCompatible(a, b));
-        try std.testing.expectEqual(index + 1, solver.compatibility_proofs.proven.count());
-    }
     // Erasure digests the capture symbol, so it is distinct from the lambda symbol.
     const captured_local: Lifted.LocalId = @fromBackingInt(1);
     const captured_symbol: Common.Symbol = @fromBackingInt(2);
@@ -7983,10 +7846,7 @@ test "issue 12616 completed compatibility retains disjoint proofs and still prop
     const empty = try types.add(.{ .lambda_set = .empty() });
     const a = try types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = number } });
     const b = try types.add(.{ .func = .{ .args = .empty(), .callable = empty, .ret = number } });
-    try std.testing.expect(try solver.typesCompatible(a, b));
-    try std.testing.expect(try solver.typesCompatible(a, b));
     try solver.markErasedCallablesReachedByType(b);
-    try std.testing.expect(try solver.typesCompatible(a, b));
     try solver.unify(a, b);
     const erased = types.rootContent(callable).erased;
     try std.testing.expectEqual(@as(usize, 1), erased.members.count());
@@ -8338,11 +8198,11 @@ test "lambda solved return boundaries join rows and propagate callable payloads"
         .ret = str,
     } });
     const source = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{source_fn}) },
-        .{ .name = err_name, .checked_name = err_name, .payloads = try program.types.addSpan(&.{empty}) },
+        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{source_fn}), .static_payloads = .empty() },
+        .{ .name = err_name, .checked_name = err_name, .payloads = try program.types.addSpan(&.{empty}), .static_payloads = .empty() },
     }) });
     const err_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = err_name, .checked_name = err_name, .payloads = try program.types.addSpan(&.{str}) },
+        .{ .name = err_name, .checked_name = err_name, .payloads = try program.types.addSpan(&.{str}), .static_payloads = .empty() },
     }) });
     const target_callable = try program.types.add(.unbound);
     const target_fn = try program.types.add(.{ .func = .{
@@ -8351,8 +8211,8 @@ test "lambda solved return boundaries join rows and propagate callable payloads"
         .ret = str,
     } });
     const target = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{target_fn}) },
-        .{ .name = err_name, .checked_name = err_name, .payloads = try program.types.addSpan(&.{err_row}) },
+        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{target_fn}), .static_payloads = .empty() },
+        .{ .name = err_name, .checked_name = err_name, .payloads = try program.types.addSpan(&.{err_row}), .static_payloads = .empty() },
     }) });
     try solver.unify(source, target);
     try std.testing.expectEqual(program.types.rootCompressed(source_callable), program.types.rootCompressed(target_callable));
@@ -8365,11 +8225,11 @@ test "lambda solved return boundaries join rows and propagate callable payloads"
     const source_cycle = try program.types.add(.unbound);
     const target_cycle = try program.types.add(.unbound);
     try program.types.set(source_cycle, .{ .tag_union = try program.types.addTags(&.{
-        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{source_cycle}) },
+        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{source_cycle}), .static_payloads = .empty() },
     }) });
     try program.types.set(target_cycle, .{ .tag_union = try program.types.addTags(&.{
-        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{target_cycle}) },
-        .{ .name = err_name, .checked_name = err_name, .payloads = .empty() },
+        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{target_cycle}), .static_payloads = .empty() },
+        .{ .name = err_name, .checked_name = err_name, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     try solver.unify(source_cycle, target_cycle);
     try std.testing.expectEqual(program.types.rootCompressed(source_cycle), program.types.rootCompressed(target_cycle));
@@ -8384,53 +8244,113 @@ test "lambda solved row joins keep one label at two payload types as two variant
     var lifted = emptyLiftedProgramForTest(allocator);
     const shared_name = try lifted.names.internTagLabel("Shared");
     const conflict_name = try lifted.names.internTagLabel("Conflict");
-    const a_field = try lifted.names.internRecordFieldLabel("a");
-    const b_field = try lifted.names.internRecordFieldLabel("b");
+    const u64_ty = try lifted.types.add(.{ .primitive = .u64 });
+    const str_ty = try lifted.types.add(.{ .primitive = .str });
+    const a_record = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
+        .{ .name = try lifted.names.internRecordFieldLabel("a"), .ty = u64_ty, .default = .none },
+    }) });
+    const b_record = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
+        .{ .name = try lifted.names.internRecordFieldLabel("b"), .ty = str_ty, .default = .none },
+    }) });
+    const shared_tag: MonoType.Tag = .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() };
+    const shared_row = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{shared_tag}) });
+    const a_row = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = conflict_name, .checked_name = conflict_name, .payloads = try lifted.types.addSpan(&.{a_record}) }, shared_tag,
+    }) });
+    const b_row = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = conflict_name, .checked_name = conflict_name, .payloads = try lifted.types.addSpan(&.{b_record}) }, shared_tag,
+    }) });
     var program = Ast.Program.init(allocator, lifted);
     defer program.deinit();
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
 
-    const u64_ty = try program.types.add(.{ .primitive = .u64 });
-    const str_ty = try program.types.add(.{ .primitive = .str });
-    const a_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = a_field, .ty = u64_ty, .default = .none },
-    }) });
-    const b_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = b_field, .ty = str_ty, .default = .none },
-    }) });
-    const shared = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
-    }) });
-    const a_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = conflict_name, .checked_name = conflict_name, .payloads = try program.types.addSpan(&.{a_record}) },
-        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
-    }) });
-    const b_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = conflict_name, .checked_name = conflict_name, .payloads = try program.types.addSpan(&.{b_record}) },
-        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
-    }) });
-
-    try solver.unify(shared, a_row);
-    try solver.unify(shared, b_row);
-    try std.testing.expectEqual(program.types.rootCompressed(a_row), program.types.rootCompressed(b_row));
+    const shared = try solver.lowerTypeFresh(shared_row);
+    const a = try solver.lowerTypeFresh(a_row);
+    const b = try solver.lowerTypeFresh(b_row);
+    try solver.unify(shared, a);
+    try solver.unify(shared, b);
+    try std.testing.expectEqual(program.types.rootCompressed(a), program.types.rootCompressed(b));
     const joined = (try solver.shapeContent(shared)).tag_union;
     try std.testing.expectEqual(@as(usize, 3), joined.count());
-    var conflicts: usize = 0;
-    for (0..joined.count()) |index| {
-        if (program.types.tagItem(joined, index).name == conflict_name) conflicts += 1;
+    const a_payload = program.types.spanItem(try solver.tagPayloadsSpanFor(shared, conflict_name, a_row), 0);
+    const b_payload = program.types.spanItem(try solver.tagPayloadsSpanFor(shared, conflict_name, b_row), 0);
+    try std.testing.expect(program.types.rootCompressed(a_payload) != program.types.rootCompressed(b_payload));
+    try std.testing.expect(program.types.fieldItem((try solver.shapeContent(a_payload)).record, 0).name != program.types.fieldItem((try solver.shapeContent(b_payload)).record, 0).name);
+}
+
+test "issue 15270: a repeated label's variants do not depend on the order their rows join in" {
+    // `Stop` holds two instances of one nominal over a tag union and the bare
+    // tag union, whose shape each instance's backing has too. A named type
+    // and its bare structure are two payload types, so all three stay
+    // variants, in one order, whichever rows meet first.
+    const allocator = std.testing.allocator;
+    const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
+    var first_order: ?[3]PayloadIdentity.Identity = null;
+    for (orders) |order| {
+        var lifted = emptyLiftedProgramForTest(allocator);
+        const stop = try lifted.names.internTagLabel("Stop");
+        const text = try lifted.names.internTagLabel("Text");
+        const ok = try lifted.names.internTagLabel("Ok");
+        const err = try lifted.names.internTagLabel("Err");
+        const module = try lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0x3E))));
+        const type_name = try lifted.names.internTypeName("Outcome");
+        const str_ty = try lifted.types.add(.{ .primitive = .str });
+        const u64_ty = try lifted.types.add(.{ .primitive = .u64 });
+        const ok_str: MonoType.Tag = .{ .name = ok, .checked_name = ok, .payloads = try lifted.types.addSpan(&.{str_ty}) };
+        var payloads: [3]MonoType.TypeId = undefined;
+        payloads[0] = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{ok_str}) });
+        for (payloads[1..], [_]MonoType.TypeId{ str_ty, u64_ty }) |*payload, err_ty| {
+            const backing = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+                .{ .name = err, .checked_name = err, .payloads = try lifted.types.addSpan(&.{err_ty}) }, ok_str,
+            }) });
+            payload.* = try lifted.types.add(.{ .named = .{
+                .named_type = .{ .module = .{} },
+                .def = .{ .module = module, .type_name = type_name },
+                .kind = .nominal,
+                .args = try lifted.types.addSpan(&.{ str_ty, err_ty }),
+                .backing = .some(.{ .ty = backing, .use = .inspectable }),
+            } });
+        }
+        var rows: [3]MonoType.TypeId = undefined;
+        for (&rows, payloads) |*row, payload| {
+            row.* = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+                .{ .name = stop, .checked_name = stop, .payloads = try lifted.types.addSpan(&.{payload}) },
+            }) });
+        }
+        const forwarded = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+            .{ .name = text, .checked_name = text, .payloads = .empty() },
+        }) });
+        var program = Ast.Program.init(allocator, lifted);
+        defer program.deinit();
+        var solver = try Solver.init(allocator, &program);
+        defer solver.deinit();
+
+        const value = try solver.lowerTypeFresh(forwarded);
+        for (order) |index| try solver.unify(value, try solver.lowerTypeFresh(rows[index]));
+        const joined = (try solver.shapeContent(value)).tag_union;
+        try std.testing.expectEqual(@as(usize, 4), joined.count());
+        for (rows, payloads) |row, payload| {
+            const selected = program.types.spanItem(try solver.tagPayloadsSpanFor(value, stop, row), 0);
+            try std.testing.expectEqual(lifted.types.get(payload) == .named, (try solver.resolvedContent(selected)) == .named);
+        }
+        var identities: [3]PayloadIdentity.Identity = undefined;
+        for (&identities, 0..) |*identity, index| {
+            const tag = program.types.tagItem(joined, index);
+            try std.testing.expectEqual(stop, tag.name);
+            identity.* = try solver.payload_identities.ofPayloads(allocator, solver.lifted.types, solver.lifted.names, tag.static_payloads);
+        }
+        if (first_order) |expected| {
+            for (expected, identities) |left, right| try std.testing.expectEqualSlices(u8, &left.bytes, &right.bytes);
+        } else first_order = identities;
     }
-    try std.testing.expectEqual(@as(usize, 2), conflicts);
-    try std.testing.expect(program.types.rootCompressed(a_record) != program.types.rootCompressed(b_record));
-    try std.testing.expect(program.types.rootContent(a_record) == .record);
-    try std.testing.expect(program.types.rootContent(b_record) == .record);
 }
 
 test "lambda solved row joins keep one label apart when one payload names an opaque type and the other its backing" {
     // design.md "Row Joins": two modules' error rows name `Order` at
     // `{ expected : Id }` and at `{ expected : U64 }`, where `Id` is an
-    // opaque type whose backing is `U64`. Unification relates `Id` to no bare
-    // `U64`, so the two payloads are two variants of the label.
+    // opaque type whose backing is `U64`. A named type and its bare structure
+    // are two payload types, so the two payloads are two variants.
     const allocator = std.testing.allocator;
     var lifted = emptyLiftedProgramForTest(allocator);
     const shared_name = try lifted.names.internTagLabel("Shared");
@@ -8438,51 +8358,38 @@ test "lambda solved row joins keep one label apart when one payload names an opa
     const expected_field = try lifted.names.internRecordFieldLabel("expected");
     const module = try lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0x3C))));
     const id_name = try lifted.names.internTypeName("Id");
+    const u64_ty = try lifted.types.add(.{ .primitive = .u64 });
+    const id_ty = try lifted.types.add(.{ .named = .{
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = id_name },
+        .kind = .@"opaque",
+        .args = .empty(),
+        .backing = .some(.{ .ty = u64_ty, .use = .runtime_layout_only }),
+    } });
+    const shared_tag: MonoType.Tag = .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() };
+    const shared_row = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{shared_tag}) });
+    var rows: [2]MonoType.TypeId = undefined;
+    for (&rows, [_]MonoType.TypeId{ id_ty, u64_ty }) |*row, expected_ty| {
+        const record = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
+            .{ .name = expected_field, .ty = expected_ty, .default = .none },
+        }) });
+        row.* = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+            .{ .name = order_name, .checked_name = order_name, .payloads = try lifted.types.addSpan(&.{record}) }, shared_tag,
+        }) });
+    }
     var program = Ast.Program.init(allocator, lifted);
     defer program.deinit();
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
 
-    const u64_ty = try program.types.add(.{ .primitive = .u64 });
-    const id_backing = try program.types.add(.{ .primitive = .u64 });
-    const id_ty = try program.types.add(.{ .named = .{
-        .named_type = .{ .module = .{} },
-        .def = .{ .module = module, .type_name = id_name },
-        .kind = .@"opaque",
-        .args = .empty(),
-        .backing = .some(.{ .ty = id_backing, .use = .runtime_layout_only }),
-    } });
-    const id_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = expected_field, .ty = id_ty, .default = .none },
-    }) });
-    const u64_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = expected_field, .ty = u64_ty, .default = .none },
-    }) });
-    const shared = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
-    }) });
-    const id_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = order_name, .checked_name = order_name, .payloads = try program.types.addSpan(&.{id_record}) },
-        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
-    }) });
-    const u64_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = order_name, .checked_name = order_name, .payloads = try program.types.addSpan(&.{u64_record}) },
-        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
-    }) });
-
-    try solver.unify(shared, id_row);
-    try solver.unify(shared, u64_row);
-    try std.testing.expectEqual(program.types.rootCompressed(id_row), program.types.rootCompressed(u64_row));
-    const joined = (try solver.shapeContent(shared)).tag_union;
-    try std.testing.expectEqual(@as(usize, 3), joined.count());
-    var orders: usize = 0;
-    for (0..joined.count()) |index| {
-        if (program.types.tagItem(joined, index).name == order_name) orders += 1;
+    const shared = try solver.lowerTypeFresh(shared_row);
+    for (rows) |row| try solver.unify(shared, try solver.lowerTypeFresh(row));
+    try std.testing.expectEqual(@as(usize, 3), (try solver.shapeContent(shared)).tag_union.count());
+    for (rows, [_]std.meta.Tag(Type.Content){ .named, .primitive }) |row, kind| {
+        const record = program.types.spanItem(try solver.tagPayloadsSpanFor(shared, order_name, row), 0);
+        const expected = program.types.fieldItem((try solver.shapeContent(record)).record, 0).ty;
+        try std.testing.expectEqual(kind, std.meta.activeTag(try solver.resolvedContent(expected)));
     }
-    try std.testing.expectEqual(@as(usize, 2), orders);
-    try std.testing.expect(program.types.rootCompressed(id_record) != program.types.rootCompressed(u64_record));
-    try std.testing.expect(program.types.rootContent(id_ty) == .named);
-    try std.testing.expect(program.types.rootContent(u64_ty) == .primitive);
 }
 
 test "lambda solved row joins reach every row of a value" {
@@ -8502,17 +8409,17 @@ test "lambda solved row joins reach every row of a value" {
     defer solver.deinit();
 
     const source_inner = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = a_name, .checked_name = a_name, .payloads = .empty() },
+        .{ .name = a_name, .checked_name = a_name, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     const target_inner = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = a_name, .checked_name = a_name, .payloads = .empty() },
-        .{ .name = b_name, .checked_name = b_name, .payloads = .empty() },
+        .{ .name = a_name, .checked_name = a_name, .payloads = .empty(), .static_payloads = .empty() },
+        .{ .name = b_name, .checked_name = b_name, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     const source_record_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = a_name, .checked_name = a_name, .payloads = .empty() },
+        .{ .name = a_name, .checked_name = a_name, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     const target_record_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = c_name, .checked_name = c_name, .payloads = .empty() },
+        .{ .name = c_name, .checked_name = c_name, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     const source_record = try program.types.add(.{ .record = try program.types.addFields(&.{
         .{ .name = x_name, .ty = source_record_row, .default = .none },
@@ -8521,11 +8428,11 @@ test "lambda solved row joins reach every row of a value" {
         .{ .name = x_name, .ty = target_record_row, .default = .none },
     }) });
     const source = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{ source_inner, source_record }) },
+        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{ source_inner, source_record }), .static_payloads = .empty() },
     }) });
     const target = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{ target_inner, target_record }) },
-        .{ .name = err_name, .checked_name = err_name, .payloads = .empty() },
+        .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{ target_inner, target_record }), .static_payloads = .empty() },
+        .{ .name = err_name, .checked_name = err_name, .payloads = .empty(), .static_payloads = .empty() },
     }) });
 
     try solver.unify(source, target);
@@ -8539,7 +8446,7 @@ test "lambda solved row joins reach every row of a value" {
     try std.testing.expectEqual(@as(usize, 2), (try solver.shapeContent(source_record_row)).tag_union.count());
 }
 
-test "issue 12505 tag compatibility preserves lazy wide payloads for unification" {
+test "issue 12505 joining rows keeps their lazy wide payloads" {
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |materialize_left| {
         var lifted = emptyLiftedProgramForTest(allocator);
@@ -8557,6 +8464,7 @@ test "issue 12505 tag compatibility preserves lazy wide payloads for unification
             };
         }
         const state = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &fields) });
+        const static_payloads = try lifted.types.addSpan(&.{state});
         const tag_name = try lifted.names.internTagLabel("State");
         var program = Ast.Program.init(allocator, lifted);
         lifted_owned = false;
@@ -8570,16 +8478,15 @@ test "issue 12505 tag compatibility preserves lazy wide payloads for unification
             .name = tag_name,
             .checked_name = tag_name,
             .payloads = try program.types.addSpan(&.{left}),
+            .static_payloads = static_payloads,
         }}) });
         const right_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{.{
             .name = tag_name,
             .checked_name = tag_name,
             .payloads = try program.types.addSpan(&.{right}),
+            .static_payloads = static_payloads,
         }}) });
         const before = program.types.vars.items.len;
-        try std.testing.expect(try solver.typesCompatible(left, right));
-        try std.testing.expectEqual(before, program.types.vars.items.len);
-        try std.testing.expect(program.types.rootContent(right) == .mono);
         try solver.unify(left_row, right_row);
         try std.testing.expectEqual(program.types.rootCompressed(left), program.types.rootCompressed(right));
         try std.testing.expectEqual(before, program.types.vars.items.len);
@@ -8676,8 +8583,8 @@ test "issue 12505 scoped positional payloads only expand for reachable argument 
         _ = try solver.resolvedContent(right);
         const scope = try solver.newArgScope();
         const binding = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
-            .{ .name = a, .checked_name = a, .payloads = .empty() },
-            .{ .name = b, .checked_name = b, .payloads = .empty() },
+            .{ .name = a, .checked_name = a, .payloads = .empty(), .static_payloads = .empty() },
+            .{ .name = b, .checked_name = b, .payloads = .empty(), .static_payloads = .empty() },
         }) });
         try solver.arg_scopes.items[scope].put(if (reachable_binding) row else ancestor, binding);
         try solver.leaf_arg_scopes.put(left, scope);
@@ -8699,108 +8606,6 @@ test "issue 12505 scoped positional payloads only expand for reachable argument 
             try std.testing.expectEqual(before, program.types.vars.items.len);
         }
     }
-}
-
-test "issue 12616 compatibility retains interleaved recursive proofs across unrelated writes" {
-    var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const gpa = allocations.allocator();
-    var program = Ast.Program.init(gpa, emptyLiftedProgramForTest(gpa));
-    defer program.deinit();
-    var solver = try Solver.init(gpa, &program);
-    defer solver.deinit();
-    var counters: WorkCounters = .{};
-    solver.counters = &counters;
-    const types = &program.types;
-    const a = try types.add(.unbound);
-    const b = try types.add(.unbound);
-    const left_leaf = try types.add(.{ .primitive = .u64 });
-    const right_leaf = try types.add(.{ .primitive = .u64 });
-    try types.set(a, .{ .tuple = try types.addSpan(&.{ left_leaf, a }) });
-    try types.set(b, .{ .tuple = try types.addSpan(&.{ right_leaf, b }) });
-    const c = try types.add(.{ .box = left_leaf });
-    const d = try types.add(.{ .box = left_leaf });
-    try std.testing.expect(try solver.typesCompatible(a, b));
-    try std.testing.expect(try solver.typesCompatible(c, d));
-    const initial = counters.compatibility_pairs;
-    const bytes = solver.compatibility_proofs.retainedPayloadBytes();
-    const allocated = allocations.allocations;
-    const total_allocated_bytes = allocations.allocated_bytes;
-    for (0..512) |_| {
-        try std.testing.expect(try solver.typesCompatible(a, b));
-        try std.testing.expect(try solver.typesCompatible(c, d));
-    }
-    try std.testing.expectEqual(initial, counters.compatibility_pairs);
-    try std.testing.expectEqual(bytes, solver.compatibility_proofs.retainedPayloadBytes());
-    try std.testing.expectEqual(allocated, allocations.allocations);
-    try std.testing.expectEqual(total_allocated_bytes, allocations.allocated_bytes);
-    const unrelated = try types.add(.unbound);
-    try types.set(unrelated, .{ .primitive = .str });
-    try std.testing.expect(try solver.typesCompatible(a, b));
-    try std.testing.expectEqual(initial, counters.compatibility_pairs);
-    try types.set(right_leaf, .{ .primitive = .str });
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    const after = counters.compatibility_pairs;
-    for (0..512) |_| try std.testing.expect(!try solver.typesCompatible(a, b));
-    try std.testing.expect(try solver.typesCompatible(c, d));
-    try std.testing.expectEqual(after, counters.compatibility_pairs);
-    solver.compatibility_proofs.clear(gpa);
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    try std.testing.expect(try solver.typesCompatible(c, d));
-}
-
-test "issue 12616 compatibility publication is atomic on allocation failure" {
-    var offset: usize = 0;
-    while (true) : (offset += 1) {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-        const gpa = failing.allocator();
-        var program = Ast.Program.init(gpa, emptyLiftedProgramForTest(gpa));
-        defer program.deinit();
-        var solver = try Solver.init(gpa, &program);
-        defer solver.deinit();
-        const types = &program.types;
-        const scalar = try types.add(.{ .primitive = .u64 });
-        const old_a = try types.add(.{ .list = scalar });
-        const old_b = try types.add(.{ .list = scalar });
-        try std.testing.expect(try solver.typesCompatible(old_a, old_b));
-        const a = try types.add(.unbound);
-        const b = try types.add(.unbound);
-        try types.set(a, .{ .tuple = try types.addSpan(&.{ scalar, a }) });
-        try types.set(b, .{ .tuple = try types.addSpan(&.{ scalar, b }) });
-        const retained = solver.compatibility_proofs.proven.count();
-        failing.fail_index = failing.alloc_index + offset;
-        _ = solver.typesCompatible(a, b) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(retained, solver.compatibility_proofs.proven.count());
-            failing.fail_index = std.math.maxInt(usize);
-            try std.testing.expect(try solver.typesCompatible(old_a, old_b));
-            try std.testing.expect(try solver.typesCompatible(a, b));
-            continue;
-        };
-        try std.testing.expect(offset > 0);
-        break;
-    }
-}
-
-test "issue 12616 field presence changes retire compatibility proofs" {
-    const gpa = std.testing.allocator;
-    var program = Ast.Program.init(gpa, emptyLiftedProgramForTest(gpa));
-    defer program.deinit();
-    var solver = try Solver.init(gpa, &program);
-    defer solver.deinit();
-    const types = &program.types;
-    const name = try program.lifted.names.internRecordFieldLabel("value");
-    const scalar = try types.add(.{ .primitive = .u64 });
-    const required = try types.addFields(&.{.{ .name = name, .ty = scalar, .value_ty = .none, .default = .none }});
-    const a = try types.add(.{ .record = required });
-    const b = try types.add(.{ .record = required });
-    try std.testing.expect(try solver.typesCompatible(a, b));
-    const optional = try types.addFields(&.{.{ .name = name, .ty = scalar, .value_ty = .of(scalar), .default = .none }});
-    try types.set(b, .{ .record = optional });
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    solver.compatibility_proofs.clear(gpa);
-    try std.testing.expect(!try solver.typesCompatible(a, b));
-    try types.set(b, .{ .record = required });
-    try std.testing.expect(try solver.typesCompatible(a, b));
 }
 
 test "exact cyclic clone proofs avoid repeated expansion and reject widened or untied rows" {
@@ -8866,7 +8671,7 @@ test "exact cyclic clone proofs avoid repeated expansion and reject widened or u
     const first_tag = program.types.tagItem(current_tags, 0);
     const next_tag = program.types.tagItem(current_tags, 1);
     try program.types.set(canonical, .{ .tag_union = try program.types.addTags(&.{
-        first_tag, next_tag, .{ .name = other, .checked_name = other, .payloads = .empty() },
+        first_tag, next_tag, .{ .name = other, .checked_name = other, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     try std.testing.expect(!try solver.exactMonoClone(recursive.ty, canonical));
     const fresh = try solver.lowerTypeFresh(recursive.ty);
@@ -8983,8 +8788,8 @@ test "exact cyclic clone proof rejects unexpanded leaves that hide a mutable tie
     const inner_instance = try solver.lowerTypeFresh(inner);
     _ = try solver.resolvedContent(inner_instance);
     try program.types.set(target, .{ .tag_union = try program.types.addTags(&.{
-        .{ .name = end, .checked_name = end, .payloads = .empty() },
-        .{ .name = next, .checked_name = next, .payloads = try program.types.addSpan(&.{ target, outer_leaf, inner_instance }) },
+        .{ .name = end, .checked_name = end, .payloads = .empty(), .static_payloads = .empty() },
+        .{ .name = next, .checked_name = next, .payloads = try program.types.addSpan(&.{ target, outer_leaf, inner_instance }), .static_payloads = .empty() },
     }) });
     // Expanding a fresh R ties its inner function occurrence to the return
     // of outer. The unexpanded target outer has no such established tie.

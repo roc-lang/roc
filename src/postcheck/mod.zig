@@ -74,6 +74,7 @@ test "postcheck declarations are referenced" {
     std.testing.refAllDecls(@import("monotype_lifted/inline_crossing.zig"));
     std.testing.refAllDecls(@import("lambda_solved/ast.zig"));
     std.testing.refAllDecls(@import("lambda_solved/instances.zig"));
+    std.testing.refAllDecls(@import("lambda_solved/payload_identity.zig"));
     std.testing.refAllDecls(@import("lambda_solved/type.zig"));
     std.testing.refAllDecls(@import("lambda_solved/solve.zig"));
     std.testing.refAllDecls(@import("lambda_mono/type.zig"));
