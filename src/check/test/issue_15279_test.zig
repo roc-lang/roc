@@ -38,7 +38,7 @@ test "issue 15279: a recursive method returns an update of a record constant wit
 }
 
 test "issue 15279: a recursive method returns a constant record in a tag without an annotation" {
-    try expectItemsType("empty = Ok({ s: \"a\" })", "empty", "Try({ s: Str }, _err)");
+    try expectItemsType("empty = Ok({ s: \"a\" })", "empty", "[Ok({ s: Str })]");
 }
 
 test "issue 15279: mutually recursive methods return a record constant without an annotation" {
