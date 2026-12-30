@@ -4589,26 +4589,12 @@ pub const InstGraph = struct {
         {
             Common.invariant("named-instance relation received different declarations");
         }
-        if (left_node == right_node) return;
-        if (self.sameWitness(left, right) and try self.typeIsResolved(left_node)) {
-            try self.union_(left_node, right_node);
-            return;
-        }
 
         try self.ensureRelatedNamedInstanceNode(left_node);
         try self.ensureRelatedNamedInstanceNode(right_node);
         try self.bindRelatedNamedBacking(left_node, left);
         try self.bindRelatedNamedBacking(right_node, right);
         self.unionRelatedNamedInstanceNodes(left_node, right_node);
-    }
-
-    /// Whether two applications of one declaration hold one representation
-    /// witness: the same argument cells and the same backing cell.
-    fn sameWitness(self: *InstGraph, left: *const InstNamed, right: *const InstNamed) bool {
-        for (left.args, right.args) |left_arg, right_arg| if (!self.sameClass(left_arg, right_arg)) return false;
-        const left_backing = left.backing.get() orelse return right.backing.get() == null;
-        const right_backing = right.backing.get() orelse return false;
-        return left_backing.authority == right_backing.authority and self.sameClass(left_backing.node, right_backing.node);
     }
 
     /// Whether the main type relation or a backed-nominal relation proved
