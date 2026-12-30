@@ -122,6 +122,7 @@ fn runTidy(gpa: Allocator, io: std.Io) !void {
         const source_file = SourceFile{ .path = file_path, .text = file_buffer[0..bytes_read :0] };
         try tidyFile(gpa, &counter, source_file, &errors);
         tidyZigVersionPins(source_file, zig_version, &errors);
+        tidyActionPins(source_file, &errors);
         if (std.mem.eql(u8, file_path, glossary_path)) {
             tidyGlossaryLinks(io, source_file, &errors);
         }
@@ -277,6 +278,73 @@ test "a flake's Zig package is compared by major and minor version" {
     try std.testing.expect(!isMajorMinorOf("0_15", "0.16.0"));
     try std.testing.expect(!isMajorMinorOf("0_1", "0.16.0"));
     try std.testing.expect(!isMajorMinorOf("", "0.16.0"));
+}
+
+/// The value of the `uses:` key on this YAML line, without quotes or a trailing
+/// comment, or null if the line has no such key. The key may follow a `- ` item
+/// marker or sit inside a `{ ... }` mapping.
+fn usesRef(line: []const u8) ?[]const u8 {
+    const key = "uses:";
+    const key_start = std.mem.find(u8, line, key) orelse return null;
+    const before = line[0..key_start];
+    if (std.mem.findScalar(u8, before, '#') != null) return null;
+    if (before.len > 0 and std.mem.findScalar(u8, " \t{,", before[before.len - 1]) == null) return null;
+    const value = std.mem.trimStart(u8, line[key_start + key.len ..], " \t");
+    const value_end = std.mem.findAny(u8, value, " \t\r,}") orelse value.len;
+    return std.mem.trim(u8, value[0..value_end], "\"'");
+}
+
+/// Whether a `uses:` ref always runs the same code: either it names a path in
+/// this repository, or it names a full 40-digit commit SHA.
+fn isImmutableActionRef(ref: []const u8) bool {
+    if (std.mem.startsWith(u8, ref, "./")) return true;
+    _, const revision = cut(ref, "@") orelse return false;
+    if (revision.len != 40) return false;
+    for (revision) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+/// Every external action used by a workflow or composite action is pinned to a
+/// full commit SHA. A tag or branch can be moved to a different commit, which CI
+/// would then run.
+fn tidyActionPins(file: SourceFile, errors: *Errors) void {
+    if (!std.mem.startsWith(u8, file.path, ".github/")) return;
+    if (!file.hasExtension(".yml") and !file.hasExtension(".yaml")) return;
+
+    var line_start: usize = 0;
+    while (line_start < file.text.len) {
+        const line_end = std.mem.findScalarPos(u8, file.text, line_start, '\n') orelse file.text.len;
+        if (usesRef(file.text[line_start..line_end])) |ref| {
+            if (!isImmutableActionRef(ref)) {
+                errors.emit(
+                    "{s}:{d}: error: action `{s}` is not pinned to a full commit SHA; " ++
+                        "use `<action>@<sha> # ratchet:<action>@<tag>`\n",
+                    .{ file.path, file.lineNumber(line_start), ref },
+                );
+            }
+        }
+        line_start = line_end + 1;
+    }
+}
+
+test "only local paths and full commit SHAs are immutable action refs" {
+    const sha = "de0fac2e4500dabe0009e67214ff5f5447ce83dd";
+    try std.testing.expectEqualStrings("actions/checkout@" ++ sha, usesRef("      - uses: actions/checkout@" ++ sha ++ "  # ratchet:actions/checkout@v6.0.2").?);
+    try std.testing.expectEqualStrings("actions/cache@v6.1.0", usesRef("        uses: \"actions/cache@v6.1.0\"\r").?);
+    try std.testing.expectEqualStrings("actions/cache@v6.1.0", usesRef("      - {name: Cache, uses: actions/cache@v6.1.0}").?);
+    try std.testing.expectEqualStrings("", usesRef("        uses:").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), usesRef("      # uses: actions/cache@v6.1.0"));
+    try std.testing.expectEqual(@as(?[]const u8, null), usesRef("          reuses: actions/cache@v6.1.0"));
+
+    try std.testing.expect(isImmutableActionRef("actions/checkout@" ++ sha));
+    try std.testing.expect(isImmutableActionRef("./.github/actions/flaky-retry"));
+    try std.testing.expect(isImmutableActionRef("./.github/workflows/ci_zig.yml"));
+    try std.testing.expect(!isImmutableActionRef("actions/cache/restore@v6.1.0"));
+    try std.testing.expect(!isImmutableActionRef("gaurav-nelson/github-action-markdown-link-check@v1"));
+    try std.testing.expect(!isImmutableActionRef("actions/checkout@de0fac2"));
+    try std.testing.expect(!isImmutableActionRef("actions/checkout"));
 }
 
 const glossary_path = "Glossary.md";
