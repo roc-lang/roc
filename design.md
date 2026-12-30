@@ -23824,7 +23824,8 @@ as it finds calls to them:
 Each approximation only adds shapes, so a worker the analysis does not enter
 is one no execution enters. Every function value of such a worker then names
 one shared worker that captures nothing and whose body is `runtime_error`,
-and the reachability pass before ARC removes the rest.
+the dynamic record gathered for its captures goes with it, and the
+reachability pass before ARC removes the rest.
 
 `--opt=dev` does not run it: a unit's exports can be called with any function
 value its importers build, so no unit can decide this alone.

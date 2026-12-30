@@ -24,7 +24,8 @@
 //! ever given.
 //!
 //! Every packing and constant callable of an unentered worker then names one
-//! shared worker whose body is `runtime_error`, and captures nothing.
+//! shared worker whose body is `runtime_error`, and captures nothing. The
+//! dynamic record gathered for a packing's captures goes with it, and
 //! `ReachableProcs` removes the rest.
 //!
 //! It runs first, on LIR as `.boxy` lowering wrote it: before TRMC introduces
@@ -135,6 +136,18 @@ const Node = struct {
 
 const Edge = struct { from: NodeId, to: NodeId };
 
+/// A statement building a function value of `worker`.
+const Packing = struct {
+    owner: ProcId,
+    stmt: LIR.CFStmtId,
+    target: LocalId,
+    next: LIR.CFStmtId,
+    worker: ProcId,
+    /// The dynamic capture record `stmt` consumes, when the statement before
+    /// `stmt` builds it.
+    record: ?struct { stmt: LIR.CFStmtId, local: LocalId } = null,
+};
+
 const Solver = struct {
     arena: Allocator,
     result: *LirProgram.Result,
@@ -162,7 +175,7 @@ const Solver = struct {
     relocation_at: std.AutoHashMapUnmanaged(Address, u32) = .empty,
     indexed: std.DynamicBitSetUnmanaged,
     /// The whole-value node of the operands of each constant descriptor.
-    described: std.AutoHashMapUnmanaged(ConstantId, NodeId) = .empty,
+    described: collections.OptionalIndexColumn(NodeId),
     /// Which frozen constants each whole-value node holds the parts of.
     imaged: std.AutoHashMapUnmanaged(struct { constant: ConstantId, whole: NodeId }, void) = .empty,
     /// The export of each static data slot frozen data defines.
@@ -175,6 +188,8 @@ const Solver = struct {
     to_fill: std.ArrayList(StaticId) = .empty,
 
     entered: std.DynamicBitSetUnmanaged,
+    /// Every function value the entered procedures build, by procedure.
+    packings: std.ArrayList(Packing) = .empty,
     to_walk: std.ArrayList(ProcId) = .empty,
     visited: std.DynamicBitSetUnmanaged,
     walk: std.ArrayList(LIR.CFStmtId) = .empty,
@@ -196,6 +211,7 @@ const Solver = struct {
             .slot_nodes = try .initFilled(arena, slots),
             .slot_exports = try .initFilled(arena, slots),
             .indexed = try .initEmpty(arena, frozen.exports.len),
+            .described = try .initFilled(arena, frozen.exports.len),
             .entered = try .initEmpty(arena, store.procSpecCount()),
             .visited = try .initEmpty(arena, store.cfStmtCount()),
         };
@@ -445,10 +461,9 @@ const Solver = struct {
     /// The runtime walks `constant`, a descriptor, over the values of
     /// `operands`, and the descriptors it names over their parts.
     fn describe(self: *Solver, constant: ConstantId, operands: NodeId) Allocator.Error!void {
-        const entry = try self.described.getOrPut(self.arena, constant);
-        if (entry.found_existing) return self.addCopy(operands, entry.value_ptr.*);
+        if (self.described.get(@backingInt(constant))) |existing| return self.addCopy(operands, existing);
         const whole = try self.addWholeNode();
-        entry.value_ptr.* = whole;
+        self.described.set(@backingInt(constant), whole);
         try self.addCopy(operands, whole);
         const args = try self.nodeOf(try self.addShape(.{ .part = whole }));
         for (self.constantExport(constant).relocations) |relocation| {
@@ -475,15 +490,14 @@ const Solver = struct {
         const value = self.result.static_data_values.items[index];
         if (self.slot_exports.get(index)) |constant| {
             const item = self.constantExport(constant);
-            switch (self.layouts.getLayout(value.layout_idx).tag) {
+            const tag = self.layouts.getLayout(value.layout_idx).tag;
+            if (tag == .erased_callable or tag == .scalar) {
                 // The slot's bytes are one pointer, the value itself.
-                .erased_callable, .scalar => if (try self.relocationAt(.{ .constant = constant, .offset = item.symbol_offset })) |relocation|
-                    try self.holdTarget(node, relocation),
-                else => {
-                    const whole = try self.addWholeNode();
-                    for (item.relocations) |relocation| try self.holdImage(whole, relocation);
-                    try self.hold(node, try self.addShape(.{ .part = whole }));
-                },
+                if (try self.relocationAt(.{ .constant = constant, .offset = item.symbol_offset })) |relocation| try self.holdTarget(node, relocation);
+            } else {
+                const whole = try self.addWholeNode();
+                for (item.relocations) |relocation| try self.holdImage(whole, relocation);
+                try self.hold(node, try self.addShape(.{ .part = whole }));
             }
         } else if (value.initializer.get()) |initializer| {
             try self.enter(initializer);
@@ -621,14 +635,9 @@ const Solver = struct {
         return node;
     }
 
-    fn partAt(parts: anytype, index: usize) switch (@TypeOf(parts)) {
-        []const StaticId => StaticId,
-        else => LocalId,
-    } {
-        return switch (@TypeOf(parts)) {
-            []const StaticId, []const LocalId => parts[index],
-            else => GuardedList.at(parts, index),
-        };
+    fn partAt(parts: anytype, index: usize) if (@TypeOf(parts) == []const StaticId) StaticId else LocalId {
+        if (@TypeOf(parts) == []const StaticId or @TypeOf(parts) == []const LocalId) return parts[index];
+        return GuardedList.at(parts, index);
     }
 
     /// `node` holds a product of `parts`, which are locals or slots.
@@ -762,6 +771,7 @@ const Solver = struct {
             return;
         };
         if (spec.dyn_result.get()) |storage| if (try self.localNode(storage)) |node| if (returned) |to| try self.addCopy(node, to);
+        if (builtin.mode == .debug and self.visited.isSet(@backingInt(body))) uncalledInvariant("two procedures share a body");
         try self.walk.append(self.arena, body);
         const join_points = self.store.getJoinPointSpan(spec.join_points);
         for (0..join_points.len) |index| try self.walk.append(self.arena, GuardedList.at(join_points, index).body);
@@ -770,8 +780,48 @@ const Solver = struct {
             if (self.visited.isSet(index)) continue;
             self.visited.set(index);
             try BodyClone.appendSuccessors(self.store, &self.walk, stmt_id, self.arena);
-            try self.readStmt(self.store.getCFStmt(stmt_id), returned);
+            const stmt = self.store.getCFStmt(stmt_id);
+            try self.notePacking(proc, stmt_id, stmt);
+            try self.readStmt(stmt, returned);
         }
+    }
+
+    /// Record the function value `stmt` builds. Lowering builds a dynamic
+    /// capture record in a local of its own, in the statement before the one
+    /// that consumes it, so the two are recorded together.
+    fn notePacking(self: *Solver, owner: ProcId, stmt_id: LIR.CFStmtId, stmt: LIR.CFStmt) Allocator.Error!void {
+        if (stmt == .assign_packed_erased_fn) {
+            const pack = stmt.assign_packed_erased_fn;
+            return self.packings.append(self.arena, .{
+                .owner = owner,
+                .stmt = stmt_id,
+                .target = pack.target,
+                .next = pack.next,
+                .worker = self.store.stmtRow(pack.data).proc,
+            });
+        }
+        if (stmt != .dyn) return;
+        const op = self.store.stmtRow(stmt.dyn.data);
+        if (op == .closure) return self.packings.append(self.arena, .{
+            .owner = owner,
+            .stmt = stmt_id,
+            .target = stmt.dyn.target orelse uncalledInvariant("a packing has no target"),
+            .next = stmt.dyn.next,
+            .worker = op.closure.proc,
+        });
+        if (op != .record) return;
+        const consumer = self.store.getCFStmt(stmt.dyn.next);
+        if (consumer != .dyn) return;
+        const consumed = self.store.stmtRow(consumer.dyn.data);
+        if (consumed != .closure or consumed.closure.capture != stmt.dyn.target) return;
+        try self.packings.append(self.arena, .{
+            .owner = owner,
+            .stmt = stmt.dyn.next,
+            .target = consumer.dyn.target orelse uncalledInvariant("a packing has no target"),
+            .next = consumer.dyn.next,
+            .worker = consumed.closure.proc,
+            .record = .{ .stmt = stmt_id, .local = consumed.closure.capture },
+        });
     }
 
     fn copyLocal(self: *Solver, from: LocalId, to: LocalId) Allocator.Error!void {
@@ -869,53 +919,70 @@ const Solver = struct {
         const args = self.store.getLocalSpan(s.args);
         if (s.op.rcEffect().args_stored_into != 0) uncalledInvariant("a body stores through an address before TRMC");
         const to = try self.localNode(s.target) orelse return;
-        switch (s.op) {
-            // A box and its payload are one value: boxing a function value is
-            // the function value, and the runtime boxes a recursive field's
-            // slot without a statement saying so.
-            .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update => try self.copyLocal(GuardedList.at(args, 0), s.target),
-            // The first operand addresses the capture record.
-            .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take => try self.copyLocal(GuardedList.at(args, 0), s.target),
-            .list_get_unsafe, .list_move_out_unsafe, .list_map_extract_unsafe => {
-                if (try self.localNode(GuardedList.at(args, 0))) |list| try self.addUse(list, .{ .item = to });
-            },
-            .list_append_unsafe, .list_prepend => {
-                try self.copyLocal(GuardedList.at(args, 0), s.target);
-                try self.holdItem(to, GuardedList.at(args, 1));
-            },
-            .list_set, .list_set_in_place_unsafe, .list_map_write_unsafe => {
-                try self.copyLocal(GuardedList.at(args, 0), s.target);
-                try self.holdItem(to, GuardedList.at(args, 2));
-            },
-            .list_concat, .list_append_sublist => {
-                try self.copyLocal(GuardedList.at(args, 0), s.target);
-                try self.copyLocal(GuardedList.at(args, 1), s.target);
-            },
-            .list_drop_at,
-            .list_sublist,
-            .list_sublist_borrowed,
-            .list_swap,
-            .list_reverse,
-            .list_reserve,
-            .list_reserve_for_append,
-            .list_release_excess_capacity,
-            .list_clear,
-            .list_append_range_within,
-            .list_append_range_within_unsafe,
-            .list_copy_range_within,
-            .list_map_prepare_reuse,
-            .list_map_cast_unsafe,
-            .list_set_len_unsafe,
-            => try self.copyLocal(GuardedList.at(args, 0), s.target),
-            .list_with_capacity => {},
-            // Any other operation's result holds some part of its operands.
-            else => {
-                var whole: ?NodeId = null;
-                try self.addToWhole(&whole, args);
-                try self.holdPart(to, whole);
-            },
+        // Every operation says which operands its result may hold.
+        const held = s.op.resultMayHoldArgMask();
+        if (held == 0) return;
+        if (same_value_ops.contains(s.op)) return self.copyLocal(GuardedList.at(args, 0), s.target);
+        if (item_ops.contains(s.op)) {
+            if (try self.localNode(GuardedList.at(args, 0))) |list| try self.addUse(list, .{ .item = to });
+            return;
         }
+        if (add_item_ops.contains(s.op) or set_item_ops.contains(s.op)) {
+            try self.copyLocal(GuardedList.at(args, 0), s.target);
+            return self.holdItem(to, GuardedList.at(args, if (add_item_ops.contains(s.op)) 1 else 2));
+        }
+        if (s.op == .list_concat or s.op == .list_append_sublist) {
+            try self.copyLocal(GuardedList.at(args, 0), s.target);
+            return self.copyLocal(GuardedList.at(args, 1), s.target);
+        }
+        // The result holds some part of those operands.
+        var whole: ?NodeId = null;
+        for (0..args.len) |index| {
+            if (held & (@as(u64, 1) << @intCast(index)) == 0) continue;
+            try self.addToWhole(&whole, @as([]const LocalId, &.{GuardedList.at(args, index)}));
+        }
+        try self.holdPart(to, whole);
     }
+
+    const LowLevelSet = std.EnumSet(LIR.LowLevel);
+
+    /// The result is the first operand as this analysis sees it: its items
+    /// may be fewer or in another order, a box and its payload are one value
+    /// (the runtime boxes a recursive field's slot without a statement saying
+    /// so), and a capture load's first operand addresses the captures.
+    const same_value_ops: LowLevelSet = .initMany(&.{
+        .box_box,
+        .box_unbox,
+        .box_unbox_borrowed,
+        .box_prepare_update,
+        .erased_capture_load,
+        .erased_capture_load_borrowed,
+        .erased_capture_take,
+        .list_drop_at,
+        .list_sublist,
+        .list_sublist_borrowed,
+        .list_swap,
+        .list_reverse,
+        .list_reserve,
+        .list_reserve_for_append,
+        .list_release_excess_capacity,
+        .list_clear,
+        .list_append_range_within,
+        .list_append_range_within_unsafe,
+        .list_copy_range_within,
+        .list_map_prepare_reuse,
+        .list_map_cast_unsafe,
+        .list_set_len_unsafe,
+    });
+
+    /// The result is an item of the first operand.
+    const item_ops: LowLevelSet = .initMany(&.{ .list_get_unsafe, .list_move_out_unsafe, .list_map_extract_unsafe });
+
+    /// The result is the first operand with the second among its items.
+    const add_item_ops: LowLevelSet = .initMany(&.{ .list_append_unsafe, .list_prepend });
+
+    /// The result is the first operand with the third among its items.
+    const set_item_ops: LowLevelSet = .initMany(&.{ .list_set, .list_set_in_place_unsafe, .list_map_write_unsafe });
 
     fn dynField(index: LIR.DynIndex) Select {
         return .{
@@ -991,25 +1058,40 @@ const Solver = struct {
 };
 
 /// Point every function value of an unentered worker at one worker that
-/// captures nothing and whose body is `runtime_error`.
+/// captures nothing and whose body is `runtime_error`. A dynamic capture
+/// record goes with the function value it was built for.
 fn rewrite(solver: *Solver) Allocator.Error!void {
     const result = solver.result;
     const store = solver.store;
     var uncalled: Uncalled = .{ .solver = solver };
-    var visited = solver.visited.iterator(.{});
-    while (visited.next()) |index| {
-        const id: LIR.CFStmtId = @fromBackingInt(@intCast(index));
-        const target, const proc, const next = switch (store.getCFStmtImmediate(id).*) {
-            .assign_packed_erased_fn => |s| .{ s.target, store.stmtRow(s.data).proc, s.next },
-            .dyn => |s| switch (store.stmtRow(s.data)) {
-                .closure => |closure| .{ s.target orelse uncalledInvariant("a packing has no target"), closure.proc, s.next },
-                else => continue,
-            },
-            else => continue,
-        };
-        if (solver.entered.isSet(@backingInt(proc))) continue;
-        const slot = try uncalled.slot(proc, store.localLayout(target));
-        store.getCFStmtPtr(id).* = .{ .assign_literal = .{ .target = target, .value = .{ .static_data = .{ .id = slot } }, .next = next } };
+    // The packings of a procedure are together.
+    var dropped_records: std.DynamicBitSetUnmanaged = try .initEmpty(solver.arena, store.localCount());
+    var owner_drops = false;
+    for (solver.packings.items, 0..) |packing, index| {
+        if (!solver.entered.isSet(@backingInt(packing.worker))) {
+            const target = packing.target;
+            const literal: LIR.CFStmt = .{ .assign_literal = .{
+                .target = target,
+                .value = .{ .static_data = .{ .id = try uncalled.slot(packing.worker, store.localLayout(target)) } },
+                .next = packing.next,
+            } };
+            if (packing.record) |record| {
+                store.getCFStmtPtr(record.stmt).* = literal;
+                dropped_records.set(@backingInt(record.local));
+                owner_drops = true;
+            } else store.getCFStmtPtr(packing.stmt).* = literal;
+        }
+        const last = index + 1 == solver.packings.items.len or solver.packings.items[index + 1].owner != packing.owner;
+        if (!last or !owner_drops) continue;
+        const spec = store.getProcSpecPtr(packing.owner);
+        const locals = store.getLocalSpan(spec.frame_locals);
+        var kept: std.ArrayList(LocalId) = try .initCapacity(solver.arena, locals.len);
+        for (0..locals.len) |at| {
+            const local = GuardedList.at(locals, at);
+            if (!dropped_records.isSet(@backingInt(local))) kept.appendAssumeCapacity(local);
+        }
+        spec.frame_locals = try store.addLocalSpan(kept.items);
+        owner_drops = false;
     }
     for (result.static_data_values.items) |*value| {
         if (value.callable.get()) |proc| {

@@ -1,6 +1,7 @@
 //! An optimized `.boxy` program keeps the body of a function value only when
 //! some call the program reaches can call that function value.
 const std = @import("std");
+const collections = @import("collections");
 const lir = @import("lir");
 const layout = @import("layout");
 const harness = @import("lower_to_lir_harness.zig");
@@ -19,7 +20,7 @@ const Expected = struct {
     dropped: []const []const u8 = &.{},
 };
 
-fn expectBodies(comptime source: []const u8, comptime expected: Expected) !void {
+fn expectBodies(comptime source: []const u8, comptime expected: Expected) harness.LowerToLirHarnessError!void {
     const Inspect = struct {
         fn holds(store: *const lir.LirStore, name: []const u8) bool {
             for (0..store.procSpecCount()) |index| {
@@ -243,4 +244,59 @@ test "a method only the runtime's comparison of a list calls is kept" {
         \\    Ok({})
         \\}
     , .{ .kept = &.{"close"} });
+}
+
+/// `fire!` builds no dynamic record, and no slot of its frame holds one.
+fn expectFireBuildsNoRecord(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+    const allocator = std.testing.allocator;
+    var fires: usize = 0;
+    for (0..store.procSpecCount()) |index| {
+        const id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
+        const name = store.procDebugName(id) orelse continue;
+        if (!std.mem.eql(u8, name, "fire!")) continue;
+        fires += 1;
+        const proc = store.getProcSpec(id);
+        const frame_locals = store.getLocalSpan(proc.frame_locals);
+        for (0..frame_locals.len) |at| {
+            const dyn = store.localDyn(collections.GuardedList.at(frame_locals, at)) orelse continue;
+            try std.testing.expect(dyn.storage != .frame);
+        }
+        var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
+        defer pending.deinit(allocator);
+        var visited: collections.DenseMapUnmanaged(lir.LIR.CFStmtId, void) = .empty;
+        defer visited.deinit(allocator);
+        try pending.append(allocator, proc.body.get() orelse return error.TestUnexpectedResult);
+        const join_points = store.getJoinPointSpan(proc.join_points);
+        for (0..join_points.len) |at| try pending.append(allocator, collections.GuardedList.at(join_points, at).body);
+        while (pending.pop()) |stmt_id| {
+            if ((try visited.getOrPut(allocator, stmt_id)).found_existing) continue;
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt == .dyn and store.stmtRow(stmt.dyn.data) == .record) return error.TestUnexpectedResult;
+            try lir.BodyClone.appendSuccessors(store, &pending, stmt_id, allocator);
+        }
+    }
+    try std.testing.expect(fires > 0);
+}
+
+test "a dropped function value's captures of unknown layout are not gathered" {
+    try harness.expectLirInspectionWithOptions(
+        \\handlers : List((U64, { effect! : U64 => U64 } => U64))
+        \\handlers = [|n, _io| n + 1, |n, _io| n * 2]
+        \\
+        \\fire! = |i, n, extra|
+        \\    match handlers.get(i) {
+        \\        Ok(h) => h(n, { effect!: |x| {
+        \\            echo!(extra.to_str())
+        \\            x
+        \\        } })
+        \\        Err(_) => n
+        \\    }
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    echo!(fire!(n % 2, 20, "abc").to_str())
+        \\    echo!(fire!(n % 2, 20, n).to_str())
+        \\    Ok({})
+        \\}
+    , size_options, expectFireBuildsNoRecord);
 }
