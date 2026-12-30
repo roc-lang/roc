@@ -34005,7 +34005,7 @@ field, leaves the borrowed unit where it was, so the value reads exactly as it
 did before the retain. For a value read out of a record or tag union, that
 unit is the one stored in the parent's exact slot; another live slot in the
 same parent proves nothing. For a value lent whole (a borrowed parameter, or a
-borrow such as a list element, whose lenders are all live), it is the lender's
+borrow such as a list item, whose lenders are all live), it is the lender's
 unit, which no claim on the value ever spends. A read may observe the borrowed
 unit without claiming it, and a call may be lent it; a take needs a unit of the
 value's own or an unclaimed slot of its parent.
