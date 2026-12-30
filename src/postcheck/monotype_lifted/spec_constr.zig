@@ -7739,7 +7739,7 @@ const Cloner = struct {
     }
 
     /// Clone the dispatch into every arm of a case, nested cases included,
-    /// and rebuild the case around the results. Returns null when an arm's
+    /// and emit the case around the results. Returns null when an arm's
     /// value declines the rewrite.
     const LetCaseArmsTask = struct {
         value_expr: Ast.ExprId,
@@ -11464,7 +11464,7 @@ const Cloner = struct {
         const source_args = try walkRows(program, arena, Ast.ExprId, switch (source_call.data) {
             .call_proc => |call| call.args,
             .call_value => |call| call.args,
-            else => Common.invariant("a distributed call argument named an expression that is no call"),
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected, .comptime_value, .field_access, .tuple_access => Common.invariant("a distributed call argument named an expression that is no call"),
         });
         const args = try arena.dupe(Ast.ExprId, source_args);
         for (args[0..task.locals.len], task.locals) |*arg, local| {
@@ -11480,7 +11480,7 @@ const Cloner = struct {
                 call.callee = try program.addExpr(.{ .ty = valueType(program, callable), .data = .{ .local = callee } });
                 call.args = try program.addExprSpan(args);
             },
-            else => unreachable, // source_args read a call
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected, .comptime_value, .field_access, .tuple_access => unreachable, // source_args read a call
         }
         task.call = try self.addExpr(.{ .ty = source_call.ty, .data = data });
         const origin = self.callOrigin(task.call_expr);

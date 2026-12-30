@@ -1931,7 +1931,7 @@ const Walk = struct {
                 // captures.
                 .capture => {},
             },
-            else => Common.invariant("an inline crossing caller is not a call"),
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected, .comptime_value, .field_access, .tuple_access => Common.invariant("an inline crossing caller is not a call"),
         }
     }
 
@@ -2017,7 +2017,7 @@ const Walk = struct {
                 for (0..bs.len) |i| try follow(self, t, GuardedList.at(bs, i).body);
             },
             // Any other callee names no function the walk can enter.
-            else => {},
+            .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .list, .tuple, .record, .record_update, .tag, .lambda, .def_ref, .fn_def, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected, .comptime_value, .field_access, .tuple_access => {},
         }
     }
 
