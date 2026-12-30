@@ -21441,6 +21441,77 @@ fn addRootForTest(program: *Ast.Program, fn_id: Ast.FnId) Allocator.Error!void {
     });
 }
 
+/// Whether replacing two counted bodies leaves a mutually recursive pair
+/// reached, checked against a fresh count. A root calls `caller`, which calls
+/// `first`; `first` and `second` call each other. Both the root's and
+/// `caller`'s bodies are then replaced: the root still calls `caller`, which
+/// now calls a function added after the count, whose body calls `second` or
+/// nothing.
+fn replacedBodiesReachForTest(added_calls_pair: bool) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+    const unit_ty = try program.types.add(.zst);
+
+    const Build = struct {
+        program: *Ast.Program,
+        ty: Type.TypeId,
+
+        /// Give `owner` a new body that calls `callee`, or is `{}`.
+        fn setBody(self: @This(), owner: Ast.FnId, callee: ?Ast.FnId) Allocator.Error!void {
+            _ = self.program.beginFnShapes(owner);
+            const body = try self.program.addExpr(.{ .ty = self.ty, .data = if (callee) |fn_id| .{ .call_proc = .{
+                .callee = .{ .lifted = fn_id },
+                .args = Ast.Span(Ast.ExprId).empty(),
+            } } else .unit });
+            self.program.setFn(owner, .{
+                .shapes = self.program.finishFnShapes(.{}),
+                .symbol = @fromBackingInt(@backingInt(owner) + 1),
+                .args = Ast.Span(Ast.TypedLocal).empty(),
+                .captures = Ast.Span(Ast.TypedLocal).empty(),
+                .body = .{ .roc = body },
+                .ret = self.ty,
+            });
+        }
+    };
+    const build = Build{ .program = &program, .ty = unit_ty };
+
+    var fns: [4]Ast.FnId = undefined;
+    for (&fns) |*fn_id| fn_id.* = try program.reserveFnSlot();
+    const root, const caller, const first, const second = fns;
+    try build.setBody(root, caller);
+    try build.setBody(caller, first);
+    try build.setBody(first, second);
+    try build.setBody(second, first);
+    try addRootForTest(&program, root);
+
+    var usage = try ProgramProcedureUsage.collect(allocator, &program);
+    defer usage.deinit();
+    try std.testing.expect(usage.isReached(second));
+
+    const added = try program.reserveFnSlot();
+    try build.setBody(added, if (added_calls_pair) second else null);
+    try build.setBody(root, caller);
+    try build.setBody(caller, added);
+    try usage.recountChangedBodies(&program);
+    try std.testing.expectEqualSlices(Ast.FnId, &.{added}, usage.pending.items);
+    try usage.countPending(&program);
+    try usage.verifyFresh(&program);
+
+    try std.testing.expect(usage.isReached(caller));
+    try std.testing.expect(usage.isReached(added));
+    try std.testing.expectEqual(added_calls_pair, usage.isReached(first));
+    try std.testing.expectEqual(added_calls_pair, usage.isReached(second));
+}
+
+test "replacing counted bodies unreaches a recursive pair nothing calls any more" {
+    try replacedBodiesReachForTest(false);
+}
+
+test "replacing counted bodies reaches a recursive pair again through a new function" {
+    try replacedBodiesReachForTest(true);
+}
+
 const CallableSpecializationForTest = struct {
     /// Expression rows SpecConstr added.
     added_exprs: usize,
