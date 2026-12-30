@@ -3953,20 +3953,35 @@ fn widerResultFunction(
     own_fn: NodeId,
     request_ret: NodeId,
 ) Allocator.Error!?NodeId {
-    if (!resultCanBeTagRow(view, checked_fn_ty)) return null;
-    // Only a directly function-shaped node is inspected here. Reading a
-    // function interface through a named backing is the caller's ordinary
-    // relation's business, not this one's.
-    if (!(try isFunctionNode(graph, own_fn))) return null;
+    if (!try relateToWiderResult(graph, view, checked_fn_ty, own_fn, request_ret)) return null;
     const own = try graph.functionNodes(own_fn);
-    var rows: ResultRowPairs = .{};
-    defer rows.deinit(graph.allocator);
-    if (!try rows.collect(graph, own.ret, request_ret)) return null;
-    try rows.relateSharedComponents(graph);
     return try graph.newNode(.{ .func = .{
         .args = try graph.arena().dupe(NodeId, own.args),
         .ret = request_ret,
     } });
+}
+
+/// When `request_ret` is wider than `own_fn`'s own result row, relate every
+/// component the two share outside the wider rows and return true. Otherwise
+/// relate nothing and return false.
+fn relateToWiderResult(
+    graph: *InstGraph,
+    view: ModuleView,
+    checked_fn_ty: checked.CheckedTypeId,
+    own_fn: NodeId,
+    request_ret: NodeId,
+) Allocator.Error!bool {
+    if (!resultCanBeTagRow(view, checked_fn_ty)) return false;
+    // Only a directly function-shaped node is inspected here. Reading a
+    // function interface through a named backing is the caller's ordinary
+    // relation's business, not this one's.
+    if (!(try isFunctionNode(graph, own_fn))) return false;
+    const own = try graph.functionNodes(own_fn);
+    var rows: ResultRowPairs = .{};
+    defer rows.deinit(graph.allocator);
+    if (!try rows.collect(graph, own.ret, request_ret)) return false;
+    try rows.relateSharedComponents(graph);
+    return true;
 }
 
 /// `widerResultFunction` for a request function node, or `own_fn` itself when
@@ -37442,7 +37457,8 @@ const BodyContext = struct {
             2, 3 => {
                 task.fn_node = input.?.nodeValue();
                 const fn_nodes = try self.graph.functionNodes(task.fn_node);
-                try relateRequestComponent(self.graph, fn_nodes.ret, task.expected_node);
+                if (!try self.directCallTakesWiderNode(call, task.fn_node, task.expected_node))
+                    try relateRequestComponent(self.graph, fn_nodes.ret, task.expected_node);
                 task.child_nodes = fn_nodes.args;
                 task.index = 0;
                 frame.cursor += 2;
@@ -37473,6 +37489,18 @@ const BodyContext = struct {
         if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
         task.call_ctx = null;
         return self.finishRelate(task);
+    }
+
+    /// Whether a direct call flows into a constructor slot wider than the row
+    /// its request returns. The call is then lowered at the slot, where its
+    /// callee is specialized (`coercedValueTakesRow`), so its request keeps
+    /// its own row and only the components the two share are related here
+    /// (design.md "Closed Result Rows At Template Boundaries").
+    fn directCallTakesWiderNode(self: *BodyContext, call: CheckedCall, fn_node: NodeId, expected_node: NodeId) Allocator.Error!bool {
+        const target = call.directTarget(self.view) orelse return false;
+        if (try self.graph.containsGeneratedPrivate(expected_node)) return false;
+        const source_fn_ty = self.directCallInstantiationSourceFnType(target, call.sourceFnTy(self.view));
+        return try relateToWiderResult(self.graph, self.view, source_fn_ty, fn_node, expected_node);
     }
 
     fn lowerExprTypeNode(self: *BodyContext, expr_id: ExprSite) Allocator.Error!NodeId {
