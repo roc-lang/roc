@@ -1133,11 +1133,7 @@ pub const Session = struct {
     /// Whether a known part of the value passed at `slot` meets an argument
     /// consumer inside `callee`'s extent.
     pub fn calleeConsumes(self: *Session, oracle: Oracle, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
-        if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, argument_consumers, callee, &.{});
-        defer self.walk.end();
-        _ = try self.walk.enterCall(null, callee, slot, .root, 0);
-        return self.walk.run();
+        return self.crosses(oracle, argument_consumers, callee, &.{}, .{ .body = .{ .callee = callee, .slot = slot } });
     }
 
     /// Whether inlining the direct call `call_expr` to `callee` lets a known
@@ -1146,15 +1142,7 @@ pub const Session = struct {
     /// continuation up through `frames`, the inline frames the call sits in,
     /// innermost last, above the body of `root_fn`.
     pub fn argumentCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
-        if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, argument_consumers, root_fn, frames);
-        defer self.walk.end();
-        const root = try self.walk.rootEntry(frames.len);
-        if (std.debug.runtime_safety and !self.index.bodyHolds(self.walk.entries.items[root].fn_id, call_expr)) {
-            Common.invariant("a crossing query's call lies outside the body its inline frames name");
-        }
-        _ = try self.walk.enterCall(.{ .entry = root, .call = call_expr }, callee, slot, .root, 0);
-        return self.walk.run();
+        return self.crosses(oracle, argument_consumers, root_fn, frames, .{ .argument = .{ .call = call_expr, .callee = callee, .slot = slot } });
     }
 
     /// Whether a known part of the value `binding` names meets an argument
@@ -1162,30 +1150,51 @@ pub const Session = struct {
     /// result, in the continuation up through `frames`, as for
     /// `argumentCrosses`.
     pub fn bindingCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, binding: Binding) Allocator.Error!bool {
-        if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, argument_consumers, root_fn, frames);
-        defer self.walk.end();
-        try self.walk.addConfig(try self.walk.rootEntry(frames.len), switch (binding) {
-            .pattern => |pat| Item.pat(pat),
-            .local => |local| Item.local(local),
-        }, .root, 0);
-        return self.walk.run();
+        return self.crosses(oracle, argument_consumers, root_fn, frames, .{ .binding = binding });
     }
 
     /// Whether a part of `call_expr`'s result that the oracle knows meets a
     /// result consumer in the caller's continuation up through `frames`, as
     /// for `argumentCrosses`.
     pub fn resultCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId) Allocator.Error!bool {
-        if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, result_consumers, root_fn, frames);
-        defer self.walk.end();
-        const root = try self.walk.rootEntry(frames.len);
-        if (std.debug.runtime_safety and !self.index.bodyHolds(self.walk.entries.items[root].fn_id, call_expr)) {
-            Common.invariant("a crossing query's call lies outside the body its inline frames name");
-        }
-        try self.walk.addConfig(root, .{ .kind = .expr, .id = @backingInt(call_expr), .aux = 0 }, .root, 0);
-        return self.walk.run();
+        return self.crosses(oracle, result_consumers, root_fn, frames, .{ .result = call_expr });
     }
+
+    /// Solve one query. The walk that merges contexts reaches everything the
+    /// walk that separates them reaches, in far fewer steps, so a query it
+    /// answers with no needs no other walk.
+    fn crosses(self: *Session, oracle: Oracle, counted: Consumers, root_fn: ?Ast.FnId, frames: []const RootFrame, start: Start) Allocator.Error!bool {
+        if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
+        for ([_]Contexts{ .merged, .separate }) |contexts| {
+            try self.walk.begin(self, oracle, counted, root_fn, frames, contexts);
+            defer self.walk.end();
+            try self.walk.seed(start);
+            if (!try self.walk.run()) return false;
+        }
+        return true;
+    }
+};
+
+/// Where a query's known part enters its walk.
+const Start = union(enum) {
+    /// At `slot` of `callee`, whose exits nothing receives.
+    body: struct { callee: Ast.FnId, slot: Slot },
+    /// At `slot` of `callee`, called by `call` in the innermost root body.
+    argument: struct { call: Ast.ExprId, callee: Ast.FnId, slot: Slot },
+    /// At what `binding` names in the innermost root body.
+    binding: Binding,
+    /// At the result of this call in the innermost root body.
+    result: Ast.ExprId,
+};
+
+/// How a walk tells apart the calls that enter one slot of a function.
+const Contexts = enum {
+    /// One entry stands for all of them, and every caller receives what any
+    /// of them returns.
+    merged,
+    /// Each known part and stack top has its own entry, and a caller receives
+    /// only what the entry it called returns.
+    separate,
 };
 
 const ReadsKey = struct { fn_id: Ast.FnId, slot: Slot, part: PathId };
@@ -1654,7 +1663,8 @@ const Item = struct {
 /// whose top is that node. A pop resumes every node beneath, now and as
 /// beneath-sets grow. Calls are summarized per entry (callee, slot, seed
 /// path, top node): every caller of an entry receives each of its exits at
-/// its own call site, so a walk returns where it was called from.
+/// its own call site, so a walk returns where it was called from. A walk that
+/// merges contexts summarizes a call by callee and slot alone.
 ///
 /// An argument of a call of a function value enters every function the value
 /// can be, which a trace finds by reading the callee backward: through the
@@ -1671,6 +1681,7 @@ const Walk = struct {
     /// The body beneath every inline frame, when the walk may climb that far.
     root_fn: ?Ast.FnId = null,
     hit: bool = false,
+    contexts: Contexts = .separate,
 
     nodes: std.ArrayList(Node) = .empty,
     node_map: std.AutoHashMapUnmanaged(NodeKey, u32) = .empty,
@@ -1734,7 +1745,8 @@ const Walk = struct {
     const SlotTrace = struct { slot: Slot, part: PathId, arg: ValueArg };
 
     /// A root entry has a `root_depth` and no `slot`; a call's entry has a
-    /// `slot` and no `root_depth`.
+    /// `slot` and no `root_depth`. `path` and `node` are the root path and the
+    /// empty stack in every key of a walk that merges contexts.
     const EntryKey = struct { fn_id: Ast.FnId, slot_kind: Slot.Kind, slot: collections.OptionalU32, path: PathId, node: u32, root_depth: collections.OptionalU32 };
 
     const Exit = struct { path: PathId, node: u32 };
@@ -1765,8 +1777,9 @@ const Walk = struct {
         return self.arena.allocator();
     }
 
-    fn begin(self: *Walk, session: *Session, oracle: Oracle, counted: Consumers, root_fn: ?Ast.FnId, frames: []const RootFrame) Allocator.Error!void {
+    fn begin(self: *Walk, session: *Session, oracle: Oracle, counted: Consumers, root_fn: ?Ast.FnId, frames: []const RootFrame, contexts: Contexts) Allocator.Error!void {
         self.session = session;
+        self.contexts = contexts;
         self.root_fn = root_fn;
         self.oracle = oracle;
         self.counted = counted;
@@ -1787,6 +1800,30 @@ const Walk = struct {
         self.traced = .empty;
         // Node 0, the empty stack, has no frame; its fields are never read.
         try self.nodes.append(self.alloc(), .{ .frame = undefined, .site = undefined, .path = .root, .body = undefined, .loop = .none });
+    }
+
+    fn seed(self: *Walk, start: Start) Allocator.Error!void {
+        switch (start) {
+            .body => |body| _ = try self.enterCall(null, body.callee, body.slot, .root, 0),
+            .argument => |argument| {
+                const root = try self.rootHolding(argument.call);
+                _ = try self.enterCall(.{ .entry = root, .call = argument.call }, argument.callee, argument.slot, .root, 0);
+            },
+            .binding => |binding| try self.addConfig(try self.rootEntry(self.frames.len), switch (binding) {
+                .pattern => |pat| Item.pat(pat),
+                .local => |local| Item.local(local),
+            }, .root, 0),
+            .result => |call| try self.addConfig(try self.rootHolding(call), Item.expr(call), .root, 0),
+        }
+    }
+
+    /// The innermost root entry, whose body holds `call`.
+    fn rootHolding(self: *Walk, call: Ast.ExprId) Allocator.Error!u32 {
+        const root = try self.rootEntry(self.frames.len);
+        if (std.debug.runtime_safety and !self.session.index.bodyHolds(self.entries.items[root].fn_id, call)) {
+            Common.invariant("a crossing query's call lies outside the body its inline frames name");
+        }
+        return root;
     }
 
     fn end(self: *Walk) void {
@@ -1871,20 +1908,26 @@ const Walk = struct {
             if (node != 0 and index.sameScc(self.entries.items[c.entry].fn_id, callee) and
                 index.sameScc(self.nodes.items[node].body, callee)) return null;
         }
-        const key: EntryKey = .{ .fn_id = callee, .slot_kind = slot.kind, .slot = .some(slot.index), .path = path, .node = node, .root_depth = .none };
+        const key: EntryKey = .{
+            .fn_id = callee,
+            .slot_kind = slot.kind,
+            .slot = .some(slot.index),
+            .path = if (self.contexts == .separate) path else .root,
+            .node = if (self.contexts == .separate) node else 0,
+            .root_depth = .none,
+        };
         const gop = try self.entry_map.getOrPut(self.alloc(), key);
         const entry: u32 = if (gop.found_existing) gop.value_ptr.* else blk: {
             const id: u32 = @intCast(self.entries.items.len);
             gop.value_ptr.* = id;
             try self.entries.append(self.alloc(), .{ .fn_id = callee, .root_depth = .none });
-            const f = self.session.program.getFn(callee);
-            const local = switch (slot.kind) {
-                .arg => GuardedList.at(self.session.program.typedLocalSpan(f.args), slot.index).local,
-                .capture => GuardedList.at(self.session.program.typedLocalSpan(f.captures), slot.index).local,
-            };
-            try self.addConfig(id, Item.local(local), path, node);
             break :blk id;
         };
+        const f = self.session.program.getFn(callee);
+        try self.addConfig(entry, Item.local(switch (slot.kind) {
+            .arg => GuardedList.at(self.session.program.typedLocalSpan(f.args), slot.index).local,
+            .capture => GuardedList.at(self.session.program.typedLocalSpan(f.captures), slot.index).local,
+        }), path, node);
         const c = caller orelse return entry;
         for (self.entries.items[entry].callers.items) |existing| {
             if (existing.entry == c.entry and existing.call == c.call) return entry;
@@ -2773,6 +2816,23 @@ test "an argument the callee returns meets the caller's match" {
     var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
     try std.testing.expect(!try session.calleeConsumes(seed.oracle(), identity, .{ .kind = .arg, .index = 0 }));
     try std.testing.expect(try session.argumentCrosses(seed.oracle(), caller, &.{}, call, identity, .{ .kind = .arg, .index = 0 }));
+}
+
+test "what one call returns does not reach another call of the same function" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const y = try t.local();
+    const identity = try t.function(&.{y}, &.{}, try t.ref(y));
+    // The caller stores what the call on the known part returns, and matches
+    // only what the call on a record holding it returns.
+    const x = try t.local();
+    const plain = try t.local();
+    const wrapped = try t.local();
+    const matched = try t.matchOne(try t.ref(wrapped), try t.tagPat("A", &.{}), try t.record("held", try t.ref(plain)));
+    const second = try t.let(wrapped, try t.call(identity, &.{try t.record("held", try t.ref(x))}), matched);
+    const callee = try t.function(&.{x}, &.{}, try t.let(plain, try t.call(identity, &.{try t.ref(x)}), second));
+    var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+    try std.testing.expect(!try testConsumes(&t, &seed, callee));
 }
 
 test "an argument of a called function value meets what the function does with it" {

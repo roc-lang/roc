@@ -14574,6 +14574,16 @@ body within one query, so a pop can resume a node another invocation of that
 body pushed over; this adds states and never drops one, so it can admit an
 inline the exact walk would not, never refuse one it would admit.
 
+A query runs up to two walks (`Session.crosses`). The first merges contexts:
+its entries are keyed by callee and slot alone, so one entry stands for every
+known part and stack top that enters there, and each caller receives what any
+of them returns. Every step of the walk that separates contexts is also a step
+of the merged walk, so when the merged walk meets no consumer the answer is no.
+Only when it meets one does the second walk, which separates contexts, decide.
+Almost every query that has to walk to the end is one the answer to which is
+no, and the merged walk reaches that end with an entry per slot rather than an
+entry per slot, seed path, and stack top.
+
 Two structural rules keep the walk to what the clone can realize. A loop's
 back edge (a `continue` value or a jump's loop value) does not carry a part
 wrapped in a frame pushed inside the loop it re-enters, and a recursive binding
