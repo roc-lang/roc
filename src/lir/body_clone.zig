@@ -956,6 +956,19 @@ pub fn localIdLessThan(_: void, a: LocalId, b: LocalId) bool {
     return @backingInt(a) < @backingInt(b);
 }
 
+/// Add locals a pass minted to a procedure's frame.
+pub fn addFrameLocals(store: *LirStore, proc: LIR.LirProcSpecId, new_locals: []const LocalId, allocator: Allocator) Allocator.Error!void {
+    if (new_locals.len == 0) return;
+    const frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
+    var combined = std.ArrayList(LocalId).empty;
+    defer combined.deinit(allocator);
+    try combined.ensureTotalCapacityPrecise(allocator, GuardedList.borrowLen(frame) + new_locals.len);
+    for (0..GuardedList.borrowLen(frame)) |index| combined.appendAssumeCapacity(GuardedList.at(frame, index));
+    combined.appendSliceAssumeCapacity(new_locals);
+    const span = try store.addLocalSpan(combined.items);
+    store.getProcSpecPtr(proc).frame_locals = span;
+}
+
 /// The body of a proc these passes may rewrite, or null when the proc has no
 /// body of its own to clone: a hosted proc's implementation comes from the
 /// host, and a non-Roc ABI proc's calling convention is fixed by its boundary.

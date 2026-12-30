@@ -144,20 +144,8 @@ fn shareExits(
         .body = outermost.body,
         .remainder = inner,
     } }, origin);
-    try addFrameLocals(store, proc, new_locals.items, allocator);
+    try body_clone.addFrameLocals(store, proc, new_locals.items, allocator);
     return true;
-}
-
-fn addFrameLocals(store: *LirStore, proc: LIR.LirProcSpecId, new_locals: []const LocalId, allocator: Allocator) ResourceError!void {
-    if (new_locals.len == 0) return;
-    const frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
-    var combined = std.ArrayList(LocalId).empty;
-    defer combined.deinit(allocator);
-    try combined.ensureTotalCapacityPrecise(allocator, GuardedList.borrowLen(frame) + new_locals.len);
-    for (0..GuardedList.borrowLen(frame)) |index| combined.appendAssumeCapacity(GuardedList.at(frame, index));
-    combined.appendSliceAssumeCapacity(new_locals);
-    const span = try store.addLocalSpan(combined.items);
-    store.getProcSpecPtr(proc).frame_locals = span;
 }
 
 /// A join parameter, by its join and position.
@@ -1145,7 +1133,7 @@ const Region = struct {
                 .remainder = outer,
             } }, origin);
         }
-        try addFrameLocals(self.store, proc, new_locals.items, self.arena);
+        try body_clone.addFrameLocals(self.store, proc, new_locals.items, self.arena);
     }
 
     /// Declare `copies`, outermost first, around `inner`.

@@ -44,6 +44,8 @@ pub const PruneJoinParams = @import("prune_join_params.zig");
 pub const ScalarizeJoins = @import("scalarize_joins.zig");
 pub const TagCaseFusion = @import("tag_case_fusion.zig");
 pub const KnownTagJump = @import("known_tag_jump.zig");
+/// Two loop heads at one place in the code made into one.
+pub const MergeLoopHeads = @import("merge_loop_heads.zig");
 pub const SplitLoops = @import("split_loops.zig");
 pub const LoopAppendPromote = @import("loop_append_promote.zig");
 /// Keeps proven `list_owned_unique` answers from reaching whole-allocation ops.

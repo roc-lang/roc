@@ -52,6 +52,7 @@ const collections = @import("collections");
 const core = @import("lir_core");
 const BodyClone = @import("body_clone.zig");
 const KnownTagJump = @import("known_tag_jump.zig");
+const MergeLoopHeads = @import("merge_loop_heads.zig");
 const PureTotal = @import("pure_total.zig");
 
 const LIR = core.LIR;
@@ -142,6 +143,7 @@ pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, scratch_allocator: 
     defer pass.deinit();
     if (!try pass.markNeeded()) return false;
     try pass.deleteUnneeded();
+    try MergeLoopHeads.runJoins(store, proc_id, pass.joins.items, scratch_allocator);
     return pass.testsNamedTag();
 }
 
