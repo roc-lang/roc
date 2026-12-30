@@ -816,3 +816,114 @@ test "a field nothing else needs is read once" {
     try program.expectField(start, part, s, 0);
     try std.testing.expectEqual(1, try program.count(caller, .assign_ref));
 }
+
+test "an arm that takes a tag apart reads the tag itself where another arm needs the state" {
+    // `match s.tag { Pair(a, b) if go => { ..s, tag: Pair(a, change(b)) }, _ => s }`
+    // with one read of `s.tag` in front of the branch on `go`. The arm that only
+    // counts what `b` holds takes nothing out of the tag.
+    for ([_]bool{ true, false }) |takes| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const pair = try program.record(&.{ program.list, program.list });
+        const tag_layout = try program.result(pair);
+        const state_layout = try program.record(&.{ tag_layout, program.list });
+
+        const s = try program.local(state_layout);
+        const go = try program.local(.u64);
+        const tag = try program.local(tag_layout);
+        const held = try program.local(pair);
+        const a = try program.local(program.list);
+        const b = try program.local(program.list);
+        const log = try program.local(program.list);
+        const changed = try program.local(program.list);
+        const length = try program.local(.u64);
+        const new_pair = try program.local(pair);
+        const new_tag = try program.local(tag_layout);
+        const new_state = try program.local(state_layout);
+        const on_pair = if (takes) changes: {
+            var rest = try program.build(new_state, &.{ new_tag, log }, try program.ret(new_state));
+            rest = try program.field(log, s, 1, try program.build(new_pair, &.{ a, changed }, try program.tag(new_tag, new_pair, rest)));
+            rest = try program.field(b, held, 1, try program.lowLevel(changed, .list_reverse, &.{b}, rest));
+            break :changes try program.wholePayload(held, tag, try program.field(a, held, 0, rest));
+        } else try program.wholePayload(held, tag, try program.field(b, held, 1, try program.lowLevel(length, .list_len, &.{b}, try program.field(log, s, 1, try program.lowLevel(changed, .list_reverse, &.{log}, try program.ret(s))))));
+        const guarded = try program.match(tag, on_pair, try program.ret(s));
+        const body = try program.field(tag, s, 0, try program.branch(go, guarded, try program.ret(s)));
+        const proc = try program.proc(&.{ s, go }, body, state_layout);
+        try ForwardAliases.run(std.testing.allocator, &program.store, &program.layouts);
+
+        const wanted, _ = try program.arms(program.bodyOf(proc));
+        const reads_tag, _ = try program.arms(wanted);
+        const read = program.store.getCFStmt(try program.first(reads_tag, .assign_ref)).assign_ref;
+        if (takes) {
+            try std.testing.expectEqual(LIR.RefOp.field(s, 0), read.op);
+        } else {
+            try std.testing.expectEqual(LIR.RefOp.Kind.tag_payload_struct, read.op.kind);
+        }
+    }
+}
+
+test "a field is read again only where something else reads or takes the same field" {
+    // `match append(part) { Ok(new) => { new, part }, Err(_) => failed }` with
+    // `part = s.a`, where `failed` is `s`, or `{ s.b, part }`, which leaves `s.a`
+    // alone.
+    for ([_]bool{ true, false }) |needs_field| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const append = try program.fallible(program.list);
+        const pair = try program.record(&.{ program.list, program.list });
+        const s = try program.local(pair);
+        const fails = try program.local(.u64);
+        const part = try program.local(program.list);
+        const outcome = try program.local(append.result);
+        const changed = try program.local(program.list);
+        const made = try program.local(pair);
+        const rest = try program.local(program.list);
+        const kept = try program.local(pair);
+        const succeeded = try program.payload(changed, outcome, try program.build(made, &.{ changed, part }, try program.ret(made)));
+        const failed = if (needs_field) try program.ret(s) else try program.field(rest, s, 1, try program.build(kept, &.{ rest, part }, try program.ret(kept)));
+        const call = try program.call(outcome, append.proc, &.{ part, fails }, try program.match(outcome, succeeded, failed));
+        const caller = try program.proc(&.{ s, fails }, try program.field(part, s, 0, call), pair);
+        try ForwardAliases.run(std.testing.allocator, &program.store, &program.layouts);
+        const start = program.bodyOf(caller);
+        const given = program.argument(try program.first(start, .assign_call), 0);
+        try program.expectField(start, given, s, 0);
+        try std.testing.expectEqual(needs_field, given != part);
+    }
+}
+
+test "a loop's value stored in a record goes by one name after the call" {
+    // `match change({ x, y }) { Ok(new) => new, Err(_) => if fails x else made.a }`
+    // where `x` is what a loop carries and `made` the record built for the call.
+    // Where `x` got another value since, `made.a` is still read.
+    for ([_]bool{ false, true }) |is_written| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const pair = try program.record(&.{ program.list, program.list });
+        const change = try program.fallible(pair);
+        const y = try program.local(program.list);
+        const z = try program.local(program.list);
+        const fails = try program.local(.u64);
+        const x = try program.local(program.list);
+        const made = try program.local(pair);
+        const outcome = try program.local(change.result);
+        const changed = try program.local(program.list);
+        const again = try program.local(program.list);
+        var reads = try program.field(again, made, 0, try program.ret(again));
+        if (is_written) reads = try program.set(x, z, reads);
+        const failed = try program.branch(fails, try program.ret(x), reads);
+        const call = try program.call(outcome, change.proc, &.{ made, fails }, try program.match(outcome, try program.payload(changed, outcome, try program.ret(changed)), failed));
+        const body = try program.build(made, &.{ x, y }, call);
+        const entered = try program.branch(fails, try program.set(x, y, try program.jump(0)), try program.set(x, z, try program.jump(0)));
+        const proc = try program.proc(&.{ y, z, fails }, try program.join(0, &.{x}, body, entered), program.list);
+        try ForwardAliases.run(std.testing.allocator, &program.store, &program.layouts);
+        const loop = program.store.getCFStmt(try program.first(program.bodyOf(proc), .join)).join;
+        _, const after_failure = try program.arms(loop.body);
+        _, const read_again = try program.arms(after_failure);
+        const returned = program.store.getCFStmt(try program.first(read_again, .ret)).ret.value;
+        if (is_written) {
+            try program.expectField(read_again, returned, made, 0);
+        } else {
+            try std.testing.expectEqual(x, returned);
+        }
+    }
+}

@@ -1213,3 +1213,69 @@ test "values used again are read back out of each record a call was given" {
         try program.expectField(failed, field, record, 0);
     }
 }
+
+test "a tag a call takes one part of is built again where the caller still needs it" {
+    // `match s.pair { Pair(a, b) => match change(b, fails) { Ok(r) => { ..s, pair: Pair(a, r) }, Err(_) => failed } }`,
+    // where `failed` is `s`, or a record that holds `b` alone in both its places.
+    for ([_]bool{ true, false }) |needs_state| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const change = try program.fallible(program.list);
+        const pair = try program.record(&.{ program.list, program.list });
+        const tag_layout = try program.result(pair);
+        const state_layout = try program.record(&.{ tag_layout, tag_layout });
+
+        const s = try program.local(state_layout);
+        const fails = try program.local(.u64);
+        const tag = try program.local(tag_layout);
+        const held = try program.local(pair);
+        const a = try program.local(program.list);
+        const b = try program.local(program.list);
+        const outcome = try program.local(change.result);
+        const changed = try program.local(program.list);
+        const other = try program.local(tag_layout);
+        const new_pair = try program.local(pair);
+        const new_tag = try program.local(tag_layout);
+        const new_state = try program.local(state_layout);
+        const kept_pair = try program.local(pair);
+        const kept_tag = try program.local(tag_layout);
+        const kept = try program.local(state_layout);
+
+        const failed = if (needs_state)
+            try program.ret(s)
+        else
+            try program.build(kept_pair, &.{ b, b }, try program.tag(kept_tag, kept_pair, try program.build(kept, &.{ kept_tag, kept_tag }, try program.ret(kept))));
+        var succeeded = try program.build(new_state, &.{ new_tag, other }, try program.ret(new_state));
+        succeeded = try program.build(new_pair, &.{ a, changed }, try program.tag(new_tag, new_pair, succeeded));
+        succeeded = try program.payload(changed, outcome, try program.field(a, held, 0, try program.field(other, s, 1, succeeded)));
+        const call = try program.call(outcome, change.proc, &.{ b, fails }, try program.match(outcome, succeeded, failed));
+        const taken = try program.wholePayload(held, tag, try program.field(b, held, 1, call));
+        const body = try program.field(tag, s, 0, try program.match(tag, taken, try program.ret(s)));
+        const proc = try program.proc(&.{ s, fails }, body, state_layout);
+        try UnreadStores.runTest(&program, &.{proc});
+
+        const on_pair, _ = try program.arms(program.bodyOf(proc));
+        const given = try program.first(on_pair, .assign_call);
+        const on_success, const on_failure = try program.arms(given);
+        const reads_in_front = try program.countFrom(on_pair, .assign_ref) - try program.countFrom(given, .assign_ref);
+        if (!needs_state) {
+            // The call hands `b` back by itself, and `a` is read where it is used.
+            try std.testing.expectEqual(2, reads_in_front);
+            try std.testing.expectEqual(0, try program.countFrom(on_failure, .assign_ref));
+            continue;
+        }
+        // `a` is read in front of the call, so the success arm reads no tag, and
+        // the failing arm builds the state from `a`, `b` and what `s` still holds.
+        try std.testing.expectEqual(3, reads_in_front);
+        try std.testing.expectEqual(2, try program.countFrom(on_success, .assign_ref));
+        const again = program.store.getCFStmt(try program.first(on_failure, .ret)).ret.value;
+        try std.testing.expect(again != s);
+        const again_state = (try program.definitionFrom(on_failure, again)).assign_struct;
+        const again_tag = (try program.definitionFrom(on_failure, GuardedList.at(program.store.getLocalSpan(again_state.fields), 0))).assign_tag;
+        const again_pair = (try program.definitionFrom(on_failure, again_tag.payload.?)).assign_struct;
+        const parts = program.store.getLocalSpan(again_pair.fields);
+        try std.testing.expectEqual(b, GuardedList.at(parts, 1));
+        try program.expectField(on_pair, GuardedList.at(parts, 0), held, 0);
+        try program.expectField(on_failure, GuardedList.at(program.store.getLocalSpan(again_state.fields), 1), s, 1);
+    }
+}

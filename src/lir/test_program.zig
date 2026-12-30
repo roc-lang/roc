@@ -94,6 +94,15 @@ pub fn payload(self: *TestProgram, target: LocalId, source: LocalId, next: CFStm
     } });
 }
 
+/// Read everything tag 1 of `source` holds as one record.
+pub fn wholePayload(self: *TestProgram, target: LocalId, source: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+    return self.add(.{ .assign_ref = .{
+        .target = target,
+        .op = .{ .kind = .tag_payload_struct, .source = source, .index = 0, .variant_index = 1, .tag_discriminant = 1 },
+        .next = next,
+    } });
+}
+
 /// Build a record.
 pub fn build(self: *TestProgram, target: LocalId, fields: []const LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
     return self.add(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = next } });
