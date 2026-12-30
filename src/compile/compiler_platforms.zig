@@ -18,7 +18,7 @@ pub const CompilerOwnedPlatform = enum {
 };
 
 /// Errors from materializing embedded platform sources to disk.
-pub const MaterializeError = Allocator.Error || CoreCtx.MakePathError || CoreCtx.WriteError || CoreCtx.RenameError || error{NoHomeDirectory};
+pub const MaterializeError = Allocator.Error || CoreCtx.MakePathError || CoreCtx.WriteError || CoreCtx.RenameError || cache_config.CacheDirError;
 
 /// An embedded platform written out to the internal source directory.
 pub const MaterializedPlatform = struct {

@@ -15923,8 +15923,19 @@ a distinct variable identity. Raw `types.Alias` records
 `source_arg_count`: source arguments precede the hidden suffix. The reserved
 name cannot be written by a user; binding and substitution use variable
 identity, so equal generated names in different declarations never capture
-one another. Every hidden parameter is reachable from the alias backing graph,
-including source argument storage in a nested phantom alias.
+one another. Every hidden parameter of a valid alias is reachable from its
+backing graph, including source argument storage in a nested phantom alias.
+
+An invalid alias has no such guarantee: checking discards the part of a body it
+rejects (a type application with the wrong number of arguments, say), along
+with any marker standing in it, and an alias can pass a marker to a formal whose
+only occurrence was discarded. Invalid declarations are poisoned only once every
+type declaration has been generated, so another declaration can reference one
+before that. Such a reference closes the invalid declaration's markers
+(`Check.declarationMarkerBehavior`), which needs no occurrence, and records the
+referencing declaration as invalid at once, so references to it follow the same
+rule. The rest of the invalid declaration's structure is copied as usual, so the
+referencing declaration's own errors are still reported.
 
 Declaration construction gives every extensionless tag union in the alias
 body a hidden marker: whether the row opens depends on where the alias is
@@ -16207,7 +16218,8 @@ solved graph. First-visited occurrence order cannot choose a shared binder's
 meaning. Alias argument storage is not a second backing occurrence; an
 explicitly unused source formal retains its actual solely as source bookkeeping,
 with inherited polarity and no adapter reach. Every reserved rigid in a hidden
-suffix must be reached by this analysis. Nominal actual positions come from the
+suffix must be reached by this analysis; it never runs on a declaration known to
+be invalid, whose markers close without it. Nominal actual positions come from the
 same CIR declaration equations, filed only within the checker instance;
 this never traverses or opens nominal literal backing rows during instantiation.
 An actual substituted for an invariant nominal formal is visited at both
@@ -18437,6 +18449,9 @@ Relating a signature to a use, and substituting a use's bindings into a type,
 visit only the parts from which a variable, a kind variable or a closed row
 node is reachable: the type store records of each interned type whether one is
 (`Store.isBindingFree`), and a type without any is its own instantiation.
+Relating the type of a method taken by its name also visits such a part where
+the other side is a different type, since the two may be apart there (Type
+Descriptors).
 Every descriptor the body takes of a type containing such a node reads that
 input, so the position of a field or tag (`field_index`, `tag_index`) comes
 from the whole value's closed type through its nominal wrapper, and `dyn_eq`,
@@ -22243,6 +22258,23 @@ a requirement on one of a body's own variables that its scopes hold no
 dictionary for, where the body composes such a nominal's descriptor over that
 variable without the override's `where` clause in scope.
 
+A method named `is_eq` or `to_hash` is still an ordinary method: it may have
+any type (`Box2(a) -> Bool`, or `W((x, y)), W((x, y)) -> Bool` on a
+`W((U64, U64, U64))`). Checking accepts a comparison or a hash only where the
+method has the operation's interface, so a method whose type is *apart* from
+that interface at the nominal's arguments is never called through the
+descriptor. Two types are apart when at some position they are functions of
+different arity, tuples of different length, or different nominal types: no
+instantiation makes them equal. The override of such a method is the
+`checked_error` crash dictionary, exactly as the override of a rejected method
+is, and so is a requirement whose dispatcher's method is apart from the
+requirement's callable. Whether a method applies can depend on the nominal's
+arguments, so lowering decides it where it instantiates the override
+(`Program.instantiateTarget`); a declaration alone cannot. `to_inspect` needs
+no such decision, since checking records which declarations are inspect
+overrides (Inspect Overrides) and inspection renders the default form of a
+type without one.
+
 A type declared in a function body may name the body's type variables in its
 backing. Its occurrences are instantiated at those variables' types as well as
 at its own arguments: the converted nominal carries the body's variables its
@@ -22274,7 +22306,10 @@ values through descriptors, never on descriptors. An override capturing such a
 descriptor is likewise distinct static data for one method: two override scopes
 merged into one descriptor agree on a nominal type when each of its methods
 enters the same procedure, and the merged scope keeps the first scope's
-callables.
+callables. They also agree where one scope holds the crash dictionary of a
+method apart from its interface: a body that composed the nominal over its own
+variables may not have been able to tell that the arguments an instantiation
+gives them set the two apart, and nothing calls the method at those arguments.
 
 #### Descriptor Demand
 
@@ -22716,10 +22751,11 @@ as checking selects targets: the method the dispatcher's owner registers,
 with that method's own requirements resolved the same way; a structural
 derivation where the owner registers none; a crashing dictionary where no
 value of the dispatcher can exist; and for a scope variable, a structural
-method over its descriptor for a method descriptors carry, or else its
-scope's dictionary, adapted from the interface its scope's requirement names
-to the requirement's callable (Sealed Result Rows). A target's scheme
-variables its callable leaves open are fixed by relating each resolved
+method over its descriptor for a method descriptors carry, required at the
+interface they carry it at (below), or else its scope's dictionary, adapted
+from the interface its scope's requirement names to the requirement's
+callable (Sealed Result Rows). A target's scheme variables its callable
+leaves open are fixed by relating each resolved
 requirement's method back to the requirement's callable. A nominal override
 is instantiated at its method's interface:
 `is_eq` at `T, T -> Bool`, `to_hash` at `T, Hasher -> Hasher` with the
@@ -32023,7 +32059,8 @@ generates constraints per statement:
   solved through its borrowed-result variant (`list_sublist`, which
   `List.drop_last` and its relatives become) checks its list only as the
   consuming form, so its list is a checked consume exactly when its result is
-  demanded; the masks are solved again after every round of demands. A procedure's
+  demanded; the masks are solved again before every round that weighs these
+  borrows. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
   argument position of a direct callee; an external procedure's mask is the
@@ -32262,7 +32299,14 @@ the calls that may hand it a unit, so a chain of forwarding procedures costs
 one visit per binding and one last-use question per call, not one round per
 call. These rules decide from the unsolved callee which calls could take a
 unit; dismantle analysis makes the final choice after the solve, and nothing
-feeds that choice back into another solve. A join
+feeds that choice back into another solve. A demanded
+dead-lender aggregate anchors itself, which can leave a loop's join parameter
+with an anchor bound inside its own join and so make the parameter owned. A
+component borrow demanded across a uniqueness-checked consume leaves its
+lender's place, which can lead to further dead-lender demands. All of these,
+and the demand of each join parameter they leave owned, settle in the same
+fixpoint, so every value written into an owned join parameter supplies a unit
+and none still borrows from the parameter's previous value. A join
 parameter's demand flows only through the values that jumps write into it: each
 written value supplies the unit, as an owned join parameter's incoming values
 always have. A parameter the join binds directly, by an operation such as a
@@ -37605,6 +37649,9 @@ the spec is checked, the plugin's stamp is verified against the checked
 root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against
 under either strategy (`InstalledGlueSpec`).
+
+However it runs, a spec's `dbg` and failed `expect` output is written to stderr
+once the call ends, before its crash message if it crashed (`runGenerator`).
 
 However it would run, a spec with error diagnostics is refused once they are
 rendered (`checkGlueSpec`, `UnitImageGlueGenerator.prepare`): `roc glue` runs
