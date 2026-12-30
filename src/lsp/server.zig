@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const CacheConfig = @import("compile").CacheConfig;
+const CacheDirError = @import("compile").config.CacheDirError;
 const CoreCtx = @import("ctx").CoreCtx;
 const protocol = @import("protocol.zig");
 const makeTransport = @import("transport.zig").Transport;
@@ -42,7 +43,7 @@ const code_action_handler_mod = @import("handlers/code_action.zig");
 const log = std.log.scoped(.roc_lsp_server);
 
 /// Errors that can occur while opening the optional LSP debug log.
-pub const CreateLogFileError = Allocator.Error || std.Io.File.OpenError || std.Io.Dir.CreateDirPathError || error{NoHomeDirectory};
+pub const CreateLogFileError = Allocator.Error || std.Io.File.OpenError || std.Io.Dir.CreateDirPathError || CacheDirError;
 /// Errors that can occur while running the LSP server over standard IO.
 pub const RunWithStdIoError = CreateLogFileError || std.Io.File.Reader.Error || std.Io.ConcurrentError || error{
     EndOfStream,
