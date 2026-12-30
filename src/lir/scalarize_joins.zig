@@ -86,6 +86,8 @@ pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ScalarizeError!vo
 const Metrics = struct {
     collected_statements: usize = 0,
     alias_edges: usize = 0,
+    /// Statements visited to order a parameter's reads.
+    followed_statements: usize = 0,
 };
 
 fn runMeasured(store: *LirStore, layouts: *const layout_mod.Store, metrics: ?*Metrics) ScalarizeError!void {
@@ -228,8 +230,9 @@ const StructCascade = struct {
     inherited: std.ArrayList(LIR.CFStmtId),
 };
 
-/// A tag build that was the payload of a tag eliminated this round. The eliminated tag's payload reads now alias it (`inherited`), so
-/// they are its reads.
+/// A tag build that was the payload of a tag eliminated this round. The
+/// eliminated tag's payload reads now alias it (`inherited`), so they are its
+/// reads.
 const TagCascade = struct {
     local: LIR.LocalId,
     payload_uses: u32,
@@ -325,6 +328,121 @@ fn scalarizeOrigin(anchor: LIR.StmtOrigin) LIR.StmtOrigin {
     return origin;
 }
 
+/// What leads to each statement of a procedure.
+const Flow = struct {
+    known: bool = false,
+    edges: std.ArrayList(Edge) = .empty,
+    /// The last edge into each statement. A jump leads to its join's body, and
+    /// nothing else does: a join statement leads to its remainder.
+    last_into: collections.DenseMap(LIR.CFStmtId, u32),
+    /// The last jump to each join from inside its body, as an edge.
+    last_repeat: collections.DenseMap(LIR.JoinPointId, u32),
+    /// The first statement of each join's body.
+    bodies: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
+
+    /// One of a list of edges that share a target.
+    const Edge = struct { source: LIR.CFStmtId, earlier: ?u32 };
+
+    const Sources = struct {
+        edges: []const Edge,
+        at: ?u32,
+
+        fn next(self: *Sources) ?LIR.CFStmtId {
+            const edge = self.edges[self.at orelse return null];
+            self.at = edge.earlier;
+            return edge.source;
+        }
+    };
+
+    fn init(allocator: Allocator) Flow {
+        return .{
+            .last_into = collections.DenseMap(LIR.CFStmtId, u32).init(allocator),
+            .last_repeat = collections.DenseMap(LIR.JoinPointId, u32).init(allocator),
+            .bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator),
+        };
+    }
+
+    fn deinit(self: *Flow, allocator: Allocator) void {
+        self.edges.deinit(allocator);
+        self.last_into.deinit();
+        self.last_repeat.deinit();
+        self.bodies.deinit();
+    }
+
+    fn clearRetainingCapacity(self: *Flow) void {
+        self.known = false;
+        self.edges.clearRetainingCapacity();
+        self.last_into.clearRetainingCapacity();
+        self.last_repeat.clearRetainingCapacity();
+        self.bodies.clearRetainingCapacity();
+    }
+
+    fn into(self: *const Flow, stmt: LIR.CFStmtId) Sources {
+        return .{ .edges = self.edges.items, .at = self.last_into.get(stmt) };
+    }
+
+    fn repeats(self: *const Flow, join: LIR.JoinPointId) Sources {
+        return .{ .edges = self.edges.items, .at = self.last_repeat.get(join) };
+    }
+
+    /// Add an edge to the list `lists` holds for `target`.
+    fn note(self: *Flow, allocator: Allocator, lists: anytype, target: anytype, source: LIR.CFStmtId) Allocator.Error!void {
+        const entry = try lists.getOrPut(target);
+        try self.edges.append(allocator, .{ .source = source, .earlier = if (entry.found_existing) entry.value_ptr.* else null });
+        entry.value_ptr.* = @intCast(self.edges.items.len - 1);
+    }
+
+    /// Walk the procedure once, each join's body before its remainder. A jump
+    /// lies in the scope of its join's declaration, so it is reached after
+    /// the join, and while the body is open exactly when the body holds it.
+    fn fill(self: *Flow, pass: *Pass, body: LIR.CFStmtId) Allocator.Error!void {
+        const Step = union(enum) { visit: LIR.CFStmtId, close_body: LIR.JoinPointId };
+        const allocator = pass.allocator;
+        var open = collections.DenseMap(LIR.JoinPointId, void).init(allocator);
+        defer open.deinit();
+        var seen = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+        defer seen.deinit();
+        var work = std.ArrayList(Step).empty;
+        defer work.deinit(allocator);
+        var successors = std.ArrayList(LIR.CFStmtId).empty;
+        defer successors.deinit(allocator);
+        try work.append(allocator, .{ .visit = body });
+        while (work.pop()) |step| {
+            const stmt_id = switch (step) {
+                .visit => |id| id,
+                .close_body => |id| {
+                    _ = open.remove(id);
+                    continue;
+                },
+            };
+            if ((try seen.getOrPut(stmt_id)).found_existing) continue;
+            if (pass.metrics) |metrics| metrics.followed_statements += 1;
+            const stmt = pass.store.getCFStmtImmediate(stmt_id);
+            switch (stmt.*) {
+                .join => |join| {
+                    try self.bodies.put(join.id, join.body);
+                    try open.put(join.id, {});
+                    try self.note(allocator, &self.last_into, join.remainder, stmt_id);
+                    try work.appendSlice(allocator, &.{ .{ .visit = join.remainder }, .{ .close_body = join.id }, .{ .visit = join.body } });
+                },
+                .jump => |jump| {
+                    try self.note(allocator, &self.last_into, self.bodies.get(jump.target).?, stmt_id);
+                    if (open.contains(jump.target)) try self.note(allocator, &self.last_repeat, jump.target, stmt_id);
+                },
+                else => {
+                    successors.clearRetainingCapacity();
+                    try body_clone.appendSuccessors(pass.store, &successors, stmt_id, allocator);
+                    for (successors.items) |next| {
+                        try self.note(allocator, &self.last_into, next, stmt_id);
+                        try work.append(allocator, .{ .visit = next });
+                    }
+                },
+            }
+        }
+        self.known = true;
+    }
+};
+
 const Pass = struct {
     metrics: ?*Metrics,
     store: *LirStore,
@@ -408,6 +526,10 @@ const Pass = struct {
     /// initializer values its writes seed field parameters from. A later
     /// rewrite whose own analysis names any of them waits for the next round.
     round_locals: collections.DenseMap(LIR.LocalId, void),
+    /// Filled in when a rewrite first asks for it in a round (`flowOfRound`).
+    flow: Flow,
+    /// The first statement of the procedure this round rewrites.
+    body: LIR.CFStmtId = undefined,
 
     /// Empty analysis storage; `attach` names the store a procedure is
     /// rewritten in.
@@ -439,6 +561,7 @@ const Pass = struct {
             .stack = .empty,
             .round_claimed = collections.DenseMap(LIR.CFStmtId, void).init(allocator),
             .round_locals = collections.DenseMap(LIR.LocalId, void).init(allocator),
+            .flow = Flow.init(allocator),
         };
     }
 
@@ -503,6 +626,7 @@ const Pass = struct {
         self.stack.deinit(self.allocator);
         self.round_claimed.deinit();
         self.round_locals.deinit();
+        self.flow.deinit(self.allocator);
         self.new_locals.deinit(self.allocator);
         for (self.struct_cascade.items) |*item| item.inherited.deinit(self.allocator);
         self.struct_cascade.deinit(self.allocator);
@@ -534,6 +658,7 @@ const Pass = struct {
         self.stack.clearRetainingCapacity();
         self.round_claimed.clearRetainingCapacity();
         self.round_locals.clearRetainingCapacity();
+        self.flow.clearRetainingCapacity();
         self.new_locals.clearRetainingCapacity();
     }
 
@@ -741,6 +866,7 @@ const Pass = struct {
 
     fn scalarizeProc(self: *Pass, proc_id: LIR.LirProcSpecId, body: LIR.CFStmtId) ScalarizeError!bool {
         self.resetProc();
+        self.body = body;
         try self.collect(body);
         inline for (.{ "field_reads", "init_writes", "tag_reads", "tag_forward_writes", "struct_forward_writes", "alias_init_writes", "join_params", "struct_sites", "tag_sites" }) |field| {
             try @field(self, field).freeze();
@@ -1368,9 +1494,8 @@ const Pass = struct {
 
     fn tryEliminateLocalTag(self: *Pass, local: LIR.LocalId, build: TagBuild) ScalarizeError!bool {
         if (!try self.eliminateTag(local, build, 0, &.{})) return false;
-        // Nested tags dissolve here rather than one layer
-        // per round: each eliminated tag hands its payload build the reads
-        // that now alias it.
+        // Nested tags dissolve here rather than one layer per round: each
+        // eliminated tag hands its payload build the reads that now alias it.
         while (self.tag_cascade.pop()) |item| {
             var cascade = item;
             defer cascade.inherited.deinit(self.allocator);
@@ -1395,9 +1520,10 @@ const Pass = struct {
     }
 
     /// Eliminates `local`'s one tag build when its only uses are reads of the
-    /// discriminant or of the payload of the variant it builds, direct, through transparent aliases, or through
-    /// `inherited` aliases left by the tag it was the payload of, plus
-    /// `payload_uses` whole-value uses as that tag's payload.
+    /// discriminant or of the payload of the variant it builds, direct,
+    /// through transparent aliases, or through `inherited` aliases left by the
+    /// tag it was the payload of, plus `payload_uses` whole-value uses as that
+    /// tag's payload.
     fn eliminateTag(self: *Pass, local: LIR.LocalId, build: TagBuild, payload_uses: u32, inherited: []const LIR.CFStmtId) ScalarizeError!bool {
         const other_uses = self.use_other.contains(local) and
             !(payload_uses != 0 and build.whole_uses == payload_uses and build.payload_uses == payload_uses);
@@ -2016,86 +2142,69 @@ const Pass = struct {
     }
 
     /// Whether `joins` are entered again from their own bodies, but never
-    /// after a statement of `reads`, all of which are in those bodies. A jump
-    /// follows a statement structurally, or through a jump to a join declared
-    /// in the same bodies; a jump to any other join leaves the scope of
-    /// `joins`.
+    /// after a statement of `reads`, all of which are in those bodies.
     fn usedOnlyAfterLoop(self: *Pass, joins: []const LIR.CFStmtId, reads: []const LIR.CFStmtId) ScalarizeError!bool {
-        var entered = collections.DenseMap(LIR.JoinPointId, void).init(self.allocator);
-        defer entered.deinit();
-        var inner_bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(self.allocator);
-        defer inner_bodies.deinit();
-        for (joins) |join_id| try entered.put(self.store.getCFStmtImmediate(join_id).join.id, {});
-        var is_loop = false;
+        const flow = try self.flowOfRound();
+        var before = std.ArrayList(LIR.CFStmtId).empty;
+        defer before.deinit(self.allocator);
         for (joins) |join_id| {
-            var scope = try body_clone.ReachableStmts.init(self.store, self.store.getCFStmtImmediate(join_id).join.body);
-            defer scope.deinit();
-            while (try scope.next()) |stmt_id| {
-                const stmt = self.store.getCFStmtImmediate(stmt_id);
-                if (stmt.* == .join) try inner_bodies.put(stmt.join.id, stmt.join.body);
-                if (stmt.* == .jump and entered.contains(stmt.jump.target)) is_loop = true;
-            }
+            var jumps = flow.repeats(self.store.getCFStmtImmediate(join_id).join.id);
+            while (jumps.next()) |jump| try before.append(self.allocator, jump);
         }
-        if (!is_loop) return false;
-        var followed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
-        defer followed.deinit();
-        var pending = std.ArrayList(LIR.CFStmtId).empty;
-        defer pending.deinit(self.allocator);
-        try pending.appendSlice(self.allocator, reads);
-        while (pending.pop()) |stmt_id| {
-            if ((try followed.getOrPut(stmt_id)).found_existing) continue;
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            if (stmt.* == .jump) {
-                if (entered.contains(stmt.jump.target)) return false;
-                if (inner_bodies.get(stmt.jump.target)) |inner| try pending.append(self.allocator, inner);
-            }
-            try body_clone.appendSuccessors(self.store, &pending, stmt_id, self.allocator);
-        }
-        return true;
+        if (before.items.len == 0) return false;
+        return !try self.anyLeadsTo(flow, joins, reads, &before);
     }
 
     /// Whether no statement of `uses` follows one of `reads` before `joins`,
     /// whose bodies hold them all, are entered again. Entering them gives
     /// their parameter another value.
     fn lastUses(self: *Pass, joins: []const LIR.CFStmtId, reads: []const LIR.CFStmtId, uses: []const []const LIR.CFStmtId) ScalarizeError!bool {
-        var used = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
-        defer used.deinit();
-        for (uses) |list| for (list) |stmt_id| try used.put(stmt_id, {});
-        var entered = collections.DenseMap(LIR.JoinPointId, void).init(self.allocator);
-        defer entered.deinit();
-        for (joins) |join_id| try entered.put(self.store.getCFStmtImmediate(join_id).join.id, {});
-        var inner_bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(self.allocator);
-        defer inner_bodies.deinit();
-        for (joins) |join_id| {
-            var scope = try body_clone.ReachableStmts.init(self.store, self.store.getCFStmtImmediate(join_id).join.body);
-            defer scope.deinit();
-            while (try scope.next()) |stmt_id| {
-                const stmt = self.store.getCFStmtImmediate(stmt_id);
-                if (stmt.* == .join) try inner_bodies.put(stmt.join.id, stmt.join.body);
-            }
-        }
+        const flow = try self.flowOfRound();
+        var before = std.ArrayList(LIR.CFStmtId).empty;
+        defer before.deinit(self.allocator);
+        for (uses) |list| for (list) |use| {
+            if (self.isBodyOf(flow, joins, use)) continue;
+            var sources = flow.into(use);
+            while (sources.next()) |source| try before.append(self.allocator, source);
+        };
+        return !try self.anyLeadsTo(flow, joins, reads, &before);
+    }
+
+    /// Whether a statement of `reads` is one of `ends` or leads to one without
+    /// entering `joins`. The walk goes backward from `ends`, which it empties,
+    /// so it visits only statements where the parameter of `joins` is live.
+    fn anyLeadsTo(self: *Pass, flow: *const Flow, joins: []const LIR.CFStmtId, reads: []const LIR.CFStmtId, ends: *std.ArrayList(LIR.CFStmtId)) ScalarizeError!bool {
+        var wanted = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
+        defer wanted.deinit();
+        for (reads) |read| try wanted.put(read, {});
         var followed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
         defer followed.deinit();
-        var pending = std.ArrayList(LIR.CFStmtId).empty;
-        defer pending.deinit(self.allocator);
-        for (reads) |read| try pending.append(self.allocator, self.store.getCFStmtImmediate(read).assign_ref.next);
-        while (pending.pop()) |stmt_id| {
-            if (used.contains(stmt_id)) return false;
+        while (ends.pop()) |stmt_id| {
             if ((try followed.getOrPut(stmt_id)).found_existing) continue;
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            if (stmt.* == .jump) {
-                if (entered.contains(stmt.jump.target)) continue;
-                if (inner_bodies.get(stmt.jump.target)) |inner| try pending.append(self.allocator, inner);
-                continue;
-            }
-            // A join's body follows only what jumps to it.
-            if (stmt.* == .join) {
-                try pending.append(self.allocator, stmt.join.remainder);
-                continue;
-            }
-            try body_clone.appendSuccessors(self.store, &pending, stmt_id, self.allocator);
+            if (self.metrics) |metrics| metrics.followed_statements += 1;
+            if (wanted.contains(stmt_id)) return true;
+            if (self.isBodyOf(flow, joins, stmt_id)) continue;
+            var sources = flow.into(stmt_id);
+            while (sources.next()) |source| try ends.append(self.allocator, source);
         }
-        return true;
+        return false;
+    }
+
+    /// Whether `stmt_id` is the first statement of the body of one of `joins`.
+    fn isBodyOf(self: *const Pass, flow: *const Flow, joins: []const LIR.CFStmtId, stmt_id: LIR.CFStmtId) bool {
+        for (joins) |join_id| {
+            if (flow.bodies.get(self.store.getCFStmtImmediate(join_id).join.id).? == stmt_id) return true;
+        }
+        return false;
+    }
+
+    /// The procedure's control flow as this round found it. A rewrite puts
+    /// statements where one statement was and keeps its id at their head, so
+    /// what leads to what stays the same for every statement no rewrite of
+    /// the round claimed.
+    fn flowOfRound(self: *Pass) ScalarizeError!*const Flow {
+        if (!self.flow.known) try self.flow.fill(self, self.body);
+        return &self.flow;
     }
 
     fn rewriteStructForward(
@@ -3812,6 +3921,52 @@ test "scalarize splits uncounted loop state that is read whole inside the loop" 
     const split = try testLoopWithWholeRead(.uncounted, .inside_loop);
     try testing.expectEqual(@as(usize, 2), split.params);
     try testing.expectEqual(@as(usize, 1), split.builds);
+}
+
+test "scalarize orders whole reads in linear work" {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const list = try f.layouts.insertList(f.pair);
+    const count = 300;
+    const number = try store.addLocal(.{ .layout_idx = .i64 });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    var body = try store.addCFStmt(.{ .ret = .{ .value = number } }, .test_fixture);
+    // Each join's body reads a field of its parameter, then the parameter
+    // whole, and then holds every later join.
+    for (0..count) |_| {
+        const initial = try store.addLocal(.{ .layout_idx = f.pair });
+        const state = try store.addLocal(.{ .layout_idx = f.pair });
+        const whole = try store.addLocal(.{ .layout_idx = f.pair });
+        const first = try store.addLocal(.{ .layout_idx = .i64 });
+        const held = try store.addLocal(.{ .layout_idx = list });
+        const id = f.freshJoinPointId();
+        body = try store.addCFStmt(.{ .assign_list = .{ .target = held, .elems = try store.addLocalSpan(&.{whole}), .next = body } }, .test_fixture);
+        body = try store.addCFStmt(.{ .assign_ref = .{ .target = whole, .op = .local(state), .next = body } }, .test_fixture);
+        body = try store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(state, 0), .next = body } }, .test_fixture);
+        var enter = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+        enter = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = initial, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+        enter = try store.addCFStmt(.{ .assign_struct = .{ .target = initial, .fields = try store.addLocalSpan(&.{ number, text }), .next = enter } }, .test_fixture);
+        body = try store.addCFStmt(.{ .join = .{ .id = id, .params = try store.addLocalSpan(&.{state}), .body = body, .remainder = enter } }, .test_fixture);
+    }
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(11),
+        .args = try store.addLocalSpan(&.{ number, text }),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .none);
+
+    var metrics = Metrics{};
+    try runMeasured(store, &f.layouts, &metrics);
+
+    var walk = try body_clone.ReachableStmts.init(store, body);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        const stmt = store.getCFStmtImmediate(stmt_id);
+        if (stmt.* == .join) try testing.expectEqual(@as(usize, 2), store.getLocalSpan(stmt.join.params).len);
+    }
+    try testing.expect(metrics.followed_statements <= 20 * count);
 }
 
 test "scalarize keeps a parameter that is only handed to a parameter kept whole" {
