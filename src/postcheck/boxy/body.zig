@@ -6941,8 +6941,9 @@ pub const Builder = struct {
     /// instantiates it, and the value it then binds to `binder`. The
     /// declaration's variables are those of its pattern's type that this
     /// body's scope does not bind; each takes the type the use's type gives
-    /// it through the binder's type, and one the binder's type does not
-    /// mention seals as a variable no use relates. The declaration's lookup
+    /// it through the binder's type, a row variable with the tags of the use's
+    /// checked instantiation of it too (`Program.rowVariableAt`), and one the
+    /// binder's type does not mention seals as a variable no use relates. The declaration's lookup
     /// resolves its own requirements at those types.
     fn lowerDestructuredAliasUse(self: *Builder, expr_id: ExprId, binder: BinderId, stmt_id: StatementId) Allocator.Error!void {
         const decl = switch (self.bodies().statementData(stmt_id)) {
@@ -6964,8 +6965,20 @@ pub const Builder = struct {
         for (generic_bound[0..own.items.len], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(outer_count + index));
         for (generic_bound[own.items.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         const generic_binder = try converter.convert(self.module, self.bodies().patternType(binder), .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_binder, try self.exprType(expr_id) }}, outer_count + own.items.len);
+        const row_vars = try self.allocator.alloc(bool, vars.len);
+        defer self.allocator.free(row_vars);
+        @memset(row_vars, false);
+        const related = try self.program.relateVariablesRows(self.allocator, &.{.{ generic_binder, try self.exprType(expr_id) }}, vars.len, row_vars);
         defer self.allocator.free(related);
+        const plans = self.view.view.static_dispatch_plans;
+        const formals = plans.destructuredUseFormals(expr_id) orelse invariant("a destructured use records no variables of its name's scheme");
+        const kinds = try self.program.schemeKinds(&.{generic_binder}, vars.len);
+        for (formals, plans.siteSubstitution(expr_id) orelse &.{}) |formal, instance| {
+            const position = outer_count + (std.mem.findScalar(checked.CheckedTypeId, own.items, formal) orelse continue);
+            if (!row_vars[position] or kinds.payloads.get(position) != null) continue;
+            const remainder = related[position].get() orelse continue;
+            related[position] = .some(try self.program.rowVariableAt(remainder, self.module, instance, self.env));
+        }
         const bound = try arena.alloc(TypeId, vars.len);
         for (bound[0..own.items.len], related[outer_count..], own.items) |*slot, ty, variable| {
             slot.* = ty.get() orelse try converter.sealedScheme(self.module, variable);
@@ -7274,7 +7287,7 @@ pub const Builder = struct {
     /// The scheme `declared`, declared in the scope `outer`, as `use`
     /// instantiates it. Each variable takes what the use's type relates it
     /// to, a row variable with the tags of its checked instantiation too
-    /// (`Program.rowWithTagsOf`); where that relates nothing, the use's
+    /// (`Program.rowVariableAt`); where that relates nothing, the use's
     /// checked instantiation of it, or, the checker having fixed none, the
     /// variable sealed as one no use relates. Each row node takes the whole
     /// type at its position of the use's type (`Program.fillRowNodes`).
@@ -7292,9 +7305,9 @@ pub const Builder = struct {
         const variables = declared.scheme.scheme_vars;
         const use_types = use.site.view.types();
         for (use.subst, outer.vars.len..) |checked_ty, position| {
-            if (!row_vars[position] or scope.kinds.payloads.get(position) != null or use_types.payloadTag(checked_ty) == .err) continue;
+            if (!row_vars[position] or scope.kinds.payloads.get(position) != null) continue;
             const remainder = related[position].get() orelse continue;
-            related[position] = .some(try self.program.rowWithTagsOf(remainder, try self.program.convertIn(use.site.module, checked_ty, use.site.env)));
+            related[position] = .some(try self.program.rowVariableAt(remainder, use.site.module, checked_ty, use.site.env));
         }
         if (use.through_requirements) {
             const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ outer.vars, scope.vars });

@@ -16792,8 +16792,8 @@ occurrences, such as that method's requirement, carry the repeated tag. This
 holds whatever the residual is, including the caller's own row variable alone,
 which lists no tag: `[Tb, ..err]` called at `[Tb, ..c]` with `err` instantiated
 at `[Tb, ..c]` binds `err` to that whole row, not to `c`. It holds alike for a
-template's call, a generalized local function's use, and codec evidence
-(`Program.rowWithTagsOf`).
+template's call, a use of a generalized local function or of a destructured
+name, and codec evidence (`Program.rowVariableAt`).
 Substituting such a binding into the open row, or converting the checked row in
 a scope that holds it, merges the binding's tags into the row and lists the
 repeated tag once, so the word's layout is still the actual row's. A `where` result

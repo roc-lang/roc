@@ -3107,8 +3107,8 @@ pub const Program = struct {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
                 // A field's kind variable takes the field's storage instead.
-                slot.* = if (recorded and target.kinds.payloads.get(index) == null and site_types.payloadTag(subst[index]) != .err)
-                    try self.rowWithTagsOf(ty.?, try self.convertIn(site_module, subst[index], env))
+                slot.* = if (recorded and target.kinds.payloads.get(index) == null)
+                    try self.rowVariableAt(ty.?, site_module, subst[index], env)
                 else
                     ty.?;
                 continue;
@@ -3622,18 +3622,23 @@ pub const Program = struct {
         }
     }
 
-    /// The tag row `row` with every tag of the tag row `other` that it does
-    /// not list. A tag of one label and arity in both is one tag (design.md
-    /// "Row Union Normalization"), as `rewriteType` reads a row whose
-    /// remainder repeats a tag the row names.
-    ///
-    /// This is the type an open row's variable takes at a use: `row` is the
-    /// use's remainder, which omits every tag the open row names, and `other`
-    /// the variable's checked instance, which can list one of them again. A
+    /// The type an open tag row's variable takes at a use whose own row leaves
+    /// it `remainder` and whose recorded instantiation of it is `instance`,
+    /// read in the scope `env` of `site_module`. The remainder omits every tag
+    /// the open row names, but the instance can list one of them again: a
     /// composed `?` row's tail can be a method's error row that repeats a tag
-    /// the row's heads list, and the variable's other occurrences, such as
-    /// that method's requirement, need every tag of its instance.
-    pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
+    /// the row names. The variable's other occurrences, such as that method's
+    /// requirement, need every tag of its instance (design.md "Row Joins").
+    pub fn rowVariableAt(self: *Program, remainder: TypeId, site_module: ModuleIndex, instance: checked.CheckedTypeId, env: types.Env) Allocator.Error!TypeId {
+        // Checking left an erroneous instance no tags to add.
+        if (self.module(site_module).types().payloadTag(instance) == .err) return remainder;
+        return try self.rowWithTagsOf(remainder, try self.convertIn(site_module, instance, env));
+    }
+
+    /// The tag row `row` with every tag of the tag row `other` that it does
+    /// not list. A label in both is one tag (design.md "Row Union
+    /// Normalization").
+    fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
         // The instance usually repeats no tag, and is the remainder itself.
         if (row == other) return row;
         const store = &self.store;
@@ -3649,19 +3654,13 @@ pub const Program = struct {
             .variable => return row,
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a row variable's checked instance is not a tag row"),
         };
-        // Both rows list their tags in label order, and so does the merged one.
         var tags: std.ArrayList(types.TagInput) = .empty;
         defer tags.deinit(self.allocator);
         try tags.ensureTotalCapacityPrecise(self.allocator, own_tags.len + other_tags.len);
-        var next: usize = 0;
-        for (other_tags) |tag| {
-            while (next < own_tags.len and own_tags[next].name != tag.name and store.nameLessThan(own_tags[next].name, tag.name)) : (next += 1) {
-                tags.appendAssumeCapacity(.{ .name = own_tags[next].name, .payloads = store.span(own_tags[next].payloads) });
-            }
-            if (next < own_tags.len and own_tags[next].name == tag.name) continue;
-            tags.appendAssumeCapacity(.{ .name = tag.name, .payloads = store.span(tag.payloads) });
+        for ([_][]const types.Tag{ own_tags, other_tags }) |listed| {
+            for (listed) |tag| tags.appendAssumeCapacity(.{ .name = tag.name, .payloads = store.span(tag.payloads) });
         }
-        for (own_tags[next..]) |tag| tags.appendAssumeCapacity(.{ .name = tag.name, .payloads = store.span(tag.payloads) });
+        try mergeSortedRow(types.TagInput, self.allocator, store, &tags, own_tags.len);
         if (tags.items.len == own_tags.len) return row;
         return try store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own_ext } });
     }
@@ -4093,14 +4092,15 @@ pub const Program = struct {
         return try self.store.intern(.{ .function = .{ .args = &.{}, .ret = try self.store.emptyRecord(), .effectful = false } });
     }
 
-    /// Merges a row's own fields, `fields[0..own]`, with its remainder's,
-    /// `fields[own..]`, by label, given that each run is sorted already. A
-    /// label both name is listed once (design.md "Hidden Row Instances").
-    fn mergeSortedFields(allocator: Allocator, store: *const types.Store, fields: *std.ArrayList(types.Field), own: usize) Allocator.Error!void {
-        const items = fields.items;
+    /// Merges a row's own fields or tags, `entries[0..own]`, with its
+    /// remainder's, `entries[own..]`, by label, given that each run is sorted
+    /// already. A label both name is listed once, as the row's own (design.md
+    /// "Hidden Row Instances", "Row Union Normalization").
+    fn mergeSortedRow(comptime Entry: type, allocator: Allocator, store: *const types.Store, entries: *std.ArrayList(Entry), own: usize) Allocator.Error!void {
+        const items = entries.items;
         if (own == 0 or own == items.len) return;
         if (store.nameLessThan(items[own - 1].name, items[own].name)) return;
-        const first = try allocator.dupe(types.Field, items[0..own]);
+        const first = try allocator.dupe(Entry, items[0..own]);
         defer allocator.free(first);
         var left: usize = 0;
         var right: usize = own;
@@ -4115,7 +4115,7 @@ pub const Program = struct {
                 right += 1;
             }
         }
-        fields.shrinkRetainingCapacity(merged);
+        entries.shrinkRetainingCapacity(merged);
     }
 
     fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId) Allocator.Error!TypeId {
@@ -4242,7 +4242,7 @@ pub const Program = struct {
                         .record => |ext_record| {
                             const own = fields.items.len;
                             try fields.appendSlice(gpa, self.store.fieldSpan(ext_record.fields));
-                            try mergeSortedFields(allocator, &self.store, fields, own);
+                            try mergeSortedRow(types.Field, allocator, &self.store, fields, own);
                             ext = ext_record.ext.get();
                         },
                         .variable => {},
@@ -4280,26 +4280,20 @@ pub const Program = struct {
                         at += tag.payloads.len;
                     }
                     var ext: ?TypeId = if (tag_union.ext) |ext| read.of(ext) else null;
+                    // The row's own tags stay sorted by label under
+                    // substitution, and so do the remainder's, so a
+                    // remainder that substituted to a tag union merges in.
                     if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                         .tag_union => |ext_union| {
                             for (self.store.tagSpan(ext_union.tags)) |tag| {
-                                const named = for (own) |known| {
-                                    if (known.name == tag.name and known.payloads.len == tag.payloads.len) break true;
-                                } else false;
-                                if (!named) try tags.append(gpa, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+                                try tags.append(gpa, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
                             }
+                            try mergeSortedRow(types.TagInput, allocator, &self.store, tags, own.len);
                             ext = ext_union.ext;
                         },
                         .variable => {},
                         .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder substituted to a non-tag type"),
                     };
-                    // The row's own tags stay sorted by label under
-                    // substitution.
-                    if (tags.items.len != own.len) std.mem.sort(types.TagInput, tags.items, &self.store, struct {
-                        fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
-                            return s.nameLessThan(a.name, b.name);
-                        }
-                    }.lessThan);
                     break :blk try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = ext, .tail_node = switch (tail_nodes) {
                         .keep => self.store.tailNode(frame.ty),
                         .strip => null,
