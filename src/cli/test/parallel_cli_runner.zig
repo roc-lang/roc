@@ -804,6 +804,7 @@ const CustomCase = enum {
     build_default_app_interpreter_args,
     build_interpreter_owns_intermediates,
     llvm_objects_leave_only_roc_symbols,
+    llvm_split_build_is_reproducible,
     issue_13939_aarch64_elf_bti,
     issue_13939_aarch64_elf_bti_executables,
     build_glibc_target_non_linux_error,
@@ -1039,6 +1040,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .constant_pool_keeps_reached_constants_once,
         .undefined_provides_reported,
         .llvm_objects_leave_only_roc_symbols,
+        .llvm_split_build_is_reproducible,
         .issue_13939_aarch64_elf_bti,
         .issue_13939_aarch64_elf_bti_executables,
         => .cross_targets,
@@ -7044,6 +7046,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default-platform executable receives args (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_default_app_interpreter_args } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build writes intermediates only to its own scratch directory (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_interpreter_owns_intermediates } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=speed and --opt=size objects call only private runtime routines and leave only roc_ symbols for every native target", .timeout_ms = 600_000, .body = .{ .custom = .llvm_objects_leave_only_roc_symbols } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13180: an --opt=speed app large enough to split builds to the same bytes for any --jobs and with --timings, and each piece defines its private runtime", .timeout_ms = 600_000, .body = .{ .custom = .llvm_split_build_is_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13939: roc build --opt=speed aarch64 ELF objects carry BTI landing pads and the GNU BTI property", .body = .{ .custom = .issue_13939_aarch64_elf_bti } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13939: aarch64 Linux executables from every build path claim BTI and run with it enforced", .body = .{ .custom = .issue_13939_aarch64_elf_bti_executables } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with file not found error", .body = .{ .command = .{ .args = &.{"build"}, .roc_file = "nonexistent_file.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "FileNotFound" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "Failed" } } }} } } },
@@ -8982,6 +8985,7 @@ fn runCustomCase(
         .build_default_app_interpreter_args => customBuildDefaultAppArgs(io, allocator, &env, &timer, timeout_ms, .interpreter, null),
         .build_interpreter_owns_intermediates => customBuildInterpreterOwnsIntermediates(io, allocator, &env, &timer, timeout_ms),
         .llvm_objects_leave_only_roc_symbols => customLlvmObjectsLeaveOnlyRocSymbols(io, allocator, &env, &timer, timeout_ms),
+        .llvm_split_build_is_reproducible => customLlvmSplitBuildIsReproducible(io, allocator, &env, &timer, timeout_ms),
         .issue_13939_aarch64_elf_bti => customAarch64ElfBti(io, allocator, &env, &timer, timeout_ms),
         .issue_13939_aarch64_elf_bti_executables => customAarch64ElfBtiExecutables(io, allocator, &env, &timer, timeout_ms),
         .build_glibc_target_non_linux_error => customGlibcTargetNonLinux(io, allocator, &env, &timer, timeout_ms),
@@ -20044,20 +20048,144 @@ const LlvmOpt = enum { speed, size };
 
 /// The single kept app object a `--keep-temp` build for `target` and `opt` left under `cache_path`.
 fn findKeptLlvmAppObject(io: std.Io, allocator: Allocator, cache_path: []const u8, target: []const u8, opt: LlvmOpt) CliRunnerError!?[]const u8 {
+    const found = try findKeptLlvmAppObjects(io, allocator, cache_path, target, opt);
+    return if (found.len == 1) found[0] else null;
+}
+
+/// Every kept app object a `--keep-temp` build for `target` and `opt` left under `cache_path`.
+fn findKeptLlvmAppObjects(io: std.Io, allocator: Allocator, cache_path: []const u8, target: []const u8, opt: LlvmOpt) CliRunnerError![]const []const u8 {
     const prefix = try std.fmt.allocPrint(allocator, "roc_app_llvm_{s}_{s}_", .{ target, @tagName(opt) });
     var cache_dir = try std.Io.Dir.cwd().openDir(io, cache_path, .{ .iterate = true });
     defer cache_dir.close(io);
     var walker = try cache_dir.walk(allocator);
     defer walker.deinit();
-    var found: ?[]const u8 = null;
+    var found: std.ArrayList([]const u8) = .empty;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.startsWith(u8, entry.basename, prefix)) continue;
         // The kept directory also holds the object's bitcode under the same name.
         if (!std.mem.endsWith(u8, entry.basename, ".o")) continue;
-        if (found != null) return null;
-        found = try std.fs.path.join(allocator, &.{ cache_path, entry.path });
+        try found.append(allocator, try std.fs.path.join(allocator, &.{ cache_path, entry.path }));
     }
-    return found;
+    return found.items;
+}
+
+/// How many functions the generated app of `customLlvmSplitBuildIsReproducible`
+/// has, enough for LLVM to compile it in several pieces.
+const split_app_function_count = 400;
+
+/// Source of an app whose every function builds a string in a loop, and the
+/// output it prints when run with `arg_count` arguments.
+fn splitAppSource(allocator: Allocator, arg_count: usize) CliRunnerError!struct { source: []const u8, stdout: []const u8 } {
+    var source: std.ArrayList(u8) = .empty;
+    var stdout: std.ArrayList(u8) = .empty;
+    try source.appendSlice(allocator, "main! = |args| {\n\tn = args.len()\n");
+    for (0..split_app_function_count) |index| {
+        try source.print(allocator, "\techo!(f{d}(n))\n", .{index});
+    }
+    try source.appendSlice(allocator, "\tOk({})\n}\n");
+    for (0..split_app_function_count) |index| {
+        try source.print(allocator,
+            \\
+            \\f{[index]d} : U64 -> Str
+            \\f{[index]d} = |n| {{
+            \\	var $out = "f{[index]d}"
+            \\	var $i = 0
+            \\	while $i < n {{
+            \\		$out = $out.concat(" ").concat(($i + {[index]d}).to_str()).concat(",").concat(($i * {[index]d}).to_str())
+            \\		$i = $i + 1
+            \\	}}
+            \\	$out
+            \\}}
+            \\
+        , .{ .index = index });
+        try stdout.print(allocator, "f{d}", .{index});
+        for (0..arg_count) |i| try stdout.print(allocator, " {d},{d}", .{ i + index, i * index });
+        try stdout.append(allocator, '\n');
+    }
+    return .{ .source = source.items, .stdout = stdout.items };
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/13180.
+///
+/// LLVM compiles a large app in pieces, on several threads. How many threads
+/// there are, and whether the build is timed, must change nothing in the
+/// executable, and every piece must bind the calls LLVM's code generator
+/// introduces to routines of its own rather than leave them to the platform.
+fn customLlvmSplitBuildIsReproducible(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const run_args = [_][]const u8{ "a", "b" };
+    const app = splitAppSource(allocator, run_args.len + 1) catch |err|
+        return customInfraFailure(allocator, timer, "failed to generate the app: {}", .{err});
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13180_split.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = app.source }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    const builds = [_]struct { name: []const u8, options: []const []const u8 }{
+        .{ .name = "jobs1", .options = &.{ "--jobs=1", "--keep-temp" } },
+        .{ .name = "jobs7", .options = &.{"--jobs=7"} },
+        .{ .name = "timed", .options = &.{ "--jobs=7", "--timings" } },
+    };
+    var first: ?[]const u8 = null;
+    for (builds) |build| {
+        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, build.name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        const args = std.mem.concat(allocator, []const u8, &.{ &.{ "build", "--opt=speed", "--no-cache", out_arg }, build.options }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate arguments: {}", .{err});
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = args,
+            .roc_file = app_path,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, executable_path, allocator, .unlimited) catch |err|
+            return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ executable_path, err });
+        if (first) |expected| {
+            if (!std.mem.eql(u8, expected, bytes)) {
+                return customFailure(allocator, timer, "the {s} build's executable differs from the {s} build's", .{ build.name, builds[0].name });
+            }
+            continue;
+        }
+        first = bytes;
+
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &([_][]const u8{executable_path} ++ run_args), env.dirs.work_dir, .{
+            .args = &.{},
+            .stdout_exact = app.stdout,
+            .stderr_exact = "",
+        })) |failure| return failure;
+
+        const target = llvmRuntimeHostTarget() orelse continue;
+        const object_paths = findKeptLlvmAppObjects(io, allocator, env.dirs.roc_cache_dir, target, .speed) catch |err|
+            return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err});
+        if (object_paths.len < 2) {
+            return customFailure(allocator, timer, "expected the app to compile in several pieces, found {d} kept app objects", .{object_paths.len});
+        }
+        for (object_paths) |object_path| {
+            const object_bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
+                return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+            const object = object_symbols.read(allocator, object_bytes) catch |err|
+                return customFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+            for (object.undefined) |name| {
+                // The pieces reach each other's definitions under names that end in a hash of the program's exports.
+                if (!std.mem.startsWith(u8, name, "roc_") and std.mem.find(u8, name, ".llvm.") == null) {
+                    return customFailure(allocator, timer, "{s} leaves {s} for its platform to supply", .{ object_path, name });
+                }
+            }
+            if (!object.definesLocally("memcpy")) {
+                return customFailure(allocator, timer, "{s} does not define memcpy locally", .{object_path});
+            }
+        }
+    }
+    return null;
 }
 
 /// LLVM's code generator lowers some operations to calls (block copies and

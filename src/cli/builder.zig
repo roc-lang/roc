@@ -140,9 +140,11 @@ pub const CompileConfig = struct {
     /// When non-null, LLVM times each pass and code generation stage, and its
     /// report is written here.
     time_report: ?*TimeReport = null,
-    /// Above 1, code generation of a large module splits across this many
-    /// threads, writing `output_path` and then `extra_output_paths` in order.
-    /// `objects_written` receives how many of those paths hold objects.
+    /// When `extra_output_paths` is not empty, a large module splits after
+    /// inlining into as many as one piece per path, `output_path` first, which
+    /// are optimized and compiled on up to `codegen_threads` threads.
+    /// `objects_written` receives how many of the paths, in order, hold
+    /// objects. The thread count changes nothing in any of them.
     codegen_threads: u32 = 1,
     extra_output_paths: []const [:0]const u8 = &.{},
     objects_written: ?*usize = null,
@@ -236,8 +238,8 @@ const ZigLLVMEmitOptions = extern struct {
     coverage: ZigLLVMCoverageOptions,
     no_target_libcalls: bool,
     lower_memory_intrinsics_to_loops: bool,
-    /// See `ZigLLVMEmitOptions` in zig_llvm.h: with `codegen_threads` above 1,
-    /// code generation of a large module may write extra objects.
+    /// See `ZigLLVMEmitOptions` in zig_llvm.h: a large module may split into
+    /// one object for `bin_filename` and one for each of these.
     extra_bin_filenames: ?[*]const [*:0]const u8 = null,
     extra_bin_filename_count: c_uint = 0,
     codegen_threads: c_uint = 1,

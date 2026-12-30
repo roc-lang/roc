@@ -15,6 +15,7 @@
 #pragma GCC diagnostic ignored "-Winit-list-lifetime"
 #endif
 
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -22,6 +23,7 @@
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -30,6 +32,7 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -65,13 +68,17 @@
 #include <llvm/Transforms/IPO.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/GlobalOpt.h>
+#include <llvm/Transforms/IPO/MergeFunctions.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/Instrumentation/SanitizerCoverage.h>
 #include <llvm/Transforms/Scalar.h>
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/AddDiscriminators.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/LowerMemIntrinsics.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
 #include <llvm/Transforms/Utils/SplitModule.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -343,10 +350,11 @@ static bool openEmitFile(const char *filename, std::unique_ptr<raw_fd_ostream> &
     return false;
 }
 
-// Code generation of a large module splits across threads: the optimized
-// module is cut into partitions with LLVM's SplitModule, and each partition is
-// compiled to its own object, in its own LLVMContext, by a pool of worker
-// threads. The partitions link back together as ordinary objects.
+// A large module splits across threads: once every step that needs the whole
+// module has run, it is cut into partitions with LLVM's SplitModule, and each
+// partition is optimized and compiled to its own object, in its own
+// LLVMContext, by a pool of worker threads. The partitions link back together
+// as ordinary objects.
 //
 // A partition holds roughly this many IR instructions at least, so a small
 // module, whose code generation is quick anyway, is not split at all.
@@ -394,13 +402,341 @@ static void renameLocalsForSplit(Module &module) {
     for (GlobalIFunc &ifunc : module.ifuncs()) rename(ifunc);
 }
 
-// Splits `module` into `partitions` objects and compiles them on up to
-// `threads` threads. Partition 0 is written to `dest_bin` and partition i to
-// `extra_bin_filenames[i - 1]`.
-static bool emitPartitionedObjects(TargetMachine &target_machine, Module &module, unsigned partitions,
-    unsigned threads, raw_pwrite_stream &dest_bin, const char *const *extra_bin_filenames, char **error_message)
-{
+// The definitions every partition carries a private copy of: the routines
+// `llvm.compiler.used` keeps, and everything their definitions refer to. The
+// code generator calls those routines by name, so a call it introduces binds
+// inside the object only when the object defines the routine under that name.
+struct SharedDefinitions {
+    // A module defining each of them with external linkage; empty when the
+    // module being split keeps nothing.
+    SmallString<0> bitcode;
+    // The routines `llvm.compiler.used` names.
+    std::vector<std::string> kept;
+    // Every definition in `bitcode`, `kept` included.
+    std::vector<std::string> all;
+};
+
+// Moves the definitions described above out of `module`, which is left
+// declaring the ones it refers to, and renames every other local for the split.
+static SharedDefinitions takeSharedDefinitions(Module &module) {
+    SharedDefinitions result;
+    SmallVector<GlobalValue *, 32> kept;
+    collectUsedGlobalVariables(module, kept, /*CompilerUsed=*/true);
+    if (GlobalVariable *used = module.getGlobalVariable("llvm.compiler.used")) used->eraseFromParent();
+
+    SetVector<GlobalValue *> shared(kept.begin(), kept.end());
+    for (size_t i = 0; i < shared.size(); i++) {
+        SmallVector<const Value *, 32> operands;
+        SmallPtrSet<const Value *, 32> seen;
+        auto visit = [&](const Value *value) {
+            if (isa<Constant>(value) && seen.insert(value).second) operands.push_back(value);
+        };
+        if (auto *function = dyn_cast<Function>(shared[i])) {
+            for (const Use &use : function->operands()) visit(use.get());
+            for (Instruction &instruction : instructions(function))
+                for (const Use &use : instruction.operands()) visit(use.get());
+        } else {
+            for (const Use &use : shared[i]->operands()) visit(use.get());
+        }
+        while (!operands.empty()) {
+            const Value *value = operands.pop_back_val();
+            if (auto *global = dyn_cast<GlobalValue>(value)) {
+                if (!global->isDeclaration()) shared.insert(const_cast<GlobalValue *>(global));
+            } else {
+                for (const Use &use : cast<Constant>(value)->operands()) visit(use.get());
+            }
+        }
+    }
+
+    std::vector<std::string> kept_names;
+    for (GlobalValue *value : kept) kept_names.push_back(value->getName().str());
     renameLocalsForSplit(module);
+    // The code generator knows the kept routines by their own names.
+    for (size_t i = 0; i < kept.size(); i++) kept[i]->setName(kept_names[i]);
+    if (shared.empty()) return result;
+
+    for (GlobalValue *value : shared) {
+        result.all.push_back(value->getName().str());
+        value->setLinkage(GlobalValue::ExternalLinkage);
+        if (auto *object = dyn_cast<GlobalObject>(value)) object->setComdat(nullptr);
+    }
+    result.kept = std::move(kept_names);
+
+    ValueToValueMapTy value_map;
+    std::unique_ptr<Module> definitions = CloneModule(module, value_map, [&](const GlobalValue *value) {
+        return shared.contains(const_cast<GlobalValue *>(value));
+    });
+    for (Function &function : make_early_inc_range(*definitions))
+        if (function.isDeclaration() && function.use_empty()) function.eraseFromParent();
+    for (GlobalVariable &global : make_early_inc_range(definitions->globals()))
+        if (global.isDeclaration() && global.use_empty()) global.eraseFromParent();
+    raw_svector_ostream stream(result.bitcode);
+    WriteBitcodeToFile(*definitions, stream);
+
+    for (GlobalValue *value : shared) {
+        if (auto *function = dyn_cast<Function>(value)) {
+            function->deleteBody();
+        } else if (auto *global = dyn_cast<GlobalVariable>(value)) {
+            global->setInitializer(nullptr);
+        } else {
+            // A declaration is never an alias, so an equivalent one replaces it.
+            GlobalObject *declaration;
+            if (auto *type = dyn_cast<FunctionType>(value->getValueType())) {
+                declaration = Function::Create(type, GlobalValue::ExternalLinkage, value->getAddressSpace(), "", &module);
+            } else {
+                declaration = new GlobalVariable(module, value->getValueType(), /*isConstant=*/false,
+                    GlobalValue::ExternalLinkage, nullptr, "", nullptr, GlobalValue::NotThreadLocal,
+                    value->getAddressSpace());
+            }
+            declaration->takeName(value);
+            value->replaceAllUsesWith(declaration);
+            value->eraseFromParent();
+        }
+    }
+    return result;
+}
+
+// Gives `partition` its own private copy of the shared definitions.
+static bool addSharedDefinitions(Module &partition, const SharedDefinitions &shared, std::string &error) {
+    if (shared.bitcode.empty()) return false;
+    auto definitions = parseBitcodeFile(
+        MemoryBufferRef(StringRef(shared.bitcode.data(), shared.bitcode.size()), "roc_codegen_shared"),
+        partition.getContext());
+    if (!definitions) {
+        error = toString(definitions.takeError());
+        return true;
+    }
+    if (Linker::linkModules(partition, std::move(*definitions))) {
+        error = "failed to link the private runtime into a code generation partition";
+        return true;
+    }
+    for (const std::string &name : shared.all) partition.getNamedValue(name)->setLinkage(GlobalValue::InternalLinkage);
+    SmallVector<GlobalValue *, 32> kept;
+    for (const std::string &name : shared.kept) kept.push_back(partition.getNamedValue(name));
+    appendToCompilerUsed(partition, kept);
+    return false;
+}
+
+// One module's optimizer: LLVM's pass builder and analyses for `module`,
+// configured for an emit call.
+//
+// The optimization pipeline runs in two halves. Simplification needs the whole
+// module: it holds every interprocedural step, inlining above all. What
+// follows (vectorization, unrolling and the cleanup around them) works on one
+// function at a time, so a split module runs that half per partition.
+class ModuleOptimizer {
+    TargetMachine &target_machine;
+    Module &module;
+    const ZigLLVMEmitOptions &options;
+    const OptimizationLevel level;
+    const bool unroll_loops;
+    PipelineTuningOptions tuning;
+    TargetLibraryInfoImpl library_info;
+    PassBuilder pass_builder;
+    LoopAnalysisManager loop_am;
+    FunctionAnalysisManager function_am;
+    CGSCCAnalysisManager cgscc_am;
+    ModuleAnalysisManager module_am;
+
+    static PipelineTuningOptions tuningFor(const ZigLLVMEmitOptions &options) {
+        PipelineTuningOptions tuning;
+        // Loop unrolling is scheduled explicitly rather than by the pipeline: full
+        // unrolling keeps its place in the simplification pipeline (see the loop
+        // optimizer callback below), while runtime unrolling runs after the second
+        // vectorization attempt. The pipeline's own runtime unroll would run before
+        // that attempt, and a loop the vectorizer first sees already unrolled is
+        // vectorized as interleaved strided groups, spending a shuffle sequence
+        // per vector on a loop whose iterations are plain lane arithmetic.
+        tuning.LoopUnrolling = false;
+        tuning.SLPVectorization = !options.is_debug;
+        tuning.LoopVectorization = false; // https://github.com/llvm/llvm-project/issues/186922
+        tuning.LoopInterleaving = !options.is_debug;
+        tuning.MergeFunctions = !options.is_debug;
+        return tuning;
+    }
+
+public:
+    ModuleOptimizer(TargetMachine &target_machine, Module &module, const ZigLLVMEmitOptions &options,
+        PassInstrumentationCallbacks *instrumentation)
+        : target_machine(target_machine), module(module), options(options),
+          level(toLLVMOptimizationLevel(options.ir_opt_level)), unroll_loops(!options.is_debug),
+          tuning(tuningFor(options)), library_info(Triple(module.getTargetTriple())),
+          pass_builder(&target_machine, tuning, std::nullopt, instrumentation)
+    {
+        // Register the AA manager first so that our version is the one used
+        function_am.registerPass([&] {
+          return pass_builder.buildDefaultAAPipeline();
+        });
+
+        if (options.no_target_libcalls) {
+            library_info.disableAllFunctions();
+        }
+        // Compiled Roc code may call only the C routines its own private runtime
+        // or its provider defines (`shim_symbols.llvm_private_runtime_set`,
+        // `c_memory_set` and `c_math_set`). Darwin's pattern fills are not among
+        // them: neither the private runtime, the freestanding default platform,
+        // nor the compiler's in-process loader defines them.
+        library_info.setUnavailable(LibFunc_memset_pattern4);
+        library_info.setUnavailable(LibFunc_memset_pattern8);
+        library_info.setUnavailable(LibFunc_memset_pattern16);
+        function_am.registerPass([&] { return TargetLibraryAnalysis(library_info); });
+
+        // Initialize the AnalysisManagers
+        pass_builder.registerModuleAnalyses(module_am);
+        pass_builder.registerCGSCCAnalyses(cgscc_am);
+        pass_builder.registerFunctionAnalyses(function_am);
+        pass_builder.registerLoopAnalyses(loop_am);
+        pass_builder.crossRegisterProxies(loop_am, function_am, cgscc_am, module_am);
+
+        pass_builder.registerPipelineStartEPCallback([](ModulePassManager &module_pm, OptimizationLevel) {
+            // Verify the input
+            if (assertions_on) {
+                module_pm.addPass(VerifierPass());
+            }
+
+            module_pm.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
+        });
+
+        // `LoopUnrolling = false` limits the simplification pipeline's full unroll
+        // to loops whose metadata forces it. This callback runs immediately before
+        // that pass, so adding an unrestricted full unroll here restores it at the
+        // same position.
+        pass_builder.registerLoopOptimizerEndEPCallback([this](LoopPassManager &loop_pm, OptimizationLevel level) {
+            if (unroll_loops) {
+                loop_pm.addPass(LoopFullUnrollPass(level.getSpeedupLevel(), /*OnlyWhenForced=*/false, tuning.ForgetAllSCEVInLoopUnroll));
+            }
+        });
+
+        pass_builder.registerOptimizerEarlyEPCallback([this](ModulePassManager &module_pm, OptimizationLevel, ThinOrFullLTOPhase) {
+            if (this->options.is_debug) {
+                // Code coverage instrumentation.
+                if (this->options.sancov) {
+                    module_pm.addPass(SanitizerCoveragePass(getSanCovOptions(this->options.coverage)));
+                }
+
+                // Thread sanitizer
+                if (this->options.tsan) {
+                    module_pm.addPass(ModuleThreadSanitizerPass());
+                    module_pm.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
+                }
+            }
+        });
+
+        pass_builder.registerOptimizerLastEPCallback([this](ModulePassManager &module_pm, OptimizationLevel, ThinOrFullLTOPhase) {
+            if (!this->options.is_debug) {
+                // Thread sanitizer
+                if (this->options.tsan) {
+                    module_pm.addPass(ModuleThreadSanitizerPass());
+                    module_pm.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
+                }
+            }
+
+            // Verify the output
+            if (assertions_on) {
+                module_pm.addPass(VerifierPass());
+            }
+        });
+    }
+
+    // Runs the half of the pipeline that needs the whole module.
+    void simplify() {
+        ModulePassManager module_pm;
+        if (level == OptimizationLevel::O0) {
+            module_pm = pass_builder.buildO0DefaultPipeline(level, static_cast<ThinOrFullLTOPhase>(options.lto));
+        } else if (options.lto) {
+            module_pm = pass_builder.buildLTOPreLinkDefaultPipeline(level);
+        } else {
+            pass_builder.invokePipelineStartEPCallbacks(module_pm, level);
+            module_pm.addPass(pass_builder.buildModuleSimplificationPipeline(level, ThinOrFullLTOPhase::None));
+        }
+        module_pm.run(module, module_am);
+    }
+
+    // Runs the interprocedural steps that open the second half, before a split
+    // hides one partition's definitions from another.
+    void prepareSplit() {
+        ModulePassManager module_pm;
+        module_pm.addPass(GlobalOptPass());
+        module_pm.addPass(GlobalDCEPass());
+        module_pm.addPass(MergeFunctionsPass());
+        module_pm.run(module, module_am);
+    }
+
+    // Runs the other half. Returns whether it failed, with the reason in `error`.
+    bool optimize(std::string &error) {
+        if (level != OptimizationLevel::O0 && !options.lto) {
+            ModulePassManager module_pm = pass_builder.buildModuleOptimizationPipeline(level, ThinOrFullLTOPhase::None);
+            module_pm.run(module, module_am);
+        }
+
+        // A second vectorization attempt. Roc emits list bounds and uniqueness
+        // checks as ordinary calls, so a loop that will end up as pure lane
+        // arithmetic still holds a call when the pipeline's vectorizer runs, and
+        // only the later passes that prove the check redundant leave it in a
+        // shape a vectorizer would take. Running one after those passes catches
+        // the loops the first attempt could not see.
+        if (level != OptimizationLevel::O0) {
+            FunctionPassManager revectorize_pm;
+            revectorize_pm.addPass(LoopVectorizePass());
+            revectorize_pm.addPass(SLPVectorizerPass());
+            revectorize_pm.addPass(InstCombinePass());
+            revectorize_pm.addPass(SimplifyCFGPass());
+            // Runtime unrolling follows vectorization, as in LLVM's default
+            // pipeline, with the cleanup that pipeline runs after it.
+            if (unroll_loops) {
+                revectorize_pm.addPass(LoopUnrollPass(LoopUnrollOptions(level.getSpeedupLevel(), /*OnlyWhenForced=*/false, tuning.ForgetAllSCEVInLoopUnroll)));
+                revectorize_pm.addPass(SROAPass(SROAOptions::PreserveCFG));
+                revectorize_pm.addPass(InstCombinePass());
+                revectorize_pm.addPass(SimplifyCFGPass());
+            }
+            runOnFunctions(revectorize_pm);
+        }
+
+        if (options.lower_memory_intrinsics_to_loops) {
+            FunctionPassManager lower_mem_pm;
+            lower_mem_pm.addPass(LowerMemoryIntrinsicsPass(target_machine.getTargetIRAnalysis()));
+            runOnFunctions(lower_mem_pm);
+
+            if (assertions_on) {
+                raw_string_ostream verify_stream(error);
+                if (verifyModule(module, &verify_stream)) return true;
+            }
+        }
+
+        // Code coverage instrumentation for non-debug builds runs after the late
+        // vectorization and unrolling pass so coverage counters and trace calls do
+        // not block vectorization or get duplicated by unrolling. Debug builds
+        // instrument early via OptimizerEarlyEPCallback.
+        if (!options.is_debug && options.sancov) {
+            module_am.invalidate(module, PreservedAnalyses::none());
+            ModulePassManager sancov_pm;
+            sancov_pm.addPass(SanitizerCoveragePass(getSanCovOptions(options.coverage)));
+            if (assertions_on) {
+                sancov_pm.addPass(VerifierPass());
+            }
+            sancov_pm.run(module, module_am);
+        }
+        return false;
+    }
+
+private:
+    void runOnFunctions(FunctionPassManager &function_pm) {
+        for (Function &function : module) {
+            if (!function.isDeclaration()) {
+                function_pm.run(function, function_am);
+            }
+        }
+    }
+};
+
+// Splits `module`, which has been simplified, into `partitions` objects, and
+// optimizes and compiles them on up to `threads` threads. Partition 0 is
+// written to `dest_bin` and partition i to `extra_bin_filenames[i - 1]`.
+static bool emitPartitionedObjects(TargetMachine &target_machine, Module &module, unsigned partitions,
+    unsigned threads, const ZigLLVMEmitOptions &options, PassInstrumentationCallbacks *instrumentation,
+    raw_pwrite_stream &dest_bin, char **error_message)
+{
+    const SharedDefinitions shared = takeSharedDefinitions(module);
 
     // Each partition shares the module's context, so it is serialized here and
     // parsed into a fresh context on whichever worker compiles it.
@@ -425,12 +761,19 @@ static bool emitPartitionedObjects(TargetMachine &target_machine, Module &module
                 errors[i] = toString(parsed.takeError());
                 continue;
             }
+            bitcodes[i] = SmallString<0>();
+            Module &partition = **parsed;
+            if (addSharedDefinitions(partition, shared, errors[i])) continue;
             std::unique_ptr<TargetMachine> machine(target_machine.getTarget().createTargetMachine(
                 target_machine.getTargetTriple(), target_machine.getTargetCPU(),
                 target_machine.getTargetFeatureString(), target_machine.Options,
                 target_machine.getRelocationModel(), target_machine.getCodeModel(),
                 target_machine.getOptLevel()));
             machine->setO0WantsFastISel(target_machine.getO0WantsFastISel());
+            {
+                ModuleOptimizer optimizer(*machine, partition, options, instrumentation);
+                if (optimizer.optimize(errors[i])) continue;
+            }
             raw_svector_ostream stream(objects[i]);
             legacy::PassManager pass_manager;
             pass_manager.add(createTargetTransformInfoWrapperPass(machine->getTargetIRAnalysis()));
@@ -438,8 +781,7 @@ static bool emitPartitionedObjects(TargetMachine &target_machine, Module &module
                 errors[i] = "TargetMachine can't emit an object file";
                 continue;
             }
-            pass_manager.run(**parsed);
-            bitcodes[i] = SmallString<0>();
+            pass_manager.run(partition);
         }
     };
     const unsigned worker_count = threads < partitions ? threads : partitions;
@@ -458,7 +800,7 @@ static bool emitPartitionedObjects(TargetMachine &target_machine, Module &module
     dest_bin.write(objects[0].data(), objects[0].size());
     for (size_t i = 1; i < objects.size(); i++) {
         std::unique_ptr<raw_fd_ostream> file;
-        if (openEmitFile(extra_bin_filenames[i - 1], file, error_message)) return true;
+        if (openEmitFile(options.extra_bin_filenames[i - 1], file, error_message)) return true;
         file->write(objects[i].data(), objects[i].size());
         file->close();
         if (file->has_error()) {
@@ -502,229 +844,56 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
 
     Module &llvm_module = *unwrap(module_ref);
 
-    // Code generation splits only for a plain object: the other outputs, debug
-    // info and the time report all assume one module and one code generation run.
+    // A module splits only for a plain object: the other outputs and debug
+    // info all assume one module and one code generation run.
     const unsigned max_partitions = (allow_partitions && dest_bin && !options->lto && !dest_asm &&
-        !dest_bitcode && options->llvm_ir_filename == nullptr && !options->is_debug &&
-        options->time_report_out == nullptr && options->codegen_threads > 1)
+        !dest_bitcode && options->llvm_ir_filename == nullptr && !options->is_debug && !options->sancov)
         ? options->extra_bin_filename_count + 1 : 1;
-    unsigned partitions = 1;
-
-    // Pipeline configurations
-    const OptimizationLevel opt_level = toLLVMOptimizationLevel(options->ir_opt_level);
-    PipelineTuningOptions pipeline_opts;
-    // Loop unrolling is scheduled explicitly rather than by the pipeline: full
-    // unrolling keeps its place in the simplification pipeline (see the loop
-    // optimizer callback below), while runtime unrolling runs after the second
-    // vectorization attempt. The pipeline's own runtime unroll would run before
-    // that attempt, and a loop the vectorizer first sees already unrolled is
-    // vectorized as interleaved strided groups, spending a shuffle sequence
-    // per vector on a loop whose iterations are plain lane arithmetic.
-    const bool unroll_loops = !options->is_debug;
-    pipeline_opts.LoopUnrolling = false;
-    pipeline_opts.SLPVectorization = !options->is_debug;
-    pipeline_opts.LoopVectorization = false; // https://github.com/llvm/llvm-project/issues/186922
-    pipeline_opts.LoopInterleaving = !options->is_debug;
-    pipeline_opts.MergeFunctions = !options->is_debug;
 
     // Instrumentations
     PassInstrumentationCallbacks instr_callbacks;
     StandardInstrumentations std_instrumentations(llvm_module.getContext(), false);
     std_instrumentations.registerCallbacks(instr_callbacks);
 
-    std::optional<PGOOptions> opt_pgo_options = {};
-    PassBuilder pass_builder(&target_machine, pipeline_opts,
-                             opt_pgo_options, &instr_callbacks);
+    ModuleOptimizer optimizer(target_machine, llvm_module, *options, &instr_callbacks);
+    optimizer.simplify();
 
-    LoopAnalysisManager loop_am;
-    FunctionAnalysisManager function_am;
-    CGSCCAnalysisManager cgscc_am;
-    ModuleAnalysisManager module_am;
-
-    // Register the AA manager first so that our version is the one used
-    function_am.registerPass([&] {
-      return pass_builder.buildDefaultAAPipeline();
-    });
-
-    Triple target_triple(llvm_module.getTargetTriple());
-    auto tlii = std::make_unique<TargetLibraryInfoImpl>(target_triple);
-    if (options->no_target_libcalls) {
-        tlii->disableAllFunctions();
-    }
-    // Compiled Roc code may call only the C routines its own private runtime
-    // or its provider defines (`shim_symbols.llvm_private_runtime_set`,
-    // `c_memory_set` and `c_math_set`). Darwin's pattern fills are not among
-    // them: neither the private runtime, the freestanding default platform,
-    // nor the compiler's in-process loader defines them.
-    tlii->setUnavailable(LibFunc_memset_pattern4);
-    tlii->setUnavailable(LibFunc_memset_pattern8);
-    tlii->setUnavailable(LibFunc_memset_pattern16);
-    function_am.registerPass([&] { return TargetLibraryAnalysis(*tlii); });
-
-    // Initialize the AnalysisManagers
-    pass_builder.registerModuleAnalyses(module_am);
-    pass_builder.registerCGSCCAnalyses(cgscc_am);
-    pass_builder.registerFunctionAnalyses(function_am);
-    pass_builder.registerLoopAnalyses(loop_am);
-    pass_builder.crossRegisterProxies(loop_am, function_am, cgscc_am, module_am);
-
-    pass_builder.registerPipelineStartEPCallback([&](ModulePassManager &module_pm, OptimizationLevel level) {
-        // Verify the input
-        if (assertions_on) {
-            module_pm.addPass(VerifierPass());
+    // The number of partitions decides the bytes of the output, so it follows
+    // from the module alone, never from how many threads compile it or from
+    // whether they are being timed.
+    const unsigned partitions = codegenPartitionCount(llvm_module, max_partitions);
+    if (partitions > 1) {
+        optimizer.prepareSplit();
+        // LLVM's pass timers belong to the whole process, so a timed build runs
+        // its partitions one after another.
+        const bool timed = options->time_report_out != nullptr;
+        if (emitPartitionedObjects(target_machine, llvm_module, partitions, timed ? 1 : options->codegen_threads,
+                *options, timed ? &instr_callbacks : nullptr, *dest_bin, error_message)) {
+            return true;
         }
-
-        module_pm.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
-    });
-
-    // `LoopUnrolling = false` limits the simplification pipeline's full unroll
-    // to loops whose metadata forces it. This callback runs immediately before
-    // that pass, so adding an unrestricted full unroll here restores it at the
-    // same position.
-    pass_builder.registerLoopOptimizerEndEPCallback([&](LoopPassManager &loop_pm, OptimizationLevel level) {
-        if (unroll_loops) {
-            loop_pm.addPass(LoopFullUnrollPass(level.getSpeedupLevel(), /*OnlyWhenForced=*/false, pipeline_opts.ForgetAllSCEVInLoopUnroll));
-        }
-    });
-
-    const bool early_san = options->is_debug;
-
-    pass_builder.registerOptimizerEarlyEPCallback([&](ModulePassManager &module_pm, OptimizationLevel level, ThinOrFullLTOPhase lto_phase) {
-        if (early_san) {
-            // Code coverage instrumentation.
-            if (options->sancov) {
-                module_pm.addPass(SanitizerCoveragePass(getSanCovOptions(options->coverage)));
-            }
-
-            // Thread sanitizer
-            if (options->tsan) {
-                module_pm.addPass(ModuleThreadSanitizerPass());
-                module_pm.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
-            }
-        }
-    });
-
-    pass_builder.registerOptimizerLastEPCallback([&](ModulePassManager &module_pm, OptimizationLevel level, ThinOrFullLTOPhase lto_phase) {
-        if (!early_san) {
-            // Thread sanitizer
-            if (options->tsan) {
-                module_pm.addPass(ModuleThreadSanitizerPass());
-                module_pm.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
-            }
-        }
-
-        // Verify the output
-        if (assertions_on) {
-            module_pm.addPass(VerifierPass());
-        }
-    });
-
-    ModulePassManager module_pm;
-    // Initialize the PassManager
-    if (opt_level == OptimizationLevel::O0) {
-      module_pm = pass_builder.buildO0DefaultPipeline(opt_level, static_cast<ThinOrFullLTOPhase>(options->lto));
-    } else if (options->lto) {
-      module_pm = pass_builder.buildLTOPreLinkDefaultPipeline(opt_level);
     } else {
-      module_pm = pass_builder.buildPerModuleDefaultPipeline(opt_level);
-    }
-
-    // Unfortunately we don't have new PM for code generation
-    legacy::PassManager codegen_pm;
-    codegen_pm.add(
-      createTargetTransformInfoWrapperPass(target_machine.getTargetIRAnalysis()));
-
-    if (dest_bin && !options->lto && max_partitions == 1) {
-        if (target_machine.addPassesToEmitFile(codegen_pm, *dest_bin, nullptr, CodeGenFileType::ObjectFile)) {
-            *error_message = strdup("TargetMachine can't emit an object file");
+        std::string error;
+        if (optimizer.optimize(error)) {
+            *error_message = strdup(error.c_str());
             return true;
         }
-    }
-    if (dest_asm) {
-        if (target_machine.addPassesToEmitFile(codegen_pm, *dest_asm, nullptr, CodeGenFileType::AssemblyFile)) {
-            *error_message = strdup("TargetMachine can't emit an assembly file");
-            return true;
-        }
-    }
 
-    // Optimization phase
-    module_pm.run(llvm_module, module_am);
+        // Unfortunately we don't have new PM for code generation
+        legacy::PassManager codegen_pm;
+        codegen_pm.add(
+          createTargetTransformInfoWrapperPass(target_machine.getTargetIRAnalysis()));
 
-    // A second vectorization attempt. Roc emits list bounds and uniqueness
-    // checks as ordinary calls, so a loop that will end up as pure lane
-    // arithmetic still holds a call when the pipeline's vectorizer runs, and
-    // only the later passes that prove the check redundant leave it in a
-    // shape a vectorizer would take. Running one after those passes catches
-    // the loops the first attempt could not see.
-    if (opt_level != OptimizationLevel::O0) {
-        FunctionPassManager revectorize_pm;
-        revectorize_pm.addPass(LoopVectorizePass());
-        revectorize_pm.addPass(SLPVectorizerPass());
-        revectorize_pm.addPass(InstCombinePass());
-        revectorize_pm.addPass(SimplifyCFGPass());
-        // Runtime unrolling follows vectorization, as in LLVM's default
-        // pipeline, with the cleanup that pipeline runs after it.
-        if (unroll_loops) {
-            revectorize_pm.addPass(LoopUnrollPass(LoopUnrollOptions(opt_level.getSpeedupLevel(), /*OnlyWhenForced=*/false, pipeline_opts.ForgetAllSCEVInLoopUnroll)));
-            revectorize_pm.addPass(SROAPass(SROAOptions::PreserveCFG));
-            revectorize_pm.addPass(InstCombinePass());
-            revectorize_pm.addPass(SimplifyCFGPass());
-        }
-
-        for (Function &function : llvm_module) {
-            if (!function.isDeclaration()) {
-                revectorize_pm.run(function, function_am);
-            }
-        }
-    }
-
-    if (options->lower_memory_intrinsics_to_loops) {
-        FunctionPassManager lower_mem_pm;
-        lower_mem_pm.addPass(LowerMemoryIntrinsicsPass(target_machine.getTargetIRAnalysis()));
-
-        for (Function &function : llvm_module) {
-            if (!function.isDeclaration()) {
-                lower_mem_pm.run(function, function_am);
-            }
-        }
-
-        if (assertions_on) {
-            std::string verify_error;
-            raw_string_ostream verify_stream(verify_error);
-            if (verifyModule(llvm_module, &verify_stream)) {
-                verify_stream.flush();
-                *error_message = strdup(verify_error.c_str());
+        if (dest_bin && !options->lto) {
+            if (target_machine.addPassesToEmitFile(codegen_pm, *dest_bin, nullptr, CodeGenFileType::ObjectFile)) {
+                *error_message = strdup("TargetMachine can't emit an object file");
                 return true;
             }
         }
-    }
-
-    // Code coverage instrumentation for non-debug builds runs after the late
-    // vectorization and unrolling pass so coverage counters and trace calls do
-    // not block vectorization or get duplicated by unrolling. Debug builds
-    // instrument early via OptimizerEarlyEPCallback.
-    if (!early_san && options->sancov) {
-        module_am.invalidate(llvm_module, PreservedAnalyses::none());
-        ModulePassManager sancov_pm;
-        sancov_pm.addPass(SanitizerCoveragePass(getSanCovOptions(options->coverage)));
-        if (assertions_on) {
-            sancov_pm.addPass(VerifierPass());
-        }
-        sancov_pm.run(llvm_module, module_am);
-    }
-
-    // Code generation phase
-    partitions = codegenPartitionCount(llvm_module, max_partitions);
-    if (partitions > 1) {
-        if (emitPartitionedObjects(target_machine, llvm_module, partitions, options->codegen_threads,
-                *dest_bin, options->extra_bin_filenames, error_message)) {
-            return true;
-        }
-    } else {
-        if (max_partitions > 1 &&
-            target_machine.addPassesToEmitFile(codegen_pm, *dest_bin, nullptr, CodeGenFileType::ObjectFile)) {
-            *error_message = strdup("TargetMachine can't emit an object file");
-            return true;
+        if (dest_asm) {
+            if (target_machine.addPassesToEmitFile(codegen_pm, *dest_asm, nullptr, CodeGenFileType::AssemblyFile)) {
+                *error_message = strdup("TargetMachine can't emit an assembly file");
+                return true;
+            }
         }
         codegen_pm.run(llvm_module);
     }

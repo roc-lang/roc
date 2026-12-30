@@ -10374,18 +10374,17 @@ fn compileLlvmAppObject(
         r.begin("LLVM Optimize + Emit");
     }
 
-    // LLVM's code generation runs on one thread per module, so a large app
-    // module is split and compiled on as many threads as the rest of the build
-    // uses. It splits into more pieces than threads, so a thread that finishes
-    // early picks up another piece rather than idling. A wasm object feeds a
-    // further link step that expects exactly one object, debug info is spliced
-    // from a single object, and a fuzz build's coverage tables are registered
-    // by one module constructor per object, so those builds stay whole.
-    const codegen_threads: u32 = if (std_target.cpu.arch.isWasm() or args.debug or args.fuzz)
-        1
-    else
-        @intCast(@max(1, @min(args.max_threads orelse base.cpu_count.workerCount(), max_codegen_threads)));
-    const extra_object_paths = try ctx.arena.alloc([:0]const u8, if (codegen_threads > 1) codegen_threads * codegen_partitions_per_thread - 1 else 0);
+    // LLVM works on one thread per module, so a large app module is split after
+    // inlining, and its pieces are optimized and compiled on as many threads as
+    // the rest of the build uses. How many pieces there are decides the bytes of
+    // the output, so it depends only on the program and the options that shape
+    // its code, never on the thread count. A wasm object feeds a further link
+    // step that expects exactly one object, debug info is spliced from a single
+    // object, and a fuzz build's coverage tables are registered by one module
+    // constructor per object, so those builds stay whole.
+    const splits = !(std_target.cpu.arch.isWasm() or args.debug or args.fuzz);
+    const codegen_threads: u32 = if (splits) @intCast(@max(1, args.max_threads orelse base.cpu_count.workerCount())) else 1;
+    const extra_object_paths = try ctx.arena.alloc([:0]const u8, if (splits) max_codegen_partitions - 1 else 0);
     for (extra_object_paths, 1..) |*path, index| {
         const name = try std.fmt.allocPrint(ctx.arena, "{s}_part{d}.o", .{ object_filename[0 .. object_filename.len - ".o".len], index });
         path.* = try std.fs.path.joinZ(ctx.arena, &.{ artifact_dir, name });
@@ -10440,11 +10439,9 @@ fn compileLlvmAppObject(
     };
 }
 
-/// The most threads LLVM code generation of one module uses. Past this the
-/// pieces are small enough that splitting them costs more than it saves.
-const max_codegen_threads = 16;
-/// How many pieces LLVM code generation splits a module into per thread.
-const codegen_partitions_per_thread = 2;
+/// The most pieces LLVM splits one module into. A constant, so that the same
+/// program builds to the same bytes on every machine and with any `--jobs`.
+const max_codegen_partitions = 32;
 
 fn validateWasmStaticFunctionRelocations(
     module: *const backend.wasm.WasmModule,
