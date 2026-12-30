@@ -8175,7 +8175,9 @@ neither a variable nor such a tail. The tail itself instantiates to a variable t
 empty tag union by default, not to a finished empty tag union: a captured
 interface relation keeps an undecided type's cells apart, but copies a
 finished type as one shared cell, which two requirements could then lift into
-two nominal types. The tail is no identity variable of a
+two nominal types. A body can be lowered while a tail in it is still open, so
+Monotype types the match of a derived `map` with graph nodes, as it does a
+checked match (`lowerStructuralMapAtNode`). The tail is no identity variable of a
 scheme, so a worker takes no descriptor for it under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value

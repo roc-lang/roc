@@ -28148,6 +28148,29 @@ const BodyContext = struct {
     fn addConstructorExprAtNode(self: *BodyContext, node: NodeId, data: BodyExprData) Allocator.Error!DraftExprId {
         var layers: std.ArrayListUnmanaged(NodeId) = .empty;
         defer layers.deinit(self.allocator);
+        const structural_node = try self.constructorLayersAtNode(node, &layers);
+        var expr = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(structural_node), data);
+        while (layers.pop()) |named| {
+            expr = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(named), .{ .nominal = expr });
+        }
+        return expr;
+    }
+
+    /// Pattern counterpart to `addConstructorExprAtNode`.
+    fn addConstructorPatAtNode(self: *BodyContext, node: NodeId, data: BodyPatData) Allocator.Error!DraftPatId {
+        var layers: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer layers.deinit(self.allocator);
+        const structural_node = try self.constructorLayersAtNode(node, &layers);
+        var pat = try self.addPatWithTypeCell(DraftTypeCell.fromGraphNode(structural_node), data);
+        while (layers.pop()) |named| {
+            pat = try self.addPatWithTypeCell(DraftTypeCell.fromGraphNode(named), .{ .nominal = pat });
+        }
+        return pat;
+    }
+
+    /// Append each nominal layer of `node`, outermost first, and return the
+    /// structural node the innermost one is backed by.
+    fn constructorLayersAtNode(self: *BodyContext, node: NodeId, layers: *std.ArrayListUnmanaged(NodeId)) Allocator.Error!NodeId {
         var current = node;
         while (true) {
             const representation_node = (try self.constructorRepresentationNode(current));
@@ -28160,14 +28183,9 @@ const BodyContext = struct {
                     try layers.append(self.allocator, representation_node);
                     current = backing.node;
                 },
-                .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => break,
+                .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return current,
             }
         }
-        var expr = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(current), data);
-        while (layers.pop()) |representation_node| {
-            expr = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(representation_node), .{ .nominal = expr });
-        }
-        return expr;
     }
 
     /// Follow only producer-authored transparent alias edges to the runtime
@@ -42190,16 +42208,7 @@ const BodyContext = struct {
                     try call_ctx.instNode(plan.dispatcher_ty),
                     pre_lowered,
                 ),
-                .map => |map_plan| blk: {
-                    const callable_mono_ty = try call_ctx.resolvedTypeViewForNode(callable_node);
-                    const plan_ret_ty = functionShape(self.typeStore(), callable_mono_ty, "checked structural map plan had a non-function type").ret;
-                    break :blk try self.lowerStructuralMap("map", plan, map_plan, callable_mono_ty, plan_ret_ty, self, pre_lowered);
-                },
-                .map_effectful => |map_plan| blk: {
-                    const callable_mono_ty = try call_ctx.resolvedTypeViewForNode(callable_node);
-                    const plan_ret_ty = functionShape(self.typeStore(), callable_mono_ty, "checked structural map! plan had a non-function type").ret;
-                    break :blk try self.lowerStructuralMap("map!", plan, map_plan, callable_mono_ty, plan_ret_ty, self, pre_lowered);
-                },
+                .map, .map_effectful => |map_plan| try self.lowerStructuralMapAtNode(plan, map_plan, callable_node, pre_lowered),
             }),
         }
         const checked_result_node = if (try self.graph.containsGeneratedPrivate(plan_ret_node))
@@ -63277,50 +63286,17 @@ const BodyContext = struct {
         return expr;
     }
 
-    /// The two lowered operands of a structural derivation plus `derived_ty`,
-    /// the type being derived on, which the terminal lowering needs.
-    const StructuralBinaryOperands = struct {
-        first: DraftExprId,
-        second: DraftExprId,
-        derived_ty: Type.TypeId,
-    };
-
-    /// Lower the value and hasher operands of a structural hash dispatch,
-    /// honoring a `pre_lowered` operand at index 0 or 1. `noun` is the derivation
-    /// name used only in invariant diagnostics.
-    fn lowerStructuralBinaryOperands(
-        self: *BodyContext,
-        comptime noun: []const u8,
-        plan: static_dispatch.StaticDispatchCallPlan,
-        callable_mono_ty: Type.TypeId,
-        arg_ctx: *BodyContext,
-        pre_lowered: []const PreLoweredOperand,
-    ) Allocator.Error!StructuralBinaryOperands {
-        const plan_args = plan.argsSlice(self.view.static_dispatch_plans);
-        if (plan_args.len != 2) Common.invariant("structural " ++ noun ++ " dispatch plan must have two operands");
-        const fn_data = functionShape(self.typeStore(), callable_mono_ty, "checked structural " ++ noun ++ " target had a non-function type");
-        // The recursive operand lowering below may grow the type store, so
-        // each argument type is read afresh.
-        const arg_tys = TypeSpanReader.of(self.typeStore(), fn_data.args);
-        if (arg_tys.len != 2) Common.invariant("structural " ++ noun ++ " callable type must have two operands");
-        const first = self.preLoweredOperandAt(pre_lowered, 0) orelse
-            try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
-        const second = self.preLoweredOperandAt(pre_lowered, 1) orelse
-            try arg_ctx.lowerDispatchOperandAtType(plan_args[1], arg_tys.get(1));
-        return .{ .first = first, .second = second, .derived_ty = arg_tys.get(0) };
-    }
-
     /// Lower derived `map`/`map!` into the exhaustive tag match selected by
     /// checking. The payload-slot plan is explicit evidence; Monotype never
     /// re-runs eligibility or guesses which payload should be transformed.
-    fn lowerStructuralMap(
+    /// Deriving closed the operand's row, so its tags are known here. A
+    /// payload, or a quantified tag tail (design.md "Uncommitted Tag Tails"),
+    /// can still be open, so every part has its graph node as its type.
+    fn lowerStructuralMapAtNode(
         self: *BodyContext,
-        comptime noun: []const u8,
         plan: static_dispatch.StaticDispatchCallPlan,
         map_plan: static_dispatch.DerivedMapPlan,
-        callable_mono_ty: Type.TypeId,
-        ret_ty: Type.TypeId,
-        arg_ctx: *BodyContext,
+        callable_node: NodeId,
         pre_lowered: []const PreLoweredOperand,
     ) Allocator.Error!DraftExprId {
         switch (plan.result_mode) {
@@ -63329,82 +63305,86 @@ const BodyContext = struct {
             .value, .equality, .hash, .parser_for, .encoder_for => Common.invariant("non-map dispatch plan reached structural map lowering"),
         }
 
-        const operands = try self.lowerStructuralBinaryOperands(noun, plan, callable_mono_ty, arg_ctx, pre_lowered);
-        const input_ty = operands.derived_ty;
-        const transform_ty = try self.exprType(operands.second);
-        const transform_fn = functionShape(self.typeStore(), transform_ty, "checked derived map transform had a non-function type");
-        const transform_arg_tys = TypeSpanReader.of(self.typeStore(), transform_fn.args);
-        if (transform_arg_tys.len != 1) Common.invariant("checked derived map transform did not have one argument");
+        const callable = try self.graph.functionNodes(callable_node);
+        if (callable.args.len != 2) Common.invariant("structural map callable graph node must have two operands");
+        const input = self.preLoweredOperandAt(pre_lowered, 0) orelse
+            Common.invariant("structural map operand was not lowered before its match");
+        const transform = self.preLoweredOperandAt(pre_lowered, 1) orelse
+            Common.invariant("structural map transform was not lowered before its match");
+        const input_node = callable.args[0];
+        const transform_cell = self.exprTypeCell(transform);
+        const transform_fn = try self.graph.functionNodes(try transform_cell.toGraphNode(self.graph));
+        if (transform_fn.args.len != 1) Common.invariant("checked derived map transform did not have one argument");
 
         const selected_name = try tagName(self.nameStoreMut(), self.view, map_plan.tag);
-        const input_selected_tag = tagByName(self.typeStore(), self.nameStore(), input_ty, selected_name);
-        const output_selected_tag = tagByName(self.typeStore(), self.nameStore(), ret_ty, selected_name);
-        const input_selected_payloads = self.typeStore().span(input_selected_tag.payloads);
-        const output_selected_payloads = self.typeStore().span(output_selected_tag.payloads);
-        if (map_plan.payload_index >= input_selected_payloads.len or map_plan.payload_index >= output_selected_payloads.len) {
-            Common.invariant("checked derived map payload plan was outside the selected tag's payloads");
-        }
         const selected_index: usize = @intCast(map_plan.payload_index);
-        self.assertSameType(transform_arg_tys.get(0), GuardedList.at(input_selected_payloads, selected_index), "checked derived map transform argument differed from the selected input payload");
-        self.assertSameType(transform_fn.ret, GuardedList.at(output_selected_payloads, selected_index), "checked derived map transform result differed from the selected output payload");
+        const input_tags = (try self.graph.tagRowNodes(input_node)).tags;
+        const output_tags = (try self.graph.tagRowNodes(callable.ret)).tags;
+        const mapped_tags = try self.allocator.alloc(InstTag, input_tags.len);
+        defer self.allocator.free(mapped_tags);
+        for (input_tags, mapped_tags) |input_tag, *mapped| {
+            mapped.* = graphTagByName(output_tags, input_tag.name) orelse Common.invariant("derived map dropped a tag of its operand");
+            if (mapped.payloads.len != input_tag.payloads.len) Common.invariant("derived map changed a tag's payload arity");
+        }
 
-        const input_tags = try GuardedList.dupe(self.allocator, Type.Tag, tagUnionTags(self.typeStore(), input_ty));
-        defer self.allocator.free(input_tags);
-        const branches = try self.allocator.alloc(DraftBranch, input_tags.len);
-        defer self.allocator.free(branches);
-
-        const transform_local = try self.addLocal(self.builder.symbols.fresh(), transform_ty);
-        for (input_tags, 0..) |input_tag, branch_index| {
-            const input_payload_tys = try GuardedList.dupe(self.allocator, Type.TypeId, self.typeStore().span(input_tag.payloads));
-            defer self.allocator.free(input_payload_tys);
-            const output_tag = tagByName(self.typeStore(), self.nameStore(), ret_ty, input_tag.name);
-            const output_payload_tys = try GuardedList.dupe(self.allocator, Type.TypeId, self.typeStore().span(output_tag.payloads));
-            defer self.allocator.free(output_payload_tys);
-            if (input_payload_tys.len != output_payload_tys.len) {
-                Common.invariant("derived map changed an unselected tag's payload arity");
-            }
-
-            const payload_pats = try self.allocator.alloc(DraftPatId, input_payload_tys.len);
-            defer self.allocator.free(payload_pats);
-            const output_payloads = try self.allocator.alloc(DraftExprId, output_payload_tys.len);
-            defer self.allocator.free(output_payloads);
-            for (input_payload_tys, output_payload_tys, 0..) |input_payload_ty, output_payload_ty, payload_index| {
-                const payload_local = try self.addLocal(self.builder.symbols.fresh(), input_payload_ty);
-                payload_pats[payload_index] = try self.bindPat(payload_local, input_payload_ty);
-                const input_payload = try self.localExpr(payload_local, input_payload_ty);
+        // Every relation precedes the first expression that reads its nodes.
+        var transformed = false;
+        for (input_tags, mapped_tags) |input_tag, output_tag| {
+            for (input_tag.payloads, output_tag.payloads, 0..) |input_payload, output_payload, payload_index| {
                 if (input_tag.name == selected_name and payload_index == selected_index) {
-                    const transform = try self.localExpr(transform_local, transform_ty);
-                    output_payloads[payload_index] = try self.addExpr(.{
-                        .ty = output_payload_ty,
-                        .data = .{ .call_value = .{
-                            .callee = transform,
-                            .args = try self.addExprSpan(&.{input_payload}),
-                        } },
-                    });
+                    try self.graph.unify(transform_fn.args[0], input_payload);
+                    try self.graph.unify(transform_fn.ret, output_payload);
+                    transformed = true;
                 } else {
-                    self.assertSameType(input_payload_ty, output_payload_ty, "derived map changed an unselected payload type");
-                    output_payloads[payload_index] = input_payload;
+                    try self.graph.unify(input_payload, output_payload);
                 }
             }
+        }
+        if (!transformed) Common.invariant("checked derived map payload plan was outside the selected tag's payloads");
 
-            const body = try self.addConstructorExpr(ret_ty, .{ .tag = .{
-                .name = output_tag.name,
-                .payloads = try self.addExprSpan(output_payloads),
-            } });
-            const branch_pat = try self.addConstructorPat(input_ty, .{ .tag = .{
-                .name = input_tag.name,
-                .payloads = try self.addPatSpan(payload_pats),
-            } });
-            branches[branch_index] = .{ .pat = branch_pat, .body = body };
+        const branches = try self.allocator.alloc(DraftBranch, input_tags.len);
+        defer self.allocator.free(branches);
+        const transform_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), transform_cell, null);
+        for (input_tags, mapped_tags, branches) |input_tag, output_tag, *branch| {
+            const payload_pats = try self.allocator.alloc(DraftPatId, input_tag.payloads.len);
+            defer self.allocator.free(payload_pats);
+            const output_payloads = try self.allocator.alloc(DraftExprId, output_tag.payloads.len);
+            defer self.allocator.free(output_payloads);
+            for (input_tag.payloads, output_tag.payloads, payload_pats, output_payloads, 0..) |input_payload, output_payload, *payload_pat, *output, payload_index| {
+                const input_cell = DraftTypeCell.fromGraphNode(input_payload);
+                const payload_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), input_cell, null);
+                payload_pat.* = try self.addPatWithTypeCell(input_cell, .{ .bind = payload_local });
+                const payload = try self.addExprWithTypeCell(input_cell, .{ .local = payload_local });
+                output.* = if (input_tag.name == selected_name and payload_index == selected_index)
+                    try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(output_payload), .{ .call_value = .{
+                        .callee = try self.addExprWithTypeCell(transform_cell, .{ .local = transform_local }),
+                        .args = try self.addExprSpan(&.{payload}),
+                    } })
+                else
+                    payload;
+            }
+
+            branch.* = .{
+                .pat = try self.addConstructorPatAtNode(input_node, .{ .tag = .{
+                    .name = input_tag.name,
+                    .payloads = try self.addPatSpan(payload_pats),
+                } }),
+                .body = try self.addConstructorExprAtNode(callable.ret, .{ .tag = .{
+                    .name = output_tag.name,
+                    .payloads = try self.addExprSpan(output_payloads),
+                } }),
+            };
         }
 
-        const input_local = try self.addLocal(self.builder.symbols.fresh(), input_ty);
-        const match_expr = try self.addExpr(.{ .ty = ret_ty, .data = .{ .match_ = .{
-            .scrutinee = try self.localExpr(input_local, input_ty),
+        const input_cell = DraftTypeCell.fromGraphNode(input_node);
+        const ret_cell = DraftTypeCell.fromGraphNode(callable.ret);
+        const input_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), input_cell, null);
+        const match_expr = try self.addExprWithTypeCell(ret_cell, .{ .match_ = .{
+            .scrutinee = try self.addExprWithTypeCell(input_cell, .{ .local = input_local }),
             .branches = try self.addBranchSpan(branches),
-        } } });
-        const bind_transform = try self.wrapLet(transform_local, transform_ty, operands.second, match_expr, ret_ty);
-        return try self.wrapLet(input_local, input_ty, operands.first, bind_transform, ret_ty);
+        } });
+        const bind_transform = try self.wrapLetAtTypeCell(transform_local, transform_cell, transform, match_expr, ret_cell);
+        return try self.wrapLetAtTypeCell(input_local, input_cell, input, bind_transform, ret_cell);
     }
 
     fn lowerStructuralParser(
