@@ -12263,14 +12263,45 @@ evidence, and no later stage selects its method again.
   payloads, through any nesting of such types. An application of a nominal with
   a derived marker (`is_eq : _`) whose backing dispatches its components
   (`derivedBackingDispatches`) is itself a relation, which holds the components
-  of its backing at the application's arguments. One comparison derives each
-  application once, and a repeat links to the relation the application already
-  has, so a recursive type's derivation is a cyclic graph as finite as the
-  type's applications.
-  A component whose type is a nominal without arguments is recorded only when
-  checking recorded an instantiation of its method, which it does for every
-  method of the module being checked and for an imported one whose scheme has
-  requirements. The type of such a component can leave its method's evidence
+  of its backing at the application's arguments. A backing dispatches when it,
+  or a derived-marker nominal's backing inside it, holds a nominal with a method
+  of its own other than `Str`, `Bool`, or a builtin number type, whose methods
+  have the derived type, no `where` clause, and no reference to the module being
+  checked. `{ handlers : List(U64 -> U64) }` is therefore no more comparable
+  inside a nominal than on its own. The components of any other application are
+  its arguments and structure.
+- **Repeats.** One comparison, named by the root of its derivation lineage
+  (`Check.dispatchDerivationRoot`), derives each application once. A later
+  occurrence with structurally identical arguments, such as a recursive type
+  reached again through the `where` clause of `List`'s method, links to the
+  relation the application already has, which is evaluated by the same root and
+  fails at the same site. A recursive type's derivation is thus a cyclic graph
+  as finite as the type's applications, and a comparison of a group of mutually
+  recursive types derives as many relations as the group has components, not one
+  for each path through it. Declarations whose applications grow without end are
+  invalid (`validateNominalDeclArgumentGrowth`).
+- **Settled applications.** A later comparison skips an application whose
+  arguments are all nominal types without arguments of their own once an earlier
+  root has derived it and every relation of that root has settled without
+  rejection, selecting only derived methods, builtin methods, and imported
+  methods without requirements, none performing effects
+  (`Check.shareSettledApplications`). Such an application's components are the
+  same relations at every site, so they succeed at each, and its type determines
+  their evidence, so sealing would drop every call the skipped relations would
+  have published. Any other application is derived by each root, because a
+  failure, an effect, a reference to a method of this module, and evidence a
+  type does not determine belong to the site of the comparison.
+- **Failures.** A component's failure is reported at its root's expression, a
+  component method of the wrong type included. One root reports a type that
+  lacks `is_eq` or `to_hash` once, however many of its components reach that
+  type; each call a component's own method makes to any other method the type
+  lacks is a mistake of its own. The rules above are pinned by
+  `src/check/test/derived_component_methods_test.zig` and
+  `src/check/test/derived_comparison_test.zig`.
+- **Recorded components.** A component whose type is a nominal without
+  arguments is recorded only when checking recorded an instantiation of its
+  method, which it does for every method of the module being checked and for an
+  imported one whose scheme has requirements. The type of such a component can leave its method's evidence
   open: a method in a recursive group shares the group's requirements, and one
   that is a local function or another name for a generic function has the
   evidence of its declaration.
@@ -19230,7 +19261,13 @@ constraints that happen to become concrete during the same unification do not
 acquire that lineage. A component relation of a structural comparison or hash
 selects its target under the nearest selected edge the comparison descends
 from, so a nominal method whose requirement reaches the same nominal again
-through a structural component stays on one chain. Before selecting a target for a derived child, the
+through a structural component stays on one chain.
+
+The component relations of a derived `is_eq` or `to_hash`, which are the
+comparisons its lowered body makes, are described in Derived Comparison
+Evidence.
+
+Before selecting a target for a derived child, the
 checker computes an alpha-normalized digest of the receiver plus callable
 relation and compares it with the child's ancestor chain. Reaching the same
 digest, method name, owner environment, and exact method binding is the same
