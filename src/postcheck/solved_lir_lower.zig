@@ -1023,6 +1023,9 @@ const Lowerer = struct {
     /// immutable, so an answer never goes stale. A body worker's lane keeps
     /// its own across the bodies it lowers.
     erased_demands: collections.DenseMap(Type.TypeId, ErasedResultDemand),
+    /// Constructions already decided by `constructionDoesNoWork`. A body
+    /// worker's lane keeps its own across the bodies it lowers.
+    work_free_constructions: collections.DenseMap(Lifted.ExprId, bool),
     /// How many type lowerings are running; see `erased_demands`.
     type_lowering_depth: u32 = 0,
     /// Reused visited sets and layout node maps. A fresh map spanning old and
@@ -1204,6 +1207,8 @@ const Lowerer = struct {
         return_forwarding_locals: collections.DenseMap(LIR.LocalId, void),
         /// Erased-result demands already classified; see the lowerer's.
         erased_demands: collections.DenseMap(Type.TypeId, ErasedResultDemand),
+        /// Constructions already decided; see the lowerer's.
+        work_free_constructions: collections.DenseMap(Lifted.ExprId, bool),
         tail_call_scratch: lir_core.TailCallBuilder,
         lane_scratch: LaneScratch,
         erased_owner_states: std.ArrayList(ErasedOwnerState),
@@ -1223,6 +1228,7 @@ const Lowerer = struct {
                 .value_consumers = .empty,
                 .return_forwarding_locals = collections.DenseMap(LIR.LocalId, void).init(allocator),
                 .erased_demands = collections.DenseMap(Type.TypeId, ErasedResultDemand).init(allocator),
+                .work_free_constructions = collections.DenseMap(Lifted.ExprId, bool).init(allocator),
                 .tail_call_scratch = lir_core.TailCallBuilder.initScratch(allocator),
                 .lane_scratch = LaneScratch.init(allocator),
                 .erased_owner_states = .empty,
@@ -1235,6 +1241,7 @@ const Lowerer = struct {
             self.erased_owner_states.deinit(self.allocator);
             self.return_forwarding_locals.deinit();
             self.erased_demands.deinit();
+            self.work_free_constructions.deinit();
             self.tail_call_scratch.deinit();
             self.lane_scratch.deinit();
             self.value_consumers.deinit(self.allocator);
@@ -1263,7 +1270,7 @@ const Lowerer = struct {
         result_target: LIR.LocalId,
         result_ty: Type.TypeId,
         after_loop: LIR.CFStmtId,
-        /// How a `break` delivers a refcounted aggregate result (see `loopValueJoin`);
+        /// How a `break` delivers a tuple of refcounted values (see `loopValueJoin`);
         /// null when it writes `result_target` and continues at `after_loop`.
         done: ?ValueJoin,
         /// Some lowered `break` delivers a value through `done`.
@@ -1454,6 +1461,7 @@ const Lowerer = struct {
             .value_consumers = .empty,
             .return_forwarding_locals = collections.DenseMap(LIR.LocalId, void).init(allocator),
             .erased_demands = collections.DenseMap(Type.TypeId, ErasedResultDemand).init(allocator),
+            .work_free_constructions = collections.DenseMap(Lifted.ExprId, bool).init(allocator),
             .type_set_pool = collections.DenseMapPool(Type.TypeId, void).init(allocator),
             .layout_node_pool = collections.DenseMapPool(Type.TypeId, layout.GraphNodeId).init(allocator),
             .prep_expr_pool = collections.DenseMapPool(Lifted.ExprId, void).init(allocator),
@@ -1549,6 +1557,7 @@ const Lowerer = struct {
         self.folded_map_matches.deinit(self.allocator);
         self.return_forwarding_locals.deinit();
         self.erased_demands.deinit();
+        self.work_free_constructions.deinit();
         self.type_set_pool.deinit();
         self.layout_node_pool.deinit();
         self.prep_expr_pool.deinit();
@@ -1738,6 +1747,7 @@ const Lowerer = struct {
         self.value_consumers = .empty;
         self.return_forwarding_locals = collections.DenseMap(LIR.LocalId, void).init(self.allocator);
         self.erased_demands = collections.DenseMap(Type.TypeId, ErasedResultDemand).init(self.allocator);
+        self.work_free_constructions = collections.DenseMap(Lifted.ExprId, bool).init(self.allocator);
         self.type_lowering_depth = 0;
         self.type_set_pool = collections.DenseMapPool(Type.TypeId, void).init(self.allocator);
         self.layout_node_pool = collections.DenseMapPool(Type.TypeId, layout.GraphNodeId).init(self.allocator);
@@ -2063,6 +2073,7 @@ const Lowerer = struct {
         worker.current_return_target = null;
         worker.return_forwarding_locals = workspace.return_forwarding_locals;
         worker.erased_demands = workspace.erased_demands;
+        worker.work_free_constructions = workspace.work_free_constructions;
         worker.type_lowering_depth = 0;
         // Workers never lay out a type or classify a representation: both
         // read only what coordinator preparation finished.
@@ -2119,6 +2130,7 @@ const Lowerer = struct {
         workspace.value_consumers = self.value_consumers;
         workspace.return_forwarding_locals = self.return_forwarding_locals;
         workspace.erased_demands = self.erased_demands;
+        workspace.work_free_constructions = self.work_free_constructions;
         workspace.tail_call_scratch = self.tail_call_scratch;
         workspace.lane_scratch = self.lane_scratch;
         workspace.erased_owner_states = self.erased_owner_states;
@@ -6704,6 +6716,8 @@ const Lowerer = struct {
         tys: []Type.TypeId,
         next: LIR.CFStmtId,
         field_locals: []LIR.LocalId = &.{},
+        /// Owned. See `operandsPlacedLast`.
+        placed_last: []const bool = &.{},
         current: LIR.CFStmtId = undefined,
         saved_return_target: ?LIR.LocalId = null,
         demanded_child: ?usize = null,
@@ -7007,7 +7021,7 @@ const Lowerer = struct {
         active_param_count: usize = 0,
         loop_pushed: bool = false,
         /// How each `break` delivers the loop's result to `next`, when the
-        /// result is a refcounted aggregate and some `break` delivers one (see
+        /// result is a tuple of refcounted values and some `break` delivers one (see
         /// `loopValueJoin`).
         done: ?ValueJoin = null,
         consumer_pushed: bool = false,
@@ -7436,6 +7450,8 @@ const Lowerer = struct {
                 task.tys = &.{};
                 self.allocator.free(task.field_locals);
                 task.field_locals = &.{};
+                self.allocator.free(task.placed_last);
+                task.placed_last = &.{};
             },
             .record_update => |*task| {
                 self.allocator.free(task.type_fields);
@@ -7592,8 +7608,8 @@ const Lowerer = struct {
         return .{ .ret = task.current };
     }
 
-    /// A chain lowering each operand of `lowered` into its temp, plain local
-    /// reads nearest their consumer. See `operandIsPlainLocalRead`.
+    /// A chain lowering each operand of `lowered` into its temp, the operands
+    /// that do no work nearest their consumer. See `operandsPlacedLast`.
     fn operandChain(
         self: *Lowerer,
         where: LowerSite,
@@ -7622,11 +7638,13 @@ const Lowerer = struct {
         if (substituted) |mask| if (mask.len != lowered.ids.len) Common.invariant("inline argument substitution arity differed from local arity");
         var items: std.ArrayList(ChainItem) = .empty;
         errdefer items.deinit(self.allocator);
-        for ([_]bool{ true, false }) |plain_reads| {
+        const placed_last = try self.operandsPlacedLast(lowered.exprs);
+        defer self.allocator.free(placed_last);
+        for ([_]bool{ true, false }) |last_round| {
             var i = lowered.ids.len;
             while (i > 0) {
                 i -= 1;
-                if (self.operandIsPlainLocalRead(lowered.exprs[i]) != plain_reads) continue;
+                if ((placed_last.len != 0 and placed_last[i]) != last_round) continue;
                 if (substituted) |mask| if (mask[i]) continue;
                 try items.append(self.allocator, .{ .expr = .{
                     .target = lowered.ids[i],
@@ -8168,14 +8186,20 @@ const Lowerer = struct {
                 try self.singleErasedResultChildIndex(task.tys)
             else
                 null;
-            frame.index = task.items.len;
+            task.placed_last = try self.operandsPlacedLast(task.items);
+            frame.index = 2 * task.items.len;
             frame.cursor = 1;
         } else {
             task.current = input.?;
         }
-        if (frame.index > 0) {
+        // Lowering runs backwards, so the operands placed last are lowered
+        // first, and the others after them.
+        while (frame.index > 0) {
             frame.index -= 1;
-            const i = frame.index;
+            const last_round = frame.index >= task.items.len;
+            const i = if (last_round) frame.index - task.items.len else frame.index;
+            const placed_last = task.placed_last.len != 0 and task.placed_last[i];
+            if (placed_last != last_round) continue;
             self.current_return_target = if (task.demanded_child != null and task.demanded_child.? == i)
                 task.field_locals[i]
             else if (task.saved_return_target == task.target)
@@ -10142,7 +10166,7 @@ const Lowerer = struct {
                 task.maybe_uninitialized_span = try self.result.store.addLocalSpan(maybe_uninitialized_params.items);
                 task.maybe_uninitialized_conditions_span = try self.result.store.addLocalSpan(maybe_uninitialized_conditions.items);
                 task.maybe_uninitialized_condition_masks_span = try self.result.store.addU64Span(maybe_uninitialized_condition_masks.items);
-                task.done = self.loopValueJoin(task.next, task.target);
+                task.done = self.loopValueJoin(task.next, task.target, task.result_ty);
                 if (task.done) |done| task.consumer_pushed = try self.enterValueJoin(done, task.target);
                 task.join_id = self.freshJoinPointId();
 
@@ -10195,17 +10219,21 @@ const Lowerer = struct {
         }
     }
 
-    /// The join a loop's exits deliver a refcounted aggregate result through.
-    /// A loop is left by any number of `break`s, each building its own result,
-    /// so such a result is a join parameter like any other branching form's:
-    /// `scalarize_joins` splits one the continuation only takes apart, so no
-    /// exit retains a component to pass it on, and `prune_join_params` drops
-    /// the components it never reads. Any other result has no reference count
-    /// to move, so each exit writes it and continues at the statement after
-    /// the loop, where the values that exit fixed are still known.
-    fn loopValueJoin(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ?ValueJoin {
+    /// The join a loop's exits deliver a tuple holding refcounted values
+    /// through. A loop carrying several variables has them as a tuple result,
+    /// which each of its `break`s builds, so the tuple is a join parameter
+    /// like any other branching form's: `scalarize_joins` splits one the
+    /// continuation only takes apart, so no exit retains a component to pass
+    /// it on, and `prune_join_params` drops the components it never reads.
+    ///
+    /// Any other result is written by each exit, which continues at the
+    /// statement after the loop: a tuple of scalars has no reference count to
+    /// move, and there the values that exit fixed are still known; a single
+    /// variable is delivered as it is, with nothing built around it.
+    fn loopValueJoin(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId, result_ty: Type.TypeId) ?ValueJoin {
+        if (self.types.get(result_ty) != .tuple) return null;
         const result_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
-        if (result_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(result_layout)) return null;
+        if (!self.result.layouts.layoutContainsRefcounted(result_layout)) return null;
         return self.valueJoinFor(next, target);
     }
 
@@ -13269,6 +13297,99 @@ const Lowerer = struct {
     /// second ownership unit.
     fn operandIsPlainLocalRead(self: *const Lowerer, expr_id: Lifted.ExprId) bool {
         return self.solved.lifted.getExpr(expr_id).data == .local;
+    }
+
+    /// Which of a consumer's operands are evaluated after the operands that
+    /// do work, next to the consumer: the plain local reads and the
+    /// constructions made only of them. Empty when no such operand has work
+    /// after it. Owned.
+    ///
+    /// A construction that does no work reads the same values wherever it
+    /// stands in the operand list (see `operandIsPlainLocalRead`). Built ahead
+    /// of a later operand, it would own the values it holds while that operand
+    /// is evaluated, so each value that operand also reads would need a second
+    /// ownership unit.
+    fn operandsPlacedLast(self: *Lowerer, exprs: []const Lifted.ExprId) Common.LowerError![]const bool {
+        var placed_last: []bool = &.{};
+        errdefer self.allocator.free(placed_last);
+        var work_after = false;
+        var i = exprs.len;
+        while (i > 0) {
+            i -= 1;
+            // Nothing before the first operand depends on whether it works.
+            if (i == 0 and !work_after) break;
+            const does_no_work = self.operandIsPlainLocalRead(exprs[i]) or
+                (self.isConstruction(exprs[i]) and try self.constructionDoesNoWork(exprs[i]));
+            if (!does_no_work) {
+                work_after = true;
+            } else if (work_after) {
+                if (placed_last.len == 0) {
+                    placed_last = try self.allocator.alloc(bool, exprs.len);
+                    @memset(placed_last, false);
+                }
+                placed_last[i] = true;
+            }
+        }
+        return placed_last;
+    }
+
+    fn isConstruction(self: *const Lowerer, expr_id: Lifted.ExprId) bool {
+        return switch (self.solved.lifted.getExpr(expr_id).data) {
+            .tuple, .record, .tag, .nominal => true,
+            else => false,
+        };
+    }
+
+    /// Whether every leaf of the construction `root` is a local read or a
+    /// literal. Each construction is decided once, so asking this at every
+    /// level of a nested construction visits each level once.
+    fn constructionDoesNoWork(self: *Lowerer, root: Lifted.ExprId) Common.LowerError!bool {
+        if (self.work_free_constructions.get(root)) |known| return known;
+        const view = &self.solved.lifted;
+        const Visit = struct { expr: Lifted.ExprId, children_decided: bool };
+        var pending: std.ArrayList(Visit) = .empty;
+        defer pending.deinit(self.allocator);
+        var children: std.ArrayList(Lifted.ExprId) = .empty;
+        defer children.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .expr = root, .children_decided = false });
+        while (pending.pop()) |visit| {
+            if (self.work_free_constructions.contains(visit.expr)) continue;
+            children.clearRetainingCapacity();
+            const data = view.getExpr(visit.expr).data;
+            switch (data) {
+                .tuple => |items| try appendExprIds(self.allocator, &children, view.exprSpan(items)),
+                .tag => |tag| try appendExprIds(self.allocator, &children, view.exprSpan(tag.payloads)),
+                .nominal => |child| try children.append(self.allocator, child),
+                .record => |span| {
+                    const fields = view.fieldExprSpan(span);
+                    for (0..GuardedList.borrowLen(fields)) |index| {
+                        try children.append(self.allocator, GuardedList.at(fields, index).value);
+                    }
+                },
+                else => unreachable, // only constructions are visited
+            }
+            if (!visit.children_decided) {
+                try pending.append(self.allocator, .{ .expr = visit.expr, .children_decided = true });
+                for (children.items) |child| {
+                    if (self.isConstruction(child)) try pending.append(self.allocator, .{ .expr = child, .children_decided = false });
+                }
+                continue;
+            }
+            const does_no_work = for (children.items) |child| {
+                const child_does_no_work = switch (view.getExpr(child).data) {
+                    .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit => true,
+                    .tuple, .record, .tag, .nominal => self.work_free_constructions.get(child).?,
+                    else => false,
+                };
+                if (!child_does_no_work) break false;
+            } else true;
+            try self.work_free_constructions.put(visit.expr, does_no_work);
+        }
+        return self.work_free_constructions.get(root).?;
+    }
+
+    fn appendExprIds(allocator: std.mem.Allocator, out: *std.ArrayList(Lifted.ExprId), exprs: anytype) std.mem.Allocator.Error!void {
+        for (0..GuardedList.borrowLen(exprs)) |index| try out.append(allocator, GuardedList.at(exprs, index));
     }
 
     fn prependJoinParamInitializers(

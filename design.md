@@ -28593,10 +28593,15 @@ statement that consumes the result, so every path through a value-position join
 arrives by an explicit jump that tag-case fusion can see as a producer. A
 `match`, `if`, initialized-payload switch, or callable dispatch whose continuation
 is that jump delivers through the consumer rather than declaring a join of its
-own. A direct call whose capture operands are all plain local reads builds its
-capture record next to the call statement, after its arguments: the record
-reads the same values there, and is not live across an argument that
-branches. A jump from a join point's remainder that supplies one tag union builds
+own. An operand that does no work, which is a plain local read or a
+record, tuple or tag construction whose leaves are all local reads and literals,
+is evaluated after the sibling operands that do work, next to the consumer. It
+reads the same values there. Placed ahead of a sibling's call or branch, it
+would own the values it holds while that sibling runs, and each value the
+sibling also reads would need a second ownership unit. Operands that do work
+keep their source order. A direct call whose capture operands are all plain
+local reads builds its capture record next to the call statement, after its
+arguments, for the same reason. A jump from a join point's remainder that supplies one tag union builds
 it in the parameter itself, as a value join's branches do, rather than in a
 temporary copied into the parameter; the parameters are in scope only in the
 body, so that argument cannot read them. The join a `match` or `if` declares for its own result is a consumer in the
@@ -28609,7 +28614,7 @@ either: each branch writes the result local and returns it, exactly as an early
 `return` does, so a by-memory result is never built in a join parameter and
 copied out again. Every such branch returns the same local, so the procedure's
 returns still name one local, as outcome restitution requires. A loop whose
-result is a struct holding a refcounted component is one of these forms too: its
+result is a tuple holding a refcounted component is one of these forms too: its
 `break`s deliver through a value join around the loop (see "Loop Results"). The
 `break`s of any other loop all continue at the statement after the loop, so a
 join declared for one `break`'s value and another `break` may enter one LIR
@@ -30674,31 +30679,35 @@ chain.
 
 ### Loop Results
 
-A loop is left by any number of `break`s, each building its own result. When
-the result's layout is a struct that holds a refcounted component, direct LIR
-lowering delivers it like any other branching form's: one value join around the
-loop has the result as its parameter and the statement after the loop as its
-body, and every `break` initializes the parameter and jumps. Join scalarization
-then splits a result the continuation only takes apart into one parameter per
-field, each exit writing its fields directly, and unread join-parameter pruning
-removes the fields nothing reads together with the work only they needed. A
-field read by the continuation is moved out of the exit that built it, so no
-exit retains or releases a refcounted component just to pass it on.
+A loop that carries several variables has them as a tuple result, and each of
+its `break`s builds that tuple. When the tuple holds a refcounted component,
+direct LIR lowering delivers it like any other branching form's result: one
+value join around the loop has the tuple as its parameter and the statement
+after the loop as its body, and every `break` initializes the parameter and
+jumps. Join scalarization then splits a tuple the continuation only takes apart
+into one parameter per component, each exit writing its components directly, and
+unread join-parameter pruning removes the components nothing reads together with
+the work only they needed. A component read by the continuation is moved out of
+the exit that built it, so no exit retains or releases a refcounted component
+just to pass it on.
 
-The rule applies whether the source took the result apart with a pattern, read
-its fields, or ignored some of them, and whether an exit builds the result in
-place or receives it from a call. An exit whose value is a runtime aggregate
-supplies its fields by reading them once. Strict work in an unread component is
-a statement of the exit like any other, so it runs in source order; only a
-definition with no effect is removed with its field.
+The rule applies whether the source took the tuple apart with a pattern, read
+its items, or ignored some of them, and whether an exit builds the tuple in
+place or receives it from a call. An exit whose value is a runtime tuple
+supplies its components by reading them once. Strict work in an unread component
+is a statement of the exit like any other, so it runs in source order; only a
+definition with no effect is removed with its component.
 
-A result of any other layout has no reference count to move. Its `break`s write
-the result local and continue at the statement after the loop, so an optimizing
-backend may give each exit its own copy of the continuation, in which the values
-that exit fixed are constants and no value is copied to meet the other exits. A
-struct of scalars costs that backend nothing to build and take apart, and it
-drops a component nothing reads. A loop no `break` leaves with a value declares
-no join.
+The `break`s of any other loop write the result local and continue at the
+statement after the loop. A tuple of scalars has no reference count to move, and
+an optimizing backend may give each exit its own copy of the continuation, in
+which the values that exit fixed are constants and no value is copied to meet
+the other exits; building and taking apart such a tuple costs that backend
+nothing, and it drops a component nothing reads. A loop with a single variable
+delivers that variable as it is: nothing is built around it, and splitting a
+record variable the continuation uses whole would take the record apart on entry
+to the loop and rebuild it at the exit. A loop no `break` leaves with a value
+declares no join.
 
 ### Unread Join-Parameter Pruning
 
