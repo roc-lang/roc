@@ -39,17 +39,14 @@ const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 const ProductFields = arc_dismantle.ProductFields;
 
-/// A record one statement builds and one direct call is passed.
+/// A record or tag one statement builds and one direct call is passed.
 pub const Build = struct {
     proc: LIR.LirProcSpecId,
-    record: LocalId,
+    value: LocalId,
     build: CFStmtId,
     call: CFStmtId,
-    /// The record's ownership slots whose value the callee can consume. A
-    /// callee that only reads a slot borrows it, and shares nothing.
-    taken: u64,
-    /// Those of them the callee can update in place. Sharing any other with it
-    /// copies nothing.
+    /// The value's ownership slots the callee can update in place. Sharing any
+    /// other with it copies nothing.
     changed: u64,
 };
 
@@ -339,7 +336,7 @@ const Pass = struct {
         }
         // A record used again after the call keeps what it holds anyway.
         for (arms.items) |arm| {
-            if (try self.usedFrom(arm, site.build.record)) return;
+            if (try self.usedFrom(arm, site.build.value)) return;
         }
         for (arms.items) |arm| {
             try self.readBack(arms.items, arm, site.build);
@@ -352,18 +349,26 @@ const Pass = struct {
 
     /// Collect, in `before`, what `arm` reads back out of the record of `build`.
     fn readBack(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, build: Build) Allocator.Error!void {
-        const fields = self.store.getCFStmt(build.build).assign_struct.fields;
         // An arm that uses none of what the callee changes can share the
-        // rest with it. One that does gets its values back whole.
+        // rest with it. One that does gets the whole record back, and with it
+        // the values the callee never touches: keeping one of those from
+        // before the call as well would take a second reference to it.
         const added_before = self.added.items.len;
         self.clearArm();
         self.slots = build.changed;
-        try self.rereadFields(arms, arm, build.record, fields, 0);
-        if (!self.changesArm() or build.taken == build.changed) return;
+        try self.rereadBuilt(arms, arm, build);
+        if (!self.changesArm()) return;
         self.added.shrinkRetainingCapacity(added_before);
         self.clearArm();
-        self.slots = build.taken;
-        try self.rereadFields(arms, arm, build.record, fields, 0);
+        self.slots = std.math.maxInt(u64);
+        try self.rereadBuilt(arms, arm, build);
+    }
+
+    fn rereadBuilt(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, build: Build) Allocator.Error!void {
+        const stmt = self.store.getCFStmt(build.build);
+        if (stmt == .assign_struct) return self.rereadFields(arms, arm, build.value, stmt.assign_struct.fields, 0);
+        const read = self.payloadRead(build.value, stmt.assign_tag) orelse return;
+        try self.rereadPart(arms, arm, stmt.assign_tag.payload.?, read, null);
     }
 
     fn clearArm(self: *Pass) void {

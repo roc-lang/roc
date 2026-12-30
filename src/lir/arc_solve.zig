@@ -2903,6 +2903,24 @@ const OutcomeSolver = struct {
         return if (made_of & ~owned != 0 or facts.isLent(local)) 0 else made_of;
     }
 
+    /// Where building `record` took the unit of the parameter `param_bit`, and
+    /// the record is made of parameters alone, the record holds that unit from
+    /// then on.
+    fn carryIn(
+        self: *const OutcomeSolver,
+        facts: OutcomeFacts,
+        owned: arc_sig.ParamMask,
+        before: *const OutcomeWalkState,
+        after: *OutcomeWalkState,
+        record: LIR.LocalId,
+        param_bit: arc_sig.ParamMask,
+    ) void {
+        if (!before.unit.handedBack() or after.unit != .spent) return;
+        if (self.madeOf(facts, owned, record) & param_bit == 0) return;
+        after.unit = .carried;
+        after.record = .some(@backingInt(record));
+    }
+
     /// A record handed back at a return hands back every parameter it is made
     /// of, so each outcome keeps all of them or none. Returns whether an
     /// outcome lost one.
@@ -3352,13 +3370,7 @@ const OutcomeSolver = struct {
                             valid = false;
                             break;
                         }
-                        if (walk.unit.handedBack() and next_state.unit == .spent) {
-                            const record = body_clone.writtenLocal(stmt.*).?;
-                            if (self.madeOf(facts, initial, record) & param_bit != 0) {
-                                next_state.unit = .carried;
-                                next_state.record = .some(@backingInt(record));
-                            }
-                        }
+                        self.carryIn(facts, initial, &walk, &next_state, body_clone.writtenLocal(stmt.*).?, param_bit);
                     },
                     .assign_tag => |assign| {
                         if (assign.payload) |payload| {
@@ -3371,6 +3383,7 @@ const OutcomeSolver = struct {
                             valid = false;
                             break;
                         }
+                        self.carryIn(facts, initial, &walk, &next_state, assign.target, param_bit);
                     },
                     .store_tag => |assign| {
                         if (assign.payload) |payload| {
@@ -6205,6 +6218,12 @@ const ReusedArguments = struct {
             const definitions = self.order.?.topology.defs_of.row(local);
             if (definitions.len != 1) continue;
             const stmt = solver.store.getCFStmtImmediate(@fromBackingInt(definitions[0]));
+            if (stmt.* == .assign_tag) {
+                const payload = stmt.assign_tag.payload orelse continue;
+                if ((try self.records.getOrPut(local)).found_existing) continue;
+                try self.place.append(solver.allocator, solver.domain.indexOf(payload) orelse continue);
+                continue;
+            }
             if (stmt.* != .assign_struct or (try self.records.getOrPut(local)).found_existing) continue;
             const fields = solver.store.getLocalSpan(stmt.assign_struct.fields);
             for (0..GuardedList.borrowLen(fields)) |index| {

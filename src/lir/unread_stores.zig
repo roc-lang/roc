@@ -221,6 +221,8 @@ const Pass = struct {
     sites: std.ArrayList(Site) = .empty,
     /// Direct calls given a product.
     calls: std.ArrayList(Call) = .empty,
+    /// Direct calls given a tag union.
+    tag_calls: std.ArrayList(Call) = .empty,
     /// Direct calls whose procedure returns their result at once.
     returned_calls: std.ArrayList(Site) = .empty,
     /// The statement now holding each rewritten call that others were put in
@@ -263,6 +265,7 @@ const Pass = struct {
         self.returned.deinit(self.allocator);
         self.sites.deinit(self.allocator);
         self.calls.deinit(self.allocator);
+        self.tag_calls.deinit(self.allocator);
         self.returned_calls.deinit(self.allocator);
         self.moved_calls.deinit(self.allocator);
         self.gathered.deinit(self.allocator);
@@ -510,7 +513,13 @@ const Pass = struct {
                 for (0..args.len) |position| {
                     const arg = GuardedList.at(args, position);
                     const entry = try self.entryOf(arg) orelse continue;
-                    if (self.entries.items[entry].kind == .product) try self.calls.append(self.allocator, .{ .proc = proc, .stmt = stmt_id, .arg = arg, .position = @intCast(position) });
+                    const noted = Call{ .proc = proc, .stmt = stmt_id, .arg = arg, .position = @intCast(position) };
+                    switch (self.entries.items[entry].kind) {
+                        .product => try self.calls.append(self.allocator, noted),
+                        .tag, .full_tag => try self.tag_calls.append(self.allocator, noted),
+                        .list, .str => {},
+                        .plain, .opaque_rc, .unknown => unreachable, // `entryOf` follows none of these
+                    }
                     if (position >= params.len) {
                         try self.take(arg);
                         continue;
@@ -692,12 +701,13 @@ const Pass = struct {
         return if (param == no_entry) .whole(all) else self.entries.items[param].use;
     }
 
-    /// Whether `local` is `param`, was read out of it, or is a record built of
-    /// a value that is.
+    /// Whether `local` is `param`, was read out of it, or is a record or tag
+    /// built of a value that is.
     fn holds(self: *const Pass, local: LocalId, param: LocalId) bool {
         const origin = self.originOf(local) orelse return false;
         if (origin.value == param) return self.defs[@backingInt(param)] == no_def;
         const build = self.definition(origin.value) orelse return false;
+        if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.holds(payload, param) else false;
         if (build.* != .assign_struct) return false;
         const fields = self.store.getLocalSpan(build.assign_struct.fields);
         for (0..fields.len) |index| {
@@ -737,27 +747,37 @@ const Pass = struct {
         return origin;
     }
 
-    /// Where a call consumes a record built for it, let the arms of its
-    /// outcome read what the record was built from back out of it
+    /// Where a call consumes a record or tag built for it, let the arms of its
+    /// outcome read what that was built from back out of it
     /// (`outcome_rereads.zig`).
     fn rereadOutcomes(self: *Pass) Allocator.Error!void {
         var builds = std.ArrayList(outcome_rereads.Build).empty;
         defer builds.deinit(self.allocator);
+        // Both lists hold the calls of one procedure together, in the order the
+        // procedures were walked.
+        var tags: usize = 0;
         for (self.calls.items) |call| {
-            const entry = self.entries.items[self.index[@backingInt(call.arg)]];
-            if (!entry.built or entry.use.changed == 0) continue;
-            const definition_stmt = self.definition(call.arg) orelse continue;
-            if (definition_stmt.* != .assign_struct) continue;
-            try builds.append(self.allocator, .{
-                .proc = @fromBackingInt(call.proc),
-                .record = call.arg,
-                .build = @fromBackingInt(self.defs[@backingInt(call.arg)]),
-                .call = call.stmt,
-                .taken = entry.use.taken,
-                .changed = entry.use.changed,
-            });
+            while (tags < self.tag_calls.items.len and self.tag_calls.items[tags].proc < call.proc) : (tags += 1) {
+                try self.addBuild(&builds, self.tag_calls.items[tags]);
+            }
+            try self.addBuild(&builds, call);
         }
+        for (self.tag_calls.items[tags..]) |call| try self.addBuild(&builds, call);
         try outcome_rereads.run(self.allocator, self.store, self.layouts, builds.items, .{ .by_local = self.defs, .none = no_def, .many = many_defs });
+    }
+
+    fn addBuild(self: *const Pass, builds: *std.ArrayList(outcome_rereads.Build), call: Call) Allocator.Error!void {
+        const used = self.entries.items[self.index[@backingInt(call.arg)]].use;
+        if (used.changed == 0) return;
+        const definition_stmt = self.definition(call.arg) orelse return;
+        if (definition_stmt.* != .assign_struct and definition_stmt.* != .assign_tag) return;
+        try builds.append(self.allocator, .{
+            .proc = @fromBackingInt(call.proc),
+            .value = call.arg,
+            .build = @fromBackingInt(self.defs[@backingInt(call.arg)]),
+            .call = call.stmt,
+            .changed = used.changed,
+        });
     }
 
     /// Where some outcomes of a call need the record it was given, let the
