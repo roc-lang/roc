@@ -1,0 +1,67 @@
+app [probe] { pf: platform "./platform/main.roc" }
+
+# https://github.com/roc-lang/roc/issues/15161
+# Each form's `push` appends to a list inside a record that is a tag union's
+# payload, in a record that also holds `log`. The caller never uses that record
+# again, so every append happens in place and the bytes `count` steps allocate
+# grow linearly in `count`.
+One : { tree : [Has({ items : List(U64), size : U64 }), Gone], log : List(U64) }
+
+Two : { tree : [Has({ items : List(U64), other : List(U64) }), Gone], log : List(U64) }
+
+Nested : { tree : [Has([Has({ items : List(U64), other : List(U64) }), Gone]), Gone], log : List(U64) }
+
+# Every `push` is recursive, so that it stays a separate function under every
+# lowering policy.
+push_one : One, U64, U64 -> List(U64)
+push_one = |s, item, k|
+	if k == 0 {
+		match s.tree {
+			Has({ items, size }) => if s.log.len() > size + 1000 [] else items.append(item)
+			Gone => []
+		}
+	} else {
+		push_one(s, item, k - 1)
+	}
+
+push_two : Two, U64, U64 -> List(U64)
+push_two = |s, item, k|
+	if k == 0 {
+		match s.tree {
+			Has({ items, other }) => if s.log.len() > other.len() + 1000 [] else items.append(item)
+			Gone => []
+		}
+	} else {
+		push_two(s, item, k - 1)
+	}
+
+push_nested : Nested, U64, U64 -> List(U64)
+push_nested = |s, item, k|
+	if k == 0 {
+		match s.tree {
+			Has(Has({ items, other })) => if s.log.len() > other.len() + 1000 [] else items.append(item)
+			_ => []
+		}
+	} else {
+		push_nested(s, item, k - 1)
+	}
+
+run_one : List(U64), U64 -> List(U64)
+run_one = |items, n|
+	if n == 0 items else run_one(push_one({ tree: Has({ items, size: n }), log: [n] }, n, 1), n - 1)
+
+run_two : List(U64), U64 -> List(U64)
+run_two = |items, n|
+	if n == 0 items else run_two(push_two({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
+
+run_nested : List(U64), U64 -> List(U64)
+run_nested = |items, n|
+	if n == 0 items else run_nested(push_nested({ tree: Has(Has({ items, other: [n] })), log: [n] }, n, 1), n - 1)
+
+probe : { count : U64, form : U64 } -> U64
+probe = |{ count, form }|
+	match form {
+		0 => run_one([], count).len()
+		1 => run_two([], count).len()
+		_ => run_nested([], count).len()
+	}

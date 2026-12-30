@@ -776,6 +776,12 @@ const Analysis = struct {
     /// Root ownership unit for a borrowed struct reached through an explicit
     /// chain of ownership-complete projections, absent otherwise.
     projected_root: []const OptionalU32,
+    /// Tag unions bound by a borrowed field read that lies on no access path
+    /// itself, so each roots the complete reads below it. One that is a view
+    /// holds its slot once its container commits its take, and the containers
+    /// read out of it activate from that take. One that is no view holds no
+    /// unit in any emission.
+    union_fields: *const std.bit_set.DynamicBitSetUnmanaged,
     /// For a borrowed local defined by an ownership-complete projection,
     /// the local it projects; absent otherwise. Such a local denotes its
     /// source's whole ownership unit.
@@ -854,7 +860,12 @@ const Analysis = struct {
         if (local_index >= self.rc_local.len) dismantleInvariant("ARC dismantle resource table did not cover local");
         if (!self.rc_local[local_index]) return false;
         const fields = ProductFields.of(self.store, self.layouts, local) orelse return false;
-        if (self.solution.isBorrowed(local) and !self.is_param[local_index] and self.projected_root[local_index] == .none and self.view_root.items[local_index] == .none) return false;
+        if (self.solution.isBorrowed(local) and !self.is_param[local_index] and self.view_root.items[local_index] == .none) {
+            const root = self.projected_root[local_index].get() orelse return false;
+            // A read dominates every read of its result, so a union's own
+            // read is classified before anything read out of it.
+            if (self.union_fields.isSet(root) and self.state[root] != .view) return false;
+        }
         // A procedure parameter that a self-tail loop's join also declares is
         // bound by the call on entry and by each loop-back jump, and the
         // field flow follows the loop's back edge like any other path.
@@ -1019,8 +1030,7 @@ const Analysis = struct {
 
     /// The tag-union view a local belongs to: a borrowed tag union read out
     /// of a container, or a borrowed alias of one. Such a view holds the
-    /// union's unit once its definition takes its slot, and can then
-    /// dismantle through a payload view exactly as an owned union does.
+    /// union's unit once its definition takes its slot.
     fn unionViewOf(self: *const Analysis, local: LIR.LocalId) ?u32 {
         if (!self.isView(local)) return null;
         const head = self.view_head.get(@backingInt(local));
@@ -1029,61 +1039,50 @@ const Analysis = struct {
         return head;
     }
 
-    /// The payload view a held tag-union view dismantles through, when the
-    /// view has exactly one, nothing else uses the union whole, and some
-    /// refcounted field read through that payload view binds an owned target.
-    fn heldUnionPayload(self: *const Analysis, view: u32) ?LIR.LocalId {
-        const entry = self.union_roots.getPtr(view) orelse return null;
-        if (entry.disqualified or entry.view_ambiguous) return null;
-        const payload_view = entry.view.get() orelse return null;
-        if (self.state[view] != .view or self.state[payload_view] != .candidate) return null;
-        const payload = self.candidates.getPtr(payload_view) orelse return null;
-        if (payload.disqualified or payload.def_count != 1) return null;
-        for (payload.reads.items) |read| {
-            if (self.rc_local[@backingInt(read.target)] and !self.solution.isBorrowed(read.target)) {
-                return @fromBackingInt(@intCast(payload_view));
-            }
-        }
-        return null;
-    }
-
     /// A whole use of a tag union (or of an alias sharing its unit) ends its
     /// chance to dismantle.
     fn touchUnion(self: *Analysis, local: LIR.LocalId) Error!void {
-        const root_index = self.unionRootOf(local) orelse self.unionViewOf(local) orelse return;
+        const root_index = self.unionRootOf(local) orelse return;
         const entry = try self.unionEntryOf(root_index);
         entry.disqualified = true;
     }
 
     /// An operand-position whole use of a tag union root (or of an alias
     /// sharing its unit) keeps it eligible: the payload view's dataflow
-    /// rejects every take that could run before the use. A tag-union view
-    /// holds no unit until its container commits its take, so a whole use
-    /// of one ends its chance to dismantle.
+    /// rejects every take that could run before the use.
     fn useUnionWholeAt(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
         if (self.unionRootOf(local)) |root_index| {
             const entry = try self.unionEntryOf(root_index);
             try entry.whole_uses.append(self.gpa, stmt);
-            return;
         }
-        try self.touchUnion(local);
+    }
+
+    /// The tag-union view whose whole unit `local` denotes: the view `local`
+    /// belongs to, or the one it is read out of through borrowed
+    /// ownership-complete projections and aliases only.
+    fn unionViewAbove(self: *const Analysis, local: LIR.LocalId) ?u32 {
+        var cursor = local;
+        while (true) {
+            if (self.unionViewOf(cursor)) |view| return view;
+            const unit = self.solution.unitLocalOf(cursor);
+            if (!self.solution.isBorrowed(unit)) return null;
+            cursor = @fromBackingInt(self.projection_source[@backingInt(unit)].get() orelse return null);
+        }
     }
 
     /// An owned projection of the complete active payload can spend the union's
     /// slot at the read, even if a sibling keeps the containing record live.
+    /// The union can itself be the complete payload of another, to any depth.
     fn noteOwnedPayloadRead(self: *Analysis, stmt: LIR.CFStmtId, target: LIR.LocalId, op: LIR.RefOp) Error!bool {
         if (self.solution.isBorrowed(target)) return false;
-        const view = self.unionViewOf(op.source) orelse return false;
         if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, encodeProjection(op).?)) return false;
-        // If the view itself takes the union, the ordinary complete-projection
-        // move applies instead. It cannot also dismantle via a borrowed payload.
-        try self.touchUnion(op.source);
+        const view = self.unionViewAbove(op.source) orelse return false;
+        const view_local: LIR.LocalId = @fromBackingInt(view);
+        const candidate = (try self.entryOf(self.resolveRoot(view_local))) orelse return false;
         // The local the view was read out of can itself be borrowed from an
         // enclosing container, whose stored unit this read observes through
         // it.
-        try self.noteMention(stmt, self.readContainer(op.source));
-        const root = self.resolveRoot(op.source);
-        const candidate = (try self.entryOf(root)) orelse return false;
+        try self.noteMention(stmt, self.readContainer(view_local));
         try self.recordSlotRead(candidate, .{
             .stmt = stmt,
             .target = target,
@@ -1097,15 +1096,9 @@ const Analysis = struct {
     /// byte of the union's active variant. The view is the struct candidate
     /// the union dismantles through; a second view or variant leaves the
     /// union whole-released.
-    fn notePayloadView(self: *Analysis, stmt: LIR.CFStmtId, target: LIR.LocalId, op: anytype) Error!bool {
+    fn notePayloadView(self: *Analysis, target: LIR.LocalId, op: anytype) Error!bool {
         if (!self.solution.isBorrowed(target)) return false;
-        const root_index = self.unionRootOf(op.source) orelse blk: {
-            // A payload view of a tag-union view observes the container's
-            // slot until that view's take is committed.
-            const view = self.unionViewOf(op.source) orelse return false;
-            try self.noteMention(stmt, op.source);
-            break :blk view;
-        };
+        const root_index = self.unionRootOf(op.source) orelse return false;
         const projection = encodeProjection(op).?;
         if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, projection)) return false;
         const entry = try self.unionEntryOf(root_index);
@@ -3240,12 +3233,12 @@ fn classifyStatement(
                             if (try analysis.entryOf(representative)) |candidate| {
                                 try candidate.whole_uses.append(analysis.gpa, current);
                             }
-                            if (analysis.unionViewOf(stmt.op.source)) |view| {
+                            if (analysis.unionViewAbove(stmt.op.source)) |view| {
                                 if (projectionOwnsAllRc(store, analysis.layouts, stmt.op.source, stmt.target, encodeProjection(stmt.op).?)) {
-                                    const root = analysis.resolveRoot(stmt.op.source);
+                                    const root = analysis.resolveRoot(@fromBackingInt(view));
                                     if (try analysis.entryOf(root)) |root_candidate| {
                                         try root_candidate.equivalenced_reads.append(analysis.gpa, .{
-                                            .read = .{ .stmt = current, .target = stmt.target, .slots = .{ .first = analysis.view_base[view], .count = 1 } },
+                                            .read = .{ .stmt = current, .target = stmt.target, .slots = .{ .first = analysis.view_base[view], .count = 1 }, .through = .some(view) },
                                             .representative = representative,
                                         });
                                     }
@@ -3253,7 +3246,7 @@ fn classifyStatement(
                             }
                         }
                     } else if (!try analysis.noteOwnedPayloadRead(current, stmt.target, stmt.op) and
-                        !(stmt.op.kind == .tag_payload_struct and try analysis.notePayloadView(current, stmt.target, stmt.op)))
+                        !(stmt.op.kind == .tag_payload_struct and try analysis.notePayloadView(stmt.target, stmt.op)))
                     {
                         try analysis.useWhole(current, stmt.op.source);
                     }
@@ -3429,7 +3422,10 @@ fn valuePathHoldsUnit(analysis: *const Analysis, solution: *const arc_solve.Solu
     var cursor = @backingInt(solution.unitLocalOf(local));
     var steps: usize = 0;
     while (true) {
-        if (result.take_bindings[cursor] or result.owned_only_binding_roots.items[cursor] != .none) return true;
+        // A container read out of `root` itself holds the unit only where
+        // `root` does, and this asks about a `root` that holds none.
+        const holder = result.owned_only_binding_roots.items[cursor];
+        if (result.take_bindings[cursor] or (holder != .none and holder != OptionalU32.some(root))) return true;
         if (cursor == root) return false;
         const source = projectionLender(analysis, cursor) orelse dismantleInvariant("ARC dismantle operand left its read's projection chain");
         cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
@@ -4535,6 +4531,17 @@ fn projectionEdgeOf(
     return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .in_box = readsPayloadInBox(store, solution, stmt_id) };
 }
 
+/// Whether a reference read binds, once and borrowed, a tag union it reads
+/// out of a product's field: the reads that can define a tag-union view.
+fn readsUnionField(layouts: *const layout_mod.Store, store: *const LirStore, solution: *const arc_solve.Solution, assign: anytype) bool {
+    if (assign.op.kind != .field) return false;
+    const layout = layouts.getLayout(store.getLocal(assign.target).layout_idx);
+    return layout.tag == .tag_union and
+        layouts.layoutContainsRefcounted(layout) and
+        solution.isBorrowed(assign.target) and
+        !solution.multiple_definitions.isSet(@backingInt(assign.target));
+}
+
 const PlaceEdgeKind = union(enum) {
     alias,
     projection: u32,
@@ -4608,6 +4615,9 @@ const StatementFacts = struct {
     /// its value just as an explicit `set_local` initializer does.
     rebinds: std.ArrayList(Rebind) = .empty,
     projection_edges: std.ArrayList(ProjectionEdge) = .empty,
+    /// Tag unions bound once by a borrowed product field read, in statement
+    /// order (`Analysis.union_fields`).
+    union_fields: std.ArrayList(LIR.LocalId) = .empty,
     place_reads: std.ArrayList(PlaceRead) = .empty,
     calls: std.ArrayList(LIR.CFStmtId) = .empty,
     failed: bool = false,
@@ -4617,6 +4627,7 @@ const StatementFacts = struct {
         self.join_init_targets.deinit(self.allocator);
         self.rebinds.deinit(self.allocator);
         self.projection_edges.deinit(self.allocator);
+        self.union_fields.deinit(self.allocator);
         self.place_reads.deinit(self.allocator);
         self.calls.deinit(self.allocator);
     }
@@ -4651,6 +4662,7 @@ const StatementFacts = struct {
                 .assign_ref => |stmt| {
                     const projection = projectionEdgeOf(self.store, self.layouts, self.solution, stmt_id, stmt);
                     if (projection) |edge| try self.projection_edges.append(allocator, edge);
+                    if (readsUnionField(self.layouts, self.store, self.solution, stmt)) try self.union_fields.append(allocator, stmt.target);
                     const link = placeLinkOf(self.store, self.layouts, self.solution, index, stmt);
                     if (projection != null or link != null) try self.place_reads.append(allocator, .{ .stmt = index, .link = link });
                 },
@@ -5165,8 +5177,29 @@ fn computeInto(
     for (projection_edges.items) |edge| {
         if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
+    // A tag union read out of a field that is not its product's only stored
+    // unit is on no access path. Its slot is a unit of its own once the
+    // product gives it up, so such a union roots the reads below it. Which
+    // unions those are is known once the paths from every other root are, so
+    // they join the roots in a second round.
+    var union_fields = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, store.localCount());
+    defer union_fields.deinit(gpa);
+    var union_fields_rooted = false;
     var projection_changed = true;
-    while (projection_changed) {
+    while (true) {
+        if (!projection_changed) {
+            if (union_fields_rooted) break;
+            union_fields_rooted = true;
+            for (fact_ranges) |range| {
+                for (range.union_fields.items) |target| {
+                    const target_index = @backingInt(target);
+                    if (projected_root[target_index] != .none or root_ambiguous.isSet(target_index) or is_param[target_index]) continue;
+                    union_fields.set(target_index);
+                    projection_changed = true;
+                }
+            }
+            if (!projection_changed) break;
+        }
         projection_changed = false;
         for (projection_edges.items) |edge| {
             // A boxed payload is a root: what is read out of it moves the
@@ -5187,7 +5220,7 @@ fn computeInto(
                 (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
             else if (projected_root[source_index] != .none)
                 projected_root[source_index]
-            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit))))
+            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit)) or union_fields.isSet(@backingInt(source_unit))))
                 .some(@backingInt(source_unit))
             else
                 .none;
@@ -5296,6 +5329,7 @@ fn computeInto(
         .candidates = .empty,
         .is_param = is_param,
         .projected_root = projected_root,
+        .union_fields = &union_fields,
         .projection_source = projection_source.items,
         .boxed_payloads = &boxed_payloads,
         .projected_container = projected_container,
@@ -5573,12 +5607,14 @@ fn computeInto(
     const SolveEntry = struct {
         local: u32,
         view: bool,
-        /// A payload view queued by the committed take of the tag-union view
-        /// it dismantles.
-        held_union_payload: bool = false,
     };
     var solve_queue = std.ArrayList(SolveEntry).empty;
     defer solve_queue.deinit(gpa);
+    // The union fields a container committed in the current solve of the
+    // current component is read out of: holding such a union gives that
+    // container its unit.
+    var dismantled_unions = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer dismantled_unions.deinit(gpa);
     // Per container: reads solved as owned-demanded takes whose binding is
     // borrowed, and those that turned out not to be takes. A borrowed binding
     // that holds no unit reads the container's slots at every later mention.
@@ -5663,7 +5699,14 @@ fn computeInto(
             cursor = path_source[node];
         } else null;
         for (above_walk.items) |node| candidate_above[node] = .of(above);
-        const above_index = above orelse continue;
+        // A union field's slot belongs to the candidate it is read out of,
+        // whose solve holds the union when a container below it dismantles.
+        const above_index = above orelse unit_owner: {
+            if (!union_fields.isSet(root) or analysis.state[root] != .view) continue;
+            const owner = analysis.alias_root.get(root);
+            if (!analysis.candidates.contains(owner)) continue;
+            break :unit_owner owner;
+        };
         below_next[container] = below_head[above_index];
         below_head[above_index] = .some(container);
     }
@@ -5958,6 +6001,7 @@ fn computeInto(
             }
             solved = true;
 
+            dismantled_unions.clearRetainingCapacity();
             solve_queue.clearRetainingCapacity();
             for (scc_candidates) |candidate_index| try solve_queue.append(gpa, .{ .local = candidate_index, .view = false });
             var queue_index: usize = 0;
@@ -6016,14 +6060,6 @@ fn computeInto(
                 // spends the root's unit through its fields.
                 const union_root: ?*UnionRoot = if (entry.view) null else if (analysis.view_root.items[@backingInt(local)].get()) |view_root| blk: {
                     const root_entry = analysis.union_roots.getPtr(view_root) orelse continue :candidates;
-                    if (analysis.state[view_root] == .view) {
-                        // The union is a view: it holds a unit to spend only
-                        // once its container commits its take, which queues
-                        // this payload view.
-                        if (!entry.held_union_payload) continue :candidates;
-                        root_entry.def_count = 1;
-                        root_entry.def_stmt = analysis.view_candidates.getPtr(view_root).?.def_stmt;
-                    }
                     const single_binding = if (analysis.is_param[view_root])
                         root_entry.def_count == 0
                     else
@@ -6169,12 +6205,11 @@ fn computeInto(
                         demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target), followed);
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
-                    // A tag-union view that dismantles through a payload view
-                    // is held so that view's reads can take its fields. A
-                    // container whose takes are owned-only gives the view no
-                    // unit in every emission, so it stays a borrowed view.
-                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target) and !container_owned_only) {
-                        demanded = analysis.heldUnionPayload(@backingInt(read.target)) != null;
+                    // A tag-union view is held where a container read out of
+                    // it dismantles, so that container's reads can take its
+                    // fields.
+                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view) {
+                        demanded = dismantled_unions.contains(@backingInt(read.target));
                     }
                     try view_demand.append(gpa, demanded);
                 }
@@ -6825,6 +6860,8 @@ fn computeInto(
                 const projection_root = if (materialized_as_alias) null else analysis.projected_root[@backingInt(local)].get();
                 const projected = projection_root != null and union_root == null;
                 if (projected and no_hold[@backingInt(local)]) continue;
+                const union_field = projected and solution.isBorrowed(local) and union_fields.isSet(projection_root.?);
+                if (union_field and no_hold[projection_root.?]) continue;
                 const activation_root: LIR.LocalId = if (projected) @fromBackingInt(projection_root.?) else local;
                 // A view holds its slots exactly in the emissions its own take
                 // applies to.
@@ -6849,6 +6886,7 @@ fn computeInto(
                         }
                     }
                 }
+                if (union_field) try dismantled_unions.put(gpa, projection_root.?, {});
                 if (projected) {
                     // The projection read itself moves the outer unit into this
                     // container in precisely those emissions where the root is owned.
@@ -6948,11 +6986,6 @@ fn computeInto(
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
                     if (!solution.isBorrowed(read.target)) continue;
                     try solve_queue.append(gpa, .{ .local = @backingInt(read.target), .view = true });
-                    if (!owned_only) {
-                        if (analysis.heldUnionPayload(@backingInt(read.target))) |payload| {
-                            try solve_queue.append(gpa, .{ .local = @backingInt(payload), .view = false, .held_union_payload = true });
-                        }
-                    }
                 }
                 for (field_restitutions.items) |receipt| {
                     const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");

@@ -11255,6 +11255,15 @@ const ArcTest = struct {
         return count;
     }
 
+    fn countAllIncrefs(self: *const ArcTest) usize {
+        var count: usize = 0;
+        for (0..self.store.cfStmtCount()) |stmt_index| {
+            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(stmt_index)))));
+            if (stmt.* == .incref) count += 1;
+        }
+        return count;
+    }
+
     fn expectRc(self: *const ArcTest, local_id: LIR.LocalId, increfs: usize, decrefs: usize, frees: usize) ExpectError!void {
         try testing.expectEqual(increfs, self.countRc(local_id, .incref));
         try testing.expectEqual(decrefs, self.countRc(local_id, .decref));
@@ -13580,19 +13589,30 @@ test "RC struct aliases of a released payload field record an empty shell" {
 }
 
 test "RC owned complete payload takes only the enclosing record slot" {
-    for ([_]bool{ false, true }) |reads_old_tag| {
+    const max_depth = 3;
+    for (1..max_depth + 1) |depth| for ([_]bool{ false, true }) |reads_old_tag| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
+        // tag_layouts[i] is a union whose payload is tag_layouts[i - 1], and
+        // tag_layouts[0]'s payload is a string.
+        var tag_layouts: [max_depth]layout_mod.Idx = undefined;
+        tag_layouts[0] = f.tag_str;
+        for (1..depth) |level| tag_layouts[level] = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), tag_layouts[level - 1] });
+        const field_layout = tag_layouts[depth - 1];
         const fields = try f.layouts.putStructFields(&.{
-            .{ .index = 0, .layout = f.tag_str },
+            .{ .index = 0, .layout = field_layout },
             .{ .index = 1, .layout = .str },
         });
         const text = try f.local(.str);
-        const tag = try f.local(f.tag_str);
+        var tags: [max_depth]LIR.LocalId = undefined;
+        for (tags[0..depth], tag_layouts[0..depth]) |*tag, tag_layout| tag.* = try f.local(tag_layout);
         const sibling = try f.local(.str);
         const record = try f.local(fields);
-        const field = try f.local(f.tag_str);
-        const alias = try f.local(f.tag_str);
+        const field = try f.local(field_layout);
+        // views[depth - 1] is an alias of the field, and views[i] is read out
+        // of views[i + 1].
+        var views: [max_depth]LIR.LocalId = undefined;
+        for (views[0..depth], tag_layouts[0..depth]) |*view, tag_layout| view.* = try f.local(tag_layout);
         const extracted = try f.local(.str);
         const result = try f.local(.i64);
         const later = try f.local(.str);
@@ -13600,21 +13620,80 @@ test "RC owned complete payload takes only the enclosing record slot" {
         const ret = try f.ret(later);
         const read_sibling = try f.assignRefField(later, record, 1, ret);
         const next = if (reads_old_tag) next: {
-            const old = try f.local(.str);
+            const old = try f.local(tag_layouts[0]);
+            const old_text = try f.local(.str);
             const ignored = try f.local(.i64);
-            break :next try f.assignTagPayload(old, field, try f.assignCall(ignored, &.{old}, read_sibling));
+            const observe = try f.assignTagPayload(old_text, old, try f.assignCall(ignored, &.{old_text}, read_sibling));
+            break :next if (depth == 1) try f.assignRefLocal(old, field, observe) else try f.assignTagPayload(old, views[1], observe);
         } else read_sibling;
         const consume = try f.assignCall(result, &.{extracted}, next);
-        const project = try f.assignTagPayload(extracted, alias, consume);
-        const bind = try f.assignRefLocal(alias, field, project);
+        var project = try f.assignTagPayload(extracted, views[0], consume);
+        for (0..depth - 1) |level| project = try f.assignTagPayload(views[level], views[level + 1], project);
+        const bind = try f.assignRefLocal(views[depth - 1], field, project);
         const read_tag = try f.assignRefField(field, record, 0, bind);
-        const build = try f.assignStruct(record, &.{ tag, sibling }, read_tag);
-        const make_tag = try f.assignTag(tag, 1, text, build);
-        const body = try f.assignFreshStr(text, try f.assignFreshStr(sibling, make_tag));
-        _ = try f.addProc(&.{}, body, .str);
+        var body = try f.assignStruct(record, &.{ tags[depth - 1], sibling }, read_tag);
+        var level = depth;
+        while (level > 0) {
+            level -= 1;
+            body = try f.assignTag(tags[level], 1, if (level == 0) text else tags[level - 1], body);
+        }
+        _ = try f.addProc(&.{}, try f.assignFreshStr(text, try f.assignFreshStr(sibling, body)), .str);
         try f.run();
         try testing.expectEqual(@as(usize, @intFromBool(reads_old_tag)), f.countRc(extracted, .incref));
-    }
+        if (!reads_old_tag) try testing.expectEqual(@as(usize, 0), f.countAllIncrefs());
+    };
+}
+
+test "RC record inside a parameter's unions gives up one list and releases the other" {
+    // take(p): pick = p.0, a union around a record of two lists, or a union
+    // around that union; list = the record's first list; ret mutate(list)
+    for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |owned| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const zst = try f.layouts.ensureZstLayout();
+        const inner_layout = try f.layouts.putTagUnion(&.{ zst, f.pair_list });
+        const pick_layout = if (nested) try f.layouts.putTagUnion(&.{ zst, inner_layout }) else inner_layout;
+        const param_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = pick_layout },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+
+        const param = try f.local(param_layout);
+        const pick = try f.local(pick_layout);
+        const inner = if (nested) try f.local(inner_layout) else pick;
+        const pair = try f.local(f.pair_list);
+        const list = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const mutate = try f.assignLowLevel(changed, &.{list}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try f.ret(changed));
+        const read_list = try f.assignRefField(list, pair, 0, mutate);
+        const read_pair = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = pair,
+            .op = .tagPayloadStruct(inner, 1, 1),
+            .next = read_list,
+        } }, .test_fixture);
+        const read_inner = if (nested) try f.assignTagPayload(inner, pick, read_pair) else read_pair;
+        const take = try f.addProc(&.{param}, try f.assignRefField(pick, param, 0, read_inner), f.list_i64);
+        if (owned) f.store.getProcSpecPtr(take).stable_signature = true;
+
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        {
+            var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+            defer solution.deinit();
+            var dismantles = try arc_dismantle.compute(testing.allocator, &f.store, &f.layouts, rc, &solution, .{});
+            defer dismantles.deinit();
+            // The union holds its slot of the parameter, and the record is
+            // the container that its unit moves into.
+            try testing.expectEqual(!owned, solution.isBorrowed(param));
+            try testing.expectEqual(owned, dismantles.isTakeBinding(pick));
+            try testing.expectEqual(@as(?LIR.LocalId, if (owned) null else param), dismantles.ownedOnlyBindingRoot(pick));
+            try testing.expectEqual(@as(?LIR.LocalId, pick), dismantles.ownedOnlyBindingRoot(pair));
+            try testing.expectEqual(@as(arc_sig.ParamMask, if (owned) 0 else 1), dismantles.ownedOnlyParamBenefits(take));
+        }
+        if (!owned) continue;
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+        try testing.expectEqual(@as(usize, 0), f.countAllIncrefs());
+    };
 }
 
 test "RC residual shell metadata uses semantic field indices" {
