@@ -34474,10 +34474,16 @@ fn stepRigidAnnoGen(self: *Self, frame: *AnnoGenFrame, rigid: std.meta.fieldInfo
         const static_dispatch_constraints_end = self.types.static_dispatch_constraints.len();
         const static_dispatch_constraints_range = StaticDispatchConstraint.SafeList.Range{ .start = @fromBackingInt(@intCast(static_dispatch_constraints_start)), .count = @intCast(static_dispatch_constraints_end - static_dispatch_constraints_start) };
 
-        try self.unifyWith(anno_var, .{ .rigid = Rigid{
+        // A requirement generated above can already name this variable after a
+        // row's `..`, which makes it a row of that kind.
+        const named = self.types.resolveVarWord(anno_var).word;
+        const variable = try self.freshFromContent(.{ .rigid = Rigid{
             .name = rigid.name,
             .constraints = static_dispatch_constraints_range,
-        } }, env);
+        } }, env, frame.region);
+        if (named.requiresRecordRow()) try self.types.requireRecordRow(variable);
+        if (named.requiresTagRow()) try self.types.requireTagRow(variable);
+        _ = try self.unify(anno_var, variable, env);
         state.phase = .complete;
         state.completing = state.scratch_start;
     }
