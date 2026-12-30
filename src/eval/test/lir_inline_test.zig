@@ -1366,6 +1366,9 @@ fn inlinePlanDecision(source: []const u8, fn_name: []const u8) TestError!bool {
         const name_id = solved.lifted.procDebugName(fn_.symbol) orelse continue;
         const actual_name = solved.lifted.names.exportNameText(name_id);
         if (!std.mem.eql(u8, actual_name, fn_name)) continue;
+        // SpecConstr gives a worker nothing calls a body that is never run,
+        // which has no use to decide.
+        if (fn_.body == .roc and solved.lifted.getExpr(fn_.body.roc).data == .@"unreachable") continue;
 
         const inlined = plan.bodyForFn(spec_fn) != null;
         if (decision) |earlier| try std.testing.expectEqual(earlier, inlined);

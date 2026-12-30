@@ -2182,6 +2182,7 @@ const Pass = struct {
         }
         var procedure_usage = try self.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
         errdefer procedure_usage.deinit();
+        try self.closeUnreachedBodies(original_fn_count, &program_usage);
         try Lift.recomputeCaptures(self.allocator, self.program);
         self.verifyRewrittenCaptureGain(capture_snapshot);
         try self.verifyRewrittenBodyLocals(original_fn_count);
@@ -2235,12 +2236,11 @@ const Pass = struct {
                 Common.invariant("single-use specialized worker had no external call expression");
             const caller_id = uses.external_call_owner orelse
                 Common.invariant("single-use specialized worker had no external call owner");
-            // The worker body cloned into the caller contributes its calls,
-            // constructions, and loops to the caller's shapes.
-            const outer_shapes = self.program.beginFnShapes(caller_id);
-            const localized_body = try self.localizeTailRecursiveWorker(worker_id, call_expr);
+            if (!try self.localizeTailRecursiveWorker(worker_id, call_expr)) continue;
+            // The moved body's calls, constructions, and loops are the
+            // caller's now.
             var caller = self.program.getFn(caller_id);
-            caller.shapes = self.program.finishFnShapes(outer_shapes).merged(caller.shapes);
+            caller.shapes = caller.shapes.merged(worker.shapes);
             self.program.setFn(caller_id, caller);
 
             // Localization moves the worker's body into its caller, changing
@@ -2248,9 +2248,7 @@ const Pass = struct {
             // it stays equal to a fresh count before the next worker is
             // considered; stale use counts must never authorize a second
             // localization.
-            if (localized_body) |body| {
-                try program_usage.moveCalledBody(self.program, worker_id, caller_id, call_expr, worker_body, body);
-            }
+            try program_usage.moveCalledBody(self.program, worker_id, caller_id, call_expr, worker_body);
         }
         if (builtin.mode == .debug) try program_usage.verifyFresh(self.program);
 
@@ -2260,14 +2258,17 @@ const Pass = struct {
         };
     }
 
-    /// Replace the call `call_expr_id` with the worker's body as a recursive
-    /// join point, and return that body, or leave a cold call as it is and
-    /// return null.
+    /// Replace the call `call_expr_id`, the worker's only use, with the
+    /// worker's body as a recursive join point whose parameters are the
+    /// worker's own argument and capture locals. The body moves rather than
+    /// being copied: nothing reaches the worker afterwards, and
+    /// `closeUnreachedBodies` takes the body and those locals from it. Returns
+    /// whether the body moved; a cold call stays as it is.
     fn localizeTailRecursiveWorker(
         self: *Pass,
         worker_id: Ast.FnId,
         call_expr_id: Ast.ExprId,
-    ) Common.LowerError!?Ast.ExprId {
+    ) Common.LowerError!bool {
         const worker = self.program.getFn(worker_id);
         const worker_body = switch (worker.body) {
             .roc => |body| body,
@@ -2279,48 +2280,27 @@ const Pass = struct {
         if (Ast.localDirectCallee(call) != worker_id) {
             Common.invariant("specialized worker use changed callee before localization");
         }
-        if (call.is_cold) return null;
+        if (call.is_cold) return false;
 
-        const source_args_rows = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, worker.args);
-        defer source_args_rows.deinit(self.allocator);
-        const source_args = source_args_rows.items;
-        const source_captures_rows = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, worker.captures);
-        defer source_captures_rows.deinit(self.allocator);
-        const source_captures = source_captures_rows.items;
+        const params: Ast.Span(Ast.TypedLocal) = if (worker.captures.len == 0) worker.args else params: {
+            const args = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, worker.args);
+            defer args.deinit(self.allocator);
+            const captures = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, worker.captures);
+            defer captures.deinit(self.allocator);
+            const rows = try std.mem.concat(self.allocator, Ast.TypedLocal, &.{ args.items, captures.items });
+            defer self.allocator.free(rows);
+            break :params try self.program.addTypedLocalSpan(rows);
+        };
 
-        var params = std.ArrayList(Ast.TypedLocal).empty;
-        defer params.deinit(self.allocator);
-
-        var cloner = Cloner.initForRewrite(self);
-        defer cloner.deinit();
-        cloner.inline_calls = .none;
-        cloner.rewrite_call_patterns = false;
-        cloner.emit_callable_workers = false;
-
-        for (source_args) |source_arg| {
-            const local = try self.program.addLocal(self.symbols.fresh(), source_arg.ty);
-            try params.append(self.allocator, .{ .local = local, .ty = source_arg.ty });
-            const local_expr = try self.program.addExpr(.{ .ty = source_arg.ty, .data = .{ .local = local } });
-            try cloner.subst.put(self.program, source_arg.local, .{ .expr = local_expr });
-        }
-        for (source_captures) |source_capture| {
-            const local = try self.program.addLocal(self.symbols.fresh(), source_capture.ty);
-            try params.append(self.allocator, .{ .local = local, .ty = source_capture.ty });
-            const local_expr = try self.program.addExpr(.{ .ty = source_capture.ty, .data = .{ .local = local } });
-            try cloner.subst.put(self.program, source_capture.local, .{ .expr = local_expr });
-        }
-
-        const cloned_body = try cloner.cloneExpr(worker_body);
         const loop_join = self.freshJoinPoint();
-        try self.rewriteTailSelfCallsAsJumps(cloned_body, worker_id, worker.captures, loop_join);
-        const localized_body = cloned_body;
+        try self.rewriteTailSelfCallsAsJumps(worker_body, worker_id, worker.captures, loop_join);
 
         var initial_values = std.ArrayList(Ast.ExprId).empty;
         defer initial_values.deinit(self.allocator);
         const call_args = self.program.exprSpan(call.args);
         for (0..call_args.len) |index| try initial_values.append(self.allocator, GuardedList.at(call_args, index));
         try self.appendCaptureValuesForSlots(worker.captures, call.captures, &initial_values);
-        if (initial_values.items.len != params.items.len) {
+        if (initial_values.items.len != params.len) {
             Common.invariant("localized worker initial value count differed from join parameter count");
         }
 
@@ -2330,11 +2310,11 @@ const Pass = struct {
         } } });
         try self.program.setExprData(call_expr_id, .{ .join_point = .{
             .id = loop_join,
-            .params = try self.program.addTypedLocalSpan(params.items),
-            .body = localized_body,
+            .params = params,
+            .body = worker_body,
             .remainder = initial_jump,
         } });
-        return localized_body;
+        return true;
     }
 
     fn appendCaptureValuesForSlots(
@@ -3826,16 +3806,30 @@ const Pass = struct {
         if (self.options.metrics_out) |metrics| metrics.workers_written +|= 1;
     }
 
-    /// Give every requested worker nothing reaches a body that is never run, so
-    /// no later stage takes it for a function the host provides.
-    fn closeUnreachedWorkers(self: *Pass) Allocator.Error!void {
-        for (self.plans) |plan| for (plan.specs.items) |spec| {
-            const worker = spec.fn_id orelse Common.invariant("call-pattern worker id was not assigned before rewriting finished");
-            var fn_ = self.program.getFn(worker);
-            if (fn_.body == .roc) continue;
+    /// Reduce every function SpecConstr wrote or reserved that nothing reaches
+    /// to a body that is never run, so later stages, which visit every
+    /// function, spend nothing on what its body held.
+    ///
+    /// Only bodies SpecConstr wrote call the functions it added, and none of
+    /// those bodies is left in an unreached function, so an unreached function
+    /// it added has no calls and needs no signature either. An original
+    /// function can still be called by an unreached function that was never
+    /// rewritten, so it keeps its signature.
+    fn closeUnreachedBodies(self: *Pass, original_fn_count: usize, usage: *const ProgramProcedureUsage) Allocator.Error!void {
+        for (0..self.program.fnCount()) |index| {
+            const added = index >= original_fn_count;
+            if (!added and !self.whole_body_cloned[index]) continue;
+            const fn_id: Ast.FnId = @fromBackingInt(@intCast(index));
+            if (usage.isReached(fn_id)) continue;
+            var fn_ = self.program.getFn(fn_id);
+            if (added) {
+                fn_.args = .empty();
+                fn_.captures = .empty();
+            }
+            fn_.shapes = .{};
             fn_.body = .{ .roc = try self.program.addExpr(.{ .ty = fn_.ret, .data = .@"unreachable" }) };
-            self.program.setFn(worker, fn_);
-        };
+            self.program.setFn(fn_id, fn_);
+        }
     }
 
     /// Normalize every original body the rewritten program reaches through the
@@ -3886,7 +3880,6 @@ const Pass = struct {
                 if (usage.isReached(fn_id)) try self.cloneFnBody(fn_id);
             }
         }
-        try self.closeUnreachedWorkers();
     }
 
     fn aggregateLoopBindingIsPartiallyUsedInBlockTail(
@@ -15529,18 +15522,18 @@ const ProgramProcedureUsage = struct {
         return self.fn_uses.toOwnedSlice(self.allocator);
     }
 
-    /// Record that the single external call `call_expr` in `caller` of
-    /// `callee` now holds `moved`, the body of `callee` copied into `caller`
-    /// with no reference to `callee`: `callee` loses its only use and
-    /// `moved` is counted where the call was.
+    /// Record that `body`, the body of `callee`, moved into `caller` in place
+    /// of `call_expr`, the only use of `callee`: `callee` is unreached, and
+    /// every use `body` makes is now `caller`'s. Whatever `body` uses is still
+    /// used, so nothing else is reached or unreached: `caller` reached the
+    /// callee, so a path from a seed to `caller` avoids the callee.
     fn moveCalledBody(
         self: *ProgramProcedureUsage,
         program: *const Ast.Program,
         callee: Ast.FnId,
         caller: Ast.FnId,
         call_expr: Ast.ExprId,
-        callee_body: Ast.ExprId,
-        moved: Ast.ExprId,
+        body: Ast.ExprId,
     ) Allocator.Error!void {
         const callee_index = @backingInt(callee);
         const callee_use = self.fn_uses.items[callee_index];
@@ -15551,17 +15544,11 @@ const ProgramProcedureUsage = struct {
         }
         self.fn_uses.items[callee_index].external_calls = 0;
         self.call_sites.items[callee_index] = .{};
-
-        // `caller` reached the callee, so a path from a seed to `caller`
-        // avoids the callee, and `caller` stays reached.
         self.reached.unset(callee_index);
         self.counted_bodies.items[callee_index] = null;
-        self.tracking = true;
-        try self.countBody(program, callee, callee_body, .remove);
-        try self.countBody(program, caller, moved, .add);
-        try self.countPending(program);
-        self.tracking = false;
-        try self.unreachLost(program, caller);
+        try self.countBody(program, callee, body, .remove);
+        try self.countBody(program, caller, body, .add);
+        if (self.pending.items.len != 0) Common.invariant("a moved procedure body reached a function nothing reached before");
     }
 
     /// Unreach every function that only the uses just removed while
@@ -21226,11 +21213,9 @@ test "issue 13499: localizing single-use tail-recursive workers does linear work
     }
 }
 
-/// Whether a moved body that keeps (or drops) its reference into a mutually
-/// recursive pair leaves the pair reached, checked against a fresh count. A
-/// root calls `caller`, whose one call is to `callee`, whose body calls
-/// `first`; `first` and `second` call each other.
-fn movedBodyReachForTest(moved_keeps_reference: bool) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+test "moving a body into its caller keeps a recursive pair it references reached" {
+    // A root calls `caller`, whose one call is to `callee`, whose body calls
+    // `first`; `first` and `second` call each other.
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
@@ -21277,35 +21262,16 @@ fn movedBodyReachForTest(moved_keeps_reference: bool) (Allocator.Error || error{
     defer usage.deinit();
     try std.testing.expect(usage.reached.isSet(@backingInt(second)));
 
-    // The callee's body moves to its call site; it calls `first` again only
-    // when the move keeps that reference.
     const call_expr = bodies[1];
-    try program.setExprData(call_expr, if (moved_keeps_reference) .{ .call_proc = .{
-        .callee = .{ .lifted = first },
-        .args = Ast.Span(Ast.ExprId).empty(),
-    } } else .unit);
-    try usage.moveCalledBody(&program, callee, caller, call_expr, bodies[2], call_expr);
+    try program.setExprData(call_expr, .{ .block = .{ .statements = .empty(), .final_expr = bodies[2] } });
+    try usage.moveCalledBody(&program, callee, caller, call_expr, bodies[2]);
     try usage.verifyFresh(&program);
 
-    try std.testing.expect(!usage.reached.isSet(@backingInt(callee)));
-    try std.testing.expectEqual(moved_keeps_reference, usage.reached.isSet(@backingInt(first)));
-    try std.testing.expectEqual(moved_keeps_reference, usage.reached.isSet(@backingInt(second)));
-    const first_use = usage.use(&program, first);
-    if (moved_keeps_reference) {
-        try std.testing.expectEqual(@as(usize, 2), first_use.external_calls);
-        try std.testing.expectEqual(@as(?Ast.FnId, first), usage.use(&program, second).external_call_owner);
-    } else {
-        try std.testing.expectEqual(@as(usize, 0), first_use.external_calls);
-        try std.testing.expectEqual(@as(usize, 0), usage.use(&program, second).external_calls);
-    }
-}
-
-test "moving a body that drops its only reference to a recursive pair unreaches the pair" {
-    try movedBodyReachForTest(false);
-}
-
-test "moving a body that keeps its reference to a recursive pair keeps the pair reached" {
-    try movedBodyReachForTest(true);
+    try std.testing.expect(!usage.isReached(callee));
+    try std.testing.expect(usage.isReached(first));
+    try std.testing.expect(usage.isReached(second));
+    try std.testing.expectEqual(@as(usize, 2), usage.use(&program, first).external_calls);
+    try std.testing.expectEqual(@as(?Ast.FnId, first), usage.use(&program, second).external_call_owner);
 }
 
 /// Declare `fn_id` a root, as a program's entry point is.
@@ -21399,7 +21365,8 @@ test "replacing counted bodies reaches a recursive pair again through a new func
 const CallableSpecializationForTest = struct {
     /// Expression rows SpecConstr added.
     added_exprs: usize,
-    /// Of those, the rows only a function nothing reaches holds.
+    /// Of those, the rows only a function nothing reaches holds, other than
+    /// the `unreachable` that is the whole body of one SpecConstr emptied.
     unreached_added_exprs: usize,
     /// Typed-local rows SpecConstr added, which hold functions' capture slots.
     added_typed_locals: usize,
@@ -21521,6 +21488,7 @@ fn specializeCallableForTest(untouched_count: usize, untouched: enum { roots, un
     var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, program.exprCount());
     defer seen.deinit(allocator);
     const Walk = struct {
+        program: *const Ast.Program,
         seen: *std.DynamicBitSetUnmanaged,
         first_added: usize,
         added: *usize,
@@ -21528,7 +21496,7 @@ fn specializeCallableForTest(untouched_count: usize, untouched: enum { roots, un
         pub fn enterExpr(self: @This(), id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
             if (self.seen.isSet(@backingInt(id))) return .skip;
             self.seen.set(@backingInt(id));
-            if (@backingInt(id) >= self.first_added) self.added.* += 1;
+            if (@backingInt(id) >= self.first_added and self.program.getExpr(id).data != .@"unreachable") self.added.* += 1;
             return .descend;
         }
 
@@ -21540,7 +21508,7 @@ fn specializeCallableForTest(untouched_count: usize, untouched: enum { roots, un
         for (0..program.fnCount()) |index| {
             if (program_usage.reached.isSet(index) != reached) continue;
             switch (program.getFnAt(index).body) {
-                .roc => |body| try Ast.walkExprs(allocator, &program, .{ .expr = body }, Walk{ .seen = &seen, .first_added = source_exprs, .added = count }),
+                .roc => |body| try Ast.walkExprs(allocator, &program, .{ .expr = body }, Walk{ .program = &program, .seen = &seen, .first_added = source_exprs, .added = count }),
                 .hosted => {},
             }
         }
@@ -21557,6 +21525,7 @@ fn specializeCallableForTest(untouched_count: usize, untouched: enum { roots, un
 // Every later stage allocates a column entry for each row SpecConstr leaves in
 // the program. Once a call goes to a worker, the function the worker replaced
 // is reached by nothing, so SpecConstr adds no rows for that function's body.
+// A worker localized into its caller as a loop moves its rows there.
 test "issue 13974: callable specialization adds no expressions to functions nothing reaches" {
     const result = try specializeCallableForTest(0, .roots);
     try std.testing.expectEqual(@as(usize, 0), result.unreached_added_exprs);

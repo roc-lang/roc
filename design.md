@@ -14605,9 +14605,12 @@ function whose every use was inlined or redirected to a worker is therefore
 never rewritten: it keeps its source body, the clones already read from it, and
 adds no expression, pattern, statement or local rows for Lambda Solved to size
 its columns by. A requested call-pattern worker is likewise written only once
-the inventory reaches it, and one nothing reaches gets a one-expression body
-that never runs. Only a body replaced after it was counted, by a prefix split or
-a loop result projection, has its old uses removed and its new ones counted.
+the inventory reaches it. Lambda Solved solves every function, reached or not,
+so once workers are localized, every function SpecConstr wrote or requested that
+nothing reaches is left with a one-expression body that never runs. No unused
+body it wrote then costs a later stage work or calls a worker that was never
+written. Only a body replaced after it was counted, by a prefix split or a loop
+result projection, has its old uses removed and its new ones counted.
 Debug builds compare the inventory with a fresh count of the output. No routing
 scan guesses which bodies contain shape demand, recursive workers, or loops.
 Known loop state is handled by the loop clone's explicit fixed-point shapes.
@@ -14723,13 +14726,10 @@ Analysis exhaustion is explicit. A bounded query returns `proven`,
 Hard generated-code limits may decline proven work, but they never change a
 rewrite-legality result. Exact function uses are kept in one program-wide
 inventory, `ProgramProcedureUsage`, counted once. Worker localization keeps it
-exact as it moves each worker's body into its caller: it removes the uses of
-the worker's body, adds the uses of the moved copy, and unreaches exactly the
-functions no root reaches any more. Localizing K workers therefore walks the
-bodies that move rather than the whole program K times. Only when a moved copy
-drops a reference the worker's body made does it also search the functions
-reachable from the dropped ones, stopping at seeds and at the caller, which
-stay reached. Debug builds check the
+exact as it moves each worker's body into its caller: the worker is unreached,
+and every use its body makes becomes the caller's. Localizing K workers
+therefore walks the bodies that move rather than the whole program K times.
+Debug builds check the
 kept inventory against a fresh count once localization finishes. A worker's
 tail-self-call summary is taken from its body when the worker is considered,
 after every earlier localization. A source-relative early
@@ -14822,9 +14822,10 @@ entire specialized ABI is scalar even though its only external call remains in
 the function that initiated specialization. When such a generated worker has
 exactly one direct external call, is never used as a function value or root,
 and every self call is in a proven tail position, SpecConstr localizes it as a
-recursive typed join point at that call site. The worker arguments and keyed
-capture operands become join parameters, the external call becomes the initial
-jump, and tail self calls become back-edge jumps. This is a code-motion proof,
+recursive typed join point at that call site. The body moves without being
+copied: the worker's argument and capture locals become the join parameters,
+the external call becomes the initial jump, and tail self calls become
+back-edge jumps in place. This is a code-motion proof,
 not a size heuristic: one external use proves the body is not duplicated, and
 the syntactic tail-position proof preserves the recursive control boundary.
 Workers with procedure-relative early `return`s remain procedures until return
