@@ -220,6 +220,7 @@ test "lir tests" {
     std.testing.refAllDecls(@import("param_records.zig"));
     std.testing.refAllDecls(@import("decided_returns.zig"));
     std.testing.refAllDecls(@import("own_reads.zig"));
+    std.testing.refAllDecls(@import("place_uses.zig"));
     std.testing.refAllDecls(@import("early_part_reads.zig"));
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);

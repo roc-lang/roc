@@ -93,9 +93,10 @@ const Pass = struct {
     /// How often each such source is read.
     snapshot_reads: collections.DenseMap(LocalId, u32),
     /// The current procedure's reads of refcounted fields and the statements
-    /// that build a refcounted record, and its direct calls.
+    /// that build a refcounted record, and its direct calls and the operations that take an
+    /// argument.
     stored_parts: std.ArrayList(CFStmtId) = .empty,
-    calls: std.ArrayList(CFStmtId) = .empty,
+    consumers: std.ArrayList(CFStmtId) = .empty,
     own_reads: OwnReads,
     /// The joins of the current procedure.
     joins: std.ArrayList(CFStmtId) = .empty,
@@ -119,7 +120,7 @@ const Pass = struct {
         self.snapshots.deinit(self.allocator);
         self.snapshot_reads.deinit();
         self.stored_parts.deinit(self.allocator);
-        self.calls.deinit(self.allocator);
+        self.consumers.deinit(self.allocator);
         self.own_reads.deinit();
         self.joins.deinit(self.allocator);
         self.param_writes.deinit();
@@ -136,7 +137,7 @@ const Pass = struct {
         self.aliases.clearRetainingCapacity();
         self.joins.clearRetainingCapacity();
         self.stored_parts.clearRetainingCapacity();
-        self.calls.clearRetainingCapacity();
+        self.consumers.clearRetainingCapacity();
         var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
         defer walk.deinit();
         const join_points = store.getJoinPointSpan(store.getProcSpecImmediate(proc_id).join_points);
@@ -173,7 +174,7 @@ const Pass = struct {
             kept_parts += 1;
         }
         self.stored_parts.shrinkRetainingCapacity(kept_parts);
-        try self.own_reads.run(proc_id, self.stored_parts.items, self.calls.items);
+        try self.own_reads.run(proc_id, self.stored_parts.items, self.consumers.items, self.stmts.items);
         if (self.own_reads.dead.items.len == 0) return;
         self.sources.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
@@ -428,7 +429,8 @@ const Pass = struct {
                 .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
             },
             .assign_struct => |build| if (self.isCounted(build.target)) try self.stored_parts.append(self.allocator, stmt_id),
-            .assign_call => try self.calls.append(self.allocator, stmt_id),
+            .assign_call => try self.consumers.append(self.allocator, stmt_id),
+            .assign_low_level => |assign| if (store.stmtRow(assign.rc_effect).consume_args != 0) try self.consumers.append(self.allocator, stmt_id),
             inline .store_struct, .store_tag => |write| self.pin(write.dest),
             .switch_initialized_payload => |payload| self.pin(payload.payload),
             .join => |join| {
@@ -442,7 +444,6 @@ const Pass = struct {
             .assign_literal,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_low_level,
             .assign_list,
             .assign_tag,
             .set_local,

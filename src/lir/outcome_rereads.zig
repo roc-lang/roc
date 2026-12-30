@@ -27,6 +27,8 @@ const arc_dismantle = @import("arc_dismantle.zig");
 const arc_read_slots = @import("arc_read_slots.zig");
 const arc_solve = @import("arc_solve.zig");
 const UseOrder = @import("use_order.zig").UseOrder;
+const Link = @import("place_uses.zig").Link;
+const PlaceUses = @import("place_uses.zig").PlaceUses;
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -142,6 +144,7 @@ fn runProc(
         .layouts = layouts,
         .definitions = definitions,
         .is_between = .init(allocator),
+        .place = .{ .allocator = allocator },
         .order = try UseOrder.initFromStore(allocator, store, builds[0].proc),
     };
     defer pass.deinit();
@@ -150,13 +153,6 @@ fn runProc(
     for (sites.items) |site| try pass.rereadAt(site);
     try BodyClone.addFrameLocals(allocator, store, builds[0].proc, pass.added.items);
 }
-
-/// One step from a value to what it was read out of.
-const Link = struct {
-    /// The record or tag union the read looks into.
-    container: LocalId,
-    part: LIR.RefOp,
-};
 
 /// A part of a record or tag union that an arm puts back.
 const Refill = struct {
@@ -199,10 +195,8 @@ const Pass = struct {
     /// The records and tags built into the current record that lead to the
     /// value being read back, outermost first.
     within: std.ArrayList(LocalId) = .empty,
-    /// What that value was read out of, innermost first.
-    chain: std.ArrayList(Link) = .empty,
-    /// The uses of a container that touch a part of it.
-    touching: std.ArrayList(u32) = .empty,
+    /// What that value was read out of.
+    place: PlaceUses,
     refills: std.ArrayList(Refill) = .empty,
     /// The containers of the refills being put back together.
     refilled: std.ArrayList(LocalId) = .empty,
@@ -227,8 +221,7 @@ const Pass = struct {
         self.reread.deinit(self.allocator);
         self.before.deinit(self.allocator);
         self.within.deinit(self.allocator);
-        self.chain.deinit(self.allocator);
-        self.touching.deinit(self.allocator);
+        self.place.deinit();
         self.refills.deinit(self.allocator);
         self.refilled.deinit(self.allocator);
         self.region.deinit(self.allocator);
@@ -438,7 +431,7 @@ const Pass = struct {
                 try self.before.append(self.allocator, .{ .assign_ref = .{ .target = part, .op = read, .next = undefined } });
                 break :value part;
             };
-            const link = self.chain.items[0];
+            const link = self.place.chain.items[0];
             try self.refills.append(self.allocator, .{ .container = link.container, .part = link.part, .value = value, .outer = outer });
             return;
         }
@@ -488,11 +481,11 @@ const Pass = struct {
     /// `root`'s value. Null when it uses none of them so, or when each arm does:
     /// the caller then keeps the value whatever the call does.
     fn neededAround(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, root: LocalId, operand: LocalId) Allocator.Error!?u32 {
-        self.chain.clearRetainingCapacity();
+        self.place.chain.clearRetainingCapacity();
         var part = root;
         while (self.linkOf(part)) |link| {
             if (!try self.staysSince(link.container, part, root, operand)) break;
-            try self.chain.append(self.allocator, link);
+            try self.place.chain.append(self.allocator, link);
             part = link.container;
         }
         const outer = try self.outermostUsed(arm) orelse return null;
@@ -536,7 +529,7 @@ const Pass = struct {
             if (self.order.defines(stmt, container)) return false;
         }
         if (!try self.followsRoot(container, part) or !try self.followsRoot(container, root) or !try self.followsRoot(container, operand)) return false;
-        for (self.chain.items) |link| {
+        for (self.place.chain.items) |link| {
             if (!try self.followsRoot(container, link.container)) return false;
         }
         for (self.within.items) |built| {
@@ -547,47 +540,16 @@ const Pass = struct {
 
     /// The position in `chain` of the outermost container whose link `arm` uses.
     fn outermostUsed(self: *Pass, arm: CFStmtId) Allocator.Error!?u32 {
-        var position = self.chain.items.len;
+        var position = self.place.chain.items.len;
         while (position > 0) {
             position -= 1;
-            const container = self.chain.items[position].container;
-            if (try self.usesLink(arm, container, position)) return @intCast(position);
+            const container = self.place.chain.items[position].container;
+            if (try self.place.usedFrom(self.store, &self.order, @backingInt(arm), container, position)) return @intCast(position);
             for (self.aliasesOf(container)) |entry| {
-                if (try self.namesRoot(container, entry.alias) and try self.usesLink(arm, entry.alias, position)) return @intCast(position);
+                if (try self.namesRoot(container, entry.alias) and try self.place.usedFrom(self.store, &self.order, @backingInt(arm), entry.alias, position)) return @intCast(position);
             }
         }
         return null;
-    }
-
-    /// Whether `arm` uses `local`, which names the container of the link at
-    /// `position`, other than for its other parts.
-    fn usesLink(self: *Pass, arm: CFStmtId, local: LocalId, position: usize) Allocator.Error!bool {
-        self.touching.clearRetainingCapacity();
-        for (self.order.topology.reads_of.row(local)) |use| {
-            if (self.touchesLink(use, position)) try self.touching.append(self.allocator, use);
-        }
-        const stmt: u32 = @backingInt(arm);
-        if (std.mem.findScalar(u32, self.touching.items, stmt) != null) return true;
-        if (self.touching.items.len == 0 or self.order.defines(stmt, local)) return false;
-        try self.order.markAmong(local, self.touching.items);
-        return self.order.after(stmt, local);
-    }
-
-    fn touchesLink(self: *const Pass, use: u32, position: usize) bool {
-        const stmt = self.store.getCFStmtImmediate(@fromBackingInt(use));
-        if (stmt.* != .assign_ref) return true;
-        const op = stmt.assign_ref.op;
-        const part = self.chain.items[position].part;
-        switch (op.kind) {
-            .discriminant => return false,
-            .field => if (part.kind != .field or op.index != part.index) return false,
-            .local, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
-        }
-        if (position == 0 or op.kind != part.kind) return true;
-        for (self.order.topology.reads_of.row(stmt.assign_ref.target)) |inner| {
-            if (self.touchesLink(inner, position - 1)) return true;
-        }
-        return false;
     }
 
     /// Build the containers in `refills` again, each from the parts put back

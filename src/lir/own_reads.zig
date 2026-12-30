@@ -21,6 +21,7 @@ const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
+const PlaceUses = @import("place_uses.zig").PlaceUses;
 const UseOrder = @import("use_order.zig").UseOrder;
 
 const LIR = core.LIR;
@@ -40,6 +41,10 @@ pub const OwnReads = struct {
     definitions: collections.DenseMap(LocalId, Definition),
     /// The values every use reads itself, in the order they were chosen.
     chosen: std.AutoArrayHashMapUnmanaged(LocalId, void) = .empty,
+    /// How often each field a statement here takes for good is used.
+    use_counts: collections.DenseMap(LocalId, u32),
+    /// The records the current field was read out of.
+    place: PlaceUses,
     /// The record a field is read out of, and what holds it.
     holders: std.ArrayList(LocalId) = .empty,
     between: std.ArrayList(u32) = .empty,
@@ -55,11 +60,13 @@ pub const OwnReads = struct {
     const Definition = struct { stmt: CFStmtId, was: LIR.CFStmt };
 
     pub fn init(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store) OwnReads {
-        return .{ .allocator = allocator, .store = store, .layouts = layouts, .definitions = .init(allocator), .is_between = .init(allocator) };
+        return .{ .allocator = allocator, .store = store, .layouts = layouts, .definitions = .init(allocator), .use_counts = .init(allocator), .place = .{ .allocator = allocator }, .is_between = .init(allocator) };
     }
 
     pub fn deinit(self: *OwnReads) void {
         self.definitions.deinit();
+        self.use_counts.deinit();
+        self.place.deinit();
         self.chosen.deinit(self.allocator);
         self.holders.deinit(self.allocator);
         self.between.deinit(self.allocator);
@@ -72,14 +79,15 @@ pub const OwnReads = struct {
 
     /// Rewrite the uses in the procedure `proc_id`. `parts` are its reads of
     /// refcounted fields and its statements that build records, each the only
-    /// definition of its target, and `calls` its direct calls. The definitions
+    /// definition of its target, `consumers` its direct calls and the operations
+    /// that take an argument, and `stmts` all its statements. The definitions
     /// left without a use are in `dead` then, for the caller to drop, and the
     /// statements that take the place of rewritten ones in `moved`.
-    pub fn run(self: *OwnReads, proc_id: LIR.LirProcSpecId, parts: []const CFStmtId, calls: []const CFStmtId) Allocator.Error!void {
+    pub fn run(self: *OwnReads, proc_id: LIR.LirProcSpecId, parts: []const CFStmtId, consumers: []const CFStmtId, stmts: []const CFStmtId) Allocator.Error!void {
         self.dead.clearRetainingCapacity();
         self.moved.clearRetainingCapacity();
         self.chosen.clearRetainingCapacity();
-        if (parts.len == 0 or calls.len == 0) return;
+        if (parts.len == 0 or consumers.len == 0) return;
         self.definitions.clearRetainingCapacity();
         for (parts) |part| {
             const was = self.store.getCFStmt(part);
@@ -87,10 +95,11 @@ pub const OwnReads = struct {
         }
         var order: ?UseOrder = null;
         defer if (order) |*built| built.deinit();
-        for (calls) |call| {
-            const assign = self.store.getCFStmtImmediate(call).assign_call;
-            if (!BodyClone.returnsVariants(self.layouts, self.store.getProcSpecImmediate(assign.proc).*)) continue;
-            const args = self.store.getLocalSpan(assign.args);
+        for (consumers) |call| {
+            const stmt = self.store.getCFStmtImmediate(call);
+            if (stmt.* != .assign_call) continue;
+            if (!BodyClone.returnsVariants(self.layouts, self.store.getProcSpecImmediate(stmt.assign_call.proc).*)) continue;
+            const args = self.store.getLocalSpan(stmt.assign_call.args);
             for (0..args.len) |position| {
                 const arg = GuardedList.at(args, position);
                 if (self.chosen.contains(arg) or !self.isReadOut(arg)) continue;
@@ -98,6 +107,17 @@ pub const OwnReads = struct {
                 if (try self.isShared(&order.?, call, arg)) try self.chosen.put(self.allocator, arg, {});
             }
         }
+        try self.countUses(consumers, stmts);
+        if (self.use_counts.count() != 0) for (consumers) |consumer| {
+            const args = self.takenArgs(consumer);
+            for (0..args.len) |position| {
+                const arg = GuardedList.at(args, position);
+                if (self.chosen.contains(arg)) continue;
+                if ((self.use_counts.get(arg) orelse 0) < 2) continue;
+                if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
+                if (try self.isLastUse(&order.?, consumer, arg)) try self.chosen.put(self.allocator, arg, {});
+            }
+        };
         if (self.chosen.count() == 0) return;
         try self.collectDead(&order.?);
         self.added.clearRetainingCapacity();
@@ -105,6 +125,51 @@ pub const OwnReads = struct {
             for (order.?.topology.reads_of.row(value)) |use| try self.rewriteUse(&order.?, @fromBackingInt(use));
         }
         try BodyClone.addFrameLocals(self.allocator, self.store, proc_id, self.added.items);
+    }
+
+    /// The arguments of `consumer` when it is one that can take them.
+    fn takenArgs(self: *const OwnReads, consumer: CFStmtId) @TypeOf(self.store.getLocalSpan(LIR.LocalSpan.empty())) {
+        const stmt = self.store.getCFStmtImmediate(consumer);
+        return self.store.getLocalSpan(if (stmt.* == .assign_call) stmt.assign_call.args else stmt.assign_low_level.args);
+    }
+
+    /// Count the uses of each field one of `consumers` is given.
+    fn countUses(self: *OwnReads, consumers: []const CFStmtId, stmts: []const CFStmtId) Allocator.Error!void {
+        self.use_counts.clearRetainingCapacity();
+        for (consumers) |consumer| {
+            const args = self.takenArgs(consumer);
+            for (0..args.len) |position| {
+                const arg = GuardedList.at(args, position);
+                const definition = self.definitions.getPtr(arg) orelse continue;
+                if (definition.was == .assign_ref) try self.use_counts.put(arg, 0);
+            }
+        }
+        if (self.use_counts.count() == 0) return;
+        for (stmts) |stmt| BodyClone.forEachStmtRead(self.store, self.store.getCFStmtImmediate(stmt).*, self, countUse);
+    }
+
+    fn countUse(self: *OwnReads, local: LocalId) void {
+        if (self.use_counts.getPtr(local)) |count| count.* += 1;
+    }
+
+    /// Whether nothing after `consumer` touches the field `value` holds in the
+    /// record it was read out of, though something after the read does: only a
+    /// read next to `consumer` can take it.
+    fn isLastUse(self: *OwnReads, order: *UseOrder, consumer: CFStmtId, value: LocalId) Allocator.Error!bool {
+        const definition = self.definitions.getPtr(value).?;
+        self.place.chain.clearRetainingCapacity();
+        var read = definition.was.assign_ref;
+        while (true) {
+            try self.place.chain.append(self.allocator, .{ .container = read.op.source, .part = read.op });
+            const outer = self.definitions.getPtr(read.op.source) orelse break;
+            if (outer.was != .assign_ref) break;
+            read = outer.was.assign_ref;
+        }
+        if (!try self.place.usedAfter(self.store, order, @backingInt(definition.stmt))) return false;
+        if (try self.place.usedAfter(self.store, order, @backingInt(consumer))) return false;
+        var uses_holder = false;
+        return self.usesCanRead(order.topology.reads_of.row(value)) and
+            try self.canReadAtUses(order, consumer, value, order.topology.reads_of.row(value), &uses_holder);
     }
 
     /// Whether `value` is a field that was read out of a record, or a record
@@ -133,15 +198,21 @@ pub const OwnReads = struct {
     /// read them itself.
     fn isShared(self: *OwnReads, order: *UseOrder, call: CFStmtId, value: LocalId) Allocator.Error!bool {
         const uses = order.topology.reads_of.row(value);
-        if (uses.len < 2) return false;
+        if (uses.len < 2 or !self.usesCanRead(uses)) return false;
+        var uses_holder = false;
+        if (!try self.canReadAtUses(order, call, value, uses, &uses_holder)) return false;
+        return uses_holder;
+    }
+
+    /// Whether `rewriteUse` can have each of `uses` read a value itself.
+    fn usesCanRead(self: *const OwnReads, uses: []const u32) bool {
         for (uses) |use| {
             switch (self.store.getCFStmtImmediate(@fromBackingInt(use)).*) {
-                .assign_call, .assign_ref, .assign_struct, .assign_tag, .set_local => {},
+                .assign_call, .assign_low_level, .assign_ref, .assign_struct, .assign_tag, .set_local => {},
                 .init_uninitialized,
                 .assign_literal,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_low_level,
                 .assign_list,
                 .store_struct,
                 .store_tag,
@@ -166,9 +237,7 @@ pub const OwnReads = struct {
                 => return false,
             }
         }
-        var uses_holder = false;
-        if (!try self.canReadAtUses(order, call, value, uses, &uses_holder)) return false;
-        return uses_holder;
+        return true;
     }
 
     /// Whether each of `uses` can read the fields `value` holds itself. Sets
@@ -263,7 +332,7 @@ pub const OwnReads = struct {
         var stmt = store.getCFStmt(use);
         self.before.clearRetainingCapacity();
         switch (stmt) {
-            .assign_call => |*call| call.args = try self.ownSpan(order, call.args),
+            inline .assign_call, .assign_low_level => |*call| call.args = try self.ownSpan(order, call.args),
             .assign_struct => |*build| build.fields = try self.ownSpan(order, build.fields),
             .assign_tag => |*tag| tag.payload = try self.own(order, tag.payload.?, null),
             .set_local => |*write| write.value = try self.own(order, write.value, null),
@@ -285,7 +354,6 @@ pub const OwnReads = struct {
             .assign_literal,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_low_level,
             .assign_list,
             .store_struct,
             .store_tag,
@@ -307,7 +375,7 @@ pub const OwnReads = struct {
             .jump,
             .ret,
             .crash,
-            => unreachable, // `isShared` accepts only the uses above
+            => unreachable, // `usesCanRead` accepts only the uses above
         }
         if (self.before.items.len == 0) return store.replaceCFStmt(use, stmt, origin);
         var next = try store.addCFStmt(stmt, origin);
