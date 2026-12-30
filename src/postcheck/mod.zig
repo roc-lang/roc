@@ -62,6 +62,7 @@ test "postcheck declarations are referenced" {
     std.testing.refAllDecls(@import("monotype/solve.zig"));
     std.testing.refAllDecls(@import("monotype/specialize.zig"));
     std.testing.refAllDecls(@import("monotype/layout_key.zig"));
+    std.testing.refAllDecls(@import("monotype/instance_order.zig"));
     std.testing.refAllDecls(@import("monotype_lifted/ast.zig"));
     std.testing.refAllDecls(@import("monotype_lifted/body_shard_test.zig"));
     std.testing.refAllDecls(@import("monotype_lifted/body_copy.zig"));

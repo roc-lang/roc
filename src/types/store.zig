@@ -596,6 +596,9 @@ pub const Store = struct {
     /// unifier write tests with one comparison (`journalsWrite`).
     probe_baseline_slots: u32 = 0,
     probe_baseline_descs: u32 = 0,
+    /// The number of nominal declarations when the open probe began, and 0
+    /// when no probe is open: only a declaration at or past it may be written.
+    probe_baseline_nominal_decls: u32 = 0,
     /// The open probe's undo log (`Undo`), in write order; empty while no probe
     /// is open, since probes never nest and ending one empties it.
     undo_log: std.ArrayListUnmanaged(Undo) = .empty,
@@ -1711,6 +1714,9 @@ pub const Store = struct {
         static_dispatch_relation_merges_len: usize,
         pattern_only_tag_copies_len: usize,
         frozen_anchors_count: usize,
+        nominal_decls_len: usize,
+        unlisted_tag_tails_len: usize,
+        invalid_nominal_decl_written: bool,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1766,6 +1772,9 @@ pub const Store = struct {
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
             .frozen_anchors_count = self.frozen_anchors.count(),
+            .nominal_decls_len = @intCast(self.nominal_decls.len()),
+            .unlisted_tag_tails_len = self.unlisted_tag_tails.items.len,
+            .invalid_nominal_decl_written = self.invalid_nominal_decl_written,
         };
     }
 
@@ -1837,9 +1846,29 @@ pub const Store = struct {
         self.static_dispatch_constraints.shrinkRetainingCapacity(mark.static_dispatch_constraints_len);
         self.static_dispatch_relation_merges.shrinkRetainingCapacity(mark.static_dispatch_relation_merges_len);
         self.pattern_only_tag_copies.shrinkRetainingCapacity(mark.pattern_only_tag_copies_len);
+        self.dropNominalDeclsFrom(mark);
 
         // The merges are undone, so nothing they orphaned is dead.
         self.pending_free_descs.clearRetainingCapacity();
+    }
+
+    /// Drop every nominal declaration registered since `mark`. The index is
+    /// sorted by key, so the dropped declarations' entries stand anywhere in
+    /// it.
+    fn dropNominalDeclsFrom(self: *Self, mark: *const ProbeMark) void {
+        self.invalid_nominal_decl_written = mark.invalid_nominal_decl_written;
+        if (self.nominal_decls.len() == mark.nominal_decls_len) return;
+        const entries = self.nominal_decl_index.items();
+        var kept: usize = 0;
+        for (entries) |entry| {
+            if (@backingInt(entry.decl) >= mark.nominal_decls_len) continue;
+            entries[kept] = entry;
+            kept += 1;
+        }
+        std.debug.assert(kept == mark.nominal_decls_len);
+        self.nominal_decl_index.shrinkRetainingCapacity(kept);
+        self.nominal_decls.shrinkRetainingCapacity(mark.nominal_decls_len);
+        self.unlisted_tag_tails.shrinkRetainingCapacity(mark.unlisted_tag_tails_len);
     }
 
     // probe (see `WriteFamily`) //
@@ -1856,6 +1885,7 @@ pub const Store = struct {
         const mark = self.markForRestore();
         self.probe_baseline_slots = @intCast(self.slots.len());
         self.probe_baseline_descs = @intCast(self.descs.backing.len());
+        self.probe_baseline_nominal_decls = @intCast(self.nominal_decls.len());
         std.mem.swap(std.ArrayListUnmanaged(DescStore.Idx), &self.free_descs, &self.probe_free_descs);
         self.probe_open = true;
         return mark;
@@ -1870,6 +1900,7 @@ pub const Store = struct {
         self.probe_open = false;
         self.probe_baseline_slots = 0;
         self.probe_baseline_descs = 0;
+        self.probe_baseline_nominal_decls = 0;
         self.restoreFreeList();
         try self.free_descs.ensureUnusedCapacity(self.gpa, self.pending_free_descs.items.len);
         for (self.pending_free_descs.items) |desc_idx| self.recycleDesc(desc_idx);
@@ -1886,6 +1917,7 @@ pub const Store = struct {
         self.probe_open = false;
         self.probe_baseline_slots = 0;
         self.probe_baseline_descs = 0;
+        self.probe_baseline_nominal_decls = 0;
         self.restoreFreeList();
     }
 
@@ -1969,6 +2001,10 @@ pub const Store = struct {
         try std.testing.expectEqual(copy.mark.static_dispatch_relation_merges_len, now.static_dispatch_relation_merges_len);
         try std.testing.expectEqual(copy.mark.pattern_only_tag_copies_len, now.pattern_only_tag_copies_len);
         try std.testing.expectEqual(copy.mark.frozen_anchors_count, now.frozen_anchors_count);
+        try std.testing.expectEqual(copy.mark.nominal_decls_len, now.nominal_decls_len);
+        try std.testing.expectEqual(copy.mark.nominal_decls_len, self.nominal_decl_index.items().len);
+        try std.testing.expectEqual(copy.mark.unlisted_tag_tails_len, now.unlisted_tag_tails_len);
+        try std.testing.expectEqual(copy.mark.invalid_nominal_decl_written, now.invalid_nominal_decl_written);
         try std.testing.expectEqualSlices(DescStore.Idx, copy.free_descs, self.free_descs.items);
         try std.testing.expectEqualSlices(TagTailClosingEntry, copy.tag_tail_closings, self.tag_tail_closings.items);
         try std.testing.expectEqual(@as(usize, 0), self.pending_free_descs.items.len);
@@ -3509,8 +3545,8 @@ pub const Store = struct {
         /// the marker closes: it redirects to the empty tag union, the same
         /// outcome instantiation's `.close` behavior produces.
         derivation_marker_ext_closure,
-        /// (ii) design.md "Row Union Normalization": a row part whose every
-        /// label also occurs further along its extension chain denotes that
+        /// (ii) design.md "Row Union Normalization": a tag row part whose
+        /// every tag also occurs further along its extension chain denotes that
         /// extension once the repeated occurrences are related.
         row_union_normalization,
         /// Mechanism, design.md "Deferred requirement callables": a use's
@@ -4163,11 +4199,10 @@ pub const Store = struct {
     /// present (a declaration is re-registered when its body is generated
     /// after predeclaration). Returns the declaration's stable index.
     ///
-    /// Must not run inside a probe: the declaration table is not journaled,
-    /// so discarding the probe could not undo the registration.
+    /// Inside a probe only a new declaration may be registered: discarding the
+    /// probe drops it, and the table's older entries are not journaled.
     pub fn registerNominalDecl(self: *Self, decl: NominalDecl) Allocator.Error!NominalDecl.Idx {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.probe_open);
         std.debug.assert(decl.source.sourceDecl().present);
 
         const statement = decl.statement();
@@ -4181,6 +4216,7 @@ pub const Store = struct {
                 .gt => lo = mid + 1,
                 .eq => {
                     const existing = entries[mid].decl;
+                    self.debugAssertNominalDeclWritable(existing);
                     self.noteNominalDeclWrite(decl);
                     self.nominal_decls.set(existing, decl);
                     if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(existing);
@@ -4427,9 +4463,14 @@ pub const Store = struct {
     /// fill a reserved entry once its formals and backing have been copied).
     pub fn setNominalDecl(self: *Self, idx: NominalDecl.Idx, decl: NominalDecl) void {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.probe_open);
+        self.debugAssertNominalDeclWritable(idx);
         self.noteNominalDeclWrite(decl);
         self.nominal_decls.set(idx, decl);
+    }
+
+    /// Only a declaration the open probe registered may be written during it.
+    fn debugAssertNominalDeclWritable(self: *const Self, idx: NominalDecl.Idx) void {
+        std.debug.assert(@backingInt(idx) >= self.probe_baseline_nominal_decls);
     }
 
     fn noteNominalDeclWrite(self: *Self, decl: NominalDecl) void {
@@ -4440,7 +4481,7 @@ pub const Store = struct {
     /// recursion). Applications of invalid declarations poison to err.
     pub fn markNominalDeclInvalid(self: *Self, idx: NominalDecl.Idx) void {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.probe_open);
+        self.debugAssertNominalDeclWritable(idx);
         var decl = self.nominal_decls.get(idx).*;
         decl.flags.valid = false;
         self.invalid_nominal_decl_written = true;
@@ -4559,19 +4600,10 @@ pub const Store = struct {
         return DescStore.sameContent(self.descs.getRow(a), self.descs.getRow(b));
     }
 
-    /// `resolveVarWord`, compressing the storage path on the way.
-    pub fn resolveVarWordAndCompressPath(self: *Self, var_: Var) ResolvedVarWord {
-        return self.resolveVarWordAndCompressPathWith(.plain, var_);
-    }
-
-    /// `resolveVarWordAndCompressPath` for the unifier (see `WriteFamily`),
-    /// which compresses no path while a probe is open.
+    /// `resolveVarWord` for the unifier (see `WriteFamily`), compressing the
+    /// storage path on the way unless a probe is open.
     pub fn unifierResolveVarWord(self: *Self, var_: Var) ResolvedVarWord {
-        return self.resolveVarWordAndCompressPathWith(.unifier, var_);
-    }
-
-    fn resolveVarWordAndCompressPathWith(self: *Self, comptime family: WriteFamily, var_: Var) ResolvedVarWord {
-        const root = self.findStorageRootAndCompressPath(family, var_);
+        const root = self.findStorageRootAndCompressPath(.unifier, var_);
         return .{
             .var_ = root.meta.checked_var,
             .is_root = var_ == root.meta.checked_var,
@@ -7715,6 +7747,47 @@ test "nominal declaration table: register, lookup, upsert" {
     );
     const app = app_content.structure.nominal_type;
     try std.testing.expectEqual(idx_b, store.lookupNominalDecl(app).?);
+}
+
+test "nominal declaration table: a discarded probe drops what it registered" {
+    const gpa = std.testing.allocator;
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const origin: base.ModuleIdentity.Idx = @fromBackingInt(@intCast(1));
+    const older_backing = try store.fresh();
+    const older = try store.registerNominalDecl(try testNominalDecl(origin, 5, older_backing));
+
+    var copy = try store.testCopy();
+    defer copy.deinit(gpa);
+
+    for ([_]bool{ false, true }) |keep| {
+        const mark = store.beginProbe();
+        // One key sorts before the older declaration and one after it.
+        const before = try store.registerNominalDecl(try testNominalDecl(origin, 2, try store.fresh()));
+        var row = try testNominalDecl(origin, 9, try store.fresh());
+        row.flags.non_exhaustive = true;
+        const after = try store.registerNominalDecl(row);
+        store.markNominalDeclInvalid(before);
+        store.setNominalDecl(after, row);
+        try std.testing.expectEqual(before, store.lookupNominalDeclByKey(origin, 2).?);
+        try std.testing.expectEqual(after, store.lookupNominalDeclByKey(origin, 9).?);
+        try std.testing.expect(store.isUnlistedTagsTail(store.unlistedTagTail(after)));
+
+        if (keep) {
+            try store.endProbeYes();
+            try std.testing.expectEqual(@as(u64, 3), store.nominalDeclCount());
+            try std.testing.expect(!store.getNominalDecl(before).isValid());
+        } else {
+            store.endProbeNo(&mark);
+            try store.expectRestoredTo(&copy);
+            try std.testing.expectEqual(@as(?NominalDecl.Idx, null), store.lookupNominalDeclByKey(origin, 2));
+            try std.testing.expectEqual(@as(?NominalDecl.Idx, null), store.lookupNominalDeclByKey(origin, 9));
+        }
+        try std.testing.expectEqual(older, store.lookupNominalDeclByKey(origin, 5).?);
+        try std.testing.expectEqual(older_backing, store.getNominalDecl(older).backing);
+    }
 }
 
 test "nominal declaration table: CompactWriter roundtrip" {

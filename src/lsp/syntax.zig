@@ -239,7 +239,6 @@ pub const SyntaxChecker = struct {
         env: *BuildEnv,
         absolute_path: []const u8,
         build_succeeded: bool,
-        has_reports: bool,
         reused: bool,
 
         fn deinit(self: *DocumentBuild) void {
@@ -451,14 +450,15 @@ pub const SyntaxChecker = struct {
         return null;
     }
 
-    fn documentHasReports(_: *SyntaxChecker, absolute_path: []const u8, drained_reports: ?[]BuildEnv.DrainedModuleReports) bool {
-        const drained = drained_reports orelse return true;
-        for (drained) |entry| {
-            if (std.mem.eql(u8, entry.abs_path, absolute_path) and entry.reports.len > 0) {
-                return true;
-            }
+    /// The errors `session` reported in its own document. Caller owns the result.
+    fn documentErrors(self: *SyntaxChecker, session: *const BuildSession) Allocator.Error![]source_symbols.ErrorSite {
+        var sites: std.ArrayList(source_symbols.ErrorSite) = .empty;
+        errdefer sites.deinit(self.allocator);
+        for (session.drained_reports orelse &.{}) |entry| {
+            if (!std.mem.eql(u8, entry.abs_path, session.absolute_path)) continue;
+            try source_symbols.ErrorSite.appendFromReports(self.allocator, &sites, entry.abs_path, entry.reports);
         }
-        return false;
+        return sites.toOwnedSlice(self.allocator);
     }
 
     fn prepareDocumentBuild(self: *SyntaxChecker, uri: []const u8, override_text: ?[]const u8) SyntaxPrepareDocumentError!DocumentBuild {
@@ -480,7 +480,6 @@ pub const SyntaxChecker = struct {
                     .env = env,
                     .absolute_path = abs_path,
                     .build_succeeded = documentParsedCleanly(env, document.absolute_path),
-                    .has_reports = handle.hasDocumentReports(),
                     .reused = true,
                 };
             }
@@ -501,7 +500,6 @@ pub const SyntaxChecker = struct {
                 .env = env,
                 .absolute_path = abs_path,
                 .build_succeeded = false,
-                .has_reports = false,
                 .reused = false,
             };
         }
@@ -512,10 +510,10 @@ pub const SyntaxChecker = struct {
         var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root);
         errdefer session.deinit();
 
-        const has_reports = self.documentHasReports(session.absolute_path, session.drained_reports);
+        env_handle.setDocumentErrors(try self.documentErrors(&session));
 
         if (identity) |document| {
-            env_handle.setDocumentContent(document.absolute_path, document.content_hash, has_reports) catch |err| {
+            env_handle.setDocumentContent(document.absolute_path, document.content_hash) catch |err| {
                 self.logDebug(.build, "Failed to record document content: {s}", .{@errorName(err)});
             };
         }
@@ -529,7 +527,6 @@ pub const SyntaxChecker = struct {
             .env = env,
             .absolute_path = abs_path,
             .build_succeeded = session.build_succeeded and documentParsedCleanly(env, session.absolute_path),
-            .has_reports = has_reports,
             .reused = false,
         };
     }
@@ -680,8 +677,9 @@ pub const SyntaxChecker = struct {
         const absolute_path = session.absolute_path;
         try self.recordClientDocument(uri, absolute_path);
 
+        env_handle.setDocumentErrors(try self.documentErrors(&session));
         if (override_text) |text| {
-            env_handle.setDocumentContent(absolute_path, contentHash(text), self.documentHasReports(absolute_path, session.drained_reports)) catch |err| {
+            env_handle.setDocumentContent(absolute_path, contentHash(text)) catch |err| {
                 self.logDebug(.build, "Failed to record document content: {s}", .{@errorName(err)});
             };
         }
@@ -2066,7 +2064,7 @@ pub const SyntaxChecker = struct {
                 oom.* = error.OutOfMemory;
                 return null;
             },
-            error.NoHomeDirectory => return null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => return null,
         };
         const builtin_cache_path = std.fs.path.join(self.allocator, &.{ cache_dir, "Builtin.roc" }) catch |err| {
             self.allocator.free(cache_dir);
@@ -2499,8 +2497,13 @@ pub const SyntaxChecker = struct {
         new_text: []u8,
     };
 
-    /// Build the edit that writes `rendered` as `binding`'s annotation, or
-    /// null when the binding cannot take one.
+    /// Build the edit that writes `binding`'s inferred type as its
+    /// annotation, or null when the binding cannot take one.
+    ///
+    /// The annotation is not the text a hint shows. It must leave the program
+    /// meaning what it means without it, so it names each type as the source
+    /// can at that place and leaves the rest to inference with `_`. A type
+    /// that would be nothing but `_` is worth no edit.
     ///
     /// The annotation is a line of its own above the binding, so the binding
     /// has to open its line. Anything else in front of it - a block written on
@@ -2511,9 +2514,10 @@ pub const SyntaxChecker = struct {
     /// parameter list.
     fn annotationInsertion(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         binding: cir_queries.UnannotatedBinding,
-        rendered: []const u8,
+        type_writer: *types.TypeWriter,
         eol: []const u8,
     ) Allocator.Error!?AnnotationEdit {
         const line_starts = module_env.getLineStartsAll();
@@ -2530,6 +2534,13 @@ pub const SyntaxChecker = struct {
         // under it is the name to write the annotation for.
         const name = module_env.common.source[binding.region.start.offset..binding.region.end.offset];
 
+        const type_names = try build.handle.typeNames(module_env, build.absolute_path);
+        var place = type_names.at(binding.region.start.offset);
+        const annotation = type_writer.writeAnnotation(ModuleEnv.varFrom(binding.pattern), place.annotationSource()) catch |err| switch (err) {
+            // The writer writes only to memory.
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        } orelse return null;
+
         return AnnotationEdit{
             .range = .{
                 .start_line = binding.range.start_line,
@@ -2537,7 +2548,7 @@ pub const SyntaxChecker = struct {
                 .end_line = binding.range.start_line,
                 .end_col = 0,
             },
-            .new_text = try std.fmt.allocPrint(self.allocator, "{s}{s} : {s}{s}", .{ indent, name, rendered, eol }),
+            .new_text = try std.fmt.allocPrint(self.allocator, "{s}{s} : {s}{s}", .{ indent, name, annotation, eol }),
         };
     }
 
@@ -2601,6 +2612,8 @@ pub const SyntaxChecker = struct {
 
         var type_writer = try module_env.initTypeWriter();
         defer type_writer.deinit();
+        var annotation_writer = try module_env.initTypeWriter();
+        defer annotation_writer.deinit();
 
         for (bindings.items) |binding| {
             type_writer.reset();
@@ -2612,13 +2625,13 @@ pub const SyntaxChecker = struct {
             const rendered = type_writer.get();
             if (rendered.len == 0) continue;
 
-            // The label is cut to keep the line readable; the edit writes the
-            // type in full, because a cut one would not compile. Only a
+            // The label shows the reader the type, cut to keep the line
+            // readable; the edit writes an annotation that compiles. Only a
             // binding a definition or a statement declares can carry the edit:
             // an annotation written above anything else lands where it does
             // not belong, in a lambda's parameter list most of all.
             const edit = if (binding.is_declaration)
-                try self.annotationInsertion(module_env, binding, rendered, eol)
+                try self.annotationInsertion(&build, module_env, binding, &annotation_writer, eol)
             else
                 null;
             errdefer if (edit) |unused| self.allocator.free(unused.new_text);
@@ -2719,7 +2732,7 @@ pub const SyntaxChecker = struct {
         }
 
         const eol = documentLineEnding(module_env, override_text);
-        try self.appendAnnotationActions(module_env, start_offset, end_offset, eol, &actions);
+        try self.appendAnnotationActions(&build, module_env, start_offset, end_offset, eol, &actions);
         try self.appendExpectTestActions(module_env, start_offset, end_offset, eol, &actions);
 
         return CodeActionsResult{
@@ -2741,6 +2754,7 @@ pub const SyntaxChecker = struct {
     /// so still produces one action.
     fn appendAnnotationActions(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         start_offset: u32,
         end_offset: u32,
@@ -2764,16 +2778,7 @@ pub const SyntaxChecker = struct {
             // above what that line declares.
             if (!target.is_declaration) continue;
 
-            type_writer.reset();
-            type_writer.write(ModuleEnv.varFrom(target.pattern), .one_line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-
-            const rendered = type_writer.get();
-            if (rendered.len == 0) continue;
-
-            const edit = try self.annotationInsertion(module_env, target, rendered, eol) orelse continue;
+            const edit = try self.annotationInsertion(build, module_env, target, &type_writer, eol) orelse continue;
             errdefer self.allocator.free(edit.new_text);
 
             const name = module_env.common.source[target.region.start.offset..target.region.end.offset];
@@ -2977,18 +2982,31 @@ pub const SyntaxChecker = struct {
         declaration_not_isolated,
         /// Generic or implicit dispatch has no unambiguous editable name.
         ambiguous_method,
+        /// The app's platform finds this definition by its name.
+        required_by_platform,
         /// The edited document could not preserve the original binding graph.
         changes_resolution,
     };
 
     /// The edits a rename produces, all within the requested document.
     pub const RenameResult = struct {
+        /// The occurrences to replace.
         regions: []LspRange,
-        /// The name being replaced, owned by this result.
+        /// What replaces each of `regions`, in the same order. Every element
+        /// is `new_name` or `shorthand_field`.
+        new_texts: []const []const u8,
+        new_name: []u8,
+        /// What a shorthand record field becomes: the field keeps its name and
+        /// is given the renamed binding, as in `{ age: years }`.
+        shorthand_field: []u8,
+        /// The name being replaced.
         old_name: []u8,
 
         pub fn deinit(self: RenameResult, allocator: std.mem.Allocator) void {
             allocator.free(self.regions);
+            allocator.free(self.new_texts);
+            allocator.free(self.new_name);
+            allocator.free(self.shorthand_field);
             allocator.free(self.old_name);
         }
     };
@@ -3044,7 +3062,7 @@ pub const SyntaxChecker = struct {
         const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
         const occurrence = symbols.at(target_offset) orelse return null;
         const binding = symbols.bindings.get(occurrence.pattern) orelse return null;
-        if (!symbols.complete(occurrence.pattern)) return null;
+        if (!symbols.complete(occurrence.pattern) or symbols.required_by_platform.contains(occurrence.pattern)) return null;
         return PrepareRenameResult{
             .range = cir_queries.regionToRange(module_env, occurrence.region) orelse return null,
             .placeholder = try self.allocator.dupe(u8, binding.name),
@@ -3086,60 +3104,99 @@ pub const SyntaxChecker = struct {
             return RenameOutcome{ .rejected = .not_a_local_binding };
         const binding = symbols.bindings.get(occurrence.pattern) orelse
             return RenameOutcome{ .rejected = .declaration_not_isolated };
+        if (symbols.required_by_platform.contains(occurrence.pattern)) return RenameOutcome{ .rejected = .required_by_platform };
         if (!symbols.complete(occurrence.pattern)) return RenameOutcome{ .rejected = .ambiguous_method };
         const old_name = binding.name;
         if (try rename_rules.checkNewName(self.allocator, old_name, new_name)) |rejection| {
             return RenameOutcome{ .rejected = .{ .bad_new_name = rejection } };
         }
 
-        if (binding.associated) {
-            if (!std.mem.eql(u8, old_name, new_name) and
-                !try self.validateAssociatedRename(&build, symbols, occurrence.pattern, uri, new_name))
-            {
-                return RenameOutcome{ .rejected = .changes_resolution };
-            }
-        } else {
+        if (!binding.associated) {
             switch (try checkNewNameAgainstScope(build.handle, module_env, occurrence.pattern, new_name)) {
                 .clear => {},
                 .taken => return RenameOutcome{ .rejected = .name_already_in_scope },
                 .scope_unavailable => return RenameOutcome{ .rejected = .scope_unavailable },
             }
         }
+        if (!std.mem.eql(u8, old_name, new_name)) {
+            switch (try self.checkRename(&build, symbols, occurrence.pattern, uri, new_name)) {
+                .preserved => {},
+                .captured => return RenameOutcome{ .rejected = if (binding.associated) .changes_resolution else .name_already_in_scope },
+                .changed => return RenameOutcome{ .rejected = .changes_resolution },
+            }
+        }
 
-        const regions = try symbols.ranges(occurrence.pattern, true);
-        errdefer self.allocator.free(regions);
-
-        return RenameOutcome{ .edits = .{
-            .regions = regions,
-            .old_name = try self.allocator.dupe(u8, old_name),
-        } };
+        return RenameOutcome{ .edits = try self.renameEdits(symbols, occurrence.pattern, old_name, new_name) };
     }
 
-    /// Checking the edit uses the compiler's real associated-name resolution,
-    /// including aliases and forward references. The speculative build is never
-    /// installed as the open document or published, and never edits source files.
-    fn validateAssociatedRename(
+    fn renameEdits(
         self: *SyntaxChecker,
-        original: *DocumentBuild,
+        symbols: *const source_symbols.Index,
+        pattern: CIR.Pattern.Idx,
+        old_name: []const u8,
+        new_name: []const u8,
+    ) Allocator.Error!RenameResult {
+        const old_text = try self.allocator.dupe(u8, old_name);
+        errdefer self.allocator.free(old_text);
+        const new_text = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(new_text);
+        const shorthand_field = try source_symbols.shorthandFieldText(self.allocator, old_name, new_name);
+        errdefer self.allocator.free(shorthand_field);
+
+        var regions: std.ArrayList(LspRange) = .empty;
+        errdefer regions.deinit(self.allocator);
+        var new_texts: std.ArrayList([]const u8) = .empty;
+        errdefer new_texts.deinit(self.allocator);
+        const line_offsets = try pos.LineOffsets.init(self.allocator, symbols.env.common.source);
+        defer line_offsets.deinit();
+        for (symbols.occurrences.items) |item| {
+            if (item.pattern != pattern) continue;
+            const range = cir_queries.regionToRangeIn(&line_offsets, item.region) orelse continue;
+            try regions.append(self.allocator, range);
+            try new_texts.append(self.allocator, if (item.shorthand) shorthand_field else new_text);
+        }
+
+        const owned_regions = try regions.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_regions);
+        return .{
+            .regions = owned_regions,
+            .new_texts = try new_texts.toOwnedSlice(self.allocator),
+            .new_name = new_text,
+            .shorthand_field = shorthand_field,
+            .old_name = old_text,
+        };
+    }
+
+    /// Checking the edited document uses the compiler's real name resolution,
+    /// including type members, imported names, aliases and forward references.
+    /// The speculative build is never installed as the open document or
+    /// published, and never edits source files.
+    fn checkRename(
+        self: *SyntaxChecker,
+        original: *const DocumentBuild,
         symbols: *const source_symbols.Index,
         pattern: CIR.Pattern.Idx,
         uri: []const u8,
         new_name: []const u8,
-    ) QueryError!bool {
+    ) QueryError!source_symbols.Preservation {
         var edit = try symbols.edit(pattern, new_name);
         defer edit.deinit();
         const candidate = try self.createBuildEnv();
         defer candidate.release(owner_build);
         var session = try BuildSession.init(self.allocator, self.std_io, candidate.envPtr(), uri, edit.text.items, self.workspace_root);
         defer session.deinit();
-        if (!session.build_succeeded or !documentParsedCleanly(candidate.envPtr(), session.absolute_path)) return false;
-        if (!original.has_reports and self.documentHasReports(session.absolute_path, session.drained_reports)) return false;
-        const env = session.getModuleEnv() orelse return false;
+        if (!session.build_succeeded or !documentParsedCleanly(candidate.envPtr(), session.absolute_path)) return .changed;
+        const env = session.getModuleEnv() orelse return .changed;
         const after = try candidate.sourceSymbols(env, resolveSourceMethod);
-        const declaration = symbols.bindings.get(pattern) orelse return false;
-        const renamed = after.at(edit.mapRegion(declaration.region).start.offset) orelse return false;
-        if (!after.complete(renamed.pattern)) return false;
-        return symbols.preservesBindings(after, &edit);
+        const declaration = symbols.bindings.get(pattern) orelse return .changed;
+        const renamed = after.at(edit.mapRegion(declaration.region).start.offset) orelse return .changed;
+        if (!after.complete(renamed.pattern)) return .changed;
+        const preservation = symbols.preservation(after, &edit, pattern, renamed.pattern);
+        if (preservation != .preserved) return preservation;
+
+        const errors = try self.documentErrors(&session);
+        defer self.allocator.free(errors);
+        return if (try symbols.addsErrors(after, &edit, original.handle.document_errors, errors)) .changed else .preserved;
     }
 
     fn resolveSourceMethod(env: *ModuleEnv, receiver: CIR.Expr.Idx, method: base.Ident.Idx) source_symbols.MethodTarget {
@@ -3291,10 +3348,8 @@ pub const SyntaxChecker = struct {
             null;
         defer if (normalized) |copy| self.allocator.free(copy);
         const source: []const u8 = normalized orelse text;
-        const context = completion_context.detectCompletionContext(source, line, character);
-
-        // Compute cursor offset for scope-based completions
         const cursor_offset = completion_context.computeOffset(source, line, character);
+        const context = try completion_context.detectCompletionContext(self.allocator, source, cursor_offset);
 
         // Collect completions based on context. The items and their strings
         // live in one arena that the result owns.
@@ -3327,7 +3382,7 @@ pub const SyntaxChecker = struct {
                 // A name can be both a module and a nominal type, whose tags
                 // are members too.
                 if (module_env_opt) |module_env| {
-                    _ = try builder.addTagCompletionsForNominalType(module_env, module_name, null);
+                    try builder.addTagCompletionsForNominalType(module_env, module_name, .declaring_module);
                 }
             },
             .after_namespace_dot => |path| {
@@ -3340,17 +3395,20 @@ pub const SyntaxChecker = struct {
                 self.logDebug(.completion, "completion: after_value_dot at offset {d}", .{value_dot.dot_offset});
                 if (module_env_opt) |module_env| {
                     if (cir_queries.findAccessReceiverTypeVar(module_env, value_dot.dot_offset)) |receiver_var| {
-                        // At `value.` nothing yet says whether a field, a
-                        // tuple item or a method follows, so each kind the
-                        // receiver's type has is offered.
-                        try builder.addFieldsFromTypeVar(module_env, receiver_var);
-                        try builder.addTupleIndexCompletions(module_env, receiver_var);
-                        try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        if (value_dot.optional) {
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot_question);
+                        } else {
+                            // At `value.` nothing yet says whether a field, a
+                            // tuple item or a method follows, so each kind the
+                            // receiver's type has is offered.
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot);
+                            try builder.addTupleIndexCompletions(module_env, receiver_var);
+                            try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        }
                     }
                 }
             },
-            .after_colon => {
-                // Type annotation context - add type names
+            .type_name => {
                 if (module_env_opt) |module_env| {
                     try builder.addTypeCompletions(module_env);
                     try builder.addModuleNameCompletions(module_env);
@@ -3358,10 +3416,15 @@ pub const SyntaxChecker = struct {
                 try builder.addTypeCompletionsFromEnv(env);
                 try builder.addModuleNameCompletionsFromEnv(env);
             },
-            .expression => {
+            .tag_declaration => {
+                // A union may declare any tag, so offer the ones the module
+                // already uses.
+                if (module_env_opt) |module_env| try builder.addAmbientTagCompletions(module_env);
+            },
+            .expression => |expression| {
                 // General expression context - add local definitions + module names + structural tags + nominal types
                 if (module_env_opt) |module_env| {
-                    try builder.addLocalCompletions(module_env, cursor_offset);
+                    try builder.addLocalCompletions(module_env, expression.scope_offset);
                     try builder.addModuleNameCompletions(module_env);
                     try builder.addAmbientTagCompletions(module_env);
                     try builder.addTypeCompletions(module_env);

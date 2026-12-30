@@ -18,9 +18,9 @@ const GuardedList = collections.GuardedList;
 
 /// Parameter positions represented in inferred signatures and mode demands.
 /// Later positions follow the exact all-owned schedule.
-pub const ParamMask = u16;
+pub const ParamMask = LIR.ParamMask;
 /// Number of procedure argument positions represented by `ParamMask`.
-pub const tracked_param_count = @bitSizeOf(ParamMask);
+pub const tracked_param_count = LIR.tracked_param_count;
 
 /// Returns the represented bit for one procedure argument position.
 pub fn paramBit(index: usize) ?ParamMask {

@@ -420,40 +420,55 @@ pub const Report = struct {
         try self.document.addLineBreak();
     }
 
+    /// Where a report's diagnostic location is.
+    pub const Location = struct {
+        /// The highlighted region, in 1-based display coordinates.
+        region: RegionInfo,
+        /// The file the region is in, or null for source that has no name.
+        filename: ?[]const u8,
+    };
+
     /// Extract region information from the document elements.
     /// Returns the first highlighted region in 1-based display coordinates,
     /// or null if none exists. Context surrounding an underline is not part
     /// of the diagnostic location.
     pub fn getRegionInfo(self: *const Report) ?RegionInfo {
+        const location = self.getLocation() orelse return null;
+        return location.region;
+    }
+
+    /// The region `getRegionInfo` returns, and the file it is in: a report
+    /// about one module can highlight the source of another.
+    pub fn getLocation(self: *const Report) ?Location {
         for (self.document.elements.items) |element| {
             switch (element) {
                 .source_code_region => |region_data| {
-                    return RegionInfo{
+                    return .{ .filename = region_data.filename, .region = .{
                         .start_line_idx = region_data.start_line,
                         .start_col_idx = region_data.start_column,
                         .end_line_idx = region_data.end_line,
                         .end_col_idx = region_data.end_column,
-                    };
+                    } };
                 },
                 .source_code_with_underlines => |underlines_data| {
                     if (underlines_data.underline_regions.len == 0) continue;
                     const region = underlines_data.underline_regions[0];
-                    return RegionInfo{
+                    return .{ .filename = underlines_data.display_region.filename, .region = .{
                         .start_line_idx = region.start_line,
                         .start_col_idx = region.start_column,
                         .end_line_idx = region.end_line,
                         .end_col_idx = region.end_column,
-                    };
+                    } };
                 },
                 .source_code_multi_region => |multi| {
                     if (multi.regions.len == 0) continue;
                     const region = multi.regions[0];
-                    return RegionInfo{
+                    return .{ .filename = multi.filename, .region = .{
                         .start_line_idx = region.start_line,
                         .start_col_idx = region.start_column,
                         .end_line_idx = region.end_line,
                         .end_col_idx = region.end_column,
-                    };
+                    } };
                 },
                 .text,
                 .annotated,

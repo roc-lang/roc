@@ -528,6 +528,9 @@ pub const LazySubstitution = struct {
     source_module: ModuleIndex,
     source: Env,
     lexical: Env,
+    /// The scheme's records and tag unions that are row nodes, each at the
+    /// whole value the use has there (design.md "Methods On Open Rows").
+    rows: Env,
     memo: std.AutoHashMapUnmanaged(Key, TypeId) = .empty,
     allocator: Allocator,
 
@@ -543,11 +546,11 @@ pub const LazySubstitution = struct {
     };
 
     /// The arena owns the frame, its memo, and the immutable substitution.
-    pub fn init(arena: Allocator, module: ModuleIndex, vars: []const checked.CheckedTypeId, actuals: []const checked.CheckedTypeId, source_module: ModuleIndex, source: Env, lexical: Env) Allocator.Error!Env {
+    pub fn init(arena: Allocator, module: ModuleIndex, vars: []const checked.CheckedTypeId, actuals: []const checked.CheckedTypeId, source_module: ModuleIndex, source: Env, lexical: Env, rows: Env) Allocator.Error!Env {
         if (vars.len != actuals.len) invariant("a literal frame's substitution differs from its scheme");
-        if (vars.len == 0) return lexical;
+        if (vars.len == 0 and rows.vars.len == 0) return lexical;
         const frame = try arena.create(LazySubstitution);
-        frame.* = .{ .module = module, .vars = vars, .actuals = actuals, .source_module = source_module, .source = source, .lexical = lexical, .allocator = arena };
+        frame.* = .{ .module = module, .vars = vars, .actuals = actuals, .source_module = source_module, .source = source, .lexical = lexical, .rows = rows, .allocator = arena };
         return .{ .module = module, .vars = &.{}, .bound = &.{}, .lazy_substitution = frame };
     }
 
@@ -559,6 +562,7 @@ pub const LazySubstitution = struct {
                     const actual = frame.actuals[index];
                     return .{ .source = .{ .query = .{ .module = frame.source_module, .ty = actual, .env = frame.source } } };
                 }
+                if (frame.rows.lookup(module, ty)) |whole| return .{ .source = .{ .concrete = whole } };
             }
             env = frame.lexical;
         }
@@ -826,6 +830,9 @@ pub const Store = struct {
     /// capacity for later ones. Each conversion takes its own, so one that a
     /// conversion's step starts never moves the outer one's lists.
     convert_pool: std.ArrayList(ConvertScratch) = .empty,
+    /// The types whose children `Converter.convert` converted, counted in
+    /// tests.
+    test_converted_composites: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The node `intern` gave each primitive, the variable of each low index,
     /// the empty record and the empty tag union, once one was asked for:
     /// these leaves are asked for far more often than they are new, and
@@ -883,8 +890,8 @@ pub const Store = struct {
 
     /// A memoized conversion, and whether the type reaches a record or tag
     /// union whose row ends in an uncommitted tail, which a scope can name as
-    /// a closed row node (`Converter.pushFrame`). Such a type
-    /// converts the same only in scopes that name no record or tag union.
+    /// a row node (`Converter.pushFrame`). Such a type converts the same only
+    /// in scopes that name no record or tag union.
     const ClosedMemo = struct { ty: TypeId, reaches_row_node: bool };
 
     /// A checked type under an environment that carries `Env.positions`.
@@ -969,20 +976,35 @@ pub const Store = struct {
         /// The row a `Converter.finish` of a record or tag union builds.
         fields: std.ArrayList(Field) = .empty,
         tags: std.ArrayList(TagInput) = .empty,
+        /// What this call converted that no table of the store keeps, so a
+        /// type the call reaches again is one it already converted.
+        converted: std.AutoHashMapUnmanaged(ClosedKey, ClosedMemo) = .empty,
+
+        /// The most entries `converted` keeps room for between calls:
+        /// clearing it costs its capacity, which one large conversion would
+        /// otherwise charge every later one.
+        const retained_converted_capacity = 256;
 
         fn isEmpty(self: *const ConvertScratch) bool {
             return self.frames.items.len == 0 and self.results.items.len == 0 and
                 self.pending.items.len == 0 and self.reaches.items.len == 0 and
-                self.fields.items.len == 0 and self.tags.items.len == 0;
+                self.fields.items.len == 0 and self.tags.items.len == 0 and
+                self.converted.count() == 0;
         }
 
-        fn clear(self: *ConvertScratch) void {
+        fn clear(self: *ConvertScratch, allocator: Allocator) void {
             self.frames.clearRetainingCapacity();
             self.results.clearRetainingCapacity();
             self.pending.clearRetainingCapacity();
             self.reaches.clearRetainingCapacity();
             self.fields.clearRetainingCapacity();
             self.tags.clearRetainingCapacity();
+            if (self.converted.count() != 0) {
+                if (self.converted.capacity() > retained_converted_capacity)
+                    self.converted.clearAndFree(allocator)
+                else
+                    self.converted.clearRetainingCapacity();
+            }
         }
 
         fn deinit(self: *ConvertScratch, allocator: Allocator) void {
@@ -992,6 +1014,7 @@ pub const Store = struct {
             self.reaches.deinit(allocator);
             self.fields.deinit(allocator);
             self.tags.deinit(allocator);
+            self.converted.deinit(allocator);
         }
     };
 
@@ -1379,9 +1402,8 @@ pub const Store = struct {
         return id;
     }
 
-    /// The scheme position `ty` is a row node at, when it is a closed record
-    /// or tag union whose row ends in a quantified uncommitted tail of the
-    /// scope it was converted in (`tail_node_of`).
+    /// The scheme position `ty` is a row node at, when it is a named one of
+    /// the scope it was converted in (`tail_node_of`).
     pub fn tailNode(self: *const Store, ty: TypeId) ?u32 {
         return self.tail_node_of.get(ty);
     }
@@ -1627,17 +1649,17 @@ pub const Converter = struct {
         var scratch = self.store.convert_pool.pop() orelse Store.ConvertScratch{};
         std.debug.assert(scratch.isEmpty());
         defer {
-            scratch.clear();
+            scratch.clear(allocator);
             self.store.convert_pool.append(allocator, scratch) catch scratch.deinit(allocator);
         }
         const frames = &scratch.frames;
         const results = &scratch.results;
         const pending = &scratch.pending;
         // Whether each converted child reaches a record or tag union a scope
-        // can name as a closed row node, parallel to `results`.
+        // can name as a named row node, parallel to `results`.
         const reaches = &scratch.reaches;
 
-        // A scope that names closed row nodes converts a type holding one to
+        // A scope that names named row nodes converts a type holding one to
         // the node's marked type or to the use's whole value, so a type
         // reaching one is shared only between scopes that name none.
         var shared: ?bool = null;
@@ -1658,6 +1680,11 @@ pub const Converter = struct {
                         try reaches.append(allocator, child_reaches);
                     },
                     .composite => |composite| {
+                        if (scratch.converted.count() != 0) if (scratch.converted.get(.{ .module = child.module, .ty = child.ty })) |known| {
+                            try results.append(allocator, known.ty);
+                            try reaches.append(allocator, known.reaches_row_node);
+                            continue;
+                        };
                         if (frames.items.len > 1_000_000) invariant("checked type conversion nested past every finite type");
                         try self.pushFrame(frames, pending, results.items.len, child.module, child.ty, composite);
                     },
@@ -1665,6 +1692,7 @@ pub const Converter = struct {
                 continue;
             }
             const frame = frames.pop().?;
+            if (@import("builtin").is_test) self.store.test_converted_composites += 1;
             const children = results.items[frame.results_start..];
             const built = try self.finish(&scratch, frame.module, frame.ty, frame.payload, children, env);
             const built_reaches = frame.ends_in_uncommitted_tail or std.mem.findScalar(bool, reaches.items[frame.results_start..], true) != null;
@@ -1672,14 +1700,18 @@ pub const Converter = struct {
             reaches.shrinkRetainingCapacity(frame.results_start);
             pending.shrinkRetainingCapacity(frame.pending_start);
             // A type with no identity variables converts the same under
-            // every environment that names no closed row node it reaches. An
+            // every environment that names no named row node it reaches. An
             // undetermined field kind is an identity variable, so such a type
             // also converts the same whether or not undetermined kinds seal.
             const memo: Store.ClosedMemo = .{ .ty = built, .reaches_row_node = built_reaches };
             if (!frame.identity_variables and (!built_reaches or try self.namesNoRow(env, &shared))) {
                 try self.store.closed_memo.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
-            } else if (schemeKey(frame.module, frame.ty, env)) |key| {
-                if (!self.seal_undetermined_kinds) try self.store.scheme_memo.put(allocator, key, memo);
+            } else if (if (self.seal_undetermined_kinds) null else schemeKey(frame.module, frame.ty, env)) |key| {
+                try self.store.scheme_memo.put(allocator, key, memo);
+            } else if (frames.items.len != 0) {
+                // The environment is one for the whole call, so within it a
+                // type always converts alike.
+                try scratch.converted.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
             }
             if (frames.items.len == 0) return built;
             try results.append(allocator, built);
@@ -1710,7 +1742,7 @@ pub const Converter = struct {
 
     /// Whether `env` names no record or tag union, so it converts every
     /// identity-free type as every other such environment does, decided on
-    /// first need into `shared`. A scope's closed row nodes are the only
+    /// first need into `shared`. A scope's named row nodes are the only
     /// records and tag unions an environment names (`tailNodeAt`), bound to
     /// a `variable` node in the scope itself and to the use's whole value in
     /// an instantiation.
@@ -1726,12 +1758,11 @@ pub const Converter = struct {
         return names_none;
     }
 
-    /// The position of the closed row node `env` binds at `index`, if it
+    /// The position of the named row node `env` binds at `index`, if it
     /// binds one: a scheme position holding the checked record or tag union
-    /// whose row ends in a quantified uncommitted tail
-    /// (`Program.templateScope`), bound to a `variable` node, the one the
-    /// converting scope names that position by. Such a record or tag union
-    /// converts to its closed type marked with that position
+    /// itself (`Program.templateScope`), bound to a `variable` node, the one
+    /// the converting scope names that position by. Such a record or tag
+    /// union converts to its own type marked with that position
     /// (`Store.tailNode`). An instantiation binds the position to the use's
     /// whole value, which the record or tag union converts to.
     fn tailNodeAt(self: Converter, env: Env, index: usize) ?u32 {
@@ -1745,7 +1776,7 @@ pub const Converter = struct {
         };
     }
 
-    /// The position `ty` is a closed row node at in `env`'s scope, if it is
+    /// The position `ty` is a named row node at in `env`'s scope, if it is
     /// one (`tailNodeAt`).
     fn tailNodeOf(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, env: Env) ?u32 {
         const index = env.lookupIndex(module, ty) orelse return null;
@@ -1762,13 +1793,13 @@ pub const Converter = struct {
 
     /// The node for `ty` when it needs no children converted first.
     /// `reaches` says whether the node reaches a record or tag union a
-    /// scope can name as a closed row node (`ClosedMemo`).
+    /// scope can name as a named row node (`ClosedMemo`).
     fn leaf(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, env: Env, shared: *?bool, reaches: *bool) Allocator.Error!Leaf {
         reaches.* = false;
         if (env.lookupIndex(module, ty)) |index| {
-            // A closed row node of the scope converts as its own structure.
+            // A named row node of the scope converts as its own structure.
             if (self.tailNodeAt(env, index) == null) {
-                // A closed row node an instantiation binds to the use's
+                // A named row node an instantiation binds to the use's
                 // whole value: the scope names the record or tag union.
                 reaches.* = switch (self.modules.get(env.module).types().payload(env.vars[index])) {
                     .record, .tag_union => true,
@@ -1888,16 +1919,22 @@ pub const Converter = struct {
     }
 
     /// A variable the converting scope does not bind: it seals to its row
-    /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`).
+    /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`),
+    /// or, for a row tail its requirements leave no default, to the empty row
+    /// of its kind (`checked.RowTail`).
     fn sealVariable(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!TypeId {
         if (try self.sealNumericDefault(variable)) |numeric| return numeric;
         if (variable.row_default) |row_default| return switch (row_default) {
             .empty_record => try self.store.emptyRecord(),
             .empty_tag_union => try self.store.emptyTagUnion(),
         };
-        // An unconstrained variable no scope binds has no values reachable at
-        // it; its type is the empty tag union, as every other strategy gives it.
-        return try self.store.emptyTagUnion();
+        return switch (variable.row_tail) {
+            .held_record, .uncommitted_record => try self.store.emptyRecord(),
+            // An unconstrained variable no scope binds has no values reachable
+            // at it; its type is the empty tag union, as every other strategy
+            // gives it.
+            .ordinary, .bounded, .held_tag_union => try self.store.emptyTagUnion(),
+        };
     }
 
     fn pushFrame(self: Converter, frames: *std.ArrayList(Frame), pending: *std.ArrayList(Child), results_start: usize, module: ModuleIndex, ty: checked.CheckedTypeId, composite: @FieldType(Leaf, "composite")) Allocator.Error!void {
@@ -2031,7 +2068,9 @@ pub const Converter = struct {
                     .empty_record => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
-                // A remainder that converted to a closed record joins this row.
+                // A remainder that converted to a closed record joins this
+                // row. A label both name is listed once (design.md "Hidden Row
+                // Instances"), and the row's own sorts first.
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .empty_record => ext = null,
                     .record => |ext_record| if (ext_record.ext == .none) {
@@ -2049,6 +2088,13 @@ pub const Converter = struct {
                         return s.nameLessThan(a.name, b.name);
                     }
                 }.lessThan);
+                var unique: usize = 0;
+                for (fields.items) |field| {
+                    if (unique != 0 and fields.items[unique - 1].name == field.name) continue;
+                    fields.items[unique] = field;
+                    unique += 1;
+                }
+                fields.shrinkRetainingCapacity(unique);
                 return try self.store.intern(.{ .record = .{ .fields = fields.items, .ext = ext, .tail_node = tail_node } });
             },
             .tag_union => |tag_union| {
@@ -2801,11 +2847,11 @@ test "Boxy literal substitution visits only demanded substitutions and preserves
     defer store.deinit();
     const converter: Converter = .{ .store = &store, .modules = &modules };
     const empty: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
-    const outer = try LazySubstitution.init(arena.allocator(), module, &.{ first, second }, &.{ record, unrelated }, module, empty, empty);
+    const outer = try LazySubstitution.init(arena.allocator(), module, &.{ first, second }, &.{ record, unrelated }, module, empty, empty, empty);
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, first, outer));
     try std.testing.expectEqual(@as(usize, 1), outer.lazy_substitution.?.memo.count());
     // The local's own second binding shadows the unused outer argument.
-    const inner = try LazySubstitution.init(arena.allocator(), module, &.{second}, &.{tags}, module, empty, outer);
+    const inner = try LazySubstitution.init(arena.allocator(), module, &.{second}, &.{tags}, module, empty, outer, empty);
     const result = try converter.convert(module, pair, inner);
     const items = store.span(store.get(result).tuple);
     try std.testing.expectEqualSlices(TypeId, &.{ try store.emptyRecord(), try store.emptyTagUnion() }, items);
@@ -2849,7 +2895,7 @@ test "Boxy literal substitution shares conversion row flattening and binds field
     const empty: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
     for ([_]TypeId{ try store.emptyTagUnion(), try store.variable(7) }) |row_value| {
         const row_binding: Env = .{ .module = module, .vars = &.{row}, .bound = &.{row_value} };
-        const substituted = try LazySubstitution.init(arena.allocator(), module, &.{ value, kind }, &.{ empty_record, optional }, module, empty, row_binding);
+        const substituted = try LazySubstitution.init(arena.allocator(), module, &.{ value, kind }, &.{ empty_record, optional }, module, empty, row_binding, empty);
         const concrete: Env = .{
             .module = module,
             .vars = &.{ value, kind, row },
@@ -2882,9 +2928,9 @@ test "Boxy literal substitution composes deep chains without native recursion" {
     defer store.deinit();
     const converter: Converter = .{ .store = &store, .modules = &modules };
     const empty: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
-    var env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{record}, module, empty, empty);
+    var env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{record}, module, empty, empty, empty);
     for (0..4096) |_| {
-        env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty);
+        env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty, empty);
     }
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, variable, env));
 }
@@ -3147,6 +3193,35 @@ test "Boxy error reachability work stays bounded by shared graph nodes" {
         try std.testing.expectEqual(count, errors.stats().unique_expanded_nodes);
         try std.testing.expectEqual(count * 3 + 1, errors.stats().queries);
         try std.testing.expectEqual(capacity, errors.stats().retained_array_capacity_bytes);
+    }
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14365: a conversion visits
+// each type once, however many paths through its root reach it.
+test "issue 14365: Boxy conversion work stays bounded by shared graph nodes" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 8, 12, 16 }) |count| {
+        var checked_store = try errorTestStore(a);
+        defer checked_store.deinit(a);
+        const variable = try checked_store.reserveSyntheticTypeRoot(a);
+        try checked_store.declareIdentityInstance(a, variable);
+        try checked_store.fillSyntheticTypeRoot(a, variable, .{ .flex = .{} });
+        var root = variable;
+        for (0..count) |_| {
+            root = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ root, root }) });
+        }
+        var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+        try empty_modules.init(a);
+        defer empty_modules.deinit(a);
+        var modules = Modules{ .allocator = a };
+        defer modules.deinit();
+        const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+        var store = Store.init(a);
+        defer store.deinit();
+        const converter: Converter = .{ .store = &store, .modules = &modules };
+        const env: Env = .{ .module = module, .vars = &.{variable}, .bound = &.{try store.variable(0)} };
+        _ = try converter.convert(module, root, env);
+        try std.testing.expectEqual(count, store.test_converted_composites);
     }
 }
 

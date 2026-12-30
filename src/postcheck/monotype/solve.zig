@@ -159,6 +159,15 @@ pub const InstVariable = struct {
     origin: InstVariableOrigin,
     numeric_default_phase: ?checked.NumericDefaultPhase = null,
     row_default: ?checked.RowDefault = null,
+    /// Whether the variable is one instance of a quantified tag tail, which
+    /// closes its row unless a use lifts the union it ends (design.md
+    /// "Uncommitted Tag Tails").
+    tag_tail: bool = false,
+
+    /// The variable an instance of a quantified tag tail is.
+    pub fn tagTail() InstVariable {
+        return .{ .origin = .checked_variable, .row_default = .empty_tag_union, .tag_tail = true };
+    }
 
     pub fn checkedVariable(
         numeric_default_phase: ?checked.NumericDefaultPhase,
@@ -549,21 +558,82 @@ pub const InterfaceConstraints = struct {
         }
     };
 
+    /// The open node `id` names, or null for a settled type.
+    pub fn openNode(self: InterfaceConstraints, id: NodeId) ?*const OpenNode {
+        return switch (self.nodes[@backingInt(id)]) {
+            .mono => null,
+            .open => |index| &self.open_nodes[index],
+        };
+    }
+
     /// Capture the constraints a relation produced over `roots`, including
     /// the finished-type witness of each open class.
     pub fn capture(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .record);
+        return try captureRoots(graph, allocator, roots, &.{}, .interfaceParameter(), &.{}, .record, null);
     }
 
     /// Capture a request's input interface. An open class's finished-type
     /// witness says how the requester's graph reached the class, not what
     /// the request constrains, so the input omits it.
     pub fn captureRequest(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit);
+        return try captureRoots(graph, allocator, roots, &.{}, .interfaceParameter(), &.{}, .omit, null);
     }
 
+    /// Capture a request's input interface, as `captureRequest` does, and the
+    /// graph cells it stands for.
+    pub fn captureRequestWithCells(
+        graph: *InstGraph,
+        allocator: Allocator,
+        roots: []const NodeId,
+    ) Allocator.Error!struct { input: InterfaceConstraints, cells: RequestCells } {
+        var cells: RequestCells.Builder = .{};
+        const input = try captureRoots(graph, allocator, roots, &.{}, .interfaceParameter(), &.{}, .omit, &cells);
+        return .{ .input = input, .cells = .{ .nodes = cells.nodes.items, .kinds = cells.kinds.items } };
+    }
+
+    /// The graph cells a captured request stands for, in capture order: the
+    /// nodes a relation can still bind or that carry evidence of their own,
+    /// and the undetermined field kinds. Requests of equal identity list
+    /// corresponding cells at corresponding positions, so two such requests
+    /// are the same request in the graph exactly when their cells are.
+    pub const RequestCells = struct {
+        nodes: []const Cell,
+        kinds: []const FieldKindId,
+
+        pub const Cell = struct {
+            /// The class in the requesting graph.
+            source: NodeId,
+            /// The node's index in the capture.
+            captured: NodeId,
+            /// Whether the class is an unbound variable.
+            variable: bool,
+        };
+
+        const Builder = struct {
+            nodes: std.ArrayList(Cell) = .empty,
+            kinds: std.ArrayList(FieldKindId) = .empty,
+        };
+
+        /// Whether `other`, the cells of a request of equal identity, are
+        /// these same cells of `graph`.
+        pub fn sameCells(self: RequestCells, graph: *InstGraph, other: RequestCells) bool {
+            if (self.nodes.len != other.nodes.len or self.kinds.len != other.kinds.len) return false;
+            for (self.nodes, other.nodes) |left, right| {
+                if (!graph.sameClass(left.source, right.source)) return false;
+            }
+            for (self.kinds, other.kinds) |left, right| {
+                if (graph.findFieldKind(left) != graph.findFieldKind(right)) return false;
+            }
+            return true;
+        }
+
+        pub fn dupe(self: RequestCells, allocator: Allocator) Allocator.Error!RequestCells {
+            return .{ .nodes = try allocator.dupe(Cell, self.nodes), .kinds = try allocator.dupe(FieldKindId, self.kinds) };
+        }
+    };
+
     /// Capture a request's input interface, as `captureRequest` does, with
-    /// each representation-neutral class in `holes` recorded as an
+    /// each representation-neutral class in `holes` recorded as `hole`, an
     /// unconstrained variable. `hole_classes[i]` receives the class a hole
     /// stood for, or null when `holes[i]` carries representation authority
     /// and was captured as itself. Structure reaching a hole stays open
@@ -573,9 +643,10 @@ pub const InterfaceConstraints = struct {
         allocator: Allocator,
         roots: []const NodeId,
         holes: []const NodeId,
+        hole: InstVariable,
         hole_classes: []MaybeNodeId,
     ) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, holes, hole_classes, .omit);
+        return try captureRoots(graph, allocator, roots, holes, hole, hole_classes, .omit, null);
     }
 
     /// Whether a capture records each open class's finished-type witness.
@@ -586,13 +657,15 @@ pub const InterfaceConstraints = struct {
         allocator: Allocator,
         roots: []const NodeId,
         holes: []const NodeId,
+        hole: InstVariable,
         hole_classes: []MaybeNodeId,
         finished_witnesses: FinishedWitnesses,
+        cells: ?*RequestCells.Builder,
     ) Allocator.Error!InterfaceConstraints {
         std.debug.assert(holes.len == hole_classes.len);
         @memset(hole_classes, .none);
         const hole_roots = try allocator.alloc(NodeId, holes.len);
-        for (holes, hole_roots) |hole, *root| root.* = graph.find(hole);
+        for (holes, hole_roots) |node, *root| root.* = graph.find(node);
         // Every captured class asks whether it is a hole, so a request with
         // many holes indexes them; the first position of a class answers.
         const hole_positions = &graph.capture_scratch.hole_positions;
@@ -620,9 +693,11 @@ pub const InterfaceConstraints = struct {
             .allocator = allocator,
             .scratch = scratch,
             .holes = hole_roots,
+            .hole = hole,
             .hole_positions = hole_positions,
             .hole_classes = hole_classes,
             .finished_witnesses = finished_witnesses,
+            .cells = cells,
             .node_ids = scratch.node_ids,
             .kind_ids = scratch.kind_ids,
             .shareable = scratch.shareable,
@@ -726,6 +801,32 @@ pub const InterfaceConstraints = struct {
         return self.instantiateFrom(graph, GraphDomain{});
     }
 
+    /// Instantiate a request captured with its cells, writing to `variables`
+    /// the node standing for each variable among `cells`, in their order.
+    pub fn instantiateWithVariables(
+        self: InterfaceConstraints,
+        graph: *InstGraph,
+        cells: RequestCells,
+        variables: []NodeId,
+    ) Allocator.Error![]const NodeId {
+        const node_ids = try graph.allocator.alloc(NodeId, self.nodes.len);
+        defer graph.allocator.free(node_ids);
+        try self.instantiateNodes(graph, node_ids, GraphDomain{});
+        var next: usize = 0;
+        for (cells.nodes) |cell| if (cell.variable) {
+            variables[next] = node_ids[@backingInt(cell.captured)];
+            next += 1;
+        };
+        std.debug.assert(next == variables.len);
+        return try self.instantiatedRoots(graph, node_ids);
+    }
+
+    fn instantiatedRoots(self: InterfaceConstraints, graph: *InstGraph, node_ids: []const NodeId) Allocator.Error![]const NodeId {
+        const roots = try graph.arena().alloc(NodeId, self.roots.len);
+        for (self.roots, roots) |root, *out| out.* = node_ids[@backingInt(root)];
+        return roots;
+    }
+
     /// Instantiate constraints whose settled leaves and names belong to
     /// another store domain, reading them in place: `domain.mapScalar` maps
     /// each leaf and name into the graph's stores as instantiation reaches it.
@@ -733,9 +834,7 @@ pub const InterfaceConstraints = struct {
         const node_ids = try graph.allocator.alloc(NodeId, self.nodes.len);
         defer graph.allocator.free(node_ids);
         try self.instantiateNodes(graph, node_ids, domain);
-        const roots = try graph.arena().alloc(NodeId, self.roots.len);
-        for (self.roots, roots) |root, *out| out.* = node_ids[@backingInt(root)];
-        return roots;
+        return try self.instantiatedRoots(graph, node_ids);
     }
 
     /// Instantiate every captured node, writing the graph node standing for
@@ -1015,11 +1114,16 @@ pub const InterfaceConstraints = struct {
         open_nodes: std.ArrayList(OpenNode) = .empty,
         kinds: std.ArrayList(Kind) = .empty,
         holes: []const NodeId = &.{},
+        /// The variable a hole is recorded as.
+        hole: InstVariable = .interfaceParameter(),
         /// `holes` indexed by class when there are more than
         /// `hole_scan_limit` of them.
         hole_positions: ?*const collections.DenseMapUnmanaged(NodeId, u32) = null,
         hole_classes: []MaybeNodeId = &.{},
         finished_witnesses: FinishedWitnesses,
+        /// Receives the graph cells the capture stands for, when the
+        /// requester needs them. Such a capture has no holes.
+        cells: ?*RequestCells.Builder = null,
 
         const hole_scan_limit = 16;
 
@@ -1101,6 +1205,7 @@ pub const InterfaceConstraints = struct {
                     .finish_kind => |finish| {
                         const source = self.graph.field_kinds.items[@backingInt(finish.root)];
                         var lookup = CaptureLookup{ .capture = self, .allocator = self.allocator };
+                        if (self.cells) |cells| if (source.resolved == null) try cells.kinds.append(self.allocator, finish.root);
                         self.kinds.items[@backingInt(finish.id)] = try mapValue(&lookup, Kind, .{ .resolved = source.resolved, .cells = self.graph.fieldKindClassCells(finish.root) });
                     },
                     .source => |source| if (try self.beginNode(source)) |open| try self.pushCaptureFrame(frames, open),
@@ -1142,12 +1247,12 @@ pub const InterfaceConstraints = struct {
             if (entry.found_existing) return null;
             entry.value_ptr.* = id;
             try self.nodes.append(self.graph.allocator, undefined);
-            if (self.holeIndex(root)) |hole| {
+            if (self.holeIndex(root)) |hole_index| {
                 if ((try self.graph.content(root)) != .unresolved and try self.holeIsRepresentationNeutral(raw)) {
-                    self.hole_classes[hole] = .of(root);
+                    self.hole_classes[hole_index] = .of(root);
                     const open_index: u32 = @intCast(self.open_nodes.items.len);
                     self.nodes.items[@backingInt(id)] = .{ .open = open_index };
-                    try self.open_nodes.append(self.graph.allocator, .{ .content = .{ .unresolved = InstVariable.interfaceParameter() } });
+                    try self.open_nodes.append(self.graph.allocator, .{ .content = .{ .unresolved = self.hole } });
                     return null;
                 }
             }
@@ -1230,6 +1335,12 @@ pub const InterfaceConstraints = struct {
                 });
                 if (!group.found_existing) group.value_ptr.* = next_group;
                 captured.related_group = .of(group.value_ptr.*);
+            }
+            if (self.cells) |cells| {
+                const variable = captured.content == .unresolved;
+                if (variable or captured.source != .none or captured.constructor_evidence or captured.private_backing or captured.related_group != .none) {
+                    try cells.nodes.append(self.allocator, .{ .source = root, .captured = self.node_ids.get(root).?, .variable = variable });
+                }
             }
             self.open_nodes.items[frame.open_index] = captured;
             switch (self.finished_witnesses) {
@@ -2184,7 +2295,7 @@ pub const InstGraph = struct {
     /// imported monotypes, active snapshots, and final sealing caches. Callers
     /// must relocate external ids before passing them to graph operations.
     types: *Type.Store,
-    name_store: *const names.NameStore,
+    name_store: *names.NameStore,
     diagnostics: ?*GraphDiagnostics,
     arena_impl: base.SingleThreadArena,
     nodes: std.ArrayList(InstNode),
@@ -2413,7 +2524,7 @@ pub const InstGraph = struct {
     pub fn create(
         allocator: Allocator,
         types: *Type.Store,
-        name_store: *const names.NameStore,
+        name_store: *names.NameStore,
     ) Allocator.Error!*InstGraph {
         const graph = try allocator.create(InstGraph);
         graph.* = .{
@@ -4231,6 +4342,121 @@ pub const InstGraph = struct {
         return self.find(left) == self.find(right);
     }
 
+    /// Whether two live nodes denote one type: they have the same structure
+    /// down to unresolved cells, each of which denotes only its own class.
+    /// Aliases are transparent, and nominal applications are the same when
+    /// their declarations and arguments are. Nothing is related.
+    pub fn sameType(self: *InstGraph, left: NodeId, right: NodeId) Allocator.Error!bool {
+        return try self.typesMatch(left, right, .by_cell);
+    }
+
+    /// Whether two live nodes are equal as checking wrote them: they denote
+    /// one type (`sameType`) but for undecided tag tails, of which any two
+    /// are alike, though uses may lift the unions they end into two nominal
+    /// types.
+    pub fn equalAsWritten(self: *InstGraph, left: NodeId, right: NodeId) Allocator.Error!bool {
+        return try self.typesMatch(left, right, .alike);
+    }
+
+    fn typesMatch(
+        self: *InstGraph,
+        raw_left: NodeId,
+        raw_right: NodeId,
+        comptime tag_tails: enum { by_cell, alike },
+    ) Allocator.Error!bool {
+        const Pair = struct { left: NodeId, right: NodeId };
+        var pending = std.ArrayList(Pair).empty;
+        defer pending.deinit(self.allocator);
+        // Pairs already found alike or being compared, which a recursive
+        // structural type reaches again.
+        var assumed = std.AutoHashMapUnmanaged(Pair, void).empty;
+        defer assumed.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .left = raw_left, .right = raw_right });
+        while (pending.pop()) |raw_pair| {
+            const pair: Pair = .{ .left = try self.aliasedNode(raw_pair.left), .right = try self.aliasedNode(raw_pair.right) };
+            if (pair.left == pair.right) continue;
+            const left = try self.rootContent(pair.left);
+            const right = try self.rootContent(pair.right);
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            switch (left) {
+                .redirect, .leaf => unreachable, // rootContent reads a class root and expands its leaf
+                .unresolved => |variable| switch (tag_tails) {
+                    .by_cell => return false,
+                    .alike => if (!variable.tag_tail or !right.unresolved.tag_tail) return false,
+                },
+                .hole => return false,
+                .primitive => |primitive| if (primitive != right.primitive) return false,
+                .erased => |digest| if (!std.mem.eql(u8, &digest.bytes, &right.erased.bytes)) return false,
+                .empty_tag_union, .empty_record, .zst => {},
+                .list => |item| try pending.append(self.allocator, .{ .left = item, .right = right.list }),
+                .box => |item| try pending.append(self.allocator, .{ .left = item, .right = right.box }),
+                .tuple => |items| {
+                    if (items.len != right.tuple.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (items, right.tuple) |left_item, right_item| try pending.append(self.allocator, .{ .left = left_item, .right = right_item });
+                },
+                .func => |function| {
+                    if (function.args.len != right.func.args.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (function.args, right.func.args) |left_arg, right_arg| try pending.append(self.allocator, .{ .left = left_arg, .right = right_arg });
+                    try pending.append(self.allocator, .{ .left = function.ret, .right = right.func.ret });
+                },
+                .named => |named| {
+                    const other = right.named;
+                    if (named.kind != other.kind or
+                        !sameTypeDef(named.def, other.def) or
+                        named.builtin_owner != other.builtin_owner or
+                        named.args.len != other.args.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (named.args, other.args) |left_arg, right_arg| try pending.append(self.allocator, .{ .left = left_arg, .right = right_arg });
+                },
+                .tag_union => {
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    // A flattened row's tags are sorted by label.
+                    const left_row = try self.flattenTagRow(pair.left);
+                    const right_row = try self.flattenTagRow(pair.right);
+                    if (left_row.tags.len != right_row.tags.len) return false;
+                    for (left_row.tags, right_row.tags) |left_tag, right_tag| {
+                        if (left_tag.name != right_tag.name or left_tag.payloads.len != right_tag.payloads.len) return false;
+                        for (left_tag.payloads, right_tag.payloads) |left_payload, right_payload| {
+                            try pending.append(self.allocator, .{ .left = left_payload, .right = right_payload });
+                        }
+                    }
+                    try pending.append(self.allocator, .{ .left = left_row.ext, .right = right_row.ext });
+                },
+                .record => {
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    const left_row = try self.flattenRecordRow(pair.left);
+                    const right_row = try self.flattenRecordRow(pair.right);
+                    if (left_row.fields.len != right_row.fields.len) return false;
+                    for (left_row.fields, 0..) |left_field, index| {
+                        const right_field = if (right_row.fields[index].name == left_field.name)
+                            right_row.fields[index]
+                        else for (right_row.fields) |field| {
+                            if (field.name == left_field.name) break field;
+                        } else return false;
+                        try pending.append(self.allocator, .{ .left = self.fieldValueNode(left_field), .right = self.fieldValueNode(right_field) });
+                    }
+                    try pending.append(self.allocator, .{ .left = left_row.ext, .right = right_row.ext });
+                },
+            }
+        }
+        return true;
+    }
+
+    /// The class root a node denotes once its alias wrappers are read
+    /// through.
+    fn aliasedNode(self: *InstGraph, raw_node: NodeId) Allocator.Error!NodeId {
+        var node = self.find(raw_node);
+        while (true) {
+            const node_content = try self.rootContent(node);
+            if (node_content != .named or node_content.named.kind != .alias) return node;
+            const backing = node_content.named.backing.get() orelse
+                Common.invariant("instantiation type comparison reached an alias without backing");
+            node = self.find(backing.node);
+        }
+    }
+
     fn relatedNamedInstanceRoot(self: *InstGraph, node: NodeId) NodeId {
         var root = node;
         while (self.related_named_instances.get(root)) |entry| {
@@ -5231,6 +5457,39 @@ pub const InstGraph = struct {
         }
     }
 
+    /// Whether the type holds an anonymous tag union or record outside any
+    /// nominal type's backing. A relation can still lift one into a nominal
+    /// type over the same structure, which no relation does to the containers,
+    /// primitives and nominal types around it.
+    pub fn holdsLiftableStructure(self: *InstGraph, root: NodeId) Allocator.Error!bool {
+        var pending = std.ArrayList(NodeId).empty;
+        defer pending.deinit(self.allocator);
+        var seen = self.node_set_pool.acquire();
+        defer self.node_set_pool.release(&seen);
+        var current = root;
+        while (true) {
+            const node = self.find(current);
+            if (!(try seen.getOrPut(node)).found_existing) switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content follows redirects and expands leaves
+                .tag_union, .record, .empty_tag_union, .empty_record => return true,
+                .unresolved, .primitive, .erased, .zst, .hole => {},
+                .list, .box => |child| try pending.append(self.allocator, child),
+                .tuple => |items| try pending.appendSlice(self.allocator, items),
+                .func => |function| {
+                    try pending.appendSlice(self.allocator, function.args);
+                    try pending.append(self.allocator, function.ret);
+                },
+                .named => |named| {
+                    try pending.appendSlice(self.allocator, named.args);
+                    if (named.kind == .alias) {
+                        if (named.backing.get()) |backing| try pending.append(self.allocator, backing.node);
+                    }
+                },
+            };
+            current = pending.pop() orelse return false;
+        }
+    }
+
     /// Whether checked structure of this content can be lifted into a named
     /// type through that type's backing, as `unifyThroughBacking` does.
     fn contentLiftsIntoNamed(node_content: InstNode) bool {
@@ -5318,7 +5577,10 @@ pub const InstGraph = struct {
 
         for (public_entries) |public_entry| {
             const position = private_positions.get(public_entry.name) orelse {
-                try only_public.append(self.allocator, public_entry);
+                try only_public.append(self.allocator, switch (kind) {
+                    .tag_union => public_entry,
+                    .record => self.rowTailField(private_entries, public_entry),
+                });
                 continue;
             };
             private_shared[position] = true;
@@ -5358,7 +5620,10 @@ pub const InstGraph = struct {
                     Common.invariant("opaque interface row widening introduced unmatched generated-private record field");
                 },
             }
-            try only_private.append(self.allocator, private_entry);
+            try only_private.append(self.allocator, switch (kind) {
+                .tag_union => private_entry,
+                .record => self.rowTailField(public_entries, private_entry),
+            });
         }
 
         const public_absorbs_private, const private_absorbs_public = switch (kind) {
@@ -5903,19 +6168,27 @@ pub const InstGraph = struct {
         _ = try self.flattenTagRow(row);
     }
 
+    /// `normalizeTagRow` for a structural record row.
+    pub fn normalizeRecordRow(self: *InstGraph, row: NodeId) Allocator.Error!void {
+        _ = try self.flattenRecordRow(row);
+    }
+
     /// Return whether a tag row's explicit extension is proven closed. This
     /// preserves the extension as graph-owned evidence while allowing callers
     /// to distinguish a closed marker union from an open row with the same
-    /// currently known tags.
+    /// currently known tags. A quantified tag tail closes its row: a use can
+    /// lift the union it ends into a nominal type, but adds no tag to it
+    /// (design.md "Uncommitted Tag Tails").
     pub fn tagRowIsClosed(self: *InstGraph, raw_row: NodeId) Allocator.Error!bool {
         const structural = try self.shapeRoot(raw_row, "tag row closure", .inspectable);
         const structural_content = (try self.content(structural));
         if (structural_content == .empty_tag_union) return true;
         if (structural_content != .tag_union) Common.invariant("instantiation tag-row closure read had a non-tag-union node");
-        const ext = (try self.content((try self.flattenTagRow(structural)).ext));
-        if (ext == .empty_tag_union) return true;
-        if (ext == .unresolved) return false;
-        Common.invariant("flattened tag row had an invalid extension");
+        return switch ((try self.content((try self.flattenTagRow(structural)).ext))) {
+            .empty_tag_union => true,
+            .unresolved => |variable| variable.tag_tail,
+            .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
+        };
     }
 
     fn tagPayloadNodeWithAccess(
@@ -6486,83 +6759,6 @@ pub const InstGraph = struct {
         }
     }
 
-    /// Give a closed, non-empty tag row every label of `raw_wider`, a row that
-    /// lists each of the closed row's labels at the same payload arity plus
-    /// others, and make the two rows one class. Shared labels' payloads unify
-    /// exactly. Widening the closed row renumbers its discriminants, which is
-    /// the point: the row's values are built by code specialized at the wider
-    /// row (design.md "Closed Result Rows At Template Boundaries"). The empty
-    /// row's node stands for every empty row in the graph, so an empty
-    /// position is widened by `replaceTagPayloadNode` instead.
-    pub fn widenClosedTagRow(self: *InstGraph, raw_closed: NodeId, raw_wider: NodeId) Allocator.Error!void {
-        self.requireRelationProduction();
-        const closed = self.find(raw_closed);
-        const wider = self.find(raw_wider);
-        if (closed == wider) return;
-        if (!try self.tagRowIsClosed(closed)) Common.invariant("row widening received an open row as its closed row");
-        if (try self.rootContent(closed) != .tag_union) Common.invariant("row widening received a non-tag-union closed row");
-        const closed_tags = (try self.flattenTagRow(closed)).tags;
-        const wide = try self.flattenTagRow(wider);
-        for (closed_tags) |tag| {
-            const wide_tag = for (wide.tags) |candidate| {
-                if (candidate.name == tag.name) break candidate;
-            } else Common.invariant("row widening request lacked one of the closed row's labels");
-            if (tag.payloads.len != wide_tag.payloads.len) {
-                Common.invariant("row widening request changed a closed row's payload arity");
-            }
-            for (tag.payloads, wide_tag.payloads) |closed_payload, wide_payload| {
-                try self.unify(closed_payload, wide_payload);
-            }
-        }
-        try self.setContent(closed, .{ .tag_union = .{
-            .tags = try self.arena().dupe(InstTag, wide.tags),
-            .ext = wide.ext,
-            .tags_sorted = true,
-        } });
-        try self.union_(closed, wider);
-    }
-
-    /// Point payload `payload_index` of the tag named `name` in a row at
-    /// `new_payload`, rewriting only the row's own content: the payload node
-    /// it pointed at is untouched, since an empty row's node stands for every
-    /// empty row in the graph.
-    pub fn replaceTagPayloadNode(
-        self: *InstGraph,
-        raw_row: NodeId,
-        name: names.TagNameId,
-        payload_index: usize,
-        new_payload: NodeId,
-    ) Allocator.Error!void {
-        self.requireRelationProduction();
-        const row = self.find(raw_row);
-        const flat = try self.flattenTagRow(row);
-        const tags = try self.arena().dupe(InstTag, flat.tags);
-        const tag = for (tags) |*candidate| {
-            if (candidate.name == name) break candidate;
-        } else Common.invariant("row payload rewrite named a tag absent from the row");
-        if (payload_index >= tag.payloads.len) Common.invariant("row payload rewrite indexed past the tag's payloads");
-        const payloads = try self.arena().dupe(NodeId, tag.payloads);
-        payloads[payload_index] = new_payload;
-        tag.payloads = payloads;
-        try self.setContent(row, .{ .tag_union = .{ .tags = tags, .ext = flat.ext, .tags_sorted = true } });
-    }
-
-    /// Point argument `arg_index` of a named node at `new_arg`, rewriting
-    /// only the named node's own content.
-    pub fn replaceNamedArgNode(self: *InstGraph, raw_named: NodeId, arg_index: usize, new_arg: NodeId) Allocator.Error!void {
-        self.requireRelationProduction();
-        const node = self.find(raw_named);
-        const named = switch (try self.rootContent(node)) {
-            .named => |named| named,
-            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => Common.invariant("named argument rewrite received a non-named node"),
-        };
-        if (arg_index >= named.args.len) Common.invariant("named argument rewrite indexed past the node's arguments");
-        var widened = named.*;
-        widened.args = try self.arena().dupe(NodeId, named.args);
-        widened.args[arg_index] = new_arg;
-        try self.setContent(node, try self.namedContent(widened));
-    }
-
     /// Join two matching structural request containers after their components
     /// have already been related with public/private-aware edges. The request
     /// node remains the class representative so later body lowering continues
@@ -6888,6 +7084,7 @@ pub const InstGraph = struct {
             .origin = mergeVariableOrigin(a.origin, b.origin),
             .numeric_default_phase = a.numeric_default_phase orelse b.numeric_default_phase,
             .row_default = a.row_default orelse b.row_default,
+            .tag_tail = a.tag_tail and b.tag_tail,
         };
     }
 
@@ -7530,6 +7727,9 @@ pub const InstGraph = struct {
         return .{ .tags = flat_tags, .ext = ext };
     }
 
+    /// The fields a record row names. In an instance whose row names a field
+    /// again along its chain (design.md "Hidden Row Instances"), each inner
+    /// occurrence has its label shadowed by the number of outer ones.
     fn flattenRecordRow(self: *InstGraph, raw_root: NodeId) Allocator.Error!FlatRecordRow {
         const root = self.find(raw_root);
         const root_content = try self.rootContent(root);
@@ -7553,6 +7753,9 @@ pub const InstGraph = struct {
         var fields = std.ArrayList(InstField).empty;
         defer fields.deinit(row_allocator);
         try fields.appendSlice(row_allocator, row.fields);
+        // Where each part of the chain after the first starts in `fields`.
+        var part_starts = std.ArrayList(usize).empty;
+        defer part_starts.deinit(row_allocator);
 
         var seen = self.node_set_pool.acquire();
         defer self.node_set_pool.release(&seen);
@@ -7564,6 +7767,7 @@ pub const InstGraph = struct {
             }
             switch (try self.rootContent(ext)) {
                 .record => |tail| {
+                    try part_starts.append(row_allocator, fields.items.len);
                     try fields.appendSlice(row_allocator, tail.fields);
                     ext = self.find(tail.ext);
                 },
@@ -7596,10 +7800,45 @@ pub const InstGraph = struct {
             }
         }
 
+        // `row_label_left` holds the labels of the parts further out. A part
+        // that shadows a label also holds the label itself.
+        try self.claimRowLabels(fields.items, &.{});
+        for (fields.items[0..row.fields.len]) |field| self.row_label_left.insert(@backingInt(field.name));
+        for (part_starts.items, 0..) |start, part| {
+            const end = if (part + 1 < part_starts.items.len) part_starts.items[part + 1] else fields.items.len;
+            for (fields.items[start..end]) |*field| {
+                const label = self.name_store.ownRecordFieldLabel(field.name);
+                if (!self.row_label_left.contains(@backingInt(label))) continue;
+                field.name = try self.name_store.internShadowedRecordFieldLabel(field.name, self.countRowLabel(fields.items[0..start], label));
+            }
+            // A renamed field's label is already in the column.
+            for (fields.items[start..end]) |field| {
+                if (self.name_store.ownRecordFieldLabel(field.name) == field.name) self.row_label_left.insert(@backingInt(field.name));
+            }
+        }
         const flat_fields = try self.arena().dupe(InstField, fields.items);
         const flattened: InstNode = .{ .record = .{ .fields = flat_fields, .ext = ext } };
         _ = try self.replaceContentWithoutSnapshotInvalidation(root, flattened);
         return .{ .fields = flat_fields, .ext = ext };
+    }
+
+    /// How many of `fields`, a flattened row's, are occurrences of `label`.
+    fn countRowLabel(self: *const InstGraph, fields: []const InstField, label: names.RecordFieldNameId) usize {
+        var count: usize = 0;
+        for (fields) |field| {
+            if (self.name_store.ownRecordFieldLabel(field.name) == label) count += 1;
+        }
+        return count;
+    }
+
+    /// `field` of a flattened row as the tail of a row with the fields `head`
+    /// holds it: the head's occurrences of its label no longer shadow it.
+    fn rowTailField(self: *const InstGraph, head: []const InstField, field: InstField) InstField {
+        const label = self.name_store.ownRecordFieldLabel(field.name);
+        if (label == field.name) return field;
+        var tail_field = field;
+        tail_field.name = self.name_store.unshadowedRecordFieldLabel(field.name, self.countRowLabel(head, label));
+        return tail_field;
     }
 
     fn fieldLabelText(self: *InstGraph, name: names.RecordFieldNameId) []const u8 {
@@ -7861,12 +8100,10 @@ pub const InstGraph = struct {
         var left_type_kept = true;
 
         // Both rows indexed by label id so each side pairs with the other in
-        // one pass; the first row position wins for a repeated label.
+        // one pass.
         try self.claimRowLabels(flat_left.fields, flat_right.fields);
         for (flat_right.fields, 0..) |right_field, index| {
-            const slot = @backingInt(right_field.name);
-            if (self.row_label_right.contains(slot)) continue;
-            self.row_label_right.set(slot, @intCast(index));
+            self.row_label_right.set(@backingInt(right_field.name), @intCast(index));
         }
         for (flat_left.fields) |left_field| {
             self.row_label_left.insert(@backingInt(left_field.name));
@@ -7900,13 +8137,13 @@ pub const InstGraph = struct {
             }
             if (!shared) {
                 try merged.append(row_allocator, left_field);
-                try only_left.append(row_allocator, left_field);
+                try only_left.append(row_allocator, self.rowTailField(flat_right.fields, left_field));
             }
         }
         for (flat_right.fields) |right_field| {
             if (self.row_label_left.contains(@backingInt(right_field.name))) continue;
             try merged.append(row_allocator, right_field);
-            try only_right.append(row_allocator, right_field);
+            try only_right.append(row_allocator, self.rowTailField(flat_left.fields, right_field));
         }
 
         const left_absorbs_right = self.closedRecordAbsorbsFields(flat_left.ext, only_right.items, row_width);
@@ -9665,6 +9902,7 @@ const OpenFunctionInterfaceShapeWriter = struct {
         try self.writeBytes(@tagName(variable.origin));
         try self.writeOptionalTagName(variable.numeric_default_phase);
         try self.writeOptionalTagName(variable.row_default);
+        try self.writeU8(@intFromBool(variable.tag_tail));
     }
 
     fn writeTypeDef(self: *OpenFunctionInterfaceShapeWriter, def: Type.TypeDef) Allocator.Error!void {
@@ -9856,6 +10094,58 @@ fn backingEql(left: ?InstBacking, right: ?InstBacking) bool {
             left_backing.authority == right_backing.authority;
     }
     return right == null;
+}
+
+test "undecided tag tails are alike as written and distinct as types" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const tail = try graph.newNode(.{ .unresolved = InstVariable.tagTail() });
+    const other_tail = try graph.newNode(.{ .unresolved = InstVariable.tagTail() });
+    const open_row = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+    const other_open_row = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+    const tail_list = try graph.newNode(.{ .list = tail });
+    const other_tail_list = try graph.newNode(.{ .list = other_tail });
+
+    try std.testing.expect(!try graph.sameType(tail_list, other_tail_list));
+    try std.testing.expect(try graph.equalAsWritten(tail_list, other_tail_list));
+    try std.testing.expect(!try graph.equalAsWritten(open_row, other_open_row));
+    try std.testing.expect(!try graph.equalAsWritten(tail, open_row));
+
+    // A tail related to a variable the requester owns is that variable.
+    try graph.unify(other_tail, open_row);
+    try std.testing.expect(!try graph.equalAsWritten(tail_list, other_tail_list));
+}
+
+test "a tag row that ends in an undecided tag tail is closed" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const label = try name_store.internTagLabel("A");
+    const tags = [_]InstTag{.{ .name = label, .checked_name = label, .payloads = &.{} }};
+    const undecided = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &tags),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.tagTail() }),
+    } });
+    const open = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &tags),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_tag_union) }),
+    } });
+
+    try std.testing.expect(try graph.tagRowIsClosed(undecided));
+    try std.testing.expect(!try graph.tagRowIsClosed(open));
 }
 
 test "monotype solve declarations are referenced" {
@@ -12106,6 +12396,60 @@ test "record row follows an inspectable nominal record extension" {
     try std.testing.expectEqual(empty, flattened.ext);
 }
 
+test "flattened record row shadows the inner occurrence of a label its chain repeats" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const items = try name_store.internRecordFieldLabel("items");
+    const count = try name_store.internRecordFieldLabel("count");
+    const shadowed = try name_store.internShadowedRecordFieldLabel(items, 1);
+    const outer_items = try graph.newNode(.{ .primitive = .str });
+    const inner_items = try graph.newNode(.{ .primitive = .u64 });
+    const count_node = try graph.newNode(.{ .primitive = .u64 });
+    const empty = try graph.newNode(.empty_record);
+    const tail = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{
+            .{ .name = items, .ty = inner_items, .default = .none },
+            .{ .name = count, .ty = count_node, .default = .none },
+        }),
+        .ext = empty,
+    } });
+    const outer = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = items, .ty = outer_items, .default = .none }}),
+        .ext = tail,
+    } });
+
+    const flattened = try graph.flattenRecordRow(outer);
+    try std.testing.expectEqual(empty, flattened.ext);
+    try std.testing.expectEqual(@as(usize, 3), flattened.fields.len);
+    try std.testing.expectEqual(items, flattened.fields[0].name);
+    try std.testing.expectEqual(outer_items, flattened.fields[0].ty);
+    try std.testing.expectEqual(shadowed, flattened.fields[1].name);
+    try std.testing.expectEqual(inner_items, flattened.fields[1].ty);
+    try std.testing.expectEqual(count, flattened.fields[2].name);
+
+    // A row `{ items : Str, ..r }` related to it leaves `r` the inner field.
+    const row_variable = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_record) });
+    const open = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = items, .ty = outer_items, .default = .none }}),
+        .ext = row_variable,
+    } });
+    try graph.unify(open, outer);
+    const solved = try graph.flattenRecordRow(row_variable);
+    try std.testing.expectEqual(@as(usize, 2), solved.fields.len);
+    try std.testing.expectEqual(items, solved.fields[0].name);
+    try std.testing.expect(graph.sameClass(inner_items, solved.fields[0].ty));
+    try std.testing.expectEqual(count, solved.fields[1].name);
+}
+
 test "opaque interface relation exchanges roles at a pair whose public side is the representation" {
     const gpa = std.testing.allocator;
 
@@ -13085,9 +13429,9 @@ test "interface constraints capture representation-neutral holes as variables" {
     const str_list = try graph.newNode(.{ .list = str_node });
 
     var u8_classes: [1]MaybeNodeId = undefined;
-    const u8_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ u8_list, u8_node }, &.{u8_node}, &u8_classes);
+    const u8_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ u8_list, u8_node }, &.{u8_node}, .interfaceParameter(), &u8_classes);
     var str_classes: [1]MaybeNodeId = undefined;
-    const str_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ str_list, str_node }, &.{str_node}, &str_classes);
+    const str_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ str_list, str_node }, &.{str_node}, .interfaceParameter(), &str_classes);
     try std.testing.expect(u8_classes[0] != .none);
     try std.testing.expect(str_classes[0] != .none);
     // Requests that differ only in a hole's settled instantiation share one identity.
@@ -13106,7 +13450,7 @@ test "interface constraints capture representation-neutral holes as variables" {
     graph.private_backing_roots.items[@backingInt(private_node)] = true;
     const private_list = try graph.newNode(.{ .list = private_node });
     var private_classes: [1]MaybeNodeId = undefined;
-    const private_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ private_list, private_node }, &.{private_node}, &private_classes);
+    const private_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ private_list, private_node }, &.{private_node}, .interfaceParameter(), &private_classes);
     try std.testing.expect(private_classes[0] == .none);
     try std.testing.expect(!try (try private_constraints.identity(graph)).eql(try u8_constraints.identity(graph), &types, &name_store));
 }

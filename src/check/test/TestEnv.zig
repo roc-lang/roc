@@ -349,19 +349,25 @@ pub fn initWithExecutableRootNames(module_name: []const u8, source: []const u8, 
 /// `deepest_rank`, so a test reaches the nesting limit (`Rank.deepest` in
 /// every compiler build) with a few nested definitions.
 pub fn initWithDeepestRank(module_name: []const u8, source: []const u8, deepest_rank: types.Rank) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful, .unrecorded);
 }
 
 /// `init` with every compilation allocation made through `gpa`, so a test
 /// can count the allocations checking a file performs.
 pub fn initWithAllocator(gpa: std.mem.Allocator, module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful);
+    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful, .unrecorded);
 }
 
 /// `init` with every top-level `expect` recording its intermediate values
 /// (design.md "Expect Failure Diagrams").
 pub fn initDiagrammed(module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every, .unrecorded);
+}
+
+/// `init` recording what the module's derived methods need (design.md
+/// "Derived Method Needs").
+pub fn initRecordingDerivedNeeds(module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .effectful, .recorded);
 }
 
 fn initConfigured(
@@ -371,7 +377,7 @@ fn initConfigured(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
 ) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful, .unrecorded);
 }
 
 fn initConfiguredWithDeepestRank(
@@ -383,6 +389,7 @@ fn initConfiguredWithDeepestRank(
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
     expect_diagrams: ModuleEnv.ExpectDiagrams,
+    derived_needs_recording: ModuleEnv.DerivedNeedsRecording,
 ) TestEnvError!TestEnv {
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
@@ -425,6 +432,7 @@ fn initConfiguredWithDeepestRank(
             .builtin_indices = builtin_indices,
         },
         .expect_diagrams = expect_diagrams,
+        .derived_needs_recording = derived_needs_recording,
         .is_entry_module = true,
     });
     errdefer can.deinit();
@@ -1152,15 +1160,19 @@ pub fn assertOneTypeProblemMsgContains(self: *TestEnv, expected_title: []const u
 
 /// Render the sole type problem, checking its title. The caller owns the text.
 pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
-    try self.assertNoParseProblems();
-
     try testing.expectEqual(1, self.checker.problems.problems.items.len);
-    const problem = self.checker.problems.problems.items[0];
+    return self.allocTypeProblemMsgAt(0, expected_title);
+}
+
+/// Render the type problem at `index`, checking its title. The caller owns the
+/// text.
+pub fn allocTypeProblemMsgAt(self: *TestEnv, index: usize, expected_title: []const u8) TestEnvError![]u8 {
+    try self.assertNoParseProblems();
 
     var report_builder = try self.initReportBuilder();
     defer report_builder.deinit();
 
-    var report = try report_builder.build(problem);
+    var report = try report_builder.build(self.checker.problems.problems.items[index]);
     defer report.deinit();
 
     try testing.expectEqualStrings(expected_title, report.title);
@@ -1170,6 +1182,32 @@ pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEn
 
     try renderReportToMarkdownBuffer(&report_buf, &report);
     return report_buf.toOwnedSlice();
+}
+
+/// Render the sole type error, checking its title. Warnings may accompany it.
+/// The caller owns the text.
+pub fn allocOneTypeErrorMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
+    try self.assertNoParseProblems();
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+
+    var rendered: ?[]u8 = null;
+    errdefer if (rendered) |text| self.gpa.free(text);
+    for (self.checker.problems.problems.items) |problem| {
+        var report = try report_builder.build(problem);
+        defer report.deinit();
+        if (report.severity == .warning) continue;
+
+        try testing.expectEqualStrings(expected_title, report.title);
+        try testing.expect(rendered == null);
+        var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+        defer report_buf.deinit();
+        try renderReportToMarkdownBuffer(&report_buf, &report);
+        rendered = try report_buf.toOwnedSlice();
+    }
+    try testing.expect(rendered != null);
+    return rendered.?;
 }
 
 /// Assert that there was a single type error when checking the input. Assert
