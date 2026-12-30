@@ -131,6 +131,15 @@ pub fn optimizeLirForOpt(opt: OptLevel) bool {
     };
 }
 
+/// Whether loops are copied per state their jumps name
+/// (`TargetConfig.split_loops`). Size builds keep one copy of every loop.
+pub fn splitLoopsForOpt(opt: OptLevel) bool {
+    return switch (opt) {
+        .speed => true,
+        .size, .dev, .interpreter => false,
+    };
+}
+
 /// Whether checks proven safe by value-range analysis are elided at `opt`
 /// (`TargetConfig.prove_ranges`).
 pub fn proveRangesForOpt(opt: OptLevel) bool {
@@ -222,6 +231,7 @@ pub fn checkedRuntimeLoweringConfig(
             .scoped_gvn = optimizeLirForOpt(opt),
             .sink_pure = optimizeLirForOpt(opt),
             .reads_branch_expectations = readsBranchExpectationsForOpt(opt),
+            .split_loops = splitLoopsForOpt(opt),
             .prove_ranges = proveRangesForOpt(opt),
             .reuse_boxes = optimizeLirForOpt(opt),
             .thread_confined_rc = optimizeLirForOpt(opt),

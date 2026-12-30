@@ -14715,6 +14715,15 @@ multiply, and keeps the value known at each leaf. A source arm reused unchanged
 has no recorded value until it is cloned, so it counts as reaching every outer
 arm more than once.
 
+The join that several leaves share is itself an emitted value an enclosing
+distribution reads through: the join's body and its remainder are recorded as
+its two arms, each with the value it ends in, and a jump to a join inside the
+distributed expression crosses the outer match unchanged, since the join's body
+is where the outer match lands. Without this, a chain of iterator adapters
+stops fusing at the first adapter two of whose steps lead to one step of its
+source. A jump to a join that is still collecting its jump sites is not
+crossed, because the sites decide that join's parameters.
+
 Call-pattern specialization may also expose a tail-recursive worker whose
 entire specialized ABI is scalar even though its only external call remains in
 the function that initiated specialization. When such a generated worker has
@@ -30273,7 +30282,8 @@ regression fails loudly instead of shipping.
 ### Procedure-Local LIR Rewrites
 
 TRMC, tag-case fusion and known-tag jump threading,
-join scalarization, loop append promotion, range proving, and box reuse
+join scalarization, unread join-parameter pruning, loop splitting, loop append
+promotion, range proving, and box reuse
 preserve their pipeline order and existing procedure eligibility. Within one phase, procedure bodies own disjoint
 writable rows: the rows of their body chunks ("Statement Storage"). A rewrite
 prepares exactly those rows without reading the body. Its private copy of a
@@ -30306,7 +30316,8 @@ body and prepare no layouts from an earlier phase's output
 (`ProcPasses.fusible`: every phase but loop append promotion) form one
 segment. TRMC and box reuse prepare their layouts from procedure signatures,
 which no phase changes. A segment holding a phase that allocates fresh join
-identities (TRMC for the loop it builds, tag-case fusion, range proving)
+identities (TRMC for the loop it builds, tag-case fusion, loop splitting, range
+proving)
 inventories the join-ID domain once; each later phase of a task continues
 from the identities the earlier ones took, and the commit rebases every one
 of them. A
@@ -30630,42 +30641,99 @@ value that is never read again.
 
 Between direct LIR lowering and ARC insertion, in every optimization mode and
 after join scalarization, one normalization removes each join parameter that
-no live statement reads and whose only writes are explicit `set_local`
-statements. Lowering often carries the variables and the construct's result
-together in one struct-typed join parameter; scalarization has by then split
-it into one parameter per field, so each variable is a parameter of its own.
-Join scalarization therefore runs in every mode: it is what lets an unread
-variable be removed, which bounds list copying rather than shaving constant
-factors.
+nothing needs and whose writes only compute a value. Lowering often carries
+the variables and the construct's result together in one struct-typed join
+parameter; scalarization has by then split it into one parameter per field, so
+each variable is a parameter of its own. Join scalarization therefore runs in
+every mode: it is what lets an unread variable be removed, which bounds list
+copying rather than shaving constant factors.
 
-A pure definition (`assign_ref`, `assign_literal`, `assign_list`, or a
-descriptor-free `assign_struct` or `assign_tag`) whose target has exactly one
-definition and no live reader is dead, and its own reads are not live. A join
-body that binds an unread variable's value to a local nothing uses leaves the
-variable unread. In a procedure with join parameters, every round deletes the
-dead definitions, whether or not a parameter qualifies: a dead alias of a value is still a read ARC keeps the
-value alive for, so left in place it keeps a list shared across a consuming
-call exactly as a write would. The parameter
-leaves its join, and each of its writes is deleted by routing the write's
-incoming edges to its successor; copying a successor over a deleted statement
-would duplicate any join it copied. Reads outside operand positions keep a
-parameter: a join's retained or maybe-uninitialized lists and another local's
-descriptor. A join parameter that is also a procedure argument is defined by
-the call as well, and is never removed.
+What is needed is found by marking. A statement that only computes its target
+(`set_local`, `assign_ref`, `assign_literal`, `assign_list`, a descriptor-free
+`assign_struct` or `assign_tag`, or a low-level `PureTotal` calls pure and
+total) needs its operands only when its target is needed. A switch whose arms
+only compute values and then all go on to one statement, or all jump to one
+join, needs its condition only when a value one of its arms computes is needed.
+Every other statement needs what it reads and keeps the locals it defines: a
+call, a partial low-level, or anything else that can have an effect, fail, or
+diverge. Reads outside operand positions are needs too: a join's retained or
+maybe-uninitialized lists and another local's descriptor. A procedure argument
+is defined by the call, so a join parameter that is also one is kept.
 
-Deleting a write can leave its value unread. A written value is often a fresh
-read of the variable's current value, such as a second field read of the field a
-destructure bound it to, placed after the consuming call; left in place, that
-read is a later use of the call's argument and keeps it shared exactly as the
-write did. So when a deleted statement held the last read of a local that has
-exactly one definition, and that definition is pure (`assign_ref`,
-`assign_literal`, `assign_list`, or a descriptor-free `assign_struct` or
-`assign_tag`), the definition is deleted the same way, and its own operands
-are followed in turn. A call, a low-level, or any other statement that can
-have an effect, fail, or diverge ends the chain and stays. The same
-non-operand reads that keep a parameter keep a definition. A written value
-that is itself a join parameter becomes a candidate for the next round, so the
-pass repeats to a fixed point. Only procedures with join parameters change.
+One walk collects the computing statements by target, the switches, the edges
+into each statement, and the needs of the rest. Each switch's arms are then
+followed, inner switches first, to find where they come together: arms go on
+through a statement once every edge into it is accounted for, so each statement
+is passed for one switch, the innermost one around it. Following each needed
+local to the statements that define it, and each of those to the switch around
+it, reaches everything needed. Everything else is deleted at once by routing
+its incoming edges to its successor, or for a switch to what its arms go on to;
+copying a successor over a deleted statement would duplicate any join it
+copied. Dead definitions go whether or not a parameter does: a dead alias of a
+value is still a read ARC keeps the value alive for, so left in place it keeps
+a list shared across a consuming call exactly as a write would. Only procedures
+with join parameters change.
+
+Marking starts from what is needed, not from what is unread, so a parameter
+that only feeds its own next value around a loop is removed, and so is one that
+also decides, through a switch, what that value is. The length an iterator
+chain tracks when the loop never asks for it is both.
+
+The builtins compute an iterator's length with wrapping arithmetic wherever a
+guard or the values' ranges already rule out overflow, because arithmetic that
+can crash is an effect and would keep a length nothing asks for.
+
+### Loop Splitting
+
+A loop that carries a tag in a parameter tests it on every pass, even when
+every jump back to the loop writes a tag it names. `Iter.append` steps through
+its source and then yields its item, so a loop over `iter.append(x)` carries
+which of the two it is in; a "first time through" flag and a hand-written state
+machine have the same shape. The state each jump leads to is explicit in the
+LIR, so splitting copies the loop once per state, decides the tests on the
+state inside each copy, and sends each jump to the copy for the state it
+writes (`split_loops.zig`). It knows nothing about iterators or any other type.
+
+Splitting trades code size for speed, so only `--opt=speed` runs it
+(`TargetConfig.split_loops`). It is the phase after unread join-parameter
+pruning, which takes state nothing needs, such as a tracked length, out of the
+loop first; otherwise each combination with it would be a state of its own.
+
+- A loop's state is the parameters, of the loop and of the joins in its body,
+  whose value a switch in that body decides on, directly or by being written
+  into another such parameter, and into which a jump in the body writes a tag
+  it names, a `bool` literal included, directly or by writing another such
+  parameter. A loop none of whose own parameters is part of the state is left
+  alone.
+- Every jump to the loop or to one of those joins must write its parameters in
+  the straight line of statements before it and read none of them after its
+  write. A jump back to a join from the join's own body may leave a parameter
+  unwritten, which keeps its value; a jump to another copy passes that value
+  on.
+- Copies are found by following the procedure's control flow from the loop's
+  entries with the state each copy stands for, so only states some jump reaches
+  get one. A tag a jump computes is an unknown part of the state, and the copy
+  for it keeps the test.
+- LIR joins are lexically scoped, so each copy is declared inside the copy
+  every path to it runs through last, and beside its siblings in an order that
+  puts a jump's target around its source. States that jump to each other in a
+  cycle entered at more than one place have no such order. The parameters that
+  tell them apart then leave the state, so they share one copy that keeps the
+  tests on those parameters, and the loop is split by the rest.
+- Code after the loop that more than one copy would reach is first moved out of
+  the loop's body into joins around it, as loop unswitching does
+  (`body_clone.shareLoopExits`), so copies continue into the same code.
+- A loop and its joins become at most `max_copies` copies adding at most
+  `max_added_stmts` statements; a loop that would need more is left whole.
+
+The phase runs known-tag jump threading's rounds and splits when a round has
+nothing left to thread, reading the analysis that round leaves, so threading
+then continues over the copies. One splitting round splits every loop its
+analysis still describes: loops that neither enclose, nor are entered from, one
+it already changed. A copy is never split again, since each test its state
+decides is already decided in it, which bounds the rounds. Pruning runs once
+more on a procedure that was split, because a copy whose state is decided no
+longer reads the parameters that carried it.
 
 
 ### List.prefetched

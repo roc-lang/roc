@@ -9,26 +9,24 @@
 //! a consuming call first, ARC must retain it for the call so the write still
 //! has a value to store, and the call sees a shared value it must copy.
 //!
-//! This pass runs after direct LIR lowering and before ARC insertion. A join
-//! parameter qualifies when no live statement reads it and every write to it
-//! is an explicit `set_local`: the parameter is removed from its join, and
-//! each of its writes is deleted by routing the write's incoming edges to the
-//! write's successor. A pure definition whose target nothing live reads is
-//! dead, and its reads are not live: a join body that binds an unread
-//! variable's value to a local nothing uses still leaves the variable unread.
-//! Every round in a procedure with join parameters deletes the dead
-//! definitions, whether or not a parameter qualifies, since a dead alias is
-//! still a read ARC keeps its value alive for. A procedure without join
+//! This pass runs after direct LIR lowering and before ARC insertion. It finds
+//! the values something needs, starting from the statements that have an
+//! effect or decide control flow and following each needed value back through
+//! the statements that define it. A join parameter qualifies when nothing
+//! needs it and every statement writing it only computes a value: the
+//! parameter is removed from its join, and each of its writes is deleted by
+//! routing the write's incoming edges to the write's successor. A definition
+//! that only computes a value nothing needs is deleted the same way, since a
+//! dead alias is still a read ARC keeps its value alive for. A parameter that
+//! only feeds its own next value, around a loop or through other such
+//! parameters, is needed by nothing, so it goes too. A procedure without join
 //! parameters is left unchanged.
 //!
-//! Deleting a write can leave the written value unread. When that value is
-//! defined once, by a statement that only computes it from its operands, the
-//! definition is deleted too, and so on back through its operands: a write's
-//! value is often a fresh read of the variable's current value, and that read,
-//! left after a consuming call, would keep the call's argument shared just as
-//! the write did. A written value that is itself a join parameter qualifies in
-//! the same round, so a chain of nested joins is pruned in one walk of the
-//! body; the pass repeats only until a round changes nothing.
+//! A switch whose arms only compute values and then all go on to one
+//! statement, or all jump to one join, affects nothing but those values. Its
+//! condition is needed only when a value one of its arms computes is, so a
+//! parameter that only decides its own next value goes along with the switch
+//! that decides it. The switch is replaced by what its arms go on to.
 //!
 //! A parameter that every write sets to one value defined outside the web of
 //! parameters passing it around, or to itself, holds that value whenever its
@@ -39,18 +37,21 @@
 //! the join's body starts, so later passes and the backends see a value the
 //! loop does not change. The values are solved over all parameters together,
 //! each starting out unknown, which is what lets parameters that only pass a
-//! value to one another agree on it. Each parameter's value is lowered at most
+//! value to one another agree on it. What a parameter holds is lowered at most
 //! twice (to the one value, then to none), so the solution takes work linear
-//! in the writes.
+//! in the writes. It is found before anything is followed back, so nothing is
+//! needed on account of the writes the alias replaces.
 //!
 //! A parameter is never removed when anything reads it outside an operand
-//! position: a join's retained or maybe-uninitialized lists. A procedure argument that is also a join parameter is defined by
-//! the call as well as by its writes, so it is never removed either.
+//! position: a join's retained or maybe-uninitialized lists. A procedure
+//! argument that is also a join parameter is defined by the call as well as by
+//! its writes, so it is never removed either.
 
 const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
 const BodyClone = @import("body_clone.zig");
+const PureTotal = @import("pure_total.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -60,6 +61,18 @@ const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 
 const LocalSet = collections.DenseMap(LocalId, void);
+
+/// One statement that only computes its target, chained to the previous such
+/// statement with the same target.
+const Compute = struct {
+    stmt: CFStmtId,
+    target: LocalId,
+    next: CFStmtId,
+    previous: collections.OptionalU32,
+    /// The innermost of `decisions` this statement is in an arm of, unless
+    /// something other than a computing statement keeps that switch anyway.
+    decision: collections.OptionalU32 = .none,
+};
 
 /// What every write seen so far gives a parameter.
 const Held = union(enum) {
@@ -82,8 +95,41 @@ const Forward = struct { target: LocalId, read: ?LocalId, next: collections.Opti
 /// single-definition alias `read` unless written directly, or another local.
 const Source = struct { local: LocalId, read: ?LocalId = null };
 
-/// One `set_local`, chained to the next write of its target.
-const Write = struct { stmt: CFStmtId, next: collections.OptionalU32 };
+/// One `switch_stmt`.
+const Decision = struct {
+    stmt: CFStmtId,
+    /// What every arm goes on to after only computing values.
+    outcome: ?Outcome = null,
+    /// The innermost switch this one is in an arm of, like
+    /// `Compute.decision`.
+    decision: collections.OptionalU32 = .none,
+    needed: bool = false,
+};
+
+/// Where some of a switch's arms have got to.
+const Outcome = struct {
+    stmt: CFStmtId,
+    /// The edges into `stmt` they arrive by.
+    edges: u32,
+    /// How many arms they are.
+    arms: u32,
+};
+
+/// What the walk found out about a statement.
+const Reached = struct {
+    /// The edges into it.
+    edges: u32 = 1,
+    /// Its index in `ends`, if `ends` has it there.
+    end: u32 = 0,
+    role: union(enum) {
+        /// Something other than what is needed keeps it.
+        kept,
+        /// Its index in `computes`.
+        compute: u32,
+        /// Its index in `decisions`.
+        decision: u32,
+    } = .kept,
+};
 
 /// Prune one procedure with task-local scratch; rewritten LIR stays in the store.
 /// `guarded_reads` holds the static data slots whose reads can fail (see
@@ -91,34 +137,39 @@ const Write = struct { stmt: CFStmtId, next: collections.OptionalU32 };
 pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
     var pass = Pass.init(store, proc_id, scratch_allocator, guarded_reads);
     defer pass.deinit();
-    while (try pass.round()) {}
+    try pass.run();
 }
 
 const Pass = struct {
     store: *LirStore,
     proc_id: LIR.LirProcSpecId,
     allocator: Allocator,
+    /// Static data slots whose reads can fail.
+    guarded_reads: ?*const std.DynamicBitSetUnmanaged,
     stmts: std.ArrayList(CFStmtId) = .empty,
-    reads: collections.DenseMap(LocalId, u32),
-    /// Parameters of any reachable join.
+    reached: collections.DenseMap(CFStmtId, Reached),
+    /// The `join` statements whose joins have parameters.
+    joins: std.ArrayList(CFStmtId) = .empty,
+    /// Every switch, each before the ones inside its arms.
+    decisions: std.ArrayList(Decision) = .empty,
+    /// Where the arms of the switch `findOutcome` is at stop.
+    ends: std.ArrayList(Outcome) = .empty,
+    /// Every statement that only computes its target.
+    computes: std.ArrayList(Compute) = .empty,
+    /// The last of each local's statements in `computes`.
+    last_compute: collections.DenseMap(LocalId, u32),
+    /// Locals something needs.
+    needed: LocalSet,
+    /// Needed locals whose defining statements are not followed yet.
+    pending: std.ArrayList(LocalId) = .empty,
+    /// Parameters of the joins in `joins`.
     params: LocalSet,
-    /// Locals read somewhere other than an operand position, or defined by
-    /// something other than a join binding or a `set_local`.
-    pinned: LocalSet,
-    /// Locals read somewhere other than an operand position.
-    observed: LocalSet,
-    /// Each defined local's defining statement when it has exactly one
-    /// definition and that statement is pure, else null.
-    defs: collections.DenseMap(LocalId, collections.OptionalId(CFStmtId)),
-    /// Pure definitions whose targets nothing live reads.
-    dead: std.ArrayList(CFStmtId) = .empty,
-    /// Locals that lost a read to a deleted statement, one entry per read.
-    orphans: std.ArrayList(LocalId) = .empty,
-    /// Locals with more than one definition, or whose one definition leaves
-    /// them uninitialized: no single value stands for one.
+    /// Every local a statement or the call defines.
+    defined: LocalSet,
+    /// Locals no single value stands for: ones with more than one definition,
+    /// other than a parameter's writes, or whose definition leaves them
+    /// uninitialized, and ones a join lists outside its parameters.
     unsettled: LocalSet,
-    /// Procedure arguments, which the call defines.
-    args: LocalSet,
     /// What each candidate parameter holds.
     held: collections.DenseMap(LocalId, Held),
     /// The first of each parameter's forwarding writes in `forwards`.
@@ -126,22 +177,10 @@ const Pass = struct {
     forwards: std.ArrayList(Forward) = .empty,
     /// Parameters whose held value changed and whose forwards are unvisited.
     lowered: std.ArrayList(LocalId) = .empty,
-    /// Parameters this round turns into aliases of the value they hold.
+    /// Parameters that become aliases of the one value they hold.
     aliased: collections.DenseMap(LocalId, LocalId),
-    /// The alias definitions this round adds.
-    aliases: std.ArrayList(CFStmtId) = .empty,
-    /// Parameters this round removes.
-    pruned: LocalSet,
-    /// Parameters that qualify and whose writes are not deleted yet.
-    qualified: std.ArrayList(LocalId) = .empty,
-    /// The first of each parameter's writes in `writes`.
-    first_write: collections.DenseMap(LocalId, u32),
-    /// Every reachable `set_local` of a parameter, chained by target.
-    writes: std.ArrayList(Write) = .empty,
-    /// Writes this round deletes, mapped to their successor.
+    /// Statements to delete, mapped to what replaces them.
     deleted: collections.DenseMap(CFStmtId, CFStmtId),
-    /// Static data slots whose reads can fail.
-    guarded_reads: ?*const std.DynamicBitSetUnmanaged,
 
     fn init(store: *LirStore, proc_id: LIR.LirProcSpecId, allocator: Allocator, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Pass {
         return .{
@@ -149,115 +188,196 @@ const Pass = struct {
             .proc_id = proc_id,
             .allocator = allocator,
             .guarded_reads = guarded_reads,
-            .reads = collections.DenseMap(LocalId, u32).init(allocator),
+            .reached = collections.DenseMap(CFStmtId, Reached).init(allocator),
+            .last_compute = collections.DenseMap(LocalId, u32).init(allocator),
+            .needed = LocalSet.init(allocator),
             .params = LocalSet.init(allocator),
-            .pinned = LocalSet.init(allocator),
-            .observed = LocalSet.init(allocator),
-            .defs = collections.DenseMap(LocalId, collections.OptionalId(CFStmtId)).init(allocator),
+            .defined = LocalSet.init(allocator),
             .unsettled = LocalSet.init(allocator),
-            .args = LocalSet.init(allocator),
             .held = collections.DenseMap(LocalId, Held).init(allocator),
             .first_forward = collections.DenseMap(LocalId, u32).init(allocator),
             .aliased = collections.DenseMap(LocalId, LocalId).init(allocator),
-            .pruned = LocalSet.init(allocator),
-            .first_write = collections.DenseMap(LocalId, u32).init(allocator),
             .deleted = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
-        };
-    }
-
-    /// A read of a compile-time value whose evaluation can fail: the
-    /// compile-time value guards turn it into a crash when it did, so it is a
-    /// failure, not a pure definition.
-    fn readCanFail(self: *const Pass, stmt: LIR.CFStmt) bool {
-        const guarded = self.guarded_reads orelse return false;
-        return switch (stmt) {
-            .assign_literal => |assign| switch (assign.value) {
-                .static_data => |read| guarded.isSet(@backingInt(read.id)),
-                .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal, .proc_ref => false,
-            },
-            .init_uninitialized, .assign_ref, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => false,
         };
     }
 
     fn deinit(self: *Pass) void {
         self.stmts.deinit(self.allocator);
-        self.reads.deinit();
+        self.reached.deinit();
+        self.joins.deinit(self.allocator);
+        self.decisions.deinit(self.allocator);
+        self.ends.deinit(self.allocator);
+        self.computes.deinit(self.allocator);
+        self.last_compute.deinit();
+        self.needed.deinit();
+        self.pending.deinit(self.allocator);
         self.params.deinit();
-        self.pinned.deinit();
-        self.observed.deinit();
-        self.defs.deinit();
-        self.orphans.deinit(self.allocator);
-        self.dead.deinit(self.allocator);
+        self.defined.deinit();
         self.unsettled.deinit();
-        self.args.deinit();
         self.held.deinit();
         self.first_forward.deinit();
         self.forwards.deinit(self.allocator);
         self.lowered.deinit(self.allocator);
         self.aliased.deinit();
-        self.aliases.deinit(self.allocator);
-        self.pruned.deinit();
-        self.qualified.deinit(self.allocator);
-        self.first_write.deinit();
-        self.writes.deinit(self.allocator);
         self.deleted.deinit();
     }
 
-    /// Prune every parameter that qualifies now and delete every dead
-    /// definition; report whether anything changed.
-    fn round(self: *Pass) Allocator.Error!bool {
-        self.stmts.clearRetainingCapacity();
-        self.reads.clearRetainingCapacity();
-        self.params.clearRetainingCapacity();
-        self.pinned.clearRetainingCapacity();
-        self.observed.clearRetainingCapacity();
-        self.defs.clearRetainingCapacity();
-        self.orphans.clearRetainingCapacity();
-        self.dead.clearRetainingCapacity();
-        self.unsettled.clearRetainingCapacity();
-        self.args.clearRetainingCapacity();
-        self.held.clearRetainingCapacity();
-        self.first_forward.clearRetainingCapacity();
-        self.forwards.clearRetainingCapacity();
-        self.aliased.clearRetainingCapacity();
-        self.aliases.clearRetainingCapacity();
-        self.pruned.clearRetainingCapacity();
-        self.qualified.clearRetainingCapacity();
-        self.first_write.clearRetainingCapacity();
-        self.writes.clearRetainingCapacity();
-        self.deleted.clearRetainingCapacity();
-
+    /// Delete everything nothing needs.
+    fn run(self: *Pass) Allocator.Error!void {
         const store = self.store;
         const proc = store.getProcSpecImmediate(self.proc_id);
-        const body = proc.body.get() orelse return false;
+        const body = proc.body.get() orelse return;
 
-        const args = store.getLocalSpan(proc.args);
-        for (0..args.len) |index| {
-            try self.pinDefinition(GuardedList.at(args, index));
-            try self.args.put(GuardedList.at(args, index), {});
+        try self.needSpan(proc.args);
+        try self.walk(body);
+        if (self.joins.items.len == 0) return;
+        try self.findSingleValueParams(proc.args);
+
+        // A switch comes after the ones whose arms it is in, so going
+        // backwards decides the inner ones first.
+        var index = self.decisions.items.len;
+        while (index > 0) {
+            index -= 1;
+            try self.findOutcome(@intCast(index));
         }
 
-        var walk = try BodyClone.ReachableStmts.initWithAllocator(store, body, self.allocator);
-        defer walk.deinit();
-        while (try walk.next()) |stmt_id| {
+        while (self.pending.pop()) |local| {
+            // An alias reads the value itself, not what was written.
+            if (self.aliased.get(local)) |value| {
+                try self.need(value);
+                continue;
+            }
+            var cursor = self.last_compute.get(local);
+            while (cursor) |compute_index| {
+                const compute = self.computes.items[compute_index];
+                try BodyClone.tryForEachStmtRead(store, store.getCFStmt(compute.stmt), self, Pass.need);
+                try self.needDecision(compute.decision);
+                cursor = compute.previous.get();
+            }
+        }
+
+        for (self.computes.items) |compute| {
+            if (!self.needed.contains(compute.target) or self.aliased.contains(compute.target)) try self.deleted.put(compute.stmt, compute.next);
+        }
+        for (self.decisions.items) |decision| {
+            if (!decision.needed) try self.deleted.put(decision.stmt, decision.outcome.?.stmt);
+        }
+        for (self.joins.items) |join| try self.pruneJoinParams(join);
+        if (self.deleted.count() == 0) return;
+
+        for (self.stmts.items) |stmt_id| {
+            if (self.deleted.contains(stmt_id)) continue;
+            BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
+        }
+        store.getProcSpecPtr(self.proc_id).body = .some(resolve(self, body));
+    }
+
+    /// Record every statement and count the edges into it.
+    fn walk(self: *Pass, body: CFStmtId) Allocator.Error!void {
+        var work = std.ArrayList(CFStmtId).empty;
+        defer work.deinit(self.allocator);
+        try work.append(self.allocator, body);
+        while (work.pop()) |stmt_id| {
+            const reached = try self.reached.getOrPut(stmt_id);
+            if (reached.found_existing) {
+                reached.value_ptr.edges += 1;
+                continue;
+            }
+            reached.value_ptr.* = .{};
             try self.stmts.append(self.allocator, stmt_id);
+            try self.noteStmt(stmt_id, self.store.getCFStmt(stmt_id), reached.value_ptr);
+            try BodyClone.appendSuccessors(self.store, &work, stmt_id, self.allocator);
+        }
+    }
+
+    /// Record a statement that only computes its target, or a switch. Any
+    /// other statement needs what it reads, and keeps the locals it defines.
+    fn noteStmt(self: *Pass, stmt_id: CFStmtId, stmt: LIR.CFStmt, reached: *Reached) Allocator.Error!void {
+        if (self.computeNext(stmt)) |next| {
+            const target = BodyClone.definedTarget(stmt).?;
+            const index: u32 = @intCast(self.computes.items.len);
+            const last = try self.last_compute.getOrPut(target);
+            try self.computes.append(self.allocator, .{
+                .stmt = stmt_id,
+                .target = target,
+                .next = next,
+                .previous = if (last.found_existing) .some(last.value_ptr.*) else .none,
+            });
+            last.value_ptr.* = index;
+            reached.role = .{ .compute = index };
+            return;
+        }
+        const store = self.store;
+        switch (stmt) {
+            .switch_stmt => {
+                reached.role = .{ .decision = @intCast(self.decisions.items.len) };
+                try self.decisions.append(self.allocator, .{ .stmt = stmt_id });
+                return;
+            },
+            .join => |join| {
+                if (join.params.len != 0) try self.joins.append(self.allocator, stmt_id);
+                const extra = store.stmtRowOrDefault(join.extra);
+                for ([_]LIR.LocalSpan{ extra.retained, extra.maybe_uninitialized_params, extra.maybe_uninitialized_conditions }) |span| {
+                    try self.needSpan(span);
+                    const listed = store.getLocalSpan(span);
+                    for (0..listed.len) |index| try self.unsettled.put(GuardedList.at(listed, index), {});
+                }
+                return;
+            },
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .set_local,
+            .dyn,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .jump,
+            .ret,
+            .crash,
+            => {},
+        }
+        try BodyClone.tryForEachStmtRead(store, stmt, self, Pass.need);
+        try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.need);
+    }
+
+    /// Find the parameters that hold one value.
+    fn findSingleValueParams(self: *Pass, args: LIR.LocalSpan) Allocator.Error!void {
+        const store = self.store;
+        for (self.joins.items) |join| {
+            const params = store.getLocalSpan(store.getCFStmtImmediate(join).join.params);
+            for (0..params.len) |index| {
+                // One value cannot stand at the head of two joins.
+                const param = GuardedList.at(params, index);
+                if ((try self.params.getOrPut(param)).found_existing) try self.unsettled.put(param, {});
+            }
+        }
+        const arg_locals = store.getLocalSpan(args);
+        for (0..arg_locals.len) |index| try self.define(GuardedList.at(arg_locals, index));
+        for (self.stmts.items) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
-            try BodyClone.tryForEachStmtRead(store, stmt, &self.reads, noteRead);
             switch (stmt) {
-                .join => |join| {
-                    const params = store.getLocalSpan(join.params);
-                    for (0..params.len) |index| {
-                        const param = GuardedList.at(params, index);
-                        // One value cannot stand at the head of two joins.
-                        if ((try self.params.getOrPut(param)).found_existing) try self.unsettled.put(param, {});
-                    }
-                    const extra = store.stmtRowOrDefault(join.extra);
-                    try self.pinSpan(extra.retained);
-                    try self.pinSpan(extra.maybe_uninitialized_params);
-                    try self.pinSpan(extra.maybe_uninitialized_conditions);
-                },
-                .set_local => {},
-                .init_uninitialized,
+                .join => {},
+                .set_local => |set| if (!self.params.contains(set.target)) try self.define(set.target),
+                .init_uninitialized => |init_stmt| try self.unsettled.put(init_stmt.target, {}),
                 .assign_ref,
                 .assign_literal,
                 .assign_call,
@@ -286,61 +406,23 @@ const Pass = struct {
                 .jump,
                 .ret,
                 .crash,
-                => try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.pinDefinition),
+                => try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.define),
             }
         }
 
-        if (self.params.count() == 0) return false;
-        for (self.stmts.items) |stmt_id| {
-            var defs: DefCollector = .{ .pass = self, .stmt = stmt_id };
-            try BodyClone.tryForEachStmtDef(store, store.getCFStmt(stmt_id), &defs, DefCollector.note);
-        }
-        try self.markDeadDefs();
-
-        for (self.stmts.items) |stmt_id| {
-            const stmt = store.getCFStmt(stmt_id);
-            if (stmt != .set_local) continue;
-            const first = try self.first_write.getOrPut(stmt.set_local.target);
-            try self.writes.append(self.allocator, .{ .stmt = stmt_id, .next = if (first.found_existing) .some(first.value_ptr.*) else .none });
-            first.value_ptr.* = @intCast(self.writes.items.len - 1);
-        }
-
-        var params = self.params.iterator();
-        while (params.next()) |entry| {
-            if ((self.reads.get(entry.key_ptr.*) orelse 0) == 0) try self.qualify(entry.key_ptr.*);
-        }
-        try self.findSingleValueParams();
-        if (self.qualified.items.len == 0 and self.dead.items.len == 0) return false;
-
-        for (self.dead.items) |def_id| try self.deleted.put(def_id, pureNext(store.getCFStmt(def_id)).?);
-        try self.pruneQualified();
-        for (self.stmts.items) |stmt_id| {
-            const stmt = store.getCFStmt(stmt_id);
-            if (stmt == .join) try self.pruneJoinParams(stmt_id, stmt.join.params);
-        }
-
-        for (self.stmts.items) |stmt_id| {
-            if (self.deleted.contains(stmt_id)) continue;
-            BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
-        }
-        for (self.aliases.items) |stmt_id| BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
-        store.getProcSpecPtr(self.proc_id).body = .some(resolve(self, body));
-        return true;
-    }
-
-    /// Find the parameters that hold one value and queue each for removal,
-    /// counting the read its alias makes of the value.
-    fn findSingleValueParams(self: *Pass) Allocator.Error!void {
-        for (self.writes.items) |write| {
-            const set = self.store.getCFStmt(write.stmt).set_local;
-            if (!self.isCandidate(set.target)) continue;
-            const source = self.valueSource(set.value);
+        for (self.computes.items) |compute| {
+            if (!self.isCandidate(compute.target)) continue;
+            const source = self.valueSource(store.getCFStmtImmediate(compute.stmt).set_local.value);
             if (self.isCandidate(source.local)) {
                 const first = try self.first_forward.getOrPut(source.local);
-                try self.forwards.append(self.allocator, .{ .target = set.target, .read = source.read, .next = if (first.found_existing) .some(first.value_ptr.*) else .none });
+                try self.forwards.append(self.allocator, .{
+                    .target = compute.target,
+                    .read = source.read,
+                    .next = if (first.found_existing) .some(first.value_ptr.*) else .none,
+                });
                 first.value_ptr.* = @intCast(self.forwards.items.len - 1);
             } else {
-                try self.hold(set.target, if (self.settledValue(source.local)) .{ .value = source.local } else .varies);
+                try self.hold(compute.target, if (self.settledValue(source.local)) .{ .value = source.local } else .varies);
             }
         }
         while (self.lowered.pop()) |param| {
@@ -348,23 +430,28 @@ const Pass = struct {
             var cursor = self.first_forward.get(param);
             while (cursor) |index| {
                 const forward = self.forwards.items[index];
-                try self.hold(forward.target, if (held == .varies) if (forward.read) |read| .{ .value = read } else held else held);
+                try self.hold(forward.target, if (held == .varies and forward.read != null) .{ .value = forward.read.? } else held);
                 cursor = forward.next.get();
             }
         }
 
         var entries = self.held.iterator();
         while (entries.next()) |entry| {
-            const param = entry.key_ptr.*;
             const value = switch (entry.value_ptr.*) {
                 .value => |value| value,
                 .unknown, .varies => continue,
             };
-            if (self.pruned.contains(param)) continue;
-            if (self.store.getLocal(param).layout_idx != self.store.getLocal(value).layout_idx) continue;
+            const param = entry.key_ptr.*;
+            if (store.getLocal(param).layout_idx != store.getLocal(value).layout_idx) continue;
             try self.aliased.put(param, value);
-            try self.qualify(param);
-            try noteRead(&self.reads, value);
+        }
+    }
+
+    /// Record a definition of `local` other than a write of a parameter. A
+    /// parameter with one has values its writes do not show.
+    fn define(self: *Pass, local: LocalId) Allocator.Error!void {
+        if ((try self.defined.getOrPut(local)).found_existing or self.params.contains(local)) {
+            try self.unsettled.put(local, {});
         }
     }
 
@@ -389,14 +476,12 @@ const Pass = struct {
     /// Whether every definition of `local` is a write into its one join. A
     /// dynamic parameter owns storage, so an alias cannot stand for it.
     fn isCandidate(self: *const Pass, local: LocalId) bool {
-        return self.params.contains(local) and !self.pinned.contains(local) and !self.unsettled.contains(local) and
-            self.store.getLocal(local).dyn == null;
+        return self.params.contains(local) and !self.unsettled.contains(local) and self.store.getLocal(local).dyn == null;
     }
 
     /// Whether `local` has the same value wherever it is defined.
     fn settledValue(self: *const Pass, local: LocalId) bool {
-        if (self.params.contains(local) or self.observed.contains(local) or self.unsettled.contains(local)) return false;
-        return self.args.contains(local) != self.defs.contains(local);
+        return self.defined.contains(local) and !self.unsettled.contains(local);
     }
 
     /// Follow `value` back through aliases that are each defined once, to the
@@ -406,10 +491,10 @@ const Pass = struct {
     fn valueSource(self: *const Pass, value: LocalId) Source {
         var current = value;
         while (true) {
-            if (self.params.contains(current)) return .{ .local = current };
-            const def_id = (self.defs.get(current) orelse return .{ .local = current }).get() orelse return .{ .local = current };
-            const stmt = self.store.getCFStmt(def_id);
-            if (stmt != .assign_ref or stmt.assign_ref.op.kind != .local) return .{ .local = current };
+            if (self.params.contains(current) or !self.settledValue(current)) return .{ .local = current };
+            const compute = self.computes.items[self.last_compute.get(current) orelse return .{ .local = current }];
+            const stmt = self.store.getCFStmtImmediate(compute.stmt);
+            if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local) return .{ .local = current };
             const source = stmt.assign_ref.op.source;
             if (self.isCandidate(source)) return .{ .local = source, .read = current };
             if (!self.settledValue(source)) return .{ .local = current };
@@ -417,192 +502,196 @@ const Pass = struct {
         }
     }
 
-    /// Collect every pure definition nothing live reads, withdrawing its own
-    /// reads so the definitions it alone fed are dead in turn.
-    fn markDeadDefs(self: *Pass) Allocator.Error!void {
-        var defs = self.defs.iterator();
-        while (defs.next()) |entry| {
-            if ((self.reads.get(entry.key_ptr.*) orelse 0) == 0) try self.markDead(entry.key_ptr.*);
+    /// Find what every arm of a switch goes on to, or need the switch when
+    /// they go on to different things.
+    fn findOutcome(self: *Pass, index: u32) Allocator.Error!void {
+        const switch_stmt = self.store.getCFStmtImmediate(self.decisions.items[index].stmt).switch_stmt;
+        const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
+        const arms: u32 = @intCast(branches.len + 1);
+        self.ends.clearRetainingCapacity();
+        // The continuation has an edge from the switch itself.
+        if (switch_stmt.continuation) |continuation| try self.addEnd(.{ .stmt = continuation, .edges = 1, .arms = 0 });
+        var agree = try self.follow(switch_stmt.default_branch, index, arms);
+        for (0..branches.len) |branch_index| {
+            if (!agree) break;
+            agree = try self.follow(GuardedList.at(branches, branch_index).body, index, arms);
         }
-        while (self.orphans.pop()) |local| {
-            const reads = self.reads.getPtr(local).?;
-            reads.* -= 1;
-            if (reads.* == 0) try self.markDead(local);
+        var outcome: ?Outcome = null;
+        for (self.ends.items) |end| {
+            if (end.arms == 0) continue;
+            if (outcome) |first| {
+                agree = agree and self.jumpAlike(end.stmt, first.stmt);
+            } else outcome = end;
         }
+        if (!agree) return self.needDecision(.some(index));
+        self.decisions.items[index].outcome = outcome.?;
     }
 
-    fn markDead(self: *Pass, local: LocalId) Allocator.Error!void {
-        if (self.observed.contains(local) or self.params.contains(local)) return;
-        const def_id = (self.defs.get(local) orelse return).get() orelse return;
-        try self.dead.append(self.allocator, def_id);
-        try BodyClone.tryForEachStmtRead(self.store, self.store.getCFStmt(def_id), self, Pass.noteOrphan);
+    fn addEnd(self: *Pass, end: Outcome) Allocator.Error!void {
+        self.reached.getPtr(end.stmt).?.end = @intCast(self.ends.items.len);
+        try self.ends.append(self.allocator, end);
     }
 
-    /// Record `param` for removal unless a read outside an operand position
-    /// or a definition other than a write keeps it.
-    fn qualify(self: *Pass, param: LocalId) Allocator.Error!void {
-        if (self.pinned.contains(param)) return;
-        if ((try self.pruned.getOrPut(param)).found_existing) return;
-        try self.qualified.append(self.allocator, param);
-    }
-
-    /// Delete the writes of every qualified parameter, and whatever that
-    /// leaves unread: a pure definition, followed through its own operands,
-    /// or a parameter, whose writes go the same way.
-    fn pruneQualified(self: *Pass) Allocator.Error!void {
-        const store = self.store;
+    /// Follow an arm of a switch with `arms` arms through statements that
+    /// only compute values and switches that decide only those, and record in
+    /// `ends` where it stops: where all the arms have come together, at a
+    /// statement something else also leads to, or at one that does more. Arms
+    /// that come together earlier go on as one. Returns whether the arms may
+    /// still all go on to the same thing.
+    fn follow(self: *Pass, arm: CFStmtId, decision: u32, arms: u32) Allocator.Error!bool {
+        var at: Outcome = .{ .stmt = arm, .edges = 1, .arms = 1 };
         while (true) {
-            if (self.qualified.pop()) |param| {
-                var next_write = self.first_write.get(param);
-                while (next_write) |cursor| : (next_write = self.writes.items[cursor].next.get()) {
-                    const write = self.writes.items[cursor].stmt;
-                    const stmt = store.getCFStmtImmediate(write).set_local;
-                    try self.deleted.put(write, stmt.next);
-                    try self.orphans.append(self.allocator, stmt.value);
+            const reached = self.reached.getPtr(at.stmt).?;
+            if (reached.end < self.ends.items.len and self.ends.items[reached.end].stmt == at.stmt) {
+                const earlier = self.ends.swapRemove(reached.end);
+                if (reached.end < self.ends.items.len) {
+                    self.reached.getPtr(self.ends.items[reached.end].stmt).?.end = reached.end;
                 }
-                continue;
+                at.edges += earlier.edges;
+                at.arms += earlier.arms;
             }
-            const local = self.orphans.pop() orelse return;
-            const reads = self.reads.getPtr(local).?;
-            reads.* -= 1;
-            if (reads.* != 0) continue;
-            if (self.params.contains(local)) {
-                try self.qualify(local);
-                continue;
-            }
-            if (self.observed.contains(local)) continue;
-            const def_id = (self.defs.get(local) orelse continue).get() orelse continue;
-            const def = store.getCFStmt(def_id);
-            try self.deleted.put(def_id, pureNext(def).?);
-            try BodyClone.tryForEachStmtRead(store, def, self, Pass.noteOrphan);
+            if (at.arms < arms and at.edges == reached.edges) switch (reached.role) {
+                .kept => {},
+                .compute => |index| {
+                    const compute = &self.computes.items[index];
+                    compute.decision = .some(decision);
+                    at = .{ .stmt = compute.next, .edges = 1, .arms = at.arms };
+                    continue;
+                },
+                .decision => |index| {
+                    const inner = &self.decisions.items[index];
+                    if (inner.outcome) |outcome| {
+                        inner.decision = .some(decision);
+                        at = .{ .stmt = outcome.stmt, .edges = outcome.edges, .arms = at.arms };
+                        continue;
+                    }
+                },
+            };
+            try self.addEnd(at);
+            // Nothing more arrives at a statement all edges into are
+            // accounted for, so only a jump can still match another arm's.
+            return at.arms == arms or at.edges < reached.edges or self.store.getCFStmtImmediate(at.stmt).* == .jump;
         }
     }
 
-    fn noteOrphan(self: *Pass, local: LocalId) Allocator.Error!void {
-        try self.orphans.append(self.allocator, local);
+    /// Whether two statements are jumps to the same join.
+    fn jumpAlike(self: *const Pass, a: CFStmtId, b: CFStmtId) bool {
+        const a_stmt = self.store.getCFStmtImmediate(a);
+        const b_stmt = self.store.getCFStmtImmediate(b);
+        return a_stmt.* == .jump and b_stmt.* == .jump and a_stmt.jump.target == b_stmt.jump.target;
     }
 
-    fn pruneJoinParams(self: *Pass, join_stmt: CFStmtId, span: LIR.LocalSpan) Allocator.Error!void {
+    /// The successor of a statement that only computes its target from its
+    /// operands, with no effect, failure, or divergence; null for any other
+    /// statement. A read of a compile-time value whose evaluation can fail is
+    /// a failure: the compile-time value guards turn it into a crash when the
+    /// evaluation did fail.
+    fn computeNext(self: *const Pass, stmt: LIR.CFStmt) ?CFStmtId {
+        return switch (stmt) {
+            .set_local => |assign| assign.next,
+            .assign_ref => |assign| assign.next,
+            .assign_literal => |assign| if (PureTotal.isPureTotalLiteral(assign.value, self.guarded_reads)) assign.next else null,
+            .assign_list => |assign| assign.next,
+            .assign_struct => |assign| assign.next,
+            .assign_tag => |assign| assign.next,
+            .assign_low_level => |assign| if (self.store.getLocal(assign.target).dyn == null and PureTotal.isPureTotalLowLevelStmt(self.store, assign)) assign.next else null,
+            .init_uninitialized,
+            .dyn,
+            .join,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .jump,
+            .ret,
+            .crash,
+            => null,
+        };
+    }
+
+    /// Need a switch's condition, and the switches it is in an arm of.
+    fn needDecision(self: *Pass, first: collections.OptionalU32) Allocator.Error!void {
+        var cursor = first;
+        while (cursor.get()) |index| {
+            const decision = &self.decisions.items[index];
+            if (decision.needed) return;
+            decision.needed = true;
+            cursor = decision.decision;
+            try BodyClone.tryForEachStmtRead(self.store, self.store.getCFStmt(decision.stmt), self, Pass.need);
+        }
+    }
+
+    fn need(self: *Pass, local: LocalId) Allocator.Error!void {
+        if ((try self.needed.getOrPut(local)).found_existing) return;
+        try self.pending.append(self.allocator, local);
+    }
+
+    fn needSpan(self: *Pass, span: LIR.LocalSpan) Allocator.Error!void {
+        const locals = self.store.getLocalSpan(span);
+        for (0..locals.len) |index| try self.need(GuardedList.at(locals, index));
+    }
+
+    /// Take the parameters nothing needs, and the ones that hold one value,
+    /// out of a join. Each of the latter that something needs is defined as an
+    /// alias of its value at the head of the join's body.
+    fn pruneJoinParams(self: *Pass, join_stmt: CFStmtId) Allocator.Error!void {
+        const store = self.store;
         var kept = std.ArrayList(LocalId).empty;
         defer kept.deinit(self.allocator);
-        const params = self.store.getLocalSpan(span);
+        var aliases = std.ArrayList(LocalId).empty;
+        defer aliases.deinit(self.allocator);
+        const params = store.getLocalSpan(store.getCFStmtImmediate(join_stmt).join.params);
         for (0..params.len) |index| {
             const param = GuardedList.at(params, index);
-            if (!self.pruned.contains(param)) try kept.append(self.allocator, param);
+            if (!self.needed.contains(param)) continue;
+            const list = if (self.aliased.contains(param)) &aliases else &kept;
+            try list.append(self.allocator, param);
         }
-        const param_count = params.len;
-        if (kept.items.len == param_count) return;
-        const removed = try self.allocator.alloc(LocalId, param_count - kept.items.len);
-        defer self.allocator.free(removed);
-        var removed_len: usize = 0;
-        for (0..param_count) |index| {
-            const param = GuardedList.at(params, index);
-            if (!self.pruned.contains(param)) continue;
-            removed[removed_len] = param;
-            removed_len += 1;
-        }
-        const kept_span = try self.store.addLocalSpan(kept.items);
-        self.store.getCFStmtPtr(join_stmt).join.params = kept_span;
+        if (kept.items.len == params.len) return;
+        const kept_span = try store.addLocalSpan(kept.items);
+        store.getCFStmtPtr(join_stmt).join.params = kept_span;
 
-        for (removed) |param| {
-            const value = self.aliased.get(param) orelse continue;
-            if ((self.reads.get(param) orelse 0) == 0) continue;
-            const body = self.store.getCFStmt(join_stmt).join.body;
-            const alias = try self.store.addCFStmt(.{ .assign_ref = .{
+        if (aliases.items.len == 0) return;
+        var body = resolve(self, store.getCFStmtImmediate(join_stmt).join.body);
+        for (aliases.items) |param| {
+            body = try store.addCFStmt(.{ .assign_ref = .{
                 .target = param,
-                .op = .local(value),
+                .op = .local(self.aliased.get(param).?),
                 .next = body,
-            } }, self.store.stmtOrigin(join_stmt));
-            self.store.getCFStmtPtr(join_stmt).join.body = alias;
-            try self.aliases.append(self.allocator, alias);
+            } }, store.stmtOrigin(join_stmt));
         }
+        store.getCFStmtPtr(join_stmt).join.body = body;
     }
 
-    /// The first statement at or after `id` that this round keeps. Deleted
-    /// writes each move strictly forward along their `next` edge, so a run of
-    /// them ends at a kept statement.
+    /// The first statement at or after `id` that stays. What replaces a
+    /// deleted statement comes strictly after it, so a run of deleted ones
+    /// ends at one that stays.
     fn resolve(self: *Pass, id: CFStmtId) CFStmtId {
+        var kept = id;
+        while (self.deleted.get(kept)) |next| kept = next;
+        // Point the run at its end, so edges into it share one pass over it.
         var current = id;
-        while (self.deleted.get(current)) |next| current = next;
-        return current;
-    }
-
-    fn pinSpan(self: *Pass, span: LIR.LocalSpan) Allocator.Error!void {
-        const locals = self.store.getLocalSpan(span);
-        for (0..locals.len) |index| {
-            const local = GuardedList.at(locals, index);
-            try self.pinned.put(local, {});
-            try self.observed.put(local, {});
+        while (self.deleted.getPtr(current)) |next| {
+            current = next.*;
+            next.* = kept;
         }
-    }
-
-    fn pinDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
-        try self.pinned.put(local, {});
+        return kept;
     }
 };
-
-const DefCollector = struct {
-    pass: *Pass,
-    stmt: CFStmtId,
-
-    fn note(self: *DefCollector, local: LocalId) Allocator.Error!void {
-        const entry = try self.pass.defs.getOrPut(local);
-        const stmt = self.pass.store.getCFStmt(self.stmt);
-        if (entry.found_existing) {
-            entry.value_ptr.* = .none;
-            if (!self.pass.params.contains(local)) try self.pass.unsettled.put(local, {});
-        } else {
-            if (stmt == .init_uninitialized) try self.pass.unsettled.put(local, {});
-            entry.value_ptr.* = if (pureNext(stmt) != null and !self.pass.readCanFail(stmt)) .some(self.stmt) else .none;
-        }
-    }
-};
-
-/// The successor of a statement that only computes its target from its
-/// operands, with no effect, failure, or divergence; null for any other
-/// statement.
-fn pureNext(stmt: LIR.CFStmt) ?CFStmtId {
-    return switch (stmt) {
-        .assign_ref => |assign| assign.next,
-        .assign_literal => |assign| assign.next,
-        .assign_list => |assign| assign.next,
-        .assign_struct => |assign| assign.next,
-        .assign_tag => |assign| assign.next,
-        .init_uninitialized,
-        .set_local,
-        .dyn,
-        .join,
-        .assign_call,
-        .assign_call_erased,
-        .assign_packed_erased_fn,
-        .assign_low_level,
-        .store_struct,
-        .store_tag,
-        .debug,
-        .expect,
-        .expect_err,
-        .runtime_error,
-        .comptime_exhaustiveness_failed,
-        .incref,
-        .decref,
-        .decref_if_initialized,
-        .free,
-        .switch_stmt,
-        .switch_initialized_payload,
-        .str_match,
-        .str_match_set,
-        .jump,
-        .ret,
-        .crash,
-        => null,
-    };
-}
-
-fn noteRead(reads: *collections.DenseMap(LocalId, u32), local: LocalId) Allocator.Error!void {
-    const entry = try reads.getOrPut(local);
-    if (!entry.found_existing) entry.value_ptr.* = 0;
-    entry.value_ptr.* += 1;
-}
 
 test {
     std.testing.refAllDecls(@This());

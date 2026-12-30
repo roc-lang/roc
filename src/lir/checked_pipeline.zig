@@ -300,6 +300,9 @@ pub const TargetConfig = struct {
     /// other arms keep is live across the producer, so a list the producer
     /// appends to is copied once per loop iteration.
     fuse_tag_cases: bool = true,
+    /// Copy a loop once per state its jumps name, so no pass tests it. This
+    /// trades code size for speed, so only `--opt=speed` enables it.
+    split_loops: bool = true,
     /// Box reuse exists only to make the produced program faster, so
     /// `--opt=dev` skips it, since it trades program speed for compile speed.
     reuse_boxes: bool = true,
@@ -1575,6 +1578,7 @@ pub const LirPolicy = struct {
     owned_proc_signatures: bool,
     promote_loop_appends: base.TestSwitch(true),
     fuse_tag_cases: bool,
+    split_loops: bool,
     reuse_boxes: bool,
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
@@ -2354,6 +2358,9 @@ fn finishLoweredOutput(
     // its own parameter, so pruning can remove it.
     segment.add(.scalarize);
     segment.add(.prune_join_params);
+    // Splitting copies a loop per state its jumps name, so it reads the loop
+    // after pruning took every parameter nothing needs out of that state.
+    if (target.split_loops) segment.add(.split_loops);
     // Loop append promotion reads the bodies of the procedures a loop calls,
     // so it runs after every procedure's earlier phases committed.
     if (target.promote_loop_appends.enabled()) {

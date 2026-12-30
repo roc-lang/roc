@@ -5444,81 +5444,23 @@ const Cloner = struct {
         try self.recorded_value_keys.append(self.pass.allocator, .{ .block_tail = emitted });
     }
 
+    /// Remember the value an emitted expression computes, for an expression
+    /// that is a case leaf without being a case itself. An expression that is
+    /// its own value, and a source expression reused unchanged, have nothing
+    /// to remember, and a block keeps the value recorded when it was built.
+    fn recordLeafValue(self: *Cloner, emitted: Ast.ExprId, value: Value) Allocator.Error!void {
+        if (value == .expr and value.expr == emitted) return;
+        if (@backingInt(emitted) < self.output_start) return;
+        if (self.block_tail_values.contains(emitted)) return;
+        try self.recordBlockTailValue(emitted, value);
+    }
+
     /// The structure an emitted arm contributes to a rewrite: its recorded
     /// value, read through an emitted block to the tail value recorded for
     /// that block.
     fn emittedArmStructure(self: *const Cloner, arm_body: Ast.ExprId, recorded: Value) Value {
         if (recorded != .expr or recorded.expr != arm_body) return recorded;
         return self.block_tail_values.get(arm_body) orelse recorded;
-    }
-
-    /// The parts of a branching value case-of-case distributes over: the
-    /// expressions its result can come from, and the value recorded for each.
-    /// `values` is null for a source `match` or `if` reused unchanged by this
-    /// clone, whose arms are read as source.
-    const BranchingArms = struct {
-        bodies: []const Ast.ExprId,
-        values: ?[]const Value,
-    };
-
-    /// Read `expr` as a branching value. A `match` or `if` takes its result
-    /// from its arms; an emitted join takes it from its shared body or its
-    /// remainder, in that order; an emitted block takes it from its tail.
-    /// Returns null for an expression that is none of these, or that this
-    /// clone emitted without recording the values.
-    fn branchingArms(self: *Cloner, expr: Ast.ExprId) Allocator.Error!?BranchingArms {
-        const arena = self.arena.allocator();
-        const bodies: []const Ast.ExprId, const reads_as_source = switch (self.pass.program.getExpr(expr).data) {
-            .match_ => |match| blk: {
-                const rows = self.pass.program.branchSpan(match.branches);
-                const bodies = try arena.alloc(Ast.ExprId, rows.len);
-                for (bodies, 0..) |*body, index| body.* = GuardedList.at(rows, index).body;
-                break :blk .{ bodies, true };
-            },
-            .if_ => |if_| blk: {
-                const rows = self.pass.program.ifBranchSpan(if_.branches);
-                const bodies = try arena.alloc(Ast.ExprId, rows.len + 1);
-                for (bodies[0..rows.len], 0..) |*body, index| body.* = GuardedList.at(rows, index).body;
-                bodies[rows.len] = if_.final_else;
-                break :blk .{ bodies, true };
-            },
-            .join_point => |join| .{ try arena.dupe(Ast.ExprId, &.{ join.body, join.remainder }), false },
-            .block => {
-                if (!self.block_tail_values.contains(expr)) return null;
-                return .{
-                    .bodies = try arena.dupe(Ast.ExprId, &.{expr}),
-                    .values = try arena.dupe(Value, &.{.{ .expr = expr }}),
-                };
-            },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return null,
-        };
-        const values = self.arm_values.get(expr);
-        if (values == null and (!reads_as_source or @backingInt(expr) >= self.output_start)) return null;
-        return .{ .bodies = bodies, .values = values };
-    }
-
-    /// Whether an expression transfers control instead of producing a value.
-    fn transfersControl(self: *const Cloner, expr: Ast.ExprId) bool {
-        return switch (self.pass.program.getExpr(expr).data) {
-            .@"unreachable", .crash, .checked_error, .comptime_exhaustiveness_failed, .return_, .break_, .continue_, .jump => true,
-            .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .join_point, .dbg, .expect_err, .expect, .literal_rejected => false,
-        };
-    }
-
-    /// Whether `expr` jumps to a join whose sites are still being collected.
-    /// Such a jump is a placeholder that is patched in place once the join's
-    /// parameters are decided, so it cannot be emitted again elsewhere.
-    fn isOpenJoinJump(self: *Cloner, expr: Ast.ExprId) bool {
-        const data = self.pass.program.getExpr(expr).data;
-        return data == .jump and self.letCaseJoinFor(data.jump.target) != null;
-    }
-
-    /// Emit an emitted control transfer again at `ty`. The expression it
-    /// replaces is dead once its arm is rebuilt, so its operands move as they
-    /// stand. Null when `expr` produces a value or is an open join's jump.
-    fn retypedTransfer(self: *Cloner, expr: Ast.ExprId, ty: Type.TypeId) Allocator.Error!?Ast.ExprId {
-        if (!self.transfersControl(expr) or self.isOpenJoinJump(expr)) return null;
-        return try self.addExpr(.{ .ty = ty, .data = self.pass.program.getExpr(expr).data });
     }
 
     fn admitInlineBodyGrowth(self: *Cloner, body_size: BodySize) bool {
@@ -8098,20 +8040,21 @@ const Cloner = struct {
 
     /// Emit a divergent tail at `ty` when `expr` is one, otherwise null.
     fn stepDivergentTail(self: *Cloner, frame: *CloneFrame, task: *DivergentTailTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        const ty = task.ty;
-        if (task.origin == .emitted) return .{ .ret = .{ .maybe_expr = try self.retypedTransfer(task.expr, ty) } };
         const expr = self.pass.program.getExpr(task.expr);
+        const ty = task.ty;
         return .{ .ret = .{ .maybe_expr = switch (expr.data) {
             .@"unreachable" => try self.addExpr(.{ .ty = ty, .data = .@"unreachable" }),
             .crash => |msg| try self.addExpr(.{ .ty = ty, .data = .{ .crash = msg } }),
             .checked_error => |msg| try self.addExpr(.{ .ty = ty, .data = .{ .checked_error = msg } }),
             .comptime_exhaustiveness_failed => |site| try self.addExpr(.{ .ty = ty, .data = .{ .comptime_exhaustiveness_failed = site } }),
             .return_ => |ret| blk: {
-                if (frame.cursor == 0) {
-                    frame.cursor = 1;
-                    return .{ .call = .{ .expr = ret.value } };
-                }
-                const value = input.?.get(.expr);
+                const value = switch (task.origin) {
+                    .source => if (frame.cursor == 0) {
+                        frame.cursor = 1;
+                        return .{ .call = .{ .expr = ret.value } };
+                    } else input.?.get(.expr),
+                    .emitted => ret.value,
+                };
                 break :blk try self.addExpr(.{ .ty = ty, .data = .{ .return_ = .{
                     .value = value,
                     .target = ret.target,
@@ -8173,7 +8116,7 @@ const Cloner = struct {
 
     fn stepInlineLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *InlineLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const join = task.join;
-        const inlined: ClonedArm = switch (frame.cursor) {
+        const body = switch (frame.cursor) {
             // The continuation can use a binder any number of times, so each
             // value's strict parts are bound at the site, in the order they
             // ran there, and the binders hold only reads of them.
@@ -8215,9 +8158,10 @@ const Cloner = struct {
                 }
             },
             2 => blk: {
-                const cloned = input.?.get(.arm);
+                const arm = input.?.get(.arm);
                 self.subst.restore(task.change_start);
-                break :blk cloned;
+                try self.recordLeafValue(arm.body, arm.value);
+                break :blk arm.body;
             },
             3 => {
                 task.value_expr = input.?.get(.expr);
@@ -8229,37 +8173,26 @@ const Cloner = struct {
             else => blk: {
                 const rest = input.?.get(.expr);
                 self.subst.restore(task.change_start);
-                const body = try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .let_ = .{
+                break :blk try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .let_ = .{
                     .bind = task.bind,
                     .value = task.value_expr,
                     .rest = rest,
                     .comptime_site = join.binding.pattern.comptime_site,
                 } } });
-                break :blk .{ .body = body, .value = .{ .expr = body } };
             },
         };
-        const wrapped = try self.wrapBindings(task.bindings.*, inlined.body);
+        const wrapped = try self.wrapBindings(task.bindings.*, body);
         try self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
-        // The arm holding the site recorded the site itself as its value. A
-        // block placed behind the site's bindings keeps its own statements, so
-        // the site's tail is that block, whose value is recorded beside it.
-        if (wrapped == inlined.body or self.pass.program.getExpr(inlined.body).data != .block) {
-            try self.recordBlockTailValue(task.site.expr, inlined.value);
-        } else {
-            try self.recordBlockTailValue(task.site.expr, .{ .expr = inlined.body });
-            if (@backingInt(inlined.body) >= self.output_start and !self.block_tail_values.contains(inlined.body)) {
-                try self.recordBlockTailValue(inlined.body, inlined.value);
-            }
-        }
+        // The site holds the wrapped body's data, so its value is the body's.
+        const site_value: Value = if (wrapped == body) self.emittedArmStructure(body, .{ .expr = body }) else .{ .expr = body };
+        try self.recordLeafValue(task.site.expr, site_value);
         return .{ .ret = .none };
     }
 
     const LetCaseJoinPieces = struct {
         params: Ast.Span(Ast.TypedLocal),
         body: Ast.ExprId,
-        /// The value `body` produces, for case-of-case distribution over the
-        /// emitted join.
-        value: Value,
+        body_value: Value,
     };
 
     /// Decompose a join's incoming values into shared parameters, clone the
@@ -8280,7 +8213,7 @@ const Cloner = struct {
         param_local: Ast.LocalId = undefined,
         bind: Ast.PatId = undefined,
         body: Ast.ExprId = undefined,
-        value: Value = undefined,
+        body_value: Value = undefined,
     };
 
     fn stepFinalizeLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *FinalizeLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -8314,9 +8247,9 @@ const Cloner = struct {
             },
             // The continuation body cloned against the rebuilt values.
             3 => {
-                const cloned = input.?.get(.arm);
-                task.body = cloned.body;
-                task.value = cloned.value;
+                const arm = input.?.get(.arm);
+                task.body = arm.body;
+                task.body_value = arm.value;
                 self.subst.restore(task.change_start);
                 return .{ .ret = .{ .pieces = try self.patchLetCaseJoinSites(task) } };
             },
@@ -8336,7 +8269,7 @@ const Cloner = struct {
                     .rest = rest,
                     .comptime_site = join.binding.pattern.comptime_site,
                 } } });
-                task.value = .{ .expr = task.body };
+                task.body_value = .{ .expr = task.body };
                 return .{ .ret = .{ .pieces = try self.patchLetCaseJoinSites(task) } };
             },
         }
@@ -8406,13 +8339,13 @@ const Cloner = struct {
             } } });
             const wrapped = try self.wrapBindings(site.bindings, jump);
             try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
-            if (wrapped != jump) try self.recordBlockTailValue(site.expr, .{ .expr = jump });
+            if (wrapped != jump) try self.recordLeafValue(site.expr, .{ .expr = jump });
         }
 
         return .{
             .params = try self.pass.program.addTypedLocalSpan(task.params.items),
             .body = task.body,
-            .value = task.value,
+            .body_value = task.body_value,
         };
     }
 
@@ -10376,20 +10309,28 @@ const Cloner = struct {
         match_rewritten: []Ast.Branch = &.{},
         if_branches: []const Ast.IfBranch = &.{},
         if_rewritten: []Ast.IfBranch = &.{},
-        /// The shared body of a distributed join, held until its remainder is.
-        join_body: Ast.ExprId = undefined,
         values: []Value = &.{},
+        join_body: Ast.ExprId = undefined,
+        /// Whether the scrutinee is a leaf with a recorded value.
+        leaf: bool = false,
         /// The type of a row coercion of the scrutinee, which distribution
         /// reads each inner arm's value at (`widenedValue`).
         widen_to: ?Type.TypeId = null,
     };
+
+    /// The arms recorded for an emitted join point, which computes its body's
+    /// value or its remainder's.
+    const join_arm_body: usize = 0;
+    const join_arm_remainder: usize = 1;
 
     fn stepCaseOfCase(self: *Cloner, frame: *CloneFrame, task: *CaseOfCaseTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const arena = self.arena.allocator();
         // A finalized join.
         if (frame.cursor == 2) {
             if (input.?.get(.pieces)) |pieces| {
-                const values = try arena.dupe(Value, &.{ pieces.value, .{ .expr = task.result } });
+                const values = try arena.alloc(Value, 2);
+                values[join_arm_body] = pieces.body_value;
+                values[join_arm_remainder] = .{ .expr = task.result };
                 task.result = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = .{
                     .id = task.joins[frame.index].id,
                     .params = pieces.params,
@@ -10409,6 +10350,7 @@ const Cloner = struct {
                 if (task.widen_to == null) task.widen_to = scrutinee.ty;
                 task.scrutinee_expr = scrutinee.data.row_widen.value;
             }
+            task.leaf = self.block_tail_values.contains(task.scrutinee_expr);
         }
         const scrutinee_data = self.pass.program.getExpr(task.scrutinee_expr).data;
         if (frame.cursor == 0) {
@@ -10418,19 +10360,42 @@ const Cloner = struct {
                 if (branch.guard != .none or branch.bindings.len != 0) return .{ .ret = .{ .maybe_value = null } };
             }
 
-            const branch_work = switch (scrutinee_data) {
+            if (!task.arms_planned and !task.leaf and scrutinee_data == .jump) return .{ .ret = .{ .maybe_value = null } };
+            const branch_work = if (task.leaf) 1 else switch (scrutinee_data) {
+                .join_point => 2,
+                // A jump leaves the scrutinee without computing its value, so it
+                // crosses the outer match unchanged. A jump whose join is still
+                // collecting sites is the site itself and cannot be rebuilt.
+                .jump => |jump| {
+                    if (self.letCaseJoinFor(jump.target) != null) return .{ .ret = .{ .maybe_value = null } };
+                    return .{ .ret = .{ .maybe_value = .{ .expr = try self.addExpr(.{ .ty = task.ty, .data = .{ .jump = jump } }) } } };
+                },
                 .match_ => |inner_match| self.pass.program.branchSpan(inner_match.branches).len,
                 .if_ => |inner_if| self.pass.program.ifBranchSpan(inner_if.branches).len + 1,
-                .join_point => 2,
-                .block => 1,
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return .{ .ret = .{ .maybe_value = null } },
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return .{ .ret = .{ .maybe_value = null } },
             };
-            const arms = (try self.branchingArms(task.scrutinee_expr)) orelse return .{ .ret = .{ .maybe_value = null } };
-            task.recorded = arms.values;
+            task.recorded = self.arm_values.get(task.scrutinee_expr);
+            if (task.recorded == null and !task.leaf and
+                (scrutinee_data == .join_point or @backingInt(task.scrutinee_expr) >= self.output_start))
+            {
+                return .{ .ret = .{ .maybe_value = null } };
+            }
             if (self.case_of_case_growth.admit(@max(branch_work, 1)) != .admitted) return .{ .ret = .{ .maybe_value = null } };
             if (!task.arms_planned and !try self.planCaseOfCaseArms(task)) return .{ .ret = .{ .maybe_value = null } };
 
+            if (task.leaf) {
+                frame.cursor = 3;
+                return .{ .call = .{ .distribute_arm = .{
+                    .ty = task.ty,
+                    .arm_body = task.scrutinee_expr,
+                    .recorded_value = .{ .expr = task.scrutinee_expr },
+                    .source_scope = null,
+                    .outer_branches = task.outer_branches,
+                    .widen_to = task.widen_to,
+                } } };
+            }
             switch (scrutinee_data) {
+                .join_point => task.values = try arena.alloc(Value, 2),
                 .match_ => |inner_match| {
                     task.match_branches = try walkRows(self.pass.program, arena, Ast.Branch, inner_match.branches);
                     task.match_rewritten = try arena.alloc(Ast.Branch, task.match_branches.len);
@@ -10441,9 +10406,7 @@ const Cloner = struct {
                     task.if_rewritten = try arena.alloc(Ast.IfBranch, task.if_branches.len);
                     task.values = try arena.alloc(Value, task.if_branches.len + 1);
                 },
-                .join_point => task.values = try arena.alloc(Value, 2),
-                .block => task.values = try arena.alloc(Value, 1),
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every non-case scrutinee
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every scrutinee without arms
             }
             frame.cursor = 1;
         } else {
@@ -10451,8 +10414,27 @@ const Cloner = struct {
                 if (task.joins.len != 0) self.let_case_builds.shrinkRetainingCapacity(task.frame_index);
                 return .{ .ret = .{ .maybe_value = null } };
             };
+            if (frame.cursor == 3) {
+                try self.recordLeafValue(arm.body, arm.value);
+                task.result = arm.body;
+                frame.index = task.joins.len;
+                return self.nextCaseOfCaseJoin(frame, task);
+            }
             const index = frame.index;
             switch (scrutinee_data) {
+                .join_point => |join_point| if (index == join_arm_body) {
+                    task.join_body = arm.body;
+                } else {
+                    task.values[index] = arm.value;
+                    var distributed_join = join_point;
+                    distributed_join.body = task.join_body;
+                    distributed_join.remainder = arm.body;
+                    const distributed = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = distributed_join } });
+                    try self.recordArmValues(distributed, task.values);
+                    task.result = distributed;
+                    frame.index = task.joins.len;
+                    return self.nextCaseOfCaseJoin(frame, task);
+                },
                 .match_ => {
                     const inner_branch = task.match_branches[index];
                     task.match_rewritten[index] = .{
@@ -10478,34 +10460,21 @@ const Cloner = struct {
                     frame.index = task.joins.len;
                     return self.nextCaseOfCaseJoin(frame, task);
                 },
-                .join_point => |join| if (index == 0) {
-                    task.join_body = arm.body;
-                } else {
-                    task.values[index] = arm.value;
-                    const distributed = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = .{
-                        .id = join.id,
-                        .params = join.params,
-                        .retained = join.retained,
-                        .body = task.join_body,
-                        .remainder = arm.body,
-                    } } });
-                    try self.recordArmValues(distributed, task.values);
-                    task.result = distributed;
-                    frame.index = task.joins.len;
-                    return self.nextCaseOfCaseJoin(frame, task);
-                },
-                .block => {
-                    task.result = arm.body;
-                    frame.index = task.joins.len;
-                    return self.nextCaseOfCaseJoin(frame, task);
-                },
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every non-case scrutinee
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every scrutinee without arms
             }
             task.values[index] = arm.value;
             frame.index += 1;
         }
         const index = frame.index;
         switch (scrutinee_data) {
+            .join_point => |join_point| return .{ .call = .{ .distribute_arm = .{
+                .ty = task.ty,
+                .arm_body = if (index == join_arm_body) join_point.body else join_point.remainder,
+                .recorded_value = task.recorded.?[index],
+                .source_scope = null,
+                .outer_branches = task.outer_branches,
+                .widen_to = task.widen_to,
+            } } },
             .match_ => |inner_match| {
                 if (index < task.match_branches.len) {
                     const recorded_value: ?Value = if (task.recorded) |arm_values| arm_values[index] else null;
@@ -10537,23 +10506,7 @@ const Cloner = struct {
                 .outer_branches = task.outer_branches,
                 .widen_to = task.widen_to,
             } } },
-            .join_point => |join| return .{ .call = .{ .distribute_arm = .{
-                .ty = task.ty,
-                .arm_body = if (index == 0) join.body else join.remainder,
-                .recorded_value = task.recorded.?[index],
-                .source_scope = null,
-                .outer_branches = task.outer_branches,
-                .widen_to = task.widen_to,
-            } } },
-            .block => return .{ .call = .{ .distribute_arm = .{
-                .ty = task.ty,
-                .arm_body = task.scrutinee_expr,
-                .recorded_value = task.recorded.?[index],
-                .source_scope = null,
-                .outer_branches = task.outer_branches,
-                .widen_to = task.widen_to,
-            } } },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every non-case scrutinee
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every scrutinee without arms
         }
     }
 
@@ -10623,15 +10576,15 @@ const Cloner = struct {
     /// Add to `reach` how many leaves of the case `root` select each branch,
     /// reading the same recorded arm values distribution reads. A source arm
     /// reused unchanged has no recorded value until it is cloned, so it counts
-    /// as reaching every branch more than once. An arm that transfers control
-    /// supplies no value, so it reaches none. Returns false when a leaf selects
-    /// no branch, where distribution would decline.
+    /// as reaching every branch more than once. Returns false when a leaf
+    /// selects no branch, where distribution would decline.
     fn countCaseOfCaseArmReach(
         self: *Cloner,
         root: Ast.ExprId,
         branches: Ast.Span(Ast.Branch),
         reach: []u32,
     ) Common.LowerError!bool {
+        const arena = self.arena.allocator();
         var work: std.ArrayList(Ast.ExprId) = .empty;
         defer work.deinit(self.pass.allocator);
         try work.append(self.pass.allocator, root);
@@ -10640,18 +10593,47 @@ const Cloner = struct {
             while (self.pass.program.getExpr(case_expr).data == .row_widen) {
                 case_expr = self.pass.program.getExpr(case_expr).data.row_widen.value;
             }
-            const arms = (try self.branchingArms(case_expr)) orelse return false;
-            for (arms.bodies, 0..) |arm, arm_index| {
-                const values = arms.values orelse {
+            if (self.block_tail_values.get(case_expr)) |value| {
+                if (value == .expr) {
+                    try work.append(self.pass.allocator, value.expr);
+                } else {
+                    const selected = (try self.selectedBranch(branches, value)) orelse return false;
+                    reach[selected] +|= 1;
+                }
+                continue;
+            }
+            var arms: std.ArrayList(Ast.ExprId) = .empty;
+            switch (self.pass.program.getExpr(case_expr).data) {
+                .join_point => |join_point| {
+                    if (!self.arm_values.contains(case_expr)) return false;
+                    try arms.append(arena, join_point.body);
+                    try arms.append(arena, join_point.remainder);
+                },
+                // A jump computes no value, so it selects no branch.
+                .jump => |jump| {
+                    if (self.letCaseJoinFor(jump.target) != null) return false;
+                    continue;
+                },
+                .match_ => |match| {
+                    const rows = try walkRows(self.pass.program, arena, Ast.Branch, match.branches);
+                    for (rows) |row| try arms.append(arena, row.body);
+                },
+                .if_ => |if_| {
+                    const rows = try walkRows(self.pass.program, arena, Ast.IfBranch, if_.branches);
+                    for (rows) |row| try arms.append(arena, row.body);
+                    try arms.append(arena, if_.final_else);
+                },
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return false,
+            }
+            const recorded = self.arm_values.get(case_expr);
+            if (recorded == null and @backingInt(case_expr) >= self.output_start) return false;
+            for (arms.items, 0..) |arm, arm_index| {
+                const values = recorded orelse {
                     for (reach) |*count| count.* +|= 2;
                     continue;
                 };
                 const value = self.emittedArmStructure(arm, values[arm_index]);
                 if (value == .expr) {
-                    if (self.transfersControl(value.expr)) {
-                        if (self.isOpenJoinJump(value.expr)) return false;
-                        continue;
-                    }
                     try work.append(self.pass.allocator, value.expr);
                     continue;
                 }
@@ -10730,7 +10712,13 @@ const Cloner = struct {
                 task.chain = try self.newChain();
                 task.change_start = self.subst.watermark();
                 if (task.recorded_value) |recorded| {
-                    return self.distributeArmValue(frame, task, self.emittedArmStructure(task.arm_body, recorded));
+                    frame.cursor = 2;
+                    return .{ .call = .{ .distribute_value = .{
+                        .ty = task.ty,
+                        .inner_value = try self.armValueAcrossWiden(task.widen_to, self.emittedArmStructure(task.arm_body, recorded)),
+                        .outer_branches = task.outer_branches,
+                        .bindings = task.chain,
+                    } } };
                 }
                 if (task.source_scope) |scope| {
                     try self.shadowPatLocals(scope.pat);
@@ -10740,14 +10728,42 @@ const Cloner = struct {
                 return .{ .call = .{ .expr_value = .{ .expr = task.arm_body, .bindings = task.chain } } };
             },
             1 => {
-                return self.distributeArmValue(frame, task, input.?.get(.value));
+                frame.cursor = 2;
+                return .{ .call = .{ .distribute_value = .{
+                    .ty = task.ty,
+                    .inner_value = try self.armValueAcrossWiden(task.widen_to, input.?.get(.value)),
+                    .outer_branches = task.outer_branches,
+                    .bindings = task.chain,
+                } } };
             },
             2 => {
                 task.outer_value = input.?.get(.maybe_value) orelse {
                     self.subst.restore(task.change_start);
                     return .{ .ret = .{ .maybe_arm = null } };
                 };
-                return self.emitDistributedArm(frame, task);
+                if (task.recorded_value != null) {
+                    const arm_data = self.pass.program.getExpr(task.arm_body).data;
+                    if (arm_data == .block) {
+                        task.statements = try self.arena.allocator().create(std.ArrayList(Ast.StmtId));
+                        task.statements.* = self.spare_lists.stmts.take();
+                        task.statements_owned = true;
+                        const existing = self.pass.program.stmtSpan(arm_data.block.statements);
+                        for (0..existing.len) |index| {
+                            try task.statements.append(self.pass.allocator, GuardedList.at(existing, index));
+                        }
+                        // A later distribution keeps these statements and replaces
+                        // the tail again. Keep the new value's strict bindings here
+                        // too, so its recorded leaves remain in that retained scope.
+                        frame.cursor = 3;
+                        return .{ .call = .{ .emit_block_with_tail = .{ .ty = task.ty, .statements = task.statements, .tail = .{
+                            .reused = null,
+                            .bindings = task.chain.*,
+                            .value = task.outer_value,
+                        } } } };
+                    }
+                }
+                frame.cursor = 4;
+                return .{ .call = .{ .materialize = .{ .value = task.outer_value } } };
             },
             3 => {
                 const body = input.?.get(.expr);
@@ -10762,50 +10778,6 @@ const Cloner = struct {
                 return .{ .ret = .{ .maybe_arm = .{ .body = body, .value = task.outer_value } } };
             },
         }
-    }
-
-    /// Rebuild one arm around `value`, its result: the outer match collapses
-    /// against a produced value, and a control transfer moves to the outer
-    /// type as it stands.
-    fn distributeArmValue(self: *Cloner, frame: *CloneFrame, task: *DistributeArmTask, value: Value) Common.LowerError!CloneStep {
-        if (value == .expr) if (try self.retypedTransfer(value.expr, task.ty)) |transfer| {
-            task.outer_value = .{ .expr = transfer };
-            return self.emitDistributedArm(frame, task);
-        };
-        frame.cursor = 2;
-        return .{ .call = .{ .distribute_value = .{
-            .ty = task.ty,
-            .inner_value = try self.armValueAcrossWiden(task.widen_to, value),
-            .outer_branches = task.outer_branches,
-            .bindings = task.chain,
-        } } };
-    }
-
-    /// Emit a distributed arm's result, keeping an emitted arm's statements.
-    fn emitDistributedArm(self: *Cloner, frame: *CloneFrame, task: *DistributeArmTask) Common.LowerError!CloneStep {
-        if (task.recorded_value != null) {
-            const arm_data = self.pass.program.getExpr(task.arm_body).data;
-            if (arm_data == .block) {
-                task.statements = try self.arena.allocator().create(std.ArrayList(Ast.StmtId));
-                task.statements.* = self.spare_lists.stmts.take();
-                task.statements_owned = true;
-                const existing = self.pass.program.stmtSpan(arm_data.block.statements);
-                for (0..existing.len) |index| {
-                    try task.statements.append(self.pass.allocator, GuardedList.at(existing, index));
-                }
-                // A later distribution keeps these statements and replaces
-                // the tail again. Keep the new value's strict bindings here
-                // too, so its recorded leaves remain in that retained scope.
-                frame.cursor = 3;
-                return .{ .call = .{ .emit_block_with_tail = .{ .ty = task.ty, .statements = task.statements, .tail = .{
-                    .reused = null,
-                    .bindings = task.chain.*,
-                    .value = task.outer_value,
-                } } } };
-            }
-        }
-        frame.cursor = 4;
-        return .{ .call = .{ .materialize = .{ .value = task.outer_value } } };
     }
 
     fn armValueAcrossWiden(self: *Cloner, widen_to: ?Type.TypeId, value: Value) Allocator.Error!Value {
