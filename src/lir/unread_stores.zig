@@ -1000,8 +1000,7 @@ const Pass = struct {
         });
     }
 
-    /// Whether `local` was read out of a tag that holds something else counted
-    /// beside it.
+    /// Whether `local` was read out of a tag.
     fn leavesTag(self: *const Pass, local: LocalId) bool {
         var trail = Trail{ .remembered = local };
         var part = local;
@@ -1010,8 +1009,8 @@ const Pass = struct {
             const op = stmt.assign_ref.op;
             switch (op.kind) {
                 .local, .field => {},
-                .tag_payload_struct => if (self.layouts.ownershipSlotCount(self.store.getLocal(stmt.assign_ref.target).layout_idx) > 1) return true,
-                .tag_payload, .discriminant, .list_reinterpret, .nominal => return false,
+                .tag_payload, .tag_payload_struct => return true,
+                .discriminant, .list_reinterpret, .nominal => return false,
             }
             part = op.source;
             if (trail.isCycle(part)) return false;

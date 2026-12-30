@@ -161,7 +161,7 @@ pub const OwnReads = struct {
             const tag = read.op.source;
             if (self.is_chosen.contains(tag) or (self.use_counts.get(tag) orelse 0) < 2) continue;
             if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
-            if (!self.isTakenApart(&order.?, read.target)) continue;
+            if (!try self.isTakenApart(&order.?, read.target)) continue;
             if (try self.isLastUse(&order.?, payload_read, tag)) try self.choose(tag);
         };
         if (self.chosen.items.len == 0) return;
@@ -203,7 +203,7 @@ pub const OwnReads = struct {
             if (self.storedIn(read)) |stored| if (self.isSameKind(stored, read)) {
                 if (order.* == null) order.* = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
                 const uses = &order.*.?;
-                if (uses.topology.defs_of.row(stored).len <= 1 and try uses.usesAfter(@backingInt(call), stored)) {
+                if (try uses.usesAfter(@backingInt(call), stored)) {
                     self.holders.clearRetainingCapacity();
                     try self.holders.append(self.allocator, stored);
                     for (uses.topology.reads_of.row(stored)) |use| {
@@ -243,7 +243,7 @@ pub const OwnReads = struct {
             const fields = self.store.getLocalSpan(named.build.was.assign_struct.fields);
             for (0..fields.len) |position| {
                 const stored = GuardedList.at(fields, position);
-                if (!self.isCounted(stored) or uses.topology.defs_of.row(stored).len > 1) continue;
+                if (!self.isCounted(stored)) continue;
                 const part = self.definitions.get(stored);
                 const is_built = part != null and part.?.was == .assign_struct;
                 const is_reused = try uses.usesAfter(@backingInt(call), stored);
@@ -313,14 +313,22 @@ pub const OwnReads = struct {
         return self.store.getLocalSpan(if (stmt.* == .assign_call) stmt.assign_call.args else stmt.assign_low_level.args);
     }
 
-    /// Whether something other than a read is given a counted field of
+    /// Whether something other than a read is given a counted value that lies in
     /// `payload`.
-    fn isTakenApart(self: *const OwnReads, order: *const UseOrder, payload: LocalId) bool {
-        for (order.topology.reads_of.row(payload)) |use| {
-            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(use));
-            if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .field or !self.isCounted(stmt.assign_ref.target)) continue;
-            for (order.topology.reads_of.row(stmt.assign_ref.target)) |field_use| {
-                if (self.store.getCFStmtImmediate(@fromBackingInt(field_use)).* != .assign_ref) return true;
+    fn isTakenApart(self: *OwnReads, order: *const UseOrder, payload: LocalId) Allocator.Error!bool {
+        self.holders.clearRetainingCapacity();
+        try self.holders.append(self.allocator, payload);
+        var index: usize = 0;
+        while (index < self.holders.items.len) : (index += 1) {
+            for (order.topology.reads_of.row(self.holders.items[index])) |use| {
+                const stmt = self.store.getCFStmtImmediate(@fromBackingInt(use));
+                if (stmt.* != .assign_ref) {
+                    if (index != 0) return true;
+                    continue;
+                }
+                const part = stmt.assign_ref.target;
+                if (!self.isCounted(part) or std.mem.findScalar(LocalId, self.holders.items, part) != null) continue;
+                try self.holders.append(self.allocator, part);
             }
         }
         return false;

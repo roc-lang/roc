@@ -665,14 +665,13 @@ const Pass = struct {
         return false;
     }
 
-    /// Whether the current value was read out of a tag that holds something else
-    /// counted beside it, and one of `arms` uses the value through that tag. Uses
-    /// of the tag's payload alone need nothing here: a call hands a part of one
-    /// back to it.
+    /// Whether the current value was read out of a tag, and one of `arms` uses
+    /// the value through that tag. Uses of the tag's payload alone need nothing
+    /// here: a call hands a part of one back to it.
     fn usesTag(self: *Pass, arms: []const CFStmtId) Allocator.Error!bool {
         const chain = self.place.chain.items;
         const first = for (chain, 0..) |link, position| {
-            if (self.isSharedPayload(link.part)) break position;
+            if (link.part.kind != .field) break position;
         } else return false;
         for (arms) |arm| {
             if (try self.usesContainer(arm, first)) return true;
