@@ -456,7 +456,7 @@ pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *As
 pub fn collectProcedureUsage(allocator: Allocator, program: *const Ast.Program) Allocator.Error!OwnedProcedureUsage {
     var usage = try ProgramProcedureUsage.collect(allocator, program);
     defer usage.deinit();
-    return .{ .allocator = allocator, .items = usage.takeFnUses(program) };
+    return .{ .allocator = allocator, .items = try usage.takeFnUses(program) };
 }
 
 const Shape = union(enum) {
@@ -1480,10 +1480,9 @@ const Pass = struct {
     /// scalarization. Those analyses can all request the same clone, but the
     /// clone is one normalization pass and must run at most once per body.
     whole_body_cloned: []bool,
-    /// Every function `rewriteReachedBodies` reached from the program's roots:
-    /// all those the rewritten program reaches, and any that only a body
-    /// rewritten again after a split named.
-    reached: std.DynamicBitSetUnmanaged = .{},
+    /// The use inventory `run` keeps while it rewrites bodies, for the loop
+    /// projection to skip the functions the rewritten program never reaches.
+    program_usage: ?*const ProgramProcedureUsage = null,
     /// One rewritten callable body per stable Monotype template identity,
     /// exact callable-use ABI, and exact capture ABI. Lifted FnIds are transient
     /// products of traversal order; two uses may share a body only when their
@@ -1523,9 +1522,6 @@ const Pass = struct {
     /// Original functions split after their own body was rewritten, whose
     /// rewrite must read the split source.
     prefix_renormalize: std.ArrayList(Ast.FnId) = .empty,
-    /// Workers of a split function whose written bodies copied the whole
-    /// source, so they are written again from the split source.
-    split_workers: std.ArrayList(Ast.FnId) = .empty,
     /// Runs and other data that live as long as the pass.
     prefix_arena: ?collections.SingleThreadArena = null,
     /// Original functions a root, literal root or layout request names.
@@ -1674,7 +1670,9 @@ const Pass = struct {
                 const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(next_fn))));
                 const body = if (phase == .unused_loop_results) self.program.getFn(fn_id).body else self.sourceBody(fn_id);
                 if (body == .hosted) continue;
-                if (phase == .unused_loop_results and !self.isReached(fn_id)) continue;
+                if (phase == .unused_loop_results) {
+                    if (self.program_usage) |usage| if (!usage.isReached(fn_id)) continue;
+                }
                 const admitted = self.phaseAdmits(phase, fn_id);
                 if (!admitted and builtin.mode != .debug) continue;
                 work[count] = .{ .source = self, .fn_id = fn_id, .phase = phase, .discovery_admission = admission, .verify_only = !admitted };
@@ -2127,13 +2125,11 @@ const Pass = struct {
         self.callable_sources.deinit();
         self.callable_workers.deinit();
         self.allocator.free(self.whole_body_cloned);
-        self.reached.deinit(self.allocator);
         self.allocator.free(self.prefix_splits);
         self.prefix_fns.deinit(self.allocator);
         self.prefix_writes.deinit(self.allocator);
         self.prefix_source_ranges.deinit(self.allocator);
         self.prefix_renormalize.deinit(self.allocator);
-        self.split_workers.deinit(self.allocator);
         if (self.prefix_arena) |*arena| arena.deinit();
         if (self.root_fns) |*roots| roots.deinit(self.allocator);
         for (self.plans) |*plan| plan.deinit(self.allocator);
@@ -2169,17 +2165,19 @@ const Pass = struct {
         try self.reserveSpecIds();
         try self.createSpecializations(original_fn_count);
         try self.rewriteExistingCalls();
-        try self.rewriteReachedBodies(original_fn_count);
-        try self.projectUnusedLoopResults();
         var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
         defer worker_calls.deinit(self.allocator);
         const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
             .beside_original => null,
             .replacing_original => .{ .first = original_fn_count, .calls = &worker_calls },
         };
-        var program_usage = try ProgramProcedureUsage.collectRecordingCalls(self.allocator, self.program, recording);
+        var program_usage = try ProgramProcedureUsage.init(self.allocator, self.program, recording);
         defer program_usage.deinit();
-        self.verifyReachedBodiesRewritten(&program_usage);
+        try self.rewriteReachedBodies(original_fn_count, &program_usage);
+        self.program_usage = &program_usage;
+        defer self.program_usage = null;
+        try self.projectUnusedLoopResults();
+        try program_usage.finishRewriting(self.program);
         switch (self.call_pattern_copies) {
             .beside_original => {},
             .replacing_original => try self.callOriginalsInsteadOfWorkersBeside(&program_usage, worker_calls.items),
@@ -2260,7 +2258,7 @@ const Pass = struct {
 
         return .{
             .allocator = self.allocator,
-            .items = program_usage.takeFnUses(self.program),
+            .items = try program_usage.takeFnUses(self.program),
         };
     }
 
@@ -3137,11 +3135,7 @@ const Pass = struct {
             .size = try exprBodySizeWithin(self.allocator, program, new_body, spec_constr_body_expr_threshold),
         };
         self.prefix_splits[raw] = .committed;
-        for (self.plans[raw].specs.items) |*spec| {
-            if (spec.written) try self.split_workers.append(self.allocator, spec.fn_id orelse
-                Common.invariant("call-pattern specialization was written before its id was assigned"));
-            spec.written = false;
-        }
+        for (self.plans[raw].specs.items) |*spec| spec.written = false;
         if (self.whole_body_cloned[raw] or self.normalizing_fn == fn_id) {
             try self.prefix_renormalize.append(self.allocator, fn_id);
         }
@@ -3859,41 +3853,35 @@ const Pass = struct {
     /// request. Structural consumers decide locally which producer calls must
     /// be exposed, so pass routing never depends on whole-body shape scans.
     ///
-    /// A body is rewritten once a root or an already-final body names its
-    /// function, so a function whose every use was inlined or redirected to a
+    /// Counting a body's procedure uses reaches the functions it names, so
+    /// each body is counted once it is final and the inventory is the
+    /// worklist: a function whose every use was inlined or redirected to a
     /// worker keeps its source body and adds no rows.
-    fn rewriteReachedBodies(self: *Pass, original_fn_count: usize) Common.LowerError!void {
-        var pending: std.ArrayList(Ast.FnId) = .empty;
-        defer pending.deinit(self.allocator);
+    fn rewriteReachedBodies(self: *Pass, original_fn_count: usize, usage: *ProgramProcedureUsage) Common.LowerError!void {
         // Reached workers, whose bodies are final once `createSpecializations`
         // has run.
         var workers: std.ArrayList(Ast.FnId) = .empty;
         defer workers.deinit(self.allocator);
-        var stack: std.ArrayList(Ast.ExprChild) = .empty;
-        defer stack.deinit(self.allocator);
 
-        for (0..original_fn_count) |index| {
-            const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            if (try self.isRootFn(fn_id)) try self.reachFn(fn_id, &pending);
-        }
         while (true) {
-            while (pending.pop()) |fn_id| {
+            while (usage.pending.pop()) |fn_id| {
                 if (@backingInt(fn_id) >= original_fn_count) {
                     try workers.append(self.allocator, fn_id);
                     continue;
                 }
+                if (!usage.isReached(fn_id)) continue;
                 try self.cloneFnBody(fn_id);
-                try self.reachBodyUses(fn_id, &pending, &stack);
+                try usage.countFn(self.program, fn_id);
             }
             try self.createSpecializations(original_fn_count);
-            for (workers.items) |fn_id| try self.reachBodyUses(fn_id, &pending, &stack);
+            for (workers.items) |fn_id| try usage.countFn(self.program, fn_id);
             workers.clearRetainingCapacity();
-            // A worker written again names the prefix functions of the split.
-            for (self.split_workers.items) |fn_id| {
-                if (self.isReached(fn_id)) try self.reachBodyUses(fn_id, &pending, &stack);
-            }
-            self.split_workers.clearRetainingCapacity();
-            if (pending.items.len != 0) continue;
+            if (usage.pending.items.len != 0) continue;
+
+            // A split writes the function's workers again, and the prefix
+            // functions their new bodies name may not have been reached yet.
+            try usage.recountChangedBodies(self.program);
+            if (usage.pending.items.len != 0) continue;
 
             // Rewrite again each original body that a split changed after the
             // body was rewritten, so the body holds no copy of the runs its
@@ -3905,62 +3893,9 @@ const Pass = struct {
             self.prefix_renormalize.clearRetainingCapacity();
             for (split) |fn_id| {
                 self.whole_body_cloned[@backingInt(fn_id)] = false;
-                try self.cloneFnBody(fn_id);
-                try self.reachBodyUses(fn_id, &pending, &stack);
+                if (usage.isReached(fn_id)) try self.cloneFnBody(fn_id);
             }
         }
-    }
-
-    /// Debug-only: every original function the program now reaches was
-    /// rewritten, so `rewriteReachedBodies` followed every reference a final
-    /// body makes.
-    fn verifyReachedBodiesRewritten(self: *const Pass, usage: *const ProgramProcedureUsage) void {
-        if (builtin.mode != .debug) return;
-        for (self.whole_body_cloned, 0..) |cloned, index| {
-            if (cloned or !usage.reached.isSet(index)) continue;
-            switch (self.program.getFnAt(index).body) {
-                .roc => invariant("function {d} is reached but SpecConstr did not rewrite it", .{index}),
-                .hosted => {},
-            }
-        }
-    }
-
-    fn isReached(self: *const Pass, fn_id: Ast.FnId) bool {
-        const index = @backingInt(fn_id);
-        return index < self.reached.bit_length and self.reached.isSet(index);
-    }
-
-    /// Queue `fn_id` in `pending` the first time anything reaches it.
-    fn reachFn(self: *Pass, fn_id: Ast.FnId, pending: *std.ArrayList(Ast.FnId)) Allocator.Error!void {
-        if (self.isReached(fn_id)) return;
-        const index = @backingInt(fn_id);
-        if (index >= self.reached.bit_length) try self.reached.resize(self.allocator, self.program.fnCount(), false);
-        self.reached.set(index);
-        try pending.append(self.allocator, fn_id);
-    }
-
-    /// Reach every function the body of `fn_id` names.
-    fn reachBodyUses(
-        self: *Pass,
-        fn_id: Ast.FnId,
-        pending: *std.ArrayList(Ast.FnId),
-        stack: *std.ArrayList(Ast.ExprChild),
-    ) Allocator.Error!void {
-        const body = switch (self.program.getFn(fn_id).body) {
-            .roc => |body| body,
-            .hosted => return,
-        };
-        try stack.append(self.allocator, .{ .expr = body });
-        while (stack.pop()) |child| switch (child) {
-            .stmt => |stmt_id| try Ast.appendStmtChildren(self.allocator, self.program, stmt_id, stack),
-            .expr => |id| {
-                switch (ProgramProcedureUsage.useOf(self.program, id, fn_id)) {
-                    .none => {},
-                    .call, .value => |target| try self.reachFn(target, pending),
-                }
-                try Ast.appendChildren(self.allocator, self.program, id, stack);
-            },
-        };
     }
 
     fn aggregateLoopBindingIsPartiallyUsedInBlockTail(
@@ -4196,6 +4131,7 @@ const Pass = struct {
         while (index > 0) {
             index -= 1;
             const site = calls[index];
+            if (!usage.countsBody(site.owner, site.body)) continue;
             if (sources[@backingInt(site.owner)] != null) continue;
             const data = self.program.getExpr(site.expr).data;
             if (data != .call_proc) Common.invariant("a recorded worker call was no longer a call");
@@ -15455,11 +15391,14 @@ fn exprBodySizeWithin(allocator: Allocator, program: *const Ast.Program, expr_id
 /// the program as it is now.
 const ProgramProcedureUsage = struct {
     allocator: Allocator,
-    fn_uses: []ProcedureUse,
+    fn_uses: std.ArrayList(ProcedureUse),
     /// Each function's external call sites, as wrapping sums of their call
     /// expression ids and owner ids. With exactly one site, the sums are
     /// that site.
-    call_sites: []CallSiteSum,
+    call_sites: std.ArrayList(CallSiteSum),
+    /// The body whose uses are counted for each function: a reached function's
+    /// body, or null until it is counted.
+    counted_bodies: std.ArrayList(?Ast.ExprId),
     reached: std.DynamicBitSetUnmanaged,
     /// The functions reached whatever bodies reference: roots, literal roots
     /// and layout requests.
@@ -15468,7 +15407,8 @@ const ProgramProcedureUsage = struct {
     /// references, marked while it is counted and cleared afterwards.
     referenced: std.DynamicBitSetUnmanaged,
     referenced_list: std.ArrayList(Ast.FnId),
-    /// Scratch: functions whose bodies are counted but not yet walked.
+    /// Functions reached whose bodies are not counted yet. One may have been
+    /// counted or unreached since it was queued.
     pending: std.ArrayList(Ast.FnId),
     /// Scratch: functions a removed body referenced.
     lost: std.ArrayList(Ast.FnId),
@@ -15476,13 +15416,13 @@ const ProgramProcedureUsage = struct {
     /// uses their bodies make of each one, and those that stay reached.
     scope: std.ArrayList(Ast.FnId),
     in_scope: std.DynamicBitSetUnmanaged,
-    scope_uses: []usize,
+    scope_uses: std.ArrayList(usize),
     live: std.DynamicBitSetUnmanaged,
     /// Whether `countBody` records `referenced` and `lost` functions, which
-    /// only `moveCalledBody` reads.
+    /// only `unreachLost` reads.
     tracking: bool,
-    /// While `collectRecordingCalls` counts the program, where it records
-    /// the calls it counts to functions from `first` on.
+    /// Until `finishRewriting`, where counting records the calls it meets to
+    /// functions from `first` on.
     recording: ?CallRecording = null,
     stack: std.ArrayList(Ast.ExprChild),
 
@@ -15491,13 +15431,17 @@ const ProgramProcedureUsage = struct {
         owner: u32 = 0,
     };
 
-    /// A direct call to another function, and the function whose body holds
-    /// it.
+    /// A direct call to another function, the function whose body holds it,
+    /// and that body.
     const CallSite = struct {
         expr: Ast.ExprId,
         owner: Ast.FnId,
+        body: Ast.ExprId,
     };
 
+    /// Calls are recorded in the order counting meets them: a call before
+    /// every call among its arguments. A call stays recorded when its body is
+    /// no longer the one counted, which `countsBody` tells.
     const CallRecording = struct {
         first: usize,
         calls: *std.ArrayList(CallSite),
@@ -15506,18 +15450,23 @@ const ProgramProcedureUsage = struct {
     const Direction = enum { add, remove };
 
     fn collect(allocator: Allocator, program: *const Ast.Program) Allocator.Error!ProgramProcedureUsage {
-        return collectRecordingCalls(allocator, program, null);
+        var self = try init(allocator, program, null);
+        errdefer self.deinit();
+        try verifyRecordedShapes(allocator, program);
+        try self.countPending(program);
+        return self;
     }
 
-    /// `collect`, also appending to `recording.calls` each counted call to a
-    /// function at index `recording.first` or later, in the order the count
-    /// meets them: a call before every call among its arguments.
-    fn collectRecordingCalls(allocator: Allocator, program: *const Ast.Program, recording: ?CallRecording) Allocator.Error!ProgramProcedureUsage {
+    /// An inventory that reaches the program's seeds and has counted no body.
+    /// Its caller counts each function in `pending` once that function's body
+    /// is final, then calls `finishRewriting`.
+    fn init(allocator: Allocator, program: *const Ast.Program, recording: ?CallRecording) Allocator.Error!ProgramProcedureUsage {
         const fn_count = program.fnCount();
         var self: ProgramProcedureUsage = .{
             .allocator = allocator,
-            .fn_uses = &.{},
-            .call_sites = &.{},
+            .fn_uses = .empty,
+            .call_sites = .empty,
+            .counted_bodies = .empty,
             .reached = .{},
             .seeds = .{},
             .referenced = .{},
@@ -15526,49 +15475,19 @@ const ProgramProcedureUsage = struct {
             .lost = .empty,
             .scope = .empty,
             .in_scope = .{},
-            .scope_uses = &.{},
+            .scope_uses = .empty,
             .live = .{},
             .tracking = false,
+            .recording = recording,
             .stack = .empty,
         };
         errdefer self.deinit();
-        self.fn_uses = try allocator.alloc(ProcedureUse, fn_count);
-        @memset(self.fn_uses, .{});
-        self.call_sites = try allocator.alloc(CallSiteSum, fn_count);
-        @memset(self.call_sites, .{});
-        self.reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
-        self.seeds = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
-        self.referenced = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
-        self.in_scope = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
-        self.live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
-        self.scope_uses = try allocator.alloc(usize, fn_count);
-        @memset(self.scope_uses, 0);
-
-        if (builtin.mode == .debug) {
-            // Callers read whether a body returns or calls itself from its
-            // recorded shapes; check those against the bodies.
-            for (0..fn_count) |owner_index| {
-                const owner: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(owner_index))));
-                const body = switch (program.getFnAt(owner_index).body) {
-                    .roc => |body| body,
-                    .hosted => continue,
-                };
-                const shapes = program.getFnAt(owner_index).shapes;
-                if (try exprContainsReturn(allocator, program, body) and !shapes.contains_return) {
-                    invariant("function {d} contains a return its shapes {any} do not record", .{ owner_index, shapes });
-                }
-                if (!shapes.self_call) {
-                    const summary = try tailSelfCallSummary(allocator, program, body, owner);
-                    if (!summary.valid or summary.count != 0) {
-                        invariant("function {d} calls itself although its shapes {any} do not record it", .{ owner_index, shapes });
-                    }
-                }
-            }
-        }
+        try self.fn_uses.ensureTotalCapacityPrecise(allocator, fn_count);
+        try self.coverFns(program);
 
         for (program.rootsView()) |root| {
             self.seeds.set(@backingInt(root.fn_id));
-            self.fn_uses[@backingInt(root.fn_id)].is_root = true;
+            self.fn_uses.items[@backingInt(root.fn_id)].is_root = true;
         }
         for (program.literalRootsView()) |root| self.seeds.set(@backingInt(root.fn_id));
         for (program.layoutRequestsView()) |request| {
@@ -15576,16 +15495,55 @@ const ProgramProcedureUsage = struct {
         }
         var seeds = self.seeds.iterator(.{});
         while (seeds.next()) |index| try self.reach(@fromBackingInt(@intCast(index)));
-        self.recording = recording;
-        defer self.recording = null;
-        try self.countPending(program);
         return self;
+    }
+
+    /// Make room for every function the program has now.
+    fn coverFns(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
+        const allocator = self.allocator;
+        const added = program.fnCount() - self.fn_uses.items.len;
+        if (added == 0) return;
+        try self.fn_uses.appendNTimes(allocator, .{}, added);
+        const capacity = self.fn_uses.capacity;
+        if (capacity <= self.reached.bit_length) return;
+        // The other columns grow only when `fn_uses` does, so adding functions
+        // a few at a time copies each column a logarithmic number of times.
+        try self.call_sites.appendNTimes(allocator, .{}, capacity - self.call_sites.items.len);
+        try self.counted_bodies.appendNTimes(allocator, null, capacity - self.counted_bodies.items.len);
+        try self.scope_uses.appendNTimes(allocator, 0, capacity - self.scope_uses.items.len);
+        for ([_]*std.DynamicBitSetUnmanaged{ &self.seeds, &self.referenced, &self.in_scope, &self.live, &self.reached }) |set| {
+            try set.resize(allocator, capacity, false);
+        }
+    }
+
+    /// Debug-only: callers read whether a body returns or calls itself from
+    /// its recorded shapes; check those against the bodies.
+    fn verifyRecordedShapes(allocator: Allocator, program: *const Ast.Program) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
+        for (0..program.fnCount()) |owner_index| {
+            const owner: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(owner_index))));
+            const body = switch (program.getFnAt(owner_index).body) {
+                .roc => |body| body,
+                .hosted => continue,
+            };
+            const shapes = program.getFnAt(owner_index).shapes;
+            if (try exprContainsReturn(allocator, program, body) and !shapes.contains_return) {
+                invariant("function {d} contains a return its shapes {any} do not record", .{ owner_index, shapes });
+            }
+            if (!shapes.self_call) {
+                const summary = try tailSelfCallSummary(allocator, program, body, owner);
+                if (!summary.valid or summary.count != 0) {
+                    invariant("function {d} calls itself although its shapes {any} do not record it", .{ owner_index, shapes });
+                }
+            }
+        }
     }
 
     fn deinit(self: *ProgramProcedureUsage) void {
         const allocator = self.allocator;
-        if (self.fn_uses.len != 0) allocator.free(self.fn_uses);
-        if (self.call_sites.len != 0) allocator.free(self.call_sites);
+        self.fn_uses.deinit(allocator);
+        self.call_sites.deinit(allocator);
+        self.counted_bodies.deinit(allocator);
         self.reached.deinit(allocator);
         self.seeds.deinit(allocator);
         self.referenced.deinit(allocator);
@@ -15594,18 +15552,75 @@ const ProgramProcedureUsage = struct {
         self.lost.deinit(allocator);
         self.scope.deinit(allocator);
         self.in_scope.deinit(allocator);
-        if (self.scope_uses.len != 0) allocator.free(self.scope_uses);
+        self.scope_uses.deinit(allocator);
         self.live.deinit(allocator);
         self.stack.deinit(allocator);
         self.* = undefined;
     }
 
+    /// Whether a seed reaches `fn_id` through the bodies counted so far.
+    fn isReached(self: *const ProgramProcedureUsage, fn_id: Ast.FnId) bool {
+        const index = @backingInt(fn_id);
+        return index < self.reached.bit_length and self.reached.isSet(index);
+    }
+
+    /// Whether `body` is the body whose uses are counted for `fn_id`.
+    fn countsBody(self: *const ProgramProcedureUsage, fn_id: Ast.FnId, body: Ast.ExprId) bool {
+        return self.counted_bodies.items[@backingInt(fn_id)] == body;
+    }
+
+    /// Count the body of `fn_id`, unless it is counted already or nothing
+    /// reaches the function any more.
+    fn countFn(self: *ProgramProcedureUsage, program: *const Ast.Program, fn_id: Ast.FnId) Allocator.Error!void {
+        const index = @backingInt(fn_id);
+        if (!self.isReached(fn_id) or self.counted_bodies.items[index] != null) return;
+        switch (program.getFn(fn_id).body) {
+            .roc => |body| {
+                self.counted_bodies.items[index] = body;
+                try self.countBody(program, fn_id, body, .add);
+            },
+            .hosted => {},
+        }
+    }
+
+    /// Count again every function whose body was replaced since it was
+    /// counted. No function may be pending. Afterwards, `pending` holds the
+    /// functions only the new bodies reach.
+    fn recountChangedBodies(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
+        for (0..self.fn_uses.items.len) |index| {
+            const counted = self.counted_bodies.items[index] orelse continue;
+            const owner: Ast.FnId = @fromBackingInt(@intCast(index));
+            const body = switch (program.getFn(owner).body) {
+                .roc => |body| body,
+                .hosted => Common.invariant("a function lost its body after its uses were counted"),
+            };
+            if (body == counted) continue;
+            self.tracking = true;
+            try self.countBody(program, owner, counted, .remove);
+            try self.countBody(program, owner, body, .add);
+            self.tracking = false;
+            self.counted_bodies.items[index] = body;
+            try self.unreachLost(program, owner);
+        }
+    }
+
+    /// Bring the inventory up to date with bodies replaced since they were
+    /// counted by rewrites that name no new function, and stop recording
+    /// calls. Afterwards it equals a fresh count of the program.
+    fn finishRewriting(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
+        try self.recountChangedBodies(program);
+        if (self.pending.items.len != 0) Common.invariant("a loop result projection reached a function nothing else reached");
+        try self.coverFns(program);
+        self.recording = null;
+        if (builtin.mode == .debug) try self.verifyFresh(program);
+    }
+
     /// The use of `fn_id`, with its call site when it has exactly one.
     fn use(self: *const ProgramProcedureUsage, program: *const Ast.Program, fn_id: Ast.FnId) ProcedureUse {
         const index = @backingInt(fn_id);
-        var result = self.fn_uses[index];
+        var result = self.fn_uses.items[index];
         if (result.external_calls == 1) {
-            const site = self.call_sites[index];
+            const site = self.call_sites.items[index];
             result.external_call_expr = @fromBackingInt(site.expr);
             result.external_call_owner = @fromBackingInt(site.owner);
         }
@@ -15616,13 +15631,11 @@ const ProgramProcedureUsage = struct {
         return result;
     }
 
-    fn takeFnUses(self: *ProgramProcedureUsage, program: *const Ast.Program) []ProcedureUse {
-        for (self.fn_uses, 0..) |*fn_use, index| {
+    fn takeFnUses(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error![]ProcedureUse {
+        for (self.fn_uses.items, 0..) |*fn_use, index| {
             fn_use.* = self.use(program, @fromBackingInt(@intCast(index)));
         }
-        const fn_uses = self.fn_uses;
-        self.fn_uses = &.{};
-        return fn_uses;
+        return self.fn_uses.toOwnedSlice(self.allocator);
     }
 
     /// Record that the single external call `call_expr` in `caller` of
@@ -15639,31 +15652,38 @@ const ProgramProcedureUsage = struct {
         moved: Ast.ExprId,
     ) Allocator.Error!void {
         const callee_index = @backingInt(callee);
-        const callee_use = self.fn_uses[callee_index];
+        const callee_use = self.fn_uses.items[callee_index];
         if (callee_use.external_calls != 1 or callee_use.value_refs != 0 or self.seeds.isSet(callee_index) or
-            self.call_sites[callee_index].expr != @backingInt(call_expr) or self.call_sites[callee_index].owner != @backingInt(caller))
+            self.call_sites.items[callee_index].expr != @backingInt(call_expr) or self.call_sites.items[callee_index].owner != @backingInt(caller))
         {
             Common.invariant("moved procedure body was not its procedure's only use");
         }
-        self.fn_uses[callee_index].external_calls = 0;
-        self.call_sites[callee_index] = .{};
+        self.fn_uses.items[callee_index].external_calls = 0;
+        self.call_sites.items[callee_index] = .{};
 
         // `caller` reached the callee, so a path from a seed to `caller`
         // avoids the callee, and `caller` stays reached.
         self.reached.unset(callee_index);
+        self.counted_bodies.items[callee_index] = null;
         self.tracking = true;
         try self.countBody(program, callee, callee_body, .remove);
         try self.countBody(program, caller, moved, .add);
         try self.countPending(program);
         self.tracking = false;
+        try self.unreachLost(program, caller);
+    }
 
-        // A function the callee's body referenced and the moved body does
-        // not may now be reached only through unreached functions.
+    /// Unreach every function that only the uses just removed while
+    /// `tracking` kept reached. `owner`, whose body changed, stays reached: a
+    /// path from a seed to it need not pass through its own body.
+    fn unreachLost(self: *ProgramProcedureUsage, program: *const Ast.Program, owner: Ast.FnId) Allocator.Error!void {
+        // A function a removed use referenced and no added one does may now
+        // be reached only through unreached functions.
         var suspects: std.ArrayList(Ast.FnId) = .empty;
         defer suspects.deinit(self.allocator);
         for (self.lost.items) |target| {
             const index = @backingInt(target);
-            if (target == caller or self.referenced.isSet(index) or !self.reached.isSet(index)) continue;
+            if (target == owner or self.referenced.isSet(index) or !self.reached.isSet(index)) continue;
             self.referenced.set(index);
             try self.referenced_list.append(self.allocator, target);
             try suspects.append(self.allocator, target);
@@ -15671,7 +15691,7 @@ const ProgramProcedureUsage = struct {
         for (self.referenced_list.items) |target| self.referenced.unset(@backingInt(target));
         self.referenced_list.clearRetainingCapacity();
         self.lost.clearRetainingCapacity();
-        if (suspects.items.len != 0) try self.unreachUnreferenced(program, caller, suspects.items);
+        if (suspects.items.len != 0) try self.unreachUnreferenced(program, owner, suspects.items);
     }
 
     /// Unreach every function among `suspects`, and among the functions they
@@ -15684,7 +15704,7 @@ const ProgramProcedureUsage = struct {
         const allocator = self.allocator;
         self.scope.clearRetainingCapacity();
         for (suspects) |suspect| {
-            // `moveCalledBody` passes reached functions, each once.
+            // `unreachLost` passes reached functions, each once.
             self.in_scope.set(@backingInt(suspect));
             try self.scope.append(allocator, suspect);
         }
@@ -15703,8 +15723,8 @@ const ProgramProcedureUsage = struct {
                 self.live.set(index);
                 continue;
             }
-            const all = self.fn_uses[index].external_calls + self.fn_uses[index].value_refs;
-            if (all > self.scope_uses[index]) {
+            const all = self.fn_uses.items[index].external_calls + self.fn_uses.items[index].value_refs;
+            if (all > self.scope_uses.items[index]) {
                 self.live.set(index);
                 try live_pending.append(allocator, fn_id);
             }
@@ -15716,16 +15736,15 @@ const ProgramProcedureUsage = struct {
         }
         for (self.scope.items) |fn_id| {
             if (self.live.isSet(@backingInt(fn_id))) continue;
-            switch (program.getFn(fn_id).body) {
-                .roc => |body| try self.countBody(program, fn_id, body, .remove),
-                .hosted => {},
-            }
+            const body = self.counted_bodies.items[@backingInt(fn_id)] orelse continue;
+            self.counted_bodies.items[@backingInt(fn_id)] = null;
+            try self.countBody(program, fn_id, body, .remove);
         }
         for (self.scope.items) |fn_id| {
             const index = @backingInt(fn_id);
             self.in_scope.unset(index);
             self.live.unset(index);
-            self.scope_uses[index] = 0;
+            self.scope_uses.items[index] = 0;
         }
         self.scope.clearRetainingCapacity();
     }
@@ -15739,7 +15758,7 @@ const ProgramProcedureUsage = struct {
             self.in_scope.set(index);
             try self.scope.append(self.allocator, target);
         }
-        self.scope_uses[index] += 1;
+        self.scope_uses.items[index] += 1;
     }
 
     /// Keep `target` reached when a function that stays reached uses it.
@@ -15750,8 +15769,7 @@ const ProgramProcedureUsage = struct {
         try pending.append(self.allocator, target);
     }
 
-    /// Call `visit` once for each use `owner`'s body makes of a function,
-    /// counted as `countBody` counts it.
+    /// Call `visit` once for each use counted for `owner`.
     fn forEachUse(
         self: *ProgramProcedureUsage,
         program: *const Ast.Program,
@@ -15759,10 +15777,7 @@ const ProgramProcedureUsage = struct {
         comptime visit: anytype,
         context: anytype,
     ) Allocator.Error!void {
-        const body = switch (program.getFn(owner).body) {
-            .roc => |body| body,
-            .hosted => return,
-        };
+        const body = self.counted_bodies.items[@backingInt(owner)] orelse return;
         const stack = &self.stack;
         stack.clearRetainingCapacity();
         try stack.append(self.allocator, .{ .expr = body });
@@ -15811,12 +15826,7 @@ const ProgramProcedureUsage = struct {
 
     /// Count the body of every function reached but not yet counted.
     fn countPending(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
-        while (self.pending.pop()) |owner| {
-            switch (program.getFn(owner).body) {
-                .roc => |body| try self.countBody(program, owner, body, .add),
-                .hosted => {},
-            }
-        }
+        while (self.pending.pop()) |fn_id| try self.countFn(program, fn_id);
     }
 
     /// Add or remove every procedure use in `root`, an expression in
@@ -15831,6 +15841,7 @@ const ProgramProcedureUsage = struct {
         direction: Direction,
     ) Allocator.Error!void {
         const allocator = self.allocator;
+        try self.coverFns(program);
         const stack = &self.stack;
         stack.clearRetainingCapacity();
         try stack.append(allocator, .{ .expr = root });
@@ -15846,9 +15857,9 @@ const ProgramProcedureUsage = struct {
                     .value => |referenced| .{ referenced, false },
                 };
                 const index = @backingInt(target);
-                const fn_use = &self.fn_uses[index];
+                const fn_use = &self.fn_uses.items[index];
                 const count = if (is_call) &fn_use.external_calls else &fn_use.value_refs;
-                const site = &self.call_sites[index];
+                const site = &self.call_sites.items[index];
                 switch (direction) {
                     .add => {
                         count.* += 1;
@@ -15856,7 +15867,7 @@ const ProgramProcedureUsage = struct {
                             site.expr +%= @backingInt(id);
                             site.owner +%= @backingInt(owner);
                             if (self.recording) |recording| {
-                                if (index >= recording.first) try recording.calls.append(allocator, .{ .expr = id, .owner = owner });
+                                if (index >= recording.first) try recording.calls.append(allocator, .{ .expr = id, .owner = owner, .body = root });
                             }
                         }
                         if (self.tracking and !self.referenced.isSet(index)) {
@@ -15884,7 +15895,7 @@ const ProgramProcedureUsage = struct {
     fn verifyFresh(self: *const ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
         var fresh = try collect(self.allocator, program);
         defer fresh.deinit();
-        for (0..self.fn_uses.len) |index| {
+        for (0..program.fnCount()) |index| {
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(index));
             const kept = self.use(program, fn_id);
             const counted = fresh.use(program, fn_id);
@@ -18386,9 +18397,6 @@ fn checkSpecConstrCommitAllocationFailure(allocator: Allocator) (Allocator.Error
     var executor: ReverseSpecConstrExecutor = .{ .worker_count = 2 };
     var metrics: ParallelMetrics = .{};
     pass.options = .{ .executor = executor.executor(), .metrics_out = &metrics };
-    var pending: std.ArrayList(Ast.FnId) = .empty;
-    defer pending.deinit(allocator);
-    try pass.reachFn(fixture.fn_id, &pending);
     try pass.runIndependentPhase(.unused_loop_results, program.fnCount());
     try std.testing.expectEqual(@as(u64, 1), metrics.bodies_committed);
 }

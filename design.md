@@ -14598,16 +14598,16 @@ source evaluation position before allowing the value skeleton to flow.
 
 SpecConstr collects call patterns from exact direct-call and callable
 identities, then performs one value-aware normalization clone of every original
-body its output reaches. It starts at the roots and rewrites a body when a root
-or an already rewritten body names its function, writing requested workers
-before following the references their bodies make. A function whose every use
-was inlined or redirected to a worker is therefore never rewritten: it keeps
-its source body, the clones already read from it, and adds no expression,
-pattern, statement or local rows for Lambda Solved to size its columns by. A
-prefix split that changes an already rewritten body or worker makes it rewrite
-that body again and follow the new body's references. Debug builds check that
-every function the final program reaches was rewritten. No routing scan guesses
-which bodies contain shape demand, recursive workers, or loops.
+body its output reaches. The procedure-use inventory the pass returns is also
+its worklist: the inventory starts at the roots, a body's uses are counted once
+that body is final, and counting them reaches the functions the body names. A
+function whose every use was inlined or redirected to a worker is therefore
+never rewritten: it keeps its source body, the clones already read from it, and
+adds no expression, pattern, statement or local rows for Lambda Solved to size
+its columns by. Only a body replaced after it was counted, by a prefix split or
+a loop result projection, has its old uses removed and its new ones counted.
+Debug builds compare the inventory with a fresh count of the output. No routing
+scan guesses which bodies contain shape demand, recursive workers, or loops.
 Known loop state is handled by the loop clone's explicit fixed-point shapes.
 The pass does not scan
 whole bodies to classify branch-chosen loops, count construction-call depth,
