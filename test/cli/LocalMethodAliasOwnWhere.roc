@@ -90,15 +90,15 @@ chain = |x| {
 # The function is a method of another type of the same body.
 other_type : a -> Str where [a.status : a -> Str]
 other_type = |x| {
-	Other := [Ot(a)].{
+	Other := [Wrapped(a)].{
 		show_with : Other, f -> Str where [f.tag : f -> Str]
-		show_with = |Ot(v), format| Str.concat(format.tag(), v.status())
+		show_with = |Wrapped(v), format| Str.concat(format.tag(), v.status())
 	}
 	Inner := [In(a)].{
 		show : Other, Format -> Str
 		show = Other.show_with
 		from : Inner -> Str
-		from = |In(v)| show(Other.Ot(v), Format.Default)
+		from = |In(v)| show(Other.Wrapped(v), Format.Default)
 	}
 	Inner.In(x).from()
 }
