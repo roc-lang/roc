@@ -18245,3 +18245,237 @@ test "issue 13164 a first-pass flag is not tested on every pass" {
         \\}
     , issue_13164_stateless_loop);
 }
+
+const issue_13871_makers =
+    \\pick : List(U64), U64 -> Iter(U64)
+    \\pick = |list, k|
+    \\    if k.bitwise_and(1) == 0 {
+    \\        list.iter().map(|x| x.bitwise_xor(k))
+    \\    } else {
+    \\        list.iter().keep_if(|x| x.bitwise_and(k) != 0)
+    \\    }
+    \\
+    \\pick_deep : List(U64), U64 -> Iter(U64)
+    \\pick_deep = |list, k|
+    \\    if k == 0 {
+    \\        list.iter().map(|x| x + 1)
+    \\    } else if k == 1 {
+    \\        list.iter().keep_if(|x| x > 2)
+    \\    } else {
+    \\        match k {
+    \\            2 => list.iter().map(|x| x * 3)
+    \\            3 => list.iter().keep_if(|x| x < 4).map(|x| x + 100)
+    \\            _ => list.iter()
+    \\        }
+    \\    }
+    \\
+    \\total : Iter(U64) -> U64
+    \\total = |it| it.fold(0, |a, b| a * 3 + b)
+    \\
+    \\
+;
+
+// Each iterator is built in one of several branches that call different
+// functions for its items, so the loop that consumes it can only be a plain
+// loop if the branches are taken before it rather than on every item.
+test "issue 13871 an iterator chosen by a branch is consumed by loops that call nothing" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "argument of a call", .source =
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| total(pick(list, k))
+        },
+        .{ .name = "receiver of a method chain", .source =
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| pick_deep(list, k).keep_if(|x| x != 3).fold(0, |a, b| a * 3 + b)
+        },
+        .{ .name = "named, then consumed twice", .source =
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| {
+        \\    it = pick(list, k)
+        \\    it.fold(1, |a, b| a + b) * it.keep_if(|x| x > 2).fold(1, |a, b| a + b)
+        \\}
+        },
+        .{ .name = "named, then consumed by a for loop", .source =
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| {
+        \\    it = pick(list, k)
+        \\    n = it.keep_if(|x| x > 1).fold(0, |a, _| a + 1)
+        \\    var $s = 0
+        \\    for x in it {
+        \\        $s = $s + x
+        \\    }
+        \\    n * 1000 + $s
+        \\}
+        },
+        .{ .name = "a second branch around the first", .source =
+        \\chosen : Iter(U64), U64, List(U64) -> U64
+        \\chosen = |it, k, list| {
+        \\    either = if k > 1 { it } else { list.iter().map(|x| x + k) }
+        \\    either.keep_if(|x| x > 1).fold(0, |a, b| a * 2 + b)
+        \\}
+        \\
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| chosen(pick(list, k + 1), k, list)
+        },
+        .{ .name = "a custom iterator whose state holds an iterator", .source =
+        \\deltas : Iter(U64) -> Iter(U64)
+        \\deltas = |items| Iter.custom((items, 0), Err(Unknown), delta_step)
+        \\
+        \\delta_step : (Iter(U64), U64) -> Try((U64, (Iter(U64), U64)), [NoMore])
+        \\delta_step = |(rest, previous)|
+        \\    match rest.next() {
+        \\        One({ item, rest: after }) => Ok((item.bitwise_xor(previous), (after, item)))
+        \\        Skip({ rest: after }) => delta_step((after, previous))
+        \\        Done => Err(NoMore)
+        \\    }
+        \\
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| deltas(list.iter().keep_if(|x| x > k)).fold(0, |a, b| a * 3 + b)
+        },
+    };
+
+    for (cases) |case| {
+        const source = try std.mem.concat(allocator, u8, &.{ issue_13871_makers, case.source });
+        defer allocator.free(source);
+        var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
+        defer optimized.deinit(allocator);
+
+        const per_element = try perElementProcSummary(allocator, &optimized.lowered, null);
+        if (per_element.count != 0) {
+            std.debug.print("{s}: {d} procedures called per item\n", .{ case.name, per_element.count });
+            return error.TestUnexpectedResult;
+        }
+        expectLoweredIterChainAllocatesNothing(allocator, &optimized.lowered) catch |err| {
+            std.debug.print("{s}: the loops allocate or call function values\n", .{case.name});
+            return err;
+        };
+    }
+}
+
+test "issue 13871 dividing a call by its branching argument keeps the arguments' order" {
+    // The branch moves in front of a call whose other arguments have effects.
+    const source =
+        \\seen : U64 -> U64
+        \\seen = |x| {
+        \\    dbg x
+        \\    x
+        \\}
+        \\
+        \\apply : U64, (U64 -> U64), U64 -> U64
+        \\apply = |a, f, b| f(a) * 10 + f(b)
+        \\
+        \\run : U64 -> U64
+        \\run = |k| apply(seen(k + 1), if seen(k) > 0 { |x| x * 2 } else { |x| x + 7 }, seen(k + 2))
+        \\
+        \\show : U64 -> U64
+        \\show = |k| {
+        \\    dbg run(k)
+        \\    k
+        \\}
+        \\
+        \\main : U64
+        \\main = show(0) + show(1)
+    ;
+    const allocator = std.testing.allocator;
+
+    var plain = try lowerModuleWithOptions(allocator, source, .none, .{});
+    defer plain.deinit(allocator);
+    var divided = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    defer divided.deinit(allocator);
+    try expectReachableProcShapeFieldEqual(allocator, &divided.lowered, "erased_call_count", 0);
+
+    var plain_run = try runLoweredWithHostEvents(allocator, &plain.lowered);
+    defer plain_run.deinit(allocator);
+    var divided_run = try runLoweredWithHostEvents(allocator, &divided.lowered);
+    defer divided_run.deinit(allocator);
+    try std.testing.expectEqual(eval.RuntimeHostEnv.Termination.returned, divided_run.termination);
+    try std.testing.expectEqual(@as(usize, 8), divided_run.events.len);
+    try expectRecordedRunsEqual(plain_run, divided_run);
+}
+
+/// How many additions that check for overflow the program holds, reachable
+/// from its root.
+fn checkedAddCount(allocator: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram) TestError!usize {
+    const store = &lowered.lir_result.store;
+    var reachable = try procsReachableFrom(allocator, lowered, &.{try rootProc(lowered)});
+    defer reachable.deinit(allocator);
+    var count: usize = 0;
+    for (reachable.items) |proc_id| {
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.initWithAllocator(store, body, allocator);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt == .assign_low_level and stmt.assign_low_level.op == .num_int_add_crash_on_overflow) count += 1;
+        }
+    }
+    return count;
+}
+
+test "range proving: a counter tested for inequality with its limit cannot overflow only when it starts at or below the limit" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, source: []const u8, proved: bool }{
+        .{ .name = "starts at zero", .proved = true, .source =
+        \\main : U64 -> U64
+        \\main = |limit| {
+        \\    var $i = 0.U64
+        \\    var $acc = 0.U64
+        \\    while $i != limit {
+        \\        $acc = $acc.bitwise_xor($i)
+        \\        $i = $i + 1
+        \\    }
+        \\    $acc
+        \\}
+        },
+        // A start past the limit counts up to the largest number and then
+        // overflows.
+        .{ .name = "starts anywhere", .proved = false, .source =
+        \\main : U64, U64 -> U64
+        \\main = |start, limit| {
+        \\    var $i = start
+        \\    var $acc = 0.U64
+        \\    while $i != limit {
+        \\        $acc = $acc.bitwise_xor($i)
+        \\        $i = $i + 1
+        \\    }
+        \\    $acc
+        \\}
+        },
+        // A step of two passes over an odd limit.
+        .{ .name = "steps by two", .proved = false, .source =
+        \\main : U64 -> U64
+        \\main = |limit| {
+        \\    var $i = 0.U64
+        \\    var $acc = 0.U64
+        \\    while $i != limit {
+        \\        $acc = $acc.bitwise_xor($i)
+        \\        $i = $i + 2
+        \\    }
+        \\    $acc
+        \\}
+        },
+        // The limit moves, so being at or below the last one says nothing.
+        .{ .name = "limit changes", .proved = false, .source =
+        \\main : U64, U64 -> U64
+        \\main = |limit, mask| {
+        \\    var $i = 0.U64
+        \\    var $limit = limit
+        \\    while $i != $limit {
+        \\        $limit = $limit.bitwise_and(mask)
+        \\        $i = $i + 1
+        \\    }
+        \\    $i
+        \\}
+        },
+    };
+    for (cases) |case| {
+        var lowered = try lowerModuleWithOptions(allocator, case.source, .wrappers, .{ .prove_ranges = true });
+        defer lowered.deinit(allocator);
+        const checked = try checkedAddCount(allocator, &lowered.lowered);
+        if ((checked == 0) != case.proved) {
+            std.debug.print("{s}: {d} additions check for overflow\n", .{ case.name, checked });
+            return error.TestUnexpectedResult;
+        }
+    }
+}

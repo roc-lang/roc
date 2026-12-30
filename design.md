@@ -14390,6 +14390,20 @@ on top. A function value built around the known part is entered at its capture
 when the walk calls it, and when it reaches a function's result, since any
 caller may call it.
 
+An argument of a call of a function value enters every function that value can
+be. The walk finds them by tracing the callee backward from the call, through
+the plain bindings and branches of its body, from a parameter to what each
+caller of the entry passes there, and from a capture to what each site that
+built the entry's function value stores there. For the body of an inline frame,
+which the walk never saw being called, the frame's own call answers for its
+parameters and the function value that call names answers for its captures. An
+entry gains callers and builders as the walk goes on, and each new one resumes
+the traces waiting on that entry. A callee the trace cannot follow (one read
+out of a data structure, or passed in by code outside the walk) names no
+function, and its arguments meet no consumer there. This is how an iterator an
+adapter keeps in `Iter.custom`'s state is seen to be used: the adapter's step
+calls the `advance` function it captured with the state it captured.
+
 The walk is a pushdown reachability problem solved by saturation. No stack is
 stored: a pushed frame is a node keyed by the pushing body, the push site, the
 frame, and the seed path, and each node keeps the set of nodes that can lie
@@ -14689,8 +14703,9 @@ join points and replaces each arm result with a jump. It must never copy
 continuation code into more than one arm, which keeps the amount of stored
 continuation code independent of branch count and nesting. Within that rule the
 rewrite preserves the arms' statically known value structure: it declines
-entirely when an arm's result is opaque (an ordinary let binding keeps
-downstream tail-call and loop-shape recognition intact); a continuation that
+entirely when an arm's result is opaque and no arm holds a callable the
+continuation uses (an ordinary let binding keeps downstream tail-call and
+loop-shape recognition intact); a continuation that
 immediately matches the bound value gets one join per continuation branch, and
 only the small dispatching match is copied into the arms, where it folds
 against each arm's known constructor into a direct jump; a join's parameters
@@ -14703,6 +14718,31 @@ body beneath a different loop would retarget the transfer. Otherwise its body
 is cloned directly at the site against the site's full symbolic values, whose
 strict parts are bound there first: the body can use a binder any number of
 times, and each part still runs once, before it.
+
+One kind of continuation is copied: one that calls a function value which
+differs between the arms, or carries it around a loop. A shared continuation
+would choose between the functions on every call, so on every pass of a loop,
+and no part of either function's body could join the loop. `splitLetCaseJoins`
+instead divides a join's jump sites by the callable each supplies at the first
+position where they differ and the crossing query says the body calls the
+callable or enters a loop with it, and gives each division a join of its own.
+The same division applies again to each part, so a value holding several
+callables is divided by each one that matters. The copies are inlining, and are
+bounded as inlining is: the body must be within the size an inline may copy,
+and each copy is charged to the inline growth budget. When a limit refuses, the
+join stays shared. Only a clone that inlines calls and copies call patterns
+beside their originals divides anything, so size mode and the wrapper-only
+modes keep one continuation.
+
+The same holds when the branching value is an argument instead of a binding.
+`f(a, if c x else y, b)`, where `f` uses a callable that `x` and `y` differ in,
+is rewritten to `let p = if c x else y in f(a, p, b)`
+(`stepDistributeCallArg`), which the let rule above distributes. The arguments
+before the branching one are bound first, and the ones after it are cloned as
+part of the call, so each argument runs once and in source order. The rewritten
+call is a template that names the source call it stands for
+(`CloneTemplate.call_origin`), because crossing queries look a call up in the
+index of source bodies.
 
 Case-of-case distribution follows the same rule by counting, before it clones
 anything, how many inner leaves select each outer arm from the arm values
@@ -30679,6 +30719,22 @@ that only feeds its own next value around a loop is removed, and so is one that
 also decides, through a switch, what that value is. The length an iterator
 chain tracks when the loop never asks for it is both.
 
+A join parameter that only ever holds one value leaves its join too, and
+becomes an alias of that value at the head of the join's body. The skip edges
+of an iterator chain meet at a join that carries the chain's list to the loop
+head, so the loop and that join each hand the list back to the other unchanged;
+read as one value, it is plainly the same list on every pass, and the range
+prover and the backends treat it so. A parameter holds one value when every
+write into it gives it that value, itself, or a parameter that holds the same
+value. All parameters are solved together, each starting out unknown and
+lowered at most twice (to the one value, then to none), with a worklist of the
+parameters whose value just changed, so the work is linear in the writes. The
+value must have exactly one definition, which then dominates every write and so
+the join's body. A parameter that has another definition besides its writes,
+may be uninitialized, belongs to two joins, or is dynamic is not a candidate.
+This is solved before marking, since an alias needs the value and not what was
+written.
+
 The builtins compute an iterator's length with wrapping arithmetic wherever a
 guard or the values' ranges already rule out overflow, because arithmetic that
 can crash is an effect and would keep a length nothing asks for.
@@ -31078,6 +31134,19 @@ asserts both orderings; a holding `!=` edge makes an ordering the path already
 proves non-strict strict, so a counter tested against its limit with `!=` is
 known to lie strictly inside it. `bool_not` of a modeled comparison carries the
 complementary comparison, which is how `!=` reaches the prover.
+
+An integer loop parameter's ceiling follows the same induction, but no entry
+edge suggests one: a loop's first value is seldom bounded by its limit in a
+form that every pass keeps. The candidate comes from the loop's own test. Where
+the body tests a parameter's value at the head of the pass, plus a constant,
+for inequality with a limit, and the path proves neither ordering between the
+two, the parameter's being at or below that limit is assumed as a ceiling.
+Under it, a pass that finds the two unequal has the parameter strictly below
+the limit, so adding one stays at or below it and cannot overflow, and the
+assumption is re-derived on the back edge. The entry edge proves it for a
+counter that starts at zero, or anywhere else at or below its limit. A counter
+that starts past the limit, that steps over it, or whose limit the loop changes
+fails to verify, and keeps its overflow check.
 
 A loop rebinds a local only by assigning it something else. A parameter that
 every back edge sets to its own value, directly or through single-assignment
@@ -36271,6 +36340,18 @@ incoming lists are completed after the whole body is emitted, so back edges and
 edges recorded before the phis exist (a join's remainder is emitted before its
 body) need no special case. The construction never uses the most recently
 emitted value of a `LocalId`, which need not dominate the next use.
+
+A loop has one back edge in LLVM however many of its paths continue it. When a
+join's body jumps back to the join from several places, completing the phis
+first routes those edges through a block of their own, `loop_latch`, whose phis
+merge what the edges bring and which alone branches to the loop's head
+(`joinBackEdges`). The jumps recorded before the join's body is entered are its
+entries and every later one is a back edge, because a join's body is emitted
+after its remainder. Without this, LLVM's loop canonicalization splits such a
+loop into nested loops around whichever phi some of the edges leave unchanged,
+and the outer loop recomputes the inner one's induction variables on each of
+its passes. A filter over an iterator, whose skipped items leave the
+accumulator alone, is a loop of that shape.
 
 The emitter creates blocks in emission order, which is not dominance order: a
 join's body block exists before the remainder that jumps to it, and a shared

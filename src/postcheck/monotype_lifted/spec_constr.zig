@@ -5440,13 +5440,15 @@ const Cloner = struct {
     fn callOrigin(self: *const Cloner, call_expr: Ast.ExprId) Ast.ExprId {
         const raw = @backingInt(call_expr);
         if (raw < self.output_start) return call_expr;
-        var index = self.clone_templates.items.len;
-        while (index > 0) {
-            index -= 1;
-            const range = self.clone_templates.items[index];
-            if (raw >= range.start and raw < range.end) return range.call_origin orelse call_expr;
-        }
-        return call_expr;
+        // Templates are registered as they are added, so their ranges ascend.
+        const ranges = self.clone_templates.items;
+        const next = std.sort.upperBound(ExprIdRange, ranges, raw, struct {
+            fn order(id: u32, range: ExprIdRange) std.math.Order {
+                return std.math.order(id, range.start);
+            }
+        }.order);
+        if (next == 0 or raw >= ranges[next - 1].end) return call_expr;
+        return ranges[next - 1].call_origin orelse call_expr;
     }
 
     /// Remember the result value of every arm of an emitted `match` or `if`

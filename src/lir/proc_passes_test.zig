@@ -700,6 +700,7 @@ test "LIR proc pass prunes unread join parameters to a fixed point" {
 
     const flag = try store.addLocal(.{ .layout_idx = .bool });
     const value = try store.addLocal(.{ .layout_idx = .u64 });
+    const other = try store.addLocal(.{ .layout_idx = .u64 });
     const inner_dead = try store.addLocal(.{ .layout_idx = .u64 });
     const outer_dead = try store.addLocal(.{ .layout_idx = .u64 });
     const outer_live = try store.addLocal(.{ .layout_idx = .u64 });
@@ -710,7 +711,7 @@ test "LIR proc pass prunes unread join parameters to a fixed point" {
     const case_live = try store.addCFStmt(.{ .set_local = .{ .target = outer_live, .value = value, .mode = .initialize_join_param, .next = jump_outer } }, .test_fixture);
     const case_dead = try store.addCFStmt(.{ .set_local = .{ .target = outer_dead, .value = inner_dead, .mode = .initialize_join_param, .next = case_live } }, .test_fixture);
     const jump_outer_default = try store.addCFStmt(.{ .jump = .{ .target = outer_join } }, .test_fixture);
-    const default_live = try store.addCFStmt(.{ .set_local = .{ .target = outer_live, .value = value, .mode = .initialize_join_param, .next = jump_outer_default } }, .test_fixture);
+    const default_live = try store.addCFStmt(.{ .set_local = .{ .target = outer_live, .value = other, .mode = .initialize_join_param, .next = jump_outer_default } }, .test_fixture);
     const default_dead = try store.addCFStmt(.{ .set_local = .{ .target = outer_dead, .value = value, .mode = .initialize_join_param, .next = default_live } }, .test_fixture);
     const branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = case_dead }});
     const inner_body = try store.addCFStmt(.{ .switch_stmt = .{ .cond = flag, .branches = branches, .default_branch = default_dead } }, .test_fixture);
@@ -732,8 +733,8 @@ test "LIR proc pass prunes unread join parameters to a fixed point" {
     const proc = try store.addProcSpec(.{
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(0),
-        .args = try store.addLocalSpan(&.{ flag, value }),
-        .frame_locals = try store.addLocalSpan(&.{ flag, value, inner_dead, outer_dead, outer_live }),
+        .args = try store.addLocalSpan(&.{ flag, value, other }),
+        .frame_locals = try store.addLocalSpan(&.{ flag, value, other, inner_dead, outer_dead, outer_live }),
         .body = .some(outer),
         .ret_layout = .u64,
     }, .none);
@@ -845,7 +846,8 @@ test "LIR proc pass prunes a join parameter whose only reader is a dead definiti
     const alias = try store.addLocal(.{ .layout_idx = .u64 });
 
     // The join body binds `unread` to `alias`, which nothing reads, so
-    // `unread` is unread too, and both its write and the alias go.
+    // `unread` is unread too, and both its write and the alias go. `kept` is
+    // read, but the one jump always gives it `value`.
     const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const write_kept = try store.addCFStmt(.{ .set_local = .{ .target = kept, .value = value, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
     const write_unread = try store.addCFStmt(.{ .set_local = .{ .target = unread, .value = value, .mode = .initialize_join_param, .next = write_kept } }, .test_fixture);
@@ -872,11 +874,12 @@ test "LIR proc pass prunes a join parameter whose only reader is a dead definiti
 
     try testing.expectEqual(join, store.getProcSpecImmediate(proc).body.get().?);
     const pruned = store.getCFStmtImmediate(join).join;
-    const params = store.getLocalSpan(pruned.params);
-    try testing.expectEqual(@as(usize, 1), params.len);
-    try testing.expectEqual(kept, core.LirStore.GuardedList.at(params, 0));
-    try testing.expectEqual(write_kept, pruned.remainder);
-    try testing.expectEqual(ret, pruned.body);
+    try testing.expectEqual(@as(usize, 0), store.getLocalSpan(pruned.params).len);
+    try testing.expectEqual(jump, pruned.remainder);
+    const kept_alias = store.getCFStmtImmediate(pruned.body).assign_ref;
+    try testing.expectEqual(kept, kept_alias.target);
+    try testing.expectEqual(value, kept_alias.op.source);
+    try testing.expectEqual(ret, kept_alias.next);
 }
 
 test "LIR proc pass prunes a loop's length that only feeds itself and the switch that updates it" {
@@ -947,6 +950,84 @@ test "LIR proc pass prunes a loop's length that only feeds itself and the switch
     try testing.expectEqual(merge_id, store.getCFStmtImmediate(pruned_merge.remainder).jump.target);
     try testing.expectEqual(merge_body, pruned_merge.body);
     try testing.expectEqual(write_count, store.getCFStmtImmediate(merge_body).assign_low_level.next);
+}
+
+test "LIR proc pass aliases a join parameter that two joins only pass to each other" {
+    const LIR = core.LIR;
+    var store = core.LirStore.init(testing.allocator);
+    defer store.deinit();
+    const body_mark = store.bodyMark();
+    var layouts = try layout.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var join_ids = body_clone.JoinParamIndex.init(testing.allocator);
+    defer join_ids.deinit();
+    const loop_id = join_ids.freshJoinPoint();
+    const skip_id = join_ids.freshJoinPoint();
+
+    const start = try store.addLocal(.{ .layout_idx = .u64 });
+    const count = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const skip_limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const skip_count = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit_read = try store.addLocal(.{ .layout_idx = .u64 });
+    const next = try store.addLocal(.{ .layout_idx = .u64 });
+
+    // loop(count, limit): join skip(skip_count, skip_limit): {
+    //     count := skip_count; limit := skip_limit; jump loop
+    // }
+    // switch count { 0 => ret limit, else => {
+    //     limit_read = limit; next = count + limit_read
+    //     skip_count := next; skip_limit := limit_read; jump skip
+    // } }
+    const back = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const back_limit = try store.addCFStmt(.{ .set_local = .{ .target = limit, .value = skip_limit, .mode = .initialize_join_param, .next = back } }, .test_fixture);
+    const back_count = try store.addCFStmt(.{ .set_local = .{ .target = count, .value = skip_count, .mode = .initialize_join_param, .next = back_limit } }, .test_fixture);
+    const to_skip = try store.addCFStmt(.{ .jump = .{ .target = skip_id } }, .test_fixture);
+    const write_skip_limit = try store.addCFStmt(.{ .set_local = .{ .target = skip_limit, .value = limit_read, .mode = .initialize_join_param, .next = to_skip } }, .test_fixture);
+    const write_skip_count = try store.addCFStmt(.{ .set_local = .{ .target = skip_count, .value = next, .mode = .initialize_join_param, .next = write_skip_limit } }, .test_fixture);
+    const add = try store.addLowLevelStmt(next, .num_int_add_wrap, &.{ count, limit_read }, write_skip_count, .test_fixture);
+    const read_limit = try store.addCFStmt(.{ .assign_ref = .{ .target = limit_read, .op = .local(limit), .next = add } }, .test_fixture);
+    const done = try store.addCFStmt(.{ .ret = .{ .value = limit } }, .test_fixture);
+    const test_count = try store.addCFStmt(.{ .switch_stmt = .{ .cond = count, .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = done }}), .default_branch = read_limit } }, .test_fixture);
+    const skip = try store.addCFStmt(.{ .join = .{ .id = skip_id, .params = try store.addLocalSpan(&.{ skip_count, skip_limit }), .body = back_count, .remainder = test_count } }, .test_fixture);
+    const enter = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const enter_limit = try store.addCFStmt(.{ .set_local = .{ .target = limit, .value = start, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+    const enter_count = try store.addCFStmt(.{ .set_local = .{ .target = count, .value = start, .mode = .initialize_join_param, .next = enter_limit } }, .test_fixture);
+    const loop = try store.addCFStmt(.{ .join = .{ .id = loop_id, .params = try store.addLocalSpan(&.{ count, limit }), .body = skip, .remainder = enter_count } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = try store.addLocalSpan(&.{start}),
+        .frame_locals = try store.addLocalSpan(&.{ start, count, limit, skip_limit, skip_count, limit_read, next }),
+        .body = .some(loop),
+        .ret_layout = .u64,
+    }, .none);
+    try store.recordBodyChunk(proc, body_mark);
+
+    try passes.run(testing.allocator, &store, &layouts, .prune_join_params, null, null);
+
+    // `count` starts as `start` too, but the loop changes it, so it stays.
+    const pruned = store.getCFStmtImmediate(loop).join;
+    const params = store.getLocalSpan(pruned.params);
+    try testing.expectEqual(@as(usize, 1), params.len);
+    try testing.expectEqual(count, core.LirStore.GuardedList.at(params, 0));
+    // The loop's body starts by naming `start` as the limit.
+    const alias = store.getCFStmtImmediate(pruned.body).assign_ref;
+    try testing.expectEqual(limit, alias.target);
+    try testing.expectEqual(start, alias.op.source);
+    try testing.expectEqual(skip, alias.next);
+    // Nothing reads the skip join's limit any more, and its count is always
+    // `next`.
+    const pruned_skip = store.getCFStmtImmediate(skip).join;
+    try testing.expectEqual(@as(usize, 0), store.getLocalSpan(pruned_skip.params).len);
+    try testing.expectEqual(to_skip, store.getCFStmtImmediate(add).assign_low_level.next);
+    const skip_alias = store.getCFStmtImmediate(pruned_skip.body).assign_ref;
+    try testing.expectEqual(skip_count, skip_alias.target);
+    try testing.expectEqual(next, skip_alias.op.source);
+    try testing.expectEqual(back_count, skip_alias.next);
+    // The writes of both limits are gone.
+    try testing.expectEqual(enter, store.getCFStmtImmediate(enter_count).set_local.next);
+    try testing.expectEqual(back, store.getCFStmtImmediate(back_count).set_local.next);
 }
 
 test "LIR proc pass keeps join parameters that are read or are procedure arguments" {

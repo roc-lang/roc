@@ -2368,6 +2368,30 @@ const TestProgram = struct {
         return self.expr(.{ .call_proc = .{ .callee = .{ .lifted = callee }, .args = try self.program.addExprSpan(args) } });
     }
 
+    fn callValue(self: *TestProgram, callee: Ast.ExprId, args: []const Ast.ExprId) Allocator.Error!Ast.ExprId {
+        return self.expr(.{ .call_value = .{ .callee = callee, .args = try self.program.addExprSpan(args) } });
+    }
+
+    /// A value of `fn_id`, storing `values` in its capture slots `slots`.
+    fn fnValue(self: *TestProgram, fn_id: Ast.FnId, slots: []const Ast.LocalId, values: []const Ast.ExprId) Allocator.Error!Ast.ExprId {
+        var operands: std.ArrayList(Ast.CaptureOperand) = .empty;
+        defer operands.deinit(self.program.allocator);
+        for (slots, values) |slot, value| try operands.append(self.program.allocator, .{ .id = self.program.captureIdOfLocal(slot), .value = value });
+        return self.expr(.{ .fn_ref = .{ .fn_id = fn_id, .captures = try self.program.addCaptureOperandSpan(operands.items) } });
+    }
+
+    /// `|a| match a { A => {}, _ => {} }`.
+    fn matcher(self: *TestProgram) Allocator.Error!Ast.FnId {
+        const a = try self.local();
+        return self.function(&.{a}, &.{}, try self.matchOne(try self.ref(a), try self.tagPat("A", &.{}), try self.unit()));
+    }
+
+    /// `|a| { held: a }`.
+    fn holder(self: *TestProgram) Allocator.Error!Ast.FnId {
+        const a = try self.local();
+        return self.function(&.{a}, &.{}, try self.record("held", try self.ref(a)));
+    }
+
     fn bind(self: *TestProgram, l: Ast.LocalId) Allocator.Error!Ast.PatId {
         return self.program.addPat(.{ .ty = self.ty, .data = .{ .bind = l } });
     }
@@ -2749,6 +2773,107 @@ test "an argument the callee returns meets the caller's match" {
     var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
     try std.testing.expect(!try session.calleeConsumes(seed.oracle(), identity, .{ .kind = .arg, .index = 0 }));
     try std.testing.expect(try session.argumentCrosses(seed.oracle(), caller, &.{}, call, identity, .{ .kind = .arg, .index = 0 }));
+}
+
+test "an argument of a called function value meets what the function does with it" {
+    for ([_]bool{ true, false }) |matches| {
+        var t = try TestProgram.init(std.testing.allocator);
+        defer t.deinit();
+        const target = if (matches) try t.matcher() else try t.holder();
+        // apply(f, a) = f(a)
+        const f = try t.local();
+        const a = try t.local();
+        const apply = try t.function(&.{ f, a }, &.{}, try t.callValue(try t.ref(f), &.{try t.ref(a)}));
+        // outer(x) = { g = target; apply(g, x) }
+        const x = try t.local();
+        const g = try t.local();
+        const outer = try t.function(&.{x}, &.{}, try t.let(g, try t.fnValue(target, &.{}, &.{}), try t.call(apply, &.{ try t.ref(g), try t.ref(x) })));
+        var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+        try std.testing.expectEqual(matches, try testConsumes(&t, &seed, outer));
+    }
+}
+
+test "a function value's captured function meets the captured value it is called with" {
+    for ([_]bool{ true, false }) |matches| {
+        var t = try TestProgram.init(std.testing.allocator);
+        defer t.deinit();
+        const target = if (matches) try t.matcher() else try t.holder();
+        // step = || advance((state, {})), where the callee reads the tuple
+        const advance = try t.captureLocal();
+        const state = try t.captureLocal();
+        const step = try t.function(&.{}, &.{ advance, state }, try t.callValue(try t.ref(advance), &.{try t.ref(state)}));
+        // custom(s, f) = { step: a value of step capturing f and s }
+        const s = try t.local();
+        const f = try t.local();
+        const custom = try t.function(&.{ s, f }, &.{}, try t.record("step", try t.fnValue(step, &.{ advance, state }, &.{ try t.ref(f), try t.ref(s) })));
+        // outer(x) = custom(x, target)
+        const x = try t.local();
+        const outer = try t.function(&.{x}, &.{}, try t.call(custom, &.{ try t.ref(x), try t.fnValue(target, &.{}, &.{}) }));
+        // The step function value leaves through `outer`'s result, so only
+        // the site that built it says what `advance` is.
+        var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+        try std.testing.expectEqual(matches, try testConsumes(&t, &seed, outer));
+    }
+}
+
+test "what a called function value returns goes to its call" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const a = try t.local();
+    const identity = try t.function(&.{a}, &.{}, try t.ref(a));
+    // apply(f, b) = match f(b) { A => {}, _ => {} }
+    const f = try t.local();
+    const b = try t.local();
+    const call = try t.callValue(try t.ref(f), &.{try t.ref(b)});
+    const apply = try t.function(&.{ f, b }, &.{}, try t.matchOne(call, try t.tagPat("A", &.{}), try t.unit()));
+    const x = try t.local();
+    const outer = try t.function(&.{x}, &.{}, try t.call(apply, &.{ try t.fnValue(identity, &.{}, &.{}), try t.ref(x) }));
+    var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+    try std.testing.expect(try testConsumes(&t, &seed, outer));
+}
+
+test "a function value reached through inline frames is found where the outermost body builds it" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |matches| {
+        var t = try TestProgram.init(gpa);
+        defer t.deinit();
+        const target = if (matches) try t.matcher() else try t.holder();
+        const made = try t.function(&.{}, &.{}, try t.tag("A", &.{}));
+        // step = || advance(made()), capturing advance
+        const advance = try t.captureLocal();
+        const make_call = try t.call(made, &.{});
+        const step = try t.function(&.{}, &.{advance}, try t.callValue(try t.ref(advance), &.{make_call}));
+        // run(s) = s()
+        const s = try t.local();
+        const step_call = try t.callValue(try t.ref(s), &.{});
+        const run = try t.function(&.{s}, &.{}, step_call);
+        // outer() = run(a value of step capturing target)
+        const run_call = try t.call(run, &.{try t.fnValue(step, &.{advance}, &.{try t.fnValue(target, &.{}, &.{})})});
+        const outer = try t.function(&.{}, &.{}, run_call);
+
+        const bodies = try t.bodies(gpa);
+        defer gpa.free(bodies);
+        const index = try Index.build(gpa, &t.program, bodies);
+        defer index.deinit();
+        var session = try Session.init(gpa, index, &t.program);
+        defer session.deinit();
+        var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+        const frames = [_]RootFrame{ .{ .fn_id = run, .call_expr = run_call }, .{ .fn_id = step, .call_expr = step_call } };
+        try std.testing.expectEqual(matches, try session.resultCrosses(seed.oracle(), outer, &frames, make_call));
+    }
+}
+
+test "a function value passed on by a recursive function ends the search for what it is" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const f = try t.local();
+    const a = try t.local();
+    const again = try t.program.reserveFnSlot();
+    // again(f, a) = { f(a); again(f, a) }, and no caller names f
+    const g = try t.local();
+    try t.define(again, &.{ a, f }, &.{}, try t.let(g, try t.callValue(try t.ref(f), &.{try t.ref(a)}), try t.call(again, &.{ try t.ref(a), try t.ref(f) })));
+    var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+    try std.testing.expect(!try testConsumes(&t, &seed, again));
 }
 
 test "a deep recursive walk over a wide recursive type follows only known structure" {
