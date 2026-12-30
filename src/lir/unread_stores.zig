@@ -18,7 +18,10 @@
 //! reads the local. `Use` says how each ownership slot is read, solved over
 //! those flows until nothing changes.
 //!
-//! Then each value stored in a slot that nothing reads is replaced. The value a
+//! Then each value stored in a slot that nothing reads is replaced, except in a
+//! record a procedure gathers its own parameters into for a callee that changes
+//! one of them: that record can come back whole, and its caller then gets back
+//! every parameter in it (`param_records.zig`). The value a
 //! caller passes in a parameter of its own is replaced only when it is also
 //! consumed somewhere, since passing it costs nothing otherwise. A callee's
 //! body decides what its callers store, and never the other way around for a
@@ -31,6 +34,7 @@ const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
 const arc_read_slots = @import("arc_read_slots.zig");
+const decided_returns = @import("decided_returns.zig");
 const early_part_reads = @import("early_part_reads.zig");
 const outcome_rereads = @import("outcome_rereads.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
@@ -152,6 +156,22 @@ const Entry = struct {
     edges: collections.OptionalU32 = .none,
 };
 
+/// Notices a walk from definition to definition that goes around in a cycle,
+/// as it does from a local a loop hands on to itself: it comes back to the
+/// local remembered after as many steps as the cycle is long.
+const Trail = struct {
+    remembered: LocalId,
+    steps: usize = 0,
+
+    /// Whether the walk, now at `local`, was there before.
+    fn isCycle(self: *Trail, local: LocalId) bool {
+        if (local == self.remembered) return true;
+        self.steps += 1;
+        if (std.math.isPowerOfTwo(self.steps)) self.remembered = local;
+        return false;
+    }
+};
+
 const no_entry: u32 = std.math.maxInt(u32);
 /// `Pass.defs` entries: no definition seen, and more than one.
 const no_def: u32 = std.math.maxInt(u32);
@@ -170,7 +190,9 @@ pub fn run(
     try pass.init();
     try pass.collect();
     try pass.solve();
+    try pass.decideReturns();
     try pass.rereadOutcomes();
+    try pass.keepGathered();
     try pass.rewrite();
     try pass.readPartsEarly();
 }
@@ -197,9 +219,13 @@ const Pass = struct {
     sites: std.ArrayList(Site) = .empty,
     /// Direct calls given a product.
     calls: std.ArrayList(Call) = .empty,
+    /// Direct calls whose procedure returns their result at once.
+    returned_calls: std.ArrayList(Site) = .empty,
     /// The statement now holding each rewritten call that others were put in
     /// front of.
     moved_calls: std.AutoHashMapUnmanaged(CFStmtId, CFStmtId) = .empty,
+    /// The records that keep every value stored in them.
+    gathered: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
     work: std.ArrayList(u32) = .empty,
     /// The statements that go before the one being rewritten, and its new
     /// operands.
@@ -235,7 +261,9 @@ const Pass = struct {
         self.returned.deinit(self.allocator);
         self.sites.deinit(self.allocator);
         self.calls.deinit(self.allocator);
+        self.returned_calls.deinit(self.allocator);
         self.moved_calls.deinit(self.allocator);
+        self.gathered.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.before.deinit(self.allocator);
         self.operands.deinit(self.allocator);
@@ -472,6 +500,10 @@ const Pass = struct {
                 const params = store.getLocalSpan(callee.args);
                 const args = store.getLocalSpan(assign.args);
                 var follows = false;
+                const after = store.getCFStmtImmediate(assign.next);
+                if (after.* == .ret and after.ret.value == assign.target and decided_returns.hasOutcomes(store, self.layouts, assign.target)) {
+                    try self.returned_calls.append(self.allocator, .{ .proc = proc, .stmt = stmt_id });
+                }
                 for (0..args.len) |position| {
                     const arg = GuardedList.at(args, position);
                     const entry = try self.entryOf(arg) orelse continue;
@@ -597,6 +629,67 @@ const Pass = struct {
         }
     }
 
+    /// Where a returned call may change a part of a parameter, switch on its
+    /// result before returning it (`decided_returns.zig`).
+    fn decideReturns(self: *Pass) Allocator.Error!void {
+        var calls = std.ArrayList(decided_returns.Call).empty;
+        defer calls.deinit(self.allocator);
+        for (self.returned_calls.items) |site| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(site.proc);
+            if (BodyClone.editableProcBody(self.store, proc) == null or !self.changesParamPart(proc, site.stmt)) continue;
+            try calls.append(self.allocator, .{ .proc = proc, .stmt = site.stmt });
+        }
+        try decided_returns.run(self.allocator, self.store, self.layouts, calls.items);
+    }
+
+    /// Whether the callee of `call` may change a part of a parameter of
+    /// `proc`, which holds the call.
+    fn changesParamPart(self: *const Pass, proc: LIR.LirProcSpecId, call: CFStmtId) bool {
+        const assign = &self.store.getCFStmtImmediate(call).assign_call;
+        const callee = self.store.getProcSpecImmediate(assign.proc);
+        const callee_params = self.store.getLocalSpan(callee.args);
+        const args = self.store.getLocalSpan(assign.args);
+        for (0..@min(args.len, callee_params.len)) |position| {
+            const arg = GuardedList.at(args, position);
+            if (self.index[@backingInt(arg)] == no_entry or !self.isParamPart(proc, arg)) continue;
+            const changed = if (callee.body.get() == null)
+                arc_read_slots.publishedReads(self.store, callee, position) != @as(?u64, 0)
+            else changed: {
+                const param = self.index[@backingInt(GuardedList.at(callee_params, position))];
+                break :changed param == no_entry or self.entries.items[param].use.changed != 0;
+            };
+            if (changed) return true;
+        }
+        return false;
+    }
+
+    /// Whether `local` was read out of a parameter of `proc` that nothing else
+    /// writes.
+    fn isParamPart(self: *const Pass, proc: LIR.LirProcSpecId, local: LocalId) bool {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
+        var value = local;
+        var is_part = false;
+        var trail = Trail{ .remembered = local };
+        while (self.definition(value)) |stmt| {
+            const source = BodyClone.copiedLocal(stmt.*) orelse source: {
+                if (stmt.* != .assign_ref) return false;
+                switch (stmt.assign_ref.op.kind) {
+                    .field, .tag_payload, .tag_payload_struct => {},
+                    .local, .discriminant, .list_reinterpret, .nominal => return false,
+                }
+                is_part = true;
+                break :source stmt.assign_ref.op.source;
+            };
+            value = source;
+            if (trail.isCycle(value)) return false;
+        }
+        if (!is_part or self.defs[@backingInt(value)] != no_def) return false;
+        for (0..params.len) |index| {
+            if (GuardedList.at(params, index) == value) return true;
+        }
+        return false;
+    }
+
     /// Where a call consumes a record built for it, let the arms of its
     /// outcome read what the record was built from back out of it
     /// (`outcome_rereads.zig`).
@@ -661,6 +754,46 @@ const Pass = struct {
         return self.entries.items[target].use.map(&edge, self.store);
     }
 
+    /// Collect the records built of nothing counted but the procedure's own
+    /// parameters that a callee changes and may hand back.
+    fn keepGathered(self: *Pass) Allocator.Error!void {
+        for (self.calls.items) |call| {
+            const entry = self.entries.items[self.index[@backingInt(call.arg)]];
+            if (!entry.built or entry.use.changed == 0 or
+                !BodyClone.returnsVariants(self.layouts, self.store.getProcSpecImmediate(@fromBackingInt(call.proc)).*) or
+                !self.gathersParams(@fromBackingInt(call.proc), call.arg)) continue;
+            try self.gather(call.arg);
+        }
+    }
+
+    /// Whether `record` is built of nothing counted but parameters of `proc`,
+    /// or records of them.
+    fn gathersParams(self: *Pass, proc: LIR.LirProcSpecId, record: LocalId) bool {
+        const build = self.definition(record) orelse return false;
+        if (build.* != .assign_struct) return false;
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
+        const fields = self.store.getLocalSpan(build.assign_struct.fields);
+        for (0..fields.len) |position| {
+            const field = GuardedList.at(fields, position);
+            if (self.localKind(field) == .plain) continue;
+            const is_param = self.defs[@backingInt(field)] == no_def and for (0..params.len) |index| {
+                if (GuardedList.at(params, index) == field) break true;
+            } else false;
+            if (!is_param and !self.gathersParams(proc, field)) return false;
+        }
+        return true;
+    }
+
+    fn gather(self: *Pass, record: LocalId) Allocator.Error!void {
+        try self.gathered.put(self.allocator, record, {});
+        const fields = self.store.getLocalSpan(self.definition(record).?.assign_struct.fields);
+        for (0..fields.len) |position| {
+            const field = GuardedList.at(fields, position);
+            const build = self.definition(field) orelse continue;
+            if (build.* == .assign_struct) try self.gather(field);
+        }
+    }
+
     fn rewrite(self: *Pass) Allocator.Error!void {
         for (self.sites.items, 0..) |site, site_index| {
             try self.rewriteSite(site.stmt);
@@ -672,13 +805,7 @@ const Pass = struct {
 
     /// Declare the locals rewriting `proc_id`'s statements added.
     fn addFrameLocals(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
-        if (self.added.items.len == 0) return;
-        try self.copyOperands(self.store.getProcSpecImmediate(proc_id).frame_locals);
-        // The added locals are the store's newest, so the inventory stays
-        // sorted.
-        try self.operands.appendSlice(self.allocator, self.added.items);
-        const span = try self.store.addLocalSpan(self.operands.items);
-        self.store.getProcSpecPtr(proc_id).frame_locals = span;
+        try BodyClone.addFrameLocals(self.allocator, self.store, proc_id, self.added.items);
         self.added.clearRetainingCapacity();
     }
 
@@ -693,6 +820,7 @@ const Pass = struct {
         var stmt = self.store.getCFStmt(stmt_id);
         switch (stmt) {
             .assign_struct => |*assign| {
+                if (self.gathered.contains(assign.target)) return;
                 const target = self.index[@backingInt(assign.target)];
                 const fields = ProductFields.of(self.store, self.layouts, assign.target).?;
                 try self.copyOperands(assign.fields);
@@ -788,6 +916,7 @@ const Pass = struct {
     fn consumed(self: *const Pass, local: LocalId, param: enum { counts, does_not_count }) bool {
         var current = local;
         var slots: u64 = arc_read_slots.allSlots(self.entries.items[self.index[@backingInt(local)]].slot_count);
+        var trail = Trail{ .remembered = local };
         while (true) {
             if (self.entries.items[self.index[@backingInt(current)]].use.taken & slots != 0) return true;
             if (self.defs[@backingInt(current)] == no_def) return param == .counts;
@@ -804,6 +933,7 @@ const Pass = struct {
                 .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return false,
             }
             current = assign.op.source;
+            if (trail.isCycle(current)) return false;
         }
     }
 

@@ -3509,6 +3509,9 @@ const Certifier = struct {
         try self.settleNegativeClaims(state);
         const discriminant: u32 = witness: {
             if (state.result_witness == returned) if (state.result_discriminant.get()) |witnessed| break :witness witnessed;
+            // A switch on the result's discriminant proves it as well.
+            const value = state.valueOf(returned);
+            if (value != no_value) if (state.knownVariant(value)) |known| break :witness known;
             if (try self.applyForwardedOutcomes(state, returned)) return;
             return self.fail("outcome-specialized return lacked an exact current result discriminant witness", .{});
         };
@@ -3546,14 +3549,9 @@ const Certifier = struct {
                 if (handed_on & given != 0 or given & ~mask != 0) {
                     return self.fail("outcome {d} of a returned call hands back a parameter its caller does not", .{outcome.discriminant});
                 }
-                // Exactly the unit of the parameter, or of the record made of
-                // parameters, moved into the call, and nothing has touched it
-                // since.
-                const whole = receipt.mutations.len == 1 and switch (receipt.mutations[0]) {
-                    .balance => |mutation| mutation.value == receipt.value and mutation.before == 1 and mutation.after == 0,
-                    .claims, .repeat_claims => false,
-                };
-                if (!whole or state.balanceOf(receipt.value) != 0 or
+                // The call took one unit of the parameter, or of the record
+                // made of parameters, and the procedure is left with none.
+                if (state.balanceOf(receipt.value) != 0 or
                     !state.claimsOf(receipt.value).isEmpty() or
                     state.holderOf(receipt.value) != no_value)
                 {
@@ -3577,8 +3575,8 @@ const Certifier = struct {
         return true;
     }
 
-    /// The parameters whose entry units `value` is: itself, or the ones the
-    /// record it names was built of.
+    /// The parameters whose entry units `value` is: itself, the ones the
+    /// record it names was built of, or the ones it was stored in a record as.
     fn paramsOf(self: *const Certifier, state: *const State, value: ValueId) arc_sig.ParamMask {
         const origin = self.values.items[value].origin;
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
@@ -3589,7 +3587,7 @@ const Certifier = struct {
         for (self.param_records.records.items) |record| {
             if (state.valueOf(record.local) == value) return record.made_of;
         }
-        return 0;
+        return self.param_records.paramsIn(origin);
     }
 
     /// Whether no unit of the parameters in `mask` is left outside the record
@@ -7458,22 +7456,7 @@ const Certifier = struct {
     /// other discriminant. In particular a later residual-release switch
     /// must not inspect a payload whose arm was already ruled out.
     fn soleDefaultVariant(self: *Certifier, value: ValueId, branches: anytype) Allocator.Error!?u32 {
-        const layout = self.layouts.getLayout(self.store.getLocal(self.values.items[value].origin).layout_idx);
-        if (layout.tag != .tag_union) return null;
-        const n = self.layouts.getTagUnionInfo(layout).variants.len;
-        if (n == 0 or branches.len != n - 1) return null;
-        if (n == 2) {
-            const arm = GuardedList.at(branches, 0).value;
-            return if (arm < 2) @intCast(1 - arm) else null;
-        }
-        var remaining = try std.DynamicBitSetUnmanaged.initFull(self.allocator, n);
-        defer remaining.deinit(self.allocator);
-        for (0..branches.len) |i| {
-            const arm = GuardedList.at(branches, i).value;
-            if (arm >= n or !remaining.isSet(@intCast(arm))) return null;
-            remaining.unset(@intCast(arm));
-        }
-        return @intCast(remaining.findFirstSet().?);
+        return arc_solve.soleDefaultVariant(self.allocator, self.layouts, self.store.getLocal(self.values.items[value].origin).layout_idx, branches);
     }
 
     /// Reading a variant's payload proves the tag union `value` holds that

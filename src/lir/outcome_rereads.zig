@@ -140,15 +140,7 @@ fn runProc(
     pass.order.join_entry = .keeps_params;
     try pass.collectAliases(builds[0].proc);
     for (sites.items) |site| try pass.rereadAt(site);
-    if (pass.added.items.len == 0) return;
-    // The added locals are the store's newest, so the inventory stays sorted.
-    var frame = std.ArrayList(LocalId).empty;
-    defer frame.deinit(allocator);
-    const locals = store.getLocalSpan(store.getProcSpecImmediate(builds[0].proc).frame_locals);
-    for (0..locals.len) |index| try frame.append(allocator, GuardedList.at(locals, index));
-    try frame.appendSlice(allocator, pass.added.items);
-    const span = try store.addLocalSpan(frame.items);
-    store.getProcSpecPtr(builds[0].proc).frame_locals = span;
+    try BodyClone.addFrameLocals(allocator, store, builds[0].proc, pass.added.items);
 }
 
 const Pass = struct {

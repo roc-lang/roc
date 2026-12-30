@@ -513,10 +513,7 @@ const Pass = struct {
     /// its outcomes, which are the variants of the tag union it returns.
     fn canHandBack(self: *const Pass, local: LocalId) bool {
         const proc = self.store.getProcSpec(self.proc);
-        if (proc.dyn_result == .none) {
-            const result = self.layouts.getLayout(proc.ret_layout);
-            if (result.tag != .tag_union or self.layouts.getTagUnionInfo(result).variants.len < 2) return false;
-        }
+        if (!BodyClone.returnsVariants(self.layouts, proc)) return false;
         const params = self.store.getLocalSpan(proc.args);
         for (0..GuardedList.borrowLen(params)) |index| {
             if (GuardedList.at(params, index) == local) return true;

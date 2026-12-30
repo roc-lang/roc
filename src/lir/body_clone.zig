@@ -965,6 +965,19 @@ pub fn localIdLessThan(_: void, a: LocalId, b: LocalId) bool {
     return @backingInt(a) < @backingInt(b);
 }
 
+/// Add `locals`, the store's newest, to the frame of `proc_id`. The inventory
+/// stays sorted.
+pub fn addFrameLocals(allocator: Allocator, store: *LirStore, proc_id: LIR.LirProcSpecId, locals: []const LocalId) Allocator.Error!void {
+    if (locals.len == 0) return;
+    const old = store.getLocalSpan(store.getProcSpecImmediate(proc_id).frame_locals);
+    const merged = try allocator.alloc(LocalId, old.len + locals.len);
+    defer allocator.free(merged);
+    for (merged[0..old.len], 0..) |*local, index| local.* = GuardedList.at(old, index);
+    @memcpy(merged[old.len..], locals);
+    const span = try store.addLocalSpan(merged);
+    store.getProcSpecPtr(proc_id).frame_locals = span;
+}
+
 /// The body of a proc these passes may rewrite, or null when the proc has no
 /// body of its own to clone: a hosted proc's implementation comes from the
 /// host, and a non-Roc ABI proc's calling convention is fixed by its boundary.
@@ -972,6 +985,14 @@ pub fn rewritableProcBody(store: *const LirStore, proc_id: LIR.LirProcSpecId) ?C
     const proc = store.getProcSpecImmediate(proc_id);
     if (proc.hosted.get() != null or proc.abi != .roc) return null;
     return proc.body.get();
+}
+
+/// Whether the results of `proc` are one of several variants, so that what it
+/// leaves of its parameters can depend on which one comes back.
+pub fn returnsVariants(layouts: *const layout_mod.Store, proc: LIR.LirProcSpec) bool {
+    if (proc.dyn_result != .none) return true;
+    const result = layouts.getLayout(proc.ret_layout);
+    return result.tag == .tag_union and layouts.getTagUnionInfo(result).variants.len >= 2;
 }
 
 /// The body of a proc whose statements a pass may change without changing what

@@ -1978,7 +1978,35 @@ const OutcomeWalkState = struct {
     /// The returned local `discriminant` describes. Meaningful only while
     /// `discriminant` is present, and zero otherwise.
     witness: u32,
+
+    /// The returned local `result` holds variant `variant` from here on.
+    fn witnessResult(self: *OutcomeWalkState, result: LIR.LocalId, variant: u32) void {
+        self.discriminant = .some(variant);
+        self.witness = @backingInt(result);
+    }
 };
+
+/// The one variant of a tag union with layout `layout_idx` that no arm in
+/// `branches` names, which is then the variant of the default arm, or null when
+/// there is no such single variant.
+pub fn soleDefaultVariant(allocator: Allocator, layouts: *const layout_mod.Store, layout_idx: layout_mod.Idx, branches: anytype) Allocator.Error!?u32 {
+    const layout = layouts.getLayout(layout_idx);
+    if (layout.tag != .tag_union) return null;
+    const n = layouts.getTagUnionInfo(layout).variants.len;
+    if (n == 0 or branches.len != n - 1) return null;
+    if (n == 2) {
+        const arm = GuardedList.at(branches, 0).value;
+        return if (arm < 2) @intCast(1 - arm) else null;
+    }
+    var remaining = try std.DynamicBitSetUnmanaged.initFull(allocator, n);
+    defer remaining.deinit(allocator);
+    for (0..branches.len) |i| {
+        const arm = GuardedList.at(branches, i).value;
+        if (arm >= n or !remaining.isSet(@intCast(arm))) return null;
+        remaining.unset(@intCast(arm));
+    }
+    return @intCast(remaining.findFirstSet().?);
+}
 
 /// One walk state a statement was entered with; `next` chains the other
 /// states of the same statement.
@@ -2631,6 +2659,9 @@ const OutcomeSolver = struct {
     /// The outcomes some return can hand the parameter back on in more than one
     /// way, and so in none.
     unkept_discriminants: std.ArrayList(u32) = .empty,
+    /// Whether the procedure solved last makes a call whose callee hands
+    /// nothing back yet, and might once it owns more of its parameters.
+    awaits_rows: bool = false,
     returned_locals: collections.DenseMap(LIR.LocalId, void),
     joins: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
     view_source: collections.DenseMap(LIR.LocalId, LIR.LocalId),
@@ -2836,7 +2867,10 @@ const OutcomeSolver = struct {
     fn noteContinuation(self: *OutcomeSolver, facts: OutcomeFacts, proc_id: LIR.LirProcSpecId, stmt_id: LIR.CFStmtId) SolveError!void {
         const call = self.store.getCFStmtImmediate(stmt_id).assign_call;
         const span = self.rowsForCall(facts, proc_id, call.proc);
-        if (span.isEmpty()) return;
+        if (span.isEmpty()) {
+            if (body_clone.returnsVariants(self.layouts, self.store.getProcSpecImmediate(call.proc).*)) self.awaits_rows = true;
+            return;
+        }
         const next = self.store.getCFStmtImmediate(call.next);
         if (next.* == .ret) {
             if (next.ret.value != call.target or facts.replacesFrame(proc_id, stmt_id)) return;
@@ -2973,10 +3007,7 @@ const OutcomeSolver = struct {
         const seen_states = &self.seen_states;
         const proc = store.getProcSpec(proc_id);
         const body = proc.arcBody() orelse return null;
-        if (proc.dyn_result == .none) {
-            const ret_layout = layouts.getLayout(proc.ret_layout);
-            if (ret_layout.tag != .tag_union or layouts.getTagUnionInfo(ret_layout).variants.len < 2) return null;
-        }
+        if (!body_clone.returnsVariants(layouts, proc)) return null;
 
         // Each callee this reaches solves its own callees before itself, so
         // this enters no solve while its scratch is in use.
@@ -3016,6 +3047,7 @@ const OutcomeSolver = struct {
 
         self.continuations.clearRetainingCapacity();
         self.forwards.clearRetainingCapacity();
+        self.awaits_rows = false;
 
         try followReturnedCopies(allocator, store, proc_stmts, returned_locals);
 
@@ -3163,6 +3195,7 @@ const OutcomeSolver = struct {
                         // The positions given the parameter's unit, or what
                         // was read out of it.
                         var given: arc_sig.ParamMask = 0;
+                        var given_arg: ?LIR.LocalId = null;
                         var operands_from_param: usize = 0;
                         for (0..GuardedList.borrowLen(args)) |position| {
                             const arg = GuardedList.at(args, position);
@@ -3173,6 +3206,7 @@ const OutcomeSolver = struct {
                             if (from_param) {
                                 // An untracked position hands nothing back.
                                 given |= arc_sig.paramBit(position) orelse 0;
+                                given_arg = arg;
                                 if (arc_sig.paramBit(position) == null) next_state.unit = .spent;
                             }
                             if (!active.consume(&next_state, arg)) {
@@ -3189,10 +3223,14 @@ const OutcomeSolver = struct {
                                     const rows = self.rowsOf(decided.rows);
                                     const result_switch = store.getCFStmtImmediate(decided.result_switch).switch_stmt;
                                     const branches = store.getCFSwitchBranches(result_switch.branches);
+                                    // An arm that returns the result knows
+                                    // which outcome it returns.
+                                    const witnesses = returned_locals.contains(assign.target);
                                     for (0..GuardedList.borrowLen(branches)) |index| {
                                         const branch = GuardedList.at(branches, index);
                                         const mask = arc_sig.outcomeMaskForValue(rows, branch.value) orelse 0;
                                         var arm = next_state;
+                                        if (witnesses) if (std.math.cast(u32, branch.value)) |variant| arm.witnessResult(assign.target, variant);
                                         if (comes_back and given & ~mask == 0) {
                                             arm.unit = walk.unit;
                                             arm.record = walk.record;
@@ -3201,6 +3239,9 @@ const OutcomeSolver = struct {
                                     }
                                     const mask = arc_sig.defaultOutcomeMask(rows, branches) orelse 0;
                                     var arm = next_state;
+                                    if (witnesses) {
+                                        if (try soleDefaultVariant(allocator, layouts, store.getLocal(assign.target).layout_idx, branches)) |variant| arm.witnessResult(assign.target, variant);
+                                    }
                                     if (comes_back and given & ~mask == 0) {
                                         arm.unit = walk.unit;
                                         arm.record = walk.record;
@@ -3216,7 +3257,7 @@ const OutcomeSolver = struct {
                                     const whole = given != 0 and operands_from_param == 1 and next_state.unit == .spent;
                                     if (given != 0) {
                                         forward.given |= param_bit;
-                                        if (whole) forward.params_at[@ctz(given)] = if (walk.unit == .carried) self.records.madeOf(@fromBackingInt(walk.record.get().?)) else param_bit;
+                                        if (whole) forward.params_at[@ctz(given)] = if (walk.unit == .carried) self.records.paramsIn(given_arg.?) else param_bit;
                                     }
                                     for (self.rowsOf(forward.rows)) |row| {
                                         const unit: EntryUnit = if (comes_back and whole and given & ~row.restituted_params == 0) .present else next_state.unit;
@@ -5891,8 +5932,8 @@ const HandedBackParams = struct {
         consumed: u64 = 0,
         /// Whether the parameter was found to gain nothing from being handed
         /// back: no caller can use its argument again, or the procedure leaves
-        /// it untouched on no outcome. Demands only add consumptions, so
-        /// neither ever changes.
+        /// it untouched on no outcome, whatever its callees come to hand back.
+        /// Demands only add consumptions, so neither ever changes.
         never_handed_back: bool = false,
     };
 
@@ -6193,7 +6234,7 @@ fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params:
                 const bit = arc_sig.paramBit(position).?;
                 const untouched = try outcomes.solveProc(.{ .solver = solver }, @fromBackingInt(proc_index), solver.proc_stmts.of(proc_index), bit) orelse 0;
                 if ((untouched & bit) == 0) {
-                    container.never_handed_back = true;
+                    container.never_handed_back = !outcomes.awaits_rows;
                     continue;
                 }
                 if (owns_parts) {

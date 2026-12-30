@@ -154,6 +154,13 @@ pub fn madeOf(self: *const ParamRecords, local: LocalId) ParamMask {
     return if (name.fields != null and name.definitions == 1) name.made_of else 0;
 }
 
+/// The parameters whose units the value of `local` is, as a parameter, a record
+/// made of them, or what was read out of one. Zero when it is none of these.
+pub fn paramsIn(self: *const ParamRecords, local: LocalId) ParamMask {
+    const name = self.names.get(local) orelse return 0;
+    return if (name.definitions == 1) name.made_of else 0;
+}
+
 /// Whether `stmt` reads a field of a record back into the name it was stored
 /// under, which then holds the value it held before.
 pub fn restores(self: *const ParamRecords, store: *const LirStore, stmt: CFStmtId) bool {

@@ -245,16 +245,7 @@ const Pass = struct {
     }
 
     fn appendFrameLocals(self: *Pass, proc_id: LIR.LirProcSpecId) ResourceError!void {
-        const old = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).frame_locals);
-        const old_len = GuardedList.borrowLen(old);
-        const merged = try self.allocator.alloc(LocalId, old_len + self.fresh.items.len);
-        defer self.allocator.free(merged);
-        for (0..old_len) |index| merged[index] = GuardedList.at(old, index);
-        // Fresh locals are the store's newest, so appending them keeps the
-        // inventory sorted.
-        @memcpy(merged[old_len..], self.fresh.items);
-        const span = try self.store.addLocalSpan(merged);
-        self.store.getProcSpecPtr(proc_id).frame_locals = span;
+        try body_clone.addFrameLocals(self.allocator, self.store, proc_id, self.fresh.items);
     }
 
     fn rewriteCandidate(self: *Pass, stmt_id: CFStmtId) ResourceError!bool {

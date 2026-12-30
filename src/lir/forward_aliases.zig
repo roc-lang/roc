@@ -96,6 +96,8 @@ const Pass = struct {
     sources: collections.DenseMap(LocalId, LocalId),
     /// Each forwarded alias's definition, and the statement after it.
     deleted: collections.DenseMap(CFStmtId, CFStmtId),
+    /// The writes that store in a join parameter what it holds.
+    handed_on: std.ArrayList(CFStmtId) = .empty,
     operands: std.ArrayList(LocalId) = .empty,
 
     fn deinit(self: *Pass) void {
@@ -107,6 +109,7 @@ const Pass = struct {
         self.param_writes.deinit();
         self.sources.deinit();
         self.deleted.deinit();
+        self.handed_on.deinit(self.allocator);
         self.operands.deinit(self.allocator);
     }
 
@@ -123,11 +126,11 @@ const Pass = struct {
             try self.stmts.append(self.allocator, stmt_id);
             try self.note(stmt_id);
         }
-        try self.defineParams(proc_id);
-        if (self.aliases.items.len == 0) return;
-
         self.sources.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
+        try self.defineParams(proc_id);
+        if (self.aliases.items.len == 0 and self.deleted.count() == 0) return;
+
         self.snapshots.clearRetainingCapacity();
         for (self.aliases.items) |stmt_id| {
             const alias = store.getCFStmtImmediate(stmt_id).assign_ref;
@@ -142,9 +145,10 @@ const Pass = struct {
         try self.forwardSnapshots(proc_id);
     }
 
-    /// Take each parameter only one statement gives a value off its join. Every
-    /// entry that does not write it hands on what it holds, so every read of it
-    /// follows that statement.
+    /// Take each parameter only one statement gives a value off its join, or
+    /// only the procedure's caller. An entry that does not write it hands on
+    /// what it holds, and so does one that writes an alias of it, so every read
+    /// of it follows that statement.
     fn defineParams(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
         const store = self.store;
         if (self.joins.items.len == 0) return;
@@ -162,13 +166,33 @@ const Pass = struct {
         if (self.param_writes.count() == 0) return;
         const args = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
         for (0..args.len) |index| {
-            if (self.param_writes.getPtr(GuardedList.at(args, index))) |param| param.* = .many;
+            if (self.param_writes.getPtr(GuardedList.at(args, index))) |param| param.* = if (param.* == .unwritten) .caller else .many;
         }
+        for (self.aliases.items) |stmt_id| {
+            const alias = store.getCFStmtImmediate(stmt_id).assign_ref;
+            if (self.writes[@backingInt(alias.target)] == .once) try self.sources.put(alias.target, alias.op.source);
+        }
+        self.handed_on.clearRetainingCapacity();
         for (self.stmts.items) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .join) continue;
+            if (stmt.* == .set_local) {
+                const write = stmt.set_local;
+                if (self.param_writes.contains(write.target) and self.named(write.value) == write.target) {
+                    try self.handed_on.append(self.allocator, stmt_id);
+                    continue;
+                }
+            }
             var writer = ParamWriter{ .pass = self, .stmt = stmt_id };
             BodyClone.forEachStmtDef(store, stmt.*, &writer, ParamWriter.note);
+        }
+        self.sources.clearRetainingCapacity();
+        for (self.handed_on.items) |stmt_id| {
+            const write = store.getCFStmtImmediate(stmt_id).set_local;
+            switch (self.param_writes.get(write.target).?) {
+                .by, .caller => try self.deleted.put(stmt_id, write.next),
+                .unwritten, .many => {},
+            }
         }
         for (self.joins.items) |join_stmt| {
             var stmt = store.getCFStmt(join_stmt);
@@ -177,7 +201,11 @@ const Pass = struct {
             for (0..params.len) |index| {
                 const param = GuardedList.at(params, index);
                 const written = self.param_writes.get(param) orelse ParamWrite.many;
-                if (written == .by) try self.defineOnce(param, written.by) else try self.operands.append(self.allocator, param);
+                switch (written) {
+                    .by => |definition| try self.defineOnce(param, definition),
+                    .caller => self.writes[@backingInt(param)] = .none,
+                    .unwritten, .many => try self.operands.append(self.allocator, param),
+                }
             }
             if (self.operands.items.len == params.len) continue;
             stmt.join.params = try store.addLocalSpan(self.operands.items);
@@ -209,6 +237,9 @@ const Pass = struct {
     const ParamWrite = union(enum) {
         unwritten,
         by: CFStmtId,
+        /// It is a parameter of the procedure as well, and nothing in the
+        /// procedure gives it another value.
+        caller,
         many,
     };
 
