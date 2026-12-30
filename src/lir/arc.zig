@@ -13679,7 +13679,9 @@ test "RC owned complete payload takes only the enclosing record slot" {
         _ = try f.addProc(&.{}, try f.assignFreshStr(text, try f.assignFreshStr(sibling, body)), .str);
         try f.run();
         try testing.expectEqual(@as(usize, @intFromBool(reads_old_tag)), f.countRc(extracted, .incref));
-        if (!reads_old_tag) try testing.expectEqual(@as(usize, 0), f.countAllIncrefs());
+        // The string the function returns is borrowed out of the record until
+        // the return, which retains it.
+        if (!reads_old_tag) try testing.expectEqual(f.countRc(later, .incref), f.countAllIncrefs());
     };
 }
 
@@ -13687,7 +13689,7 @@ test "RC record inside a parameter's unions gives up one list and releases the o
     // take(p): pick = p.0, a union around a record of two lists, or a union
     // around that union; list = the record's first list; ret mutate(list).
     // With `whole_arm`, that runs only for one tag of pick, and the other tag
-    // passes p whole to a call.
+    // passes p whole to a call that borrows it.
     for ([_]bool{ false, true }) |whole_arm| for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |owned| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
@@ -13716,7 +13718,15 @@ test "RC record inside a parameter's unions gives up one list and releases the o
         const after_pick = if (whole_arm) after_pick: {
             const tag = try f.local(.u32);
             const other = try f.local(f.list_i64);
-            const use_param = try f.assignCall(other, &.{param}, try f.ret(other));
+            const observed = try f.local(param_layout);
+            const answer = try f.local(.i64);
+            const observer = try f.addProc(&.{observed}, try f.expectStmt(observed, try f.assignI64(answer, 0, try f.ret(answer))), .i64);
+            const use_param = try f.store.addCFStmt(.{ .assign_call = .{
+                .target = try f.local(.i64),
+                .proc = observer,
+                .args = try f.span(&.{param}),
+                .next = try f.assignCall(other, &.{}, try f.ret(other)),
+            } }, .test_fixture);
             break :after_pick try f.assignDiscriminant(tag, pick, try f.switchStmt(tag, read_inner, use_param, null));
         } else read_inner;
         const take = try f.addProc(&.{param}, try f.assignRefField(pick, param, 0, after_pick), f.list_i64);
