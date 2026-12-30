@@ -18345,6 +18345,42 @@ test "issue 13871 an iterator chosen by a branch is consumed by loops that call 
         \\main : List(U64), U64 -> U64
         \\main = |list, k| deltas(list.iter().keep_if(|x| x > k)).fold(0, |a, b| a * 3 + b)
         },
+        .{ .name = "a custom iterator that skips items with a loop and returns from it", .source =
+        \\from : Iter(U64), U64 -> Iter(U64)
+        \\from = |items, k| Iter.custom(items, Err(Unknown), |start| {
+        \\    var $rest = start
+        \\    while Bool.True {
+        \\        match $rest.next() {
+        \\            One({ item, rest }) => {
+        \\                if item > k { return Ok((item, rest)) }
+        \\                $rest = rest
+        \\            }
+        \\            Skip({ rest }) => { $rest = rest }
+        \\            Done => { return Err(NoMore) }
+        \\        }
+        \\    }
+        \\})
+        \\
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| from(list.iter().map(|x| x * 3), k).fold(0, |a, b| a * 3 + b)
+        },
+        .{ .name = "a custom iterator whose recursive step returns early", .source =
+        \\from : Iter(U64), U64 -> Iter(U64)
+        \\from = |items, k| Iter.custom(items, Err(Unknown), |start| skip(start, k))
+        \\
+        \\skip : Iter(U64), U64 -> Try((U64, Iter(U64)), [NoMore])
+        \\skip = |rest, k| match rest.next() {
+        \\    One({ item, rest: after }) => {
+        \\        if item > k { return Ok((item, after)) }
+        \\        skip(after, k)
+        \\    }
+        \\    Skip({ rest: after }) => skip(after, k)
+        \\    Done => Err(NoMore)
+        \\}
+        \\
+        \\main : List(U64), U64 -> U64
+        \\main = |list, k| from(list.iter().map(|x| x * 3), k).fold(0, |a, b| a * 3 + b)
+        },
     };
 
     for (cases) |case| {
@@ -18404,6 +18440,53 @@ test "issue 13871 dividing a call by its branching argument keeps the arguments'
     try std.testing.expectEqual(eval.RuntimeHostEnv.Termination.returned, divided_run.termination);
     try std.testing.expectEqual(@as(usize, 8), divided_run.events.len);
     try expectRecordedRunsEqual(plain_run, divided_run);
+}
+
+test "issue 13871 an inlined body that repeats and returns early runs its effects in order" {
+    const source =
+        \\seen : U64 -> U64
+        \\seen = |x| {
+        \\    dbg x
+        \\    x
+        \\}
+        \\
+        \\skip : (List(U64), U64, U64) -> Try((U64, (List(U64), U64, U64)), [NoMore])
+        \\skip = |(list, i, previous)| {
+        \\    item = list.get(i) ? |_| NoMore
+        \\    var $tries = 0
+        \\    while $tries < 2 {
+        \\        if seen(item + $tries) == 12 { return Ok((seen(100), (list, i + 1, item))) }
+        \\        $tries = $tries + 1
+        \\    }
+        \\    if item > previous { return Ok((item, (list, i + 1, item))) }
+        \\    skip((list, i + 1, previous + 1))
+        \\}
+        \\
+        \\run : List(U64) -> U64
+        \\run = |list| Iter.custom((list, 0, 4), Err(Unknown), skip).fold(0, |a, b| a * 3 + seen(b))
+        \\
+        \\main : U64
+        \\main = {
+        \\    dbg run([5, 1, 11, 2, 12, 9, 40])
+        \\    dbg run([])
+        \\    0
+        \\}
+    ;
+    const allocator = std.testing.allocator;
+
+    var plain = try lowerModuleWithOptions(allocator, source, .none, .{});
+    defer plain.deinit(allocator);
+    var inlined = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    defer inlined.deinit(allocator);
+    try expectReachableProcShapeFieldEqual(allocator, &inlined.lowered, "erased_call_count", 0);
+
+    var plain_run = try runLoweredWithHostEvents(allocator, &plain.lowered);
+    defer plain_run.deinit(allocator);
+    var inlined_run = try runLoweredWithHostEvents(allocator, &inlined.lowered);
+    defer inlined_run.deinit(allocator);
+    try std.testing.expectEqual(eval.RuntimeHostEnv.Termination.returned, inlined_run.termination);
+    try std.testing.expect(plain_run.events.len > 12);
+    try expectRecordedRunsEqual(plain_run, inlined_run);
 }
 
 /// How many additions that check for overflow the program holds, reachable

@@ -1349,16 +1349,18 @@ const CopyRewriter = struct {
 const testing = std.testing;
 const PruneJoinParams = @import("prune_join_params.zig");
 
-/// Runs procedures made of the statements `TestLoop` builds.
-const TestRun = struct {
+/// Runs procedures made of the statements `TestLoop` builds, for tests.
+pub const TestRun = struct {
     /// What the procedure returned.
     value: u64,
     /// Switches it executed.
     tests: usize,
 
-    const Error = Allocator.Error || error{ ReadsUnwritten, JumpsOutOfScope };
+    /// Why a procedure could not be run.
+    pub const Error = Allocator.Error || error{ ReadsUnwritten, JumpsOutOfScope };
 
-    fn of(store: *const LirStore, proc: LIR.LirProcSpecId) Error!TestRun {
+    /// Run `proc`, which takes no arguments, to its `ret`.
+    pub fn of(store: *const LirStore, proc: LIR.LirProcSpecId) Error!TestRun {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         // The joins around each statement, as the chain of their statements.

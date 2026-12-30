@@ -17117,52 +17117,6 @@ fn pushExprSpanSearch(allocator: Allocator, program: *const Ast.Program, span: A
     for (0..exprs.len) |index| try stack.append(allocator, .{ .expr = GuardedList.at(exprs, index) });
 }
 
-fn exprCallsFn(allocator: Allocator, program: *const Ast.Program, expr_id: Ast.ExprId, fn_id: Ast.FnId) Allocator.Error!bool {
-    const Search = struct {
-        program: *const Ast.Program,
-        fn_id: Ast.FnId,
-
-        pub fn visitExpr(search: @This(), id: Ast.ExprId, _: *std.ArrayList(Ast.ExprChild)) Allocator.Error!Ast.ExprSearch {
-            return switch (search.program.getExpr(id).data) {
-                .comptime_value => .skip,
-                .lambda, .def_ref, .fn_def => Common.invariant("pre-lift function expression reached recursive-call scan"),
-                .call_proc => |call| if (Ast.localDirectCallee(call) == search.fn_id) .found else .descend,
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .fn_ref, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => .descend,
-            };
-        }
-
-        pub fn visitStmt(_: @This(), _: Ast.StmtId, _: *std.ArrayList(Ast.ExprChild)) Allocator.Error!Ast.ExprSearch {
-            return .descend;
-        }
-    };
-    return Ast.anyExpr(allocator, program, expr_id, Search{ .program = program, .fn_id = fn_id });
-}
-
-fn exprSpanCallsFn(allocator: Allocator, program: *const Ast.Program, span: Ast.Span(Ast.ExprId), fn_id: Ast.FnId) Allocator.Error!bool {
-    const exprs = program.exprSpan(span);
-    for (0..exprs.len) |index| {
-        if (try exprCallsFn(allocator, program, GuardedList.at(exprs, index), fn_id)) return true;
-    }
-    return false;
-}
-
-fn captureOperandSpanCallsFn(allocator: Allocator, program: *const Ast.Program, span: Ast.Span(Ast.CaptureOperand), fn_id: Ast.FnId) Allocator.Error!bool {
-    const operands = program.captureOperandSpan(span);
-    for (0..operands.len) |index| {
-        if (try exprCallsFn(allocator, program, GuardedList.at(operands, index).value, fn_id)) return true;
-    }
-    return false;
-}
-
-fn stmtCallsFn(allocator: Allocator, program: *const Ast.Program, stmt_id: Ast.StmtId, fn_id: Ast.FnId) Allocator.Error!bool {
-    return switch (program.getStmt(stmt_id)) {
-        .let_ => |let_| exprCallsFn(allocator, program, let_.value, fn_id),
-        .expr, .expect, .dbg => |expr| exprCallsFn(allocator, program, expr, fn_id),
-        .return_ => |ret| exprCallsFn(allocator, program, ret.value, fn_id),
-        .uninitialized, .crash, .checked_error => false,
-    };
-}
-
 fn exprContainsReturn(allocator: Allocator, program: *const Ast.Program, expr_id: Ast.ExprId) Allocator.Error!bool {
     const Search = struct {
         program: *const Ast.Program,

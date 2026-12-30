@@ -14851,6 +14851,35 @@ stops fusing at the first adapter two of whose steps lead to one step of its
 source. A jump to a join that is still collecting its jump sites is not
 crossed, because the sites decide that join's parameters.
 
+Every other expression that transfers control instead of computing a value (a
+crash, or the end of a block that has already left) crosses the same way.
+
+A body SpecConstr inlines delivers every value it returns to the place the
+call's value goes (`DeliveredBodyTask`). Each `return` becomes a jump to a join
+of its own that wraps the cloned body: the join's parameters are the leaves of
+the returned value, and its body is that value rebuilt from them. The body's
+own value and each returned value are then arms like those of any emitted case.
+A distribution reads each one's known structure, and what it adds to a returned
+value lands in the join's body, outside any loop the `return` left, so a
+`break` or `continue` it holds keeps its target. A body with no `return` has no
+join and its bindings stay with its caller's. A callable worker's body is not
+inlined, so its `return`s stay returns. An iterator step that finds its next
+item with a loop and returns it from there fuses on this rule: a call would
+need the iterator's whole state in memory.
+
+A function that calls itself only where it returns is inlined with its body
+repeated in place (`RepeatedBodyTask`, `FnPlan.repeats_in_place`): it returns
+its body's value and the operand of each `return`, every self call must be in
+tail position of one of those, and each must have the function's own argument
+and result types and pass its captures unchanged. The body is first cloned
+against the call's own values, and self calls inline again there, so a
+recursion over a known finite structure leaves no loop. If a self call remains,
+that clone is discarded, and the body becomes the body of a join whose
+parameters are the leaves of the arguments' shapes. The call and each self call
+jump to it. As with a loop, a leaf that some self call cannot supply is demoted
+to an opaque parameter and the clone repeated. An iterator step that skips
+items by calling itself fuses on this rule.
+
 Call-pattern specialization may also expose a tail-recursive worker whose
 entire specialized ABI is scalar even though its only external call remains in
 the function that initiated specialization. When such a generated worker has
@@ -14861,8 +14890,9 @@ capture operands become join parameters, the external call becomes the initial
 jump, and tail self calls become back-edge jumps. This is a code-motion proof,
 not a size heuristic: one external use proves the body is not duplicated, and
 the syntactic tail-position proof preserves the recursive control boundary.
-Workers with procedure-relative early `return`s remain procedures until return
-continuations are explicit in the lifted IR. Localizing after worker creation
+Workers with procedure-relative early `return`s remain procedures: their body
+moves into the caller as it stands, where a `return` would leave the caller.
+Localizing after worker creation
 lets iterator clients retain the scalar ABI specialization already computed by
 the general call-pattern machinery, so an enclosing fold can contain the same
 self-contained scalar loop as a source loop without changing iterator runtime
@@ -30828,6 +30858,19 @@ the join's body. A parameter that has another definition besides its writes,
 may be uninitialized, belongs to two joins, or is dynamic is not a candidate.
 This is solved before marking, since an alias needs the value and not what was
 written.
+
+Pruning ends by giving a loop and the loop its body starts with one head
+(`src/lir/merge_loop_heads.zig`). An iterator step that skips items with a loop
+of its own, inlined into the loop consuming the iterator, begins the consuming
+loop's body, and each loop would hold the iterator's state in parameters of its
+own and move it to the other's. A hand-written loop has one head that a skipped
+item and a used one both go back to. The rewrite applies when every parameter
+of the inner loop starts as a parameter of the outer one, so entering the inner
+loop computes nothing: jumps to the outer loop write the inner loop's
+parameters, and jumps to the inner loop go to the outer one's head and leave
+the outer loop's remaining parameters as they are. An outer parameter only the
+inner loop's entry read is gone. An inner loop with a starting value of its own,
+like the index of a nested loop over columns, keeps its head.
 
 The builtins compute an iterator's length with wrapping arithmetic wherever a
 guard or the values' ranges already rule out overflow, because arithmetic that
