@@ -19147,10 +19147,19 @@ This admits ordinary recursive equality without making acceptance depend on
 which operand first identifies the named type. A repeated state that still needs
 type inference when inference finishes, or needs evidence not determined by its
 callable, remains a recursive-dispatch error: `settleDispatchRepeats` rejects
-each repeat still waiting and each closed state with a variable neither concrete
+each repeat still waiting and each closed state with a type neither concrete
 nor quantified. A quantified variable needs no more inference, since each
 instantiation supplies it, so a method that never returns closes with its result
-quantified, as a plain `loop = |x| loop(x)` does. Inspection's use of an override
+quantified, as a plain `loop = |x| loop(x)` does. An uncommitted record tail, an
+undetermined field kind, and a tag row's remainder that closing the row decides
+are not types inference still has to find: each is what is left of a record or
+tag union whose type is otherwise known, no use is left to change it, and it
+commits when the module finishes (Uncommitted Record Tails, Field Kinds, Value
+Rows: Uses Share One Row). The state and its ancestor hold the same one, so it
+commits alike in both. A recursive method that returns the constant
+`empty = { s: "a" }` therefore closes whether or not `empty` is annotated, and
+so does a constant whose value passes a record or a tag through one
+(`Check.dispatchStateIsSettled`). Inspection's use of an override
 (Inspect Overrides) is a function `T -> Str` called at every instantiation of
 its owner, so every variable a requirement of that use exposes counts as
 quantified, as it would in the body of a function making the same call. Target selection is also rejected when it re-enters an
@@ -21531,7 +21540,7 @@ Other solved-graph mutations:
   reuses that selected method instance through ordinary unification. A dedicated
   scheme-use record authorizes its finite recursive evidence recipe. States equal
   only up to renaming, hidden requirements, and growing states do not qualify,
-  and a closed state whose variables finish neither concrete nor quantified is
+  and a closed state left with a type neither concrete nor quantified is
   rejected.
 - structural-origin retirement (`retiredRequirementCallableUnified`,
   `unifyEquivalentGeneralizedCallables` committed probe)—policy: Pending

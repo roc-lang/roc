@@ -61177,11 +61177,14 @@ fn dispatchStateRepeatsRowLabel(self: *Self, dispatcher_var: Var, constraint_fn_
 /// constraints) holds what `sought` names. A `repeated_label` is a row
 /// `rowChainRepeatsLabel` accepts. `deduplication_work` is such a row or an
 /// identity with more than one constraint, and leaves out every class the
-/// store records as settled, which holds and reaches neither.
+/// store records as settled, which holds and reaches neither. `undecided_type`
+/// is an undetermined type that no scheme quantifies. A record's uncommitted
+/// tail, a field's undetermined kind and a tag row's remainder that closing
+/// the row decides are not types of their own.
 ///
 /// After an answer of false, `scratch_row_label_seen` holds every class the
 /// walk reached.
-fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work }) Allocator.Error!bool {
+fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work, undecided_type }) Allocator.Error!bool {
     const stack = &self.scratch_row_label_stack;
     const seen = &self.scratch_row_label_seen;
     stack.clearRetainingCapacity();
@@ -61192,7 +61195,11 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { r
         if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         if (sought == .deduplication_work and self.types.isSettledClass(resolved.desc_idx)) continue;
         switch (resolved.desc.content) {
-            .flex => |flex| if (sought == .deduplication_work and flex.constraints.len() > 1) return true,
+            .flex => |flex| switch (sought) {
+                .repeated_label => {},
+                .deduplication_work => if (flex.constraints.len() > 1) return true,
+                .undecided_type => if (resolved.desc.rank != .generalized and !resolved.desc.flags.uncommitted_record_tail) return true,
+            },
             .rigid => |rigid| if (sought == .deduplication_work and rigid.constraints.len() > 1) return true,
             .err, .field_presence => {},
             .alias => |alias| {
@@ -61208,18 +61215,18 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { r
                     try stack.append(self.gpa, func.ret);
                 },
                 .record => |record| {
-                    if (try self.rowChainRepeatsLabel(resolved.var_, .record)) return true;
+                    if (sought != .undecided_type and try self.rowChainRepeatsLabel(resolved.var_, .record)) return true;
                     for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
                         try stack.append(self.gpa, presence.var_);
                     }
                     try stack.append(self.gpa, record.ext);
                 },
                 .tag_union => |tag_union| {
-                    if (try self.rowChainRepeatsLabel(resolved.var_, .tag_union)) return true;
+                    if (sought != .undecided_type and try self.rowChainRepeatsLabel(resolved.var_, .tag_union)) return true;
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
                         try stack.appendSlice(self.gpa, self.types.sliceVars(args));
                     }
-                    try stack.append(self.gpa, tag_union.ext);
+                    if (sought != .undecided_type or !self.tagRemainderCloses(tag_union.ext)) try stack.append(self.gpa, tag_union.ext);
                 },
             },
         }
@@ -65418,17 +65425,22 @@ fn closeRecursiveDispatch(
     return ancestor.method_var;
 }
 
-/// Whether inference has finished with `var_`: every variable it still
-/// exposes is quantified, and so takes its type from each instantiation.
-fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
-    const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(var_);
-    defer self.gpa.free(identity_vars);
-    for (identity_vars) |identity_var| {
-        const resolved = self.types.resolveVar(identity_var);
-        if (resolved.desc.content == .rigid or resolved.desc.rank == .generalized) continue;
-        return false;
-    }
-    return true;
+/// Whether inference has finished with a dispatch state: every type its
+/// receiver and callable still leave open is quantified, and so is supplied by
+/// each instantiation. What a record or tag row has left to commit when the
+/// module finishes is no type inference still has to find (design.md "Pending
+/// Dispatch Requirements In Type Schemes").
+fn dispatchStateIsSettled(self: *Self, receiver_var: Var, fn_var: Var) Allocator.Error!bool {
+    return !try self.structureWalkFinds(&.{ receiver_var, fn_var }, .undecided_type);
+}
+
+/// Whether `ext`, the extension of a tag row, is an undetermined remainder
+/// that closing the row decides (design.md "Value Rows: Uses Share One Row").
+fn tagRemainderCloses(self: *Self, ext: Var) bool {
+    return switch (self.types.resolveVar(ext).desc.content) {
+        .flex => |flex| self.rowDefaultDischargesConstraints(flex.constraints),
+        .rigid, .alias, .structure, .field_presence, .err => false,
+    };
 }
 
 /// Inference has finished, so judge every repeated state it left undecided:
@@ -65454,8 +65466,7 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
         const open = self.open_recursive_dispatches.items[index];
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
-        if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
-            try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        if (try self.dispatchStateIsSettled(instantiation.receiver_var, open.constraint.fn_var)) continue;
         if (inspect_uses.contains(self.dispatchDerivationRoot(open.constraint.fn_var))) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
