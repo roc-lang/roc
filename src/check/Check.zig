@@ -22,6 +22,7 @@ const copy_import = @import("copy_import.zig");
 const requirement_solution = @import("requirement_solution.zig");
 const unifier = @import("unify.zig");
 const VarRegions = @import("var_regions.zig");
+const VoidRelationGraph = @import("void_relation_graph.zig");
 const occurs = @import("occurs.zig");
 const problem = @import("problem.zig");
 const snapshot_mod = @import("snapshot.zig");
@@ -1137,10 +1138,18 @@ problem_owners: std.ArrayListUnmanaged(problem.RelationOwner) = .empty,
 /// the CIR store's spans (`relationOperandValues`).
 relation_operands: collections.DenseMapUnmanaged(CIR.Expr.Idx, RelationOperands) = .empty,
 relation_operand_pool: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
-/// The relation under which each erroneous value expression or binder in
-/// `erroneous_value_exprs` and `erroneous_value_patterns` was made
-/// erroneous, by raw node index (`ErroneousCause`).
-erroneous_causes: collections.DenseMapUnmanaged(u32, ErroneousCause) = .empty,
+/// Everything that made each value expression or binder in
+/// `erroneous_value_exprs` and `erroneous_value_patterns` erroneous, by raw
+/// node index (`ErroneousCause`). A value recorded with none is erroneous
+/// because of what it reads (`settledCauseSources`).
+erroneous_causes: collections.AutoChainedBuckets(u32, ErroneousCause) = .empty,
+/// What rejected each of the module's `rejected_static_dispatches`, by the
+/// same index.
+rejected_dispatch_causes: std.ArrayListUnmanaged(ErroneousCause) = .empty,
+/// The rejected dispatch whose failure is being applied to a further site, if
+/// one is. The values that site makes erroneous follow from whatever rejected
+/// the dispatch, not from the relation whose checking replays it.
+replayed_rejection: collections.OptionalId(Var) = .none,
 /// Patterns of value bindings whose annotation writes a type variable the
 /// binding cannot quantify (design.md "Value Bindings Generalize By
 /// Expression"). The annotation is reported and not applied, so the binding
@@ -1923,7 +1932,7 @@ default_decided_records: std.ArrayListUnmanaged(DefaultDecidedRecord) = .empty,
 /// Records (by recorded var) whose undetermined-type diagnostic was already
 /// reported: a defaulted type is reported once, however many of its
 /// requirements fail.
-undetermined_type_reported: collections.DenseMapUnmanaged(Var, void) = .empty,
+undetermined_type_reported: collections.DenseMapUnmanaged(Var, Var) = .empty,
 /// Tuple field accesses whose receiver was still unresolved when checked.
 /// A later call-site or annotation may resolve the receiver to a concrete tuple;
 /// otherwise the final sweep reports that the tuple arity needs an annotation.
@@ -2365,6 +2374,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .relation_operands = .keyed,
     .relation_operand_pool = .keyed,
     .erroneous_causes = .keyed,
+    .rejected_dispatch_causes = .keyed,
+    .replayed_rejection = .lexical,
     .rejected_value_annotations = .keyed,
     .rejected_default_exprs = .settled,
     .accepted_nominal_constructor_backings = .settled,
@@ -5750,6 +5761,10 @@ fn initAssumePrepared(
     for (cir.rejectedStaticDispatches()) |rejected| {
         _ = try types.markVarStaticDispatchRejected(rejected.fnVar());
     }
+    // This check has no relation for a rejection it did not decide.
+    var rehydrated_rejection_causes: std.ArrayListUnmanaged(ErroneousCause) = .empty;
+    errdefer rehydrated_rejection_causes.deinit(gpa);
+    try rehydrated_rejection_causes.appendNTimes(gpa, .independent, cir.rejectedStaticDispatches().len);
 
     var rehydrated_where_method_uses: std.AutoHashMapUnmanaged(Var, u32) = .empty;
     errdefer rehydrated_where_method_uses.deinit(gpa);
@@ -5855,6 +5870,7 @@ fn initAssumePrepared(
         .pending_lambda_effects = collections.DenseMap(CIR.Expr.Idx, LambdaEffectDependencies).init(gpa),
         .function_effect_resolution = effect_solver.Solver.init(gpa),
         .where_method_use_record_by_fn_var = rehydrated_where_method_uses,
+        .rejected_dispatch_causes = rehydrated_rejection_causes,
     };
 }
 
@@ -13902,7 +13918,7 @@ fn checkBindingRootsForInfiniteTypes(
     for (self.local_binding_roots.items) |root| {
         if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
-        try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
+        try self.markErroneousValueExpr(initialized.expr);
         try self.rejectStatement(initialized.statement, .some(initialized.expr));
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
@@ -23729,6 +23745,8 @@ fn poisonConstraintFailureSource(
     explicit_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
     if (self.failsDerivedNeeds()) return;
+    const previous_rejection = self.enterReplayedRejection(constraint);
+    defer self.replayed_rejection = previous_rejection;
     const expr_idx = explicit_expr orelse self.constraintSourceExpr(constraint) orelse return;
     const expr_kind = self.cir.store.exprKind(expr_idx);
     if (expr_kind == .e_runtime_error) return;
@@ -23904,6 +23922,8 @@ fn poisonConstraintFailure(
     explicit_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
     if (self.failsDerivedNeeds()) return;
+    const previous_rejection = self.enterReplayedRejection(constraint);
+    defer self.replayed_rejection = previous_rejection;
     // An expression's own dispatch, and what derives from it, fails at that
     // expression, whichever queued entry carries it. What derives from a
     // loop's dispatch retires no expression: the loop's checked iterator
@@ -25038,10 +25058,9 @@ fn applyCreationAmbiguityVerdicts(self: *Self) std.mem.Allocator.Error!void {
     }
     if (self.ambiguity_verdict_vars.count() == 0) return;
 
-    var settled: SettledValueCauses = .{};
-    defer settled.deinit(self.gpa);
     if (self.erroneous_value_exprs.count() != 0) {
-        try self.indexSettledLookups(&settled);
+        var pending: std.MultiArrayList(struct { constraint: StaticDispatchConstraint, relation: problem.RelationOwner }) = .empty;
+        defer pending.deinit(self.gpa);
         var receivers = self.ambiguity_verdict_vars.keyIterator();
         while (receivers.next()) |receiver| {
             const range = contentConstraintRange(self.types.resolveVar(receiver.*).desc.content).?;
@@ -25050,17 +25069,23 @@ fn applyCreationAmbiguityVerdicts(self: *Self) std.mem.Allocator.Error!void {
                     .method_call, .desugared_binop, .desugared_unaryop => {},
                     .from_literal, .where_clause => continue,
                 }
-                if (self.staticDispatchConstraintIsInactive(constraint)) continue;
                 const site = constraintIntroExpr(constraint) orelse continue;
-                if (self.cir.store.exprKind(site) == .e_runtime_error) continue;
-                if (!try self.relationIsVoid(.of(.operands, site, 0), &settled)) continue;
-                // Retire the particular use, not its receiver or every
-                // obligation on the shared type variable. Evaluating the
-                // receiver still selects a branch and runs its effects.
-                try self.markStaticDispatchRejected(constraint);
-                const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{ .region = self.cir.store.getExprRegion(site) } });
-                try self.replaceRejectedOperationWithRuntimeError(site, diagnostic);
+                try pending.append(self.gpa, .{ .constraint = constraint, .relation = .of(.operands, site, 0) });
             }
+        }
+        var void_relations = try self.findVoidRelations(pending.items(.relation));
+        defer void_relations.deinit(self.gpa);
+        for (pending.items(.constraint), pending.items(.relation), 0..) |constraint, relation, index| {
+            if (!void_relations.isSet(index)) continue;
+            if (self.staticDispatchConstraintIsInactive(constraint)) continue;
+            const site = relation.exprIdx();
+            if (self.cir.store.exprKind(site) == .e_runtime_error) continue;
+            // Retire the particular use, not its receiver or every
+            // obligation on the shared type variable. Evaluating the
+            // receiver still selects a branch and runs its effects.
+            try self.markStaticDispatchRejected(constraint);
+            const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{ .region = self.cir.store.getExprRegion(site) } });
+            try self.replaceRejectedOperationWithRuntimeError(site, diagnostic);
         }
     }
 
@@ -49550,65 +49575,55 @@ fn poisonStrictValueCycleDef(self: *Self, def_idx: CIR.Def.Idx, ident: Ident.Idx
     }
 }
 
-/// The relation under which a value or binder was made erroneous, named by
-/// the expression that owns the relation. Every relation an expression owns
-/// is part of checking that one expression, so a relation never reads a
-/// rejection made under the same expression as an erroneous operand: the
-/// expression's own checking reports it.
+/// One thing that made a value or binder erroneous. A value can have several:
+/// uses of `a` and `b` in `(a, b) = (1, 2)` can each reject a part of the
+/// tuple.
 const ErroneousCause = union(enum) {
     /// Made erroneous outside any expression's relation: at a generalization
     /// boundary, at the settled state, or by checking no expression owns.
     independent,
     /// Made erroneous by a relation this expression owns (raw
-    /// `CIR.Expr.Idx`).
+    /// `CIR.Expr.Idx`). Every relation an expression owns is part of checking
+    /// that one expression, so they are one cause.
     relation_expr: u32,
-    /// Made erroneous by relations of more than one expression.
-    several,
-
-    fn merge(existing: ?ErroneousCause, added: ErroneousCause) ErroneousCause {
-        const current = existing orelse return added;
-        return switch (current) {
-            .independent => .independent,
-            .several => if (added == .independent) .independent else .several,
-            .relation_expr => |expr| switch (added) {
-                .independent => .independent,
-                .several => .several,
-                .relation_expr => |added_expr| if (expr == added_expr) current else .several,
-            },
-        };
-    }
-
-    /// Whether a value with this cause is erroneous to the relation `owner`
-    /// reads it in: something other than a relation of `owner`'s own
-    /// expression made it erroneous.
-    fn erroneousTo(cause: ?ErroneousCause, owner: problem.RelationOwner) bool {
-        return switch (cause orelse return false) {
-            .independent, .several => true,
-            .relation_expr => |expr| expr != owner.expr,
-        };
-    }
+    /// Erroneous because this value is: it evaluates the value, or it is a
+    /// literal whose type the value gave it.
+    operand: CIR.Expr.Idx,
+    /// Rejected with the static dispatch whose callable this is, by whatever
+    /// rejected that dispatch (`rejected_dispatch_causes`).
+    dispatch: Var,
 };
 
 fn currentErroneousCause(self: *const Self) ErroneousCause {
+    if (self.replayed_rejection.get()) |fn_var| return .{ .dispatch = fn_var };
     return if (self.relation_owner.kind == .none) .independent else .{ .relation_expr = self.relation_owner.expr };
 }
 
-fn recordErroneousCause(self: *Self, node: u32) Allocator.Error!void {
-    const cause = self.currentErroneousCause();
-    const entry = try self.erroneous_causes.getOrPut(self.gpa, node);
-    entry.value_ptr.* = if (entry.found_existing) ErroneousCause.merge(entry.value_ptr.*, cause) else cause;
+/// Make `constraint` the dispatch whose failure is being applied when it, or
+/// a dispatch it derives from, was already rejected, returning the replayed
+/// rejection it replaces. A dispatch being rejected now is rejected by the
+/// current relation.
+fn enterReplayedRejection(self: *Self, constraint: StaticDispatchConstraint) collections.OptionalId(Var) {
+    const previous = self.replayed_rejection;
+    if (self.rejectedDispatchOf(constraint.fn_var)) |fn_var| self.replayed_rejection = .some(fn_var);
+    return previous;
 }
 
 /// Record an erroneous value expression, under the current relation.
 fn markErroneousValueExpr(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
+    try self.markErroneousValueExprBecause(expr_idx, self.currentErroneousCause());
+}
+
+/// Record an erroneous value expression that `cause` made erroneous.
+fn markErroneousValueExprBecause(self: *Self, expr_idx: CIR.Expr.Idx, cause: ErroneousCause) Allocator.Error!void {
     try self.erroneous_value_exprs.put(self.gpa, expr_idx, {});
-    try self.recordErroneousCause(@backingInt(expr_idx));
+    try self.erroneous_causes.append(self.gpa, @backingInt(expr_idx), cause);
 }
 
 /// Record a binder that binds nothing, under the current relation.
 fn markErroneousValuePattern(self: *Self, pattern_idx: CIR.Pattern.Idx) Allocator.Error!void {
     try self.erroneous_value_patterns.put(self.gpa, pattern_idx, {});
-    try self.recordErroneousCause(@backingInt(pattern_idx));
+    try self.erroneous_causes.append(self.gpa, @backingInt(pattern_idx), self.currentErroneousCause());
 }
 
 /// Make `owner` the current relation, returning the one it replaces. Every
@@ -49895,163 +49910,245 @@ fn relationOperandValues(self: *const Self, operands: RelationOperands) []const 
     return self.relation_operand_pool.items[operands.start..][0..operands.len];
 }
 
-/// The settled-state facts `settledValueCause` reads.
-const SettledValueCauses = struct {
-    causes: collections.DenseMapUnmanaged(CIR.Expr.Idx, SettledValueCause) = .empty,
-    /// Each use of a local name, with the binder it reads; a use can since
-    /// have been replaced by a runtime error.
-    lookup_patterns: collections.DenseMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
-
-    fn deinit(self: *SettledValueCauses, gpa: Allocator) void {
-        self.causes.deinit(gpa);
-        self.lookup_patterns.deinit(gpa);
-    }
-};
-
 /// Withdraw every problem whose relation read a value that is erroneous at
 /// the settled state (design.md "Every Rejection Is Explicit Recovery"). A
 /// value's rejection can be decided after relations that read it were
 /// checked—a literal whose default a requirement rejects, or a dispatch
 /// rejected once its receiver is determined—and a relation that read an
 /// erroneous value relates to nothing, exactly as if the value had been
-/// known erroneous when the relation was checked. Which relation decided a
-/// rejection is explicit (`erroneous_causes`), so a relation's own rejection
-/// is never withdrawn as a consequence of itself. This reads only the settled
-/// state, so the order in which relations were checked does not matter.
+/// known erroneous when the relation was checked. What made each value
+/// erroneous is explicit (`erroneous_causes`), so a rejection is never
+/// withdrawn as a consequence of itself, nor are rejections withdrawn as
+/// consequences of one another. This reads only the settled state, so the
+/// order in which relations were checked does not matter.
 fn withdrawProblemsOfVoidRelations(self: *Self) Allocator.Error!void {
     try self.leaveRelation(.none);
     const items = self.problems.problems.items;
-    std.debug.assert(self.problem_owners.items.len == items.len);
-    var any_owned = false;
-    for (self.problem_owners.items) |owner| {
-        if (owner.kind != .none) any_owned = true;
-    }
-    if (!any_owned) return;
+    const owners = self.problem_owners.items;
+    std.debug.assert(owners.len == items.len);
+    for (owners) |owner| {
+        if (owner.kind != .none) break;
+    } else return;
 
-    var settled: SettledValueCauses = .{};
-    defer settled.deinit(self.gpa);
-    try self.indexSettledLookups(&settled);
+    var void_relations = try self.findVoidRelations(owners);
+    defer void_relations.deinit(self.gpa);
     var kept: usize = 0;
-    for (items, self.problem_owners.items) |item, owner| {
-        if (try self.relationIsVoid(owner, &settled)) continue;
+    for (items, owners, 0..) |item, owner, index| {
+        if (void_relations.isSet(index)) continue;
         items[kept] = item;
-        self.problem_owners.items[kept] = owner;
+        owners[kept] = owner;
         kept += 1;
     }
     self.truncateProblems(kept);
 }
 
-fn indexSettledLookups(self: *const Self, settled: *SettledValueCauses) Allocator.Error!void {
-    for (self.value_lookup_tracking.items) |entry| {
-        try settled.lookup_patterns.put(self.gpa, entry.expr_idx, entry.pattern_idx);
+/// Which of `relations`, by position, read a value that is erroneous to them
+/// at the settled state (`VoidRelations`).
+fn findVoidRelations(self: *Self, relations: []const problem.RelationOwner) Allocator.Error!std.DynamicBitSetUnmanaged {
+    try self.claimRecordedProblems();
+    var arena = std.heap.ArenaAllocator.init(self.gpa);
+    defer arena.deinit();
+    var facts: VoidRelations = .{ .check = self, .arena = arena.allocator() };
+    try facts.indexUses();
+    try facts.indexRejectedDispatches();
+    // A relation that reported something can have rejected a value another
+    // relation reads, so what each of them read is part of the answer.
+    for (self.problem_owners.items) |owner| _ = try facts.relationNode(owner);
+    const nodes = try arena.allocator().alloc(?VoidRelationGraph.Node, relations.len);
+    for (nodes, relations) |*node, relation| node.* = try facts.relationNode(relation);
+    try facts.expandPending();
+    const consequences = try facts.graph.consequences(arena.allocator());
+
+    var found = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, relations.len);
+    for (nodes, 0..) |node, index| {
+        if (node) |reading| if (consequences.isSet(@backingInt(reading))) found.set(index);
     }
+    return found;
 }
 
-/// Whether a relation read a value that is erroneous to it at the settled
-/// state.
-fn relationIsVoid(self: *Self, owner: problem.RelationOwner, settled: *SettledValueCauses) Allocator.Error!bool {
-    const expr_idx = owner.exprIdx();
-    switch (owner.kind) {
-        .none => return false,
-        .value => return ErroneousCause.erroneousTo((try self.settledValueCause(expr_idx, settled)).through_name, owner),
-        .operands, .list_prefix => {
-            const operands = self.relationOperandValues(self.relation_operands.get(expr_idx) orelse return false);
-            const len = if (owner.kind == .list_prefix) owner.index + 1 else operands.len;
-            for (operands[0..len]) |operand| {
-                if (ErroneousCause.erroneousTo((try self.settledValueCause(operand, settled)).through_name, owner)) return true;
-            }
-            return false;
-        },
-        .branch => {
-            // The branch relates to the result its earlier branches joined;
-            // an erroneous earlier branch joins nothing, so the relation reads
-            // an erroneous value only when the branch itself is one or every
-            // earlier branch is.
-            const operands = self.relationOperandValues(self.relation_operands.get(expr_idx) orelse return false);
-            const branch_value = operands[owner.index];
-            if (ErroneousCause.erroneousTo((try self.settledValueCause(branch_value, settled)).through_name, owner)) return true;
-            if (owner.index == 0) return false;
-            for (operands[0..owner.index]) |earlier_value| {
-                if (!ErroneousCause.erroneousTo((try self.settledValueCause(earlier_value, settled)).through_name, owner)) return false;
-            }
-            return true;
-        },
+/// Collects why values are erroneous at the settled state, as the graph that
+/// decides which relations are void.
+const VoidRelations = struct {
+    check: *Self,
+    arena: Allocator,
+    graph: VoidRelationGraph = .{},
+    nodes: std.AutoHashMapUnmanaged(Fact, VoidRelationGraph.Node) = .empty,
+    /// The facts whose sources are still to be added.
+    pending: std.ArrayListUnmanaged(Fact) = .empty,
+    /// Each use of a local name, with the binder it reads; a use can since
+    /// have been replaced by a runtime error.
+    lookup_patterns: collections.DenseMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
+    /// What rejected the dispatches of each callable class, by class root.
+    dispatch_causes: collections.AutoChainedBuckets(Var, ErroneousCause) = .empty,
+    scratch: std.ArrayList(CIR.Expr.Idx) = .empty,
+
+    const Fact = union(enum) {
+        /// The value is erroneous: it was recorded erroneous, it reads a name
+        /// that binds nothing, or checking retires it with an operand that is
+        /// erroneous.
+        value: CIR.Expr.Idx,
+        /// The value is erroneous through a name that binds nothing: it is a
+        /// use of such a name, or checking retires it with an operand that
+        /// is. A relation's own operands can be rejected where the relation
+        /// reports them, or by a judgment that reports them where it decides
+        /// them, but a name's source value is rejected where that value is
+        /// checked, so a relation reading the name only cascades from that
+        /// rejection.
+        value_through_name: CIR.Expr.Idx,
+        /// Every value a conditional or match can produce is erroneous.
+        every_branch: CIR.Expr.Idx,
+        /// A binder that records no source value binds nothing.
+        binder: CIR.Pattern.Idx,
+        /// A dispatch of this callable class was rejected.
+        dispatch: Var,
+        /// The expression's relations rejected something.
+        rejected_by: u32,
+        /// Something no relation owns was rejected.
+        rejected_independently,
+        /// The relation read a value that is erroneous through a name.
+        relation: problem.RelationOwner,
+        /// One of a list's items up to the relation's own is erroneous
+        /// through a name.
+        items_through: problem.RelationOwner,
+        /// Every branch before the relation's own is erroneous through a
+        /// name.
+        branches_before: problem.RelationOwner,
+
+        fn nodeKind(fact: Fact) VoidRelationGraph.Kind {
+            return switch (fact) {
+                .value, .value_through_name, .binder, .dispatch, .relation, .items_through => .any,
+                .every_branch, .branches_before => .all,
+                .rejected_by, .rejected_independently => .rejection,
+            };
+        }
+    };
+
+    fn indexUses(self: *VoidRelations) Allocator.Error!void {
+        for (self.check.value_lookup_tracking.items) |entry| {
+            try self.lookup_patterns.put(self.arena, entry.expr_idx, entry.pattern_idx);
+        }
     }
-}
 
-/// How a value is erroneous at the settled state (`settledValueCause`).
-const SettledValueCause = struct {
-    /// Why the value is erroneous at all, or null when it is not: it was
-    /// recorded erroneous, it reads a name that binds nothing, or checking
-    /// retires it with an operand that is erroneous.
-    any: ?ErroneousCause = null,
-    /// Why the value is erroneous through a name that binds nothing, or null
-    /// when it is not: it is a use of such a name, or checking retires it
-    /// with an operand that is. A relation's own operands can be rejected
-    /// where the relation reports them, or by a judgment that reports them
-    /// where it decides them, but a name's source value is rejected where
-    /// that value is checked, so a relation reading the name only cascades
-    /// from that rejection.
-    through_name: ?ErroneousCause = null,
-};
+    fn indexRejectedDispatches(self: *VoidRelations) Allocator.Error!void {
+        const rejected = self.check.cir.rejectedStaticDispatches();
+        std.debug.assert(rejected.len == self.check.rejected_dispatch_causes.items.len);
+        for (rejected, self.check.rejected_dispatch_causes.items) |dispatch, cause| {
+            try self.dispatch_causes.append(self.arena, self.check.types.resolveVar(dispatch.fnVar()).var_, cause);
+        }
+    }
 
-/// How a value is erroneous at the settled state. A use of a name is
-/// erroneous through that name when the name's source value
-/// (`binder_source_exprs`) is erroneous in any way, or when the name binds
-/// nothing; an expression that evaluates its operands before it produces its
-/// value (`settledCauseSources`) is erroneous the way its operands are.
-/// Memoized in `settled`.
-fn settledValueCause(self: *Self, root: CIR.Expr.Idx, settled: *SettledValueCauses) Allocator.Error!SettledValueCause {
-    if (settled.causes.get(root)) |cause| return cause;
-    const Visit = struct { expr: CIR.Expr.Idx, expanded: bool };
-    var stack = std.ArrayList(Visit).empty;
-    defer stack.deinit(self.gpa);
-    try stack.append(self.gpa, .{ .expr = root, .expanded = false });
-    var scratch = std.ArrayList(CIR.Expr.Idx).empty;
-    defer scratch.deinit(self.gpa);
-    var guard = types_mod.debug.IterationGuard.init("settledValueCause");
-    while (stack.pop()) |visit| {
-        guard.tick();
-        const sources = try self.settledCauseSources(visit.expr, settled, &scratch);
-        if (!visit.expanded) {
-            if (settled.causes.contains(visit.expr)) continue;
-            // An expression reached again while its own cause is being
-            // computed contributes nothing to it.
-            try settled.causes.put(self.gpa, visit.expr, .{});
-            try stack.append(self.gpa, .{ .expr = visit.expr, .expanded = true });
-            for (sources.values) |source| {
-                if (!settled.causes.contains(source)) try stack.append(self.gpa, .{ .expr = source, .expanded = false });
+    /// The node of what `owner`'s relation read, or null for a problem no
+    /// relation owns.
+    fn relationNode(self: *VoidRelations, owner: problem.RelationOwner) Allocator.Error!?VoidRelationGraph.Node {
+        if (owner.kind == .none) return null;
+        return try self.nodeOf(.{ .relation = owner });
+    }
+
+    fn nodeOf(self: *VoidRelations, fact: Fact) Allocator.Error!VoidRelationGraph.Node {
+        const entry = try self.nodes.getOrPut(self.arena, fact);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try self.graph.addNode(self.arena, fact.nodeKind());
+            try self.pending.append(self.arena, fact);
+        }
+        return entry.value_ptr.*;
+    }
+
+    fn addSource(self: *VoidRelations, node: VoidRelationGraph.Node, source: Fact) Allocator.Error!void {
+        try self.graph.addSource(self.arena, node, try self.nodeOf(source));
+    }
+
+    fn addCause(self: *VoidRelations, node: VoidRelationGraph.Node, cause: ErroneousCause) Allocator.Error!void {
+        try self.addSource(node, switch (cause) {
+            .independent => .rejected_independently,
+            .relation_expr => |expr| .{ .rejected_by = expr },
+            .operand => |operand| .{ .value = operand },
+            .dispatch => |fn_var| .{ .dispatch = self.check.types.resolveVar(fn_var).var_ },
+        });
+    }
+
+    fn expandPending(self: *VoidRelations) Allocator.Error!void {
+        while (self.pending.pop()) |fact| {
+            const node = self.nodes.get(fact).?;
+            switch (fact) {
+                .value, .value_through_name, .every_branch => |expr| try self.expandValue(node, fact, expr),
+                .binder => |pattern| {
+                    if (!self.check.erroneous_value_patterns.contains(pattern)) continue;
+                    var causes = self.check.erroneous_causes.get(@backingInt(pattern));
+                    while (causes.next()) |cause| try self.addCause(node, cause);
+                },
+                .dispatch => |root| {
+                    var causes = self.dispatch_causes.get(root);
+                    while (causes.next()) |cause| try self.addCause(node, cause);
+                },
+                // Each relation adds itself to its expression's rejection.
+                .rejected_by, .rejected_independently => {},
+                .relation => |owner| {
+                    try self.graph.addSource(self.arena, try self.nodeOf(.{ .rejected_by = owner.expr }), node);
+                    try self.expandRelation(node, owner);
+                },
+                .items_through => |owner| {
+                    const items = self.relationOperands(owner);
+                    try self.addSource(node, .{ .value_through_name = items[owner.index] });
+                    if (owner.index != 0) try self.addSource(node, .{ .items_through = precedingRelation(owner) });
+                },
+                .branches_before => |owner| {
+                    const previous = precedingRelation(owner);
+                    try self.addSource(node, .{ .value_through_name = self.relationOperands(owner)[previous.index] });
+                    if (previous.index != 0) try self.addSource(node, .{ .branches_before = previous });
+                },
             }
-            continue;
         }
-        var cause: SettledValueCause = .{};
-        if (self.erroneous_value_exprs.contains(visit.expr)) {
-            cause.any = ErroneousCause.merge(cause.any, self.erroneous_causes.get(@backingInt(visit.expr)) orelse .independent);
+    }
+
+    fn expandRelation(self: *VoidRelations, node: VoidRelationGraph.Node, owner: problem.RelationOwner) Allocator.Error!void {
+        switch (owner.kind) {
+            .none => unreachable, // `relationNode` makes no node for a problem no relation owns
+            .value => try self.addSource(node, .{ .value_through_name = owner.exprIdx() }),
+            .operands => for (self.relationOperands(owner)) |operand| {
+                try self.addSource(node, .{ .value_through_name = operand });
+            },
+            .list_prefix => if (self.relationOperands(owner).len != 0) try self.addSource(node, .{ .items_through = owner }),
+            .branch => {
+                // The branch relates to the result its earlier branches
+                // joined; an erroneous earlier branch joins nothing, so the
+                // relation reads an erroneous value only when the branch
+                // itself is one or every earlier branch is.
+                const branches = self.relationOperands(owner);
+                if (branches.len == 0) return;
+                try self.addSource(node, .{ .value_through_name = branches[owner.index] });
+                if (owner.index != 0) try self.addSource(node, .{ .branches_before = owner });
+            },
         }
-        if (sources.unlinked_pattern) |pattern| {
-            if (self.erroneous_value_patterns.contains(pattern)) {
-                const binder_cause = self.erroneous_causes.get(@backingInt(pattern)) orelse .independent;
-                cause.any = ErroneousCause.merge(cause.any, binder_cause);
-                cause.through_name = ErroneousCause.merge(cause.through_name, binder_cause);
-            }
+    }
+
+    /// Add what makes a value erroneous (`Fact.value`,
+    /// `Fact.value_through_name`, `Fact.every_branch`).
+    fn expandValue(self: *VoidRelations, node: VoidRelationGraph.Node, fact: Fact, expr: CIR.Expr.Idx) Allocator.Error!void {
+        if (fact == .value and self.check.erroneous_value_exprs.contains(expr)) {
+            var causes = self.check.erroneous_causes.get(@backingInt(expr));
+            while (causes.next()) |cause| try self.addCause(node, cause);
         }
-        var from_values: SettledValueCause = .{};
+        const sources = try self.check.settledCauseSources(expr, &self.lookup_patterns, &self.scratch, self.arena);
+        if (sources.unlinked_pattern) |pattern| try self.addSource(node, .{ .binder = pattern });
+        if (sources.all_rejected and fact != .every_branch) {
+            return try self.addSource(node, .{ .every_branch = expr });
+        }
+        const read_through_name = fact == .value_through_name and !sources.is_name;
         for (sources.values) |source| {
-            const source_cause = settled.causes.get(source).?;
-            if (sources.all_rejected and source_cause.any == null) {
-                from_values = .{};
-                break;
-            }
-            if (source_cause.any) |source_any| from_values.any = ErroneousCause.merge(from_values.any, source_any);
-            const through_name = if (sources.is_name) source_cause.any else source_cause.through_name;
-            if (through_name) |named| from_values.through_name = ErroneousCause.merge(from_values.through_name, named);
+            try self.addSource(node, if (read_through_name) .{ .value_through_name = source } else .{ .value = source });
         }
-        if (from_values.any) |any| cause.any = ErroneousCause.merge(cause.any, any);
-        if (from_values.through_name) |named| cause.through_name = ErroneousCause.merge(cause.through_name, named);
-        try settled.causes.put(self.gpa, visit.expr, cause);
     }
-    return settled.causes.get(root).?;
-}
+
+    /// The values the relation's expression reads. An expression that owns a
+    /// relation without having begun its own checking reads none.
+    fn relationOperands(self: *const VoidRelations, owner: problem.RelationOwner) []const CIR.Expr.Idx {
+        return self.check.relationOperandValues(self.check.relation_operands.get(owner.exprIdx()) orelse return &.{});
+    }
+
+    fn precedingRelation(owner: problem.RelationOwner) problem.RelationOwner {
+        return .{ .kind = owner.kind, .expr = owner.expr, .index = owner.index - 1 };
+    }
+};
 
 const SettledCauseSources = struct {
     values: []const CIR.Expr.Idx,
@@ -50062,18 +50159,19 @@ const SettledCauseSources = struct {
     unlinked_pattern: ?CIR.Pattern.Idx,
 };
 
-/// What a value's erroneousness follows from (`settledValueCause`): a local
+/// What a value's erroneousness follows from (`VoidRelations`): a local
 /// name's source value, or the name's binder when it records no source, or
 /// the operands an expression evaluates before it produces its value, which
 /// never produces that value when one of them crashes. The values may live in
-/// `scratch`, valid until the next call.
+/// `scratch`, which `gpa` allocates, valid until the next call.
 fn settledCauseSources(
     self: *const Self,
     expr_idx: CIR.Expr.Idx,
-    settled: *const SettledValueCauses,
+    lookup_patterns: *const collections.DenseMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx),
     scratch: *std.ArrayList(CIR.Expr.Idx),
+    gpa: Allocator,
 ) Allocator.Error!SettledCauseSources {
-    const pattern = settled.lookup_patterns.get(expr_idx) orelse lookup: {
+    const pattern = lookup_patterns.get(expr_idx) orelse lookup: {
         const expr = self.cir.store.exprAs(expr_idx, .e_lookup_local);
         break :lookup if (expr != null) expr.?.pattern_idx else null;
     };
@@ -50089,7 +50187,7 @@ fn settledCauseSources(
             const expr = self.cir.store.getExpr(expr_idx);
             if (expr == .e_match and expr.e_match.is_try_suffix) {
                 scratch.clearRetainingCapacity();
-                try scratch.append(self.gpa, expr.e_match.cond);
+                try scratch.append(gpa, expr.e_match.cond);
                 return .{ .values = scratch.items, .is_name = true, .unlinked_pattern = null };
             }
             if ((expr != .e_if or expr.e_if.origin != .source) and expr != .e_match) return none;
@@ -50102,11 +50200,11 @@ fn settledCauseSources(
     scratch.clearRetainingCapacity();
     const store = &self.cir.store;
     switch (store.exprKind(expr_idx)) {
-        .e_block => try scratch.append(self.gpa, self.blockValueExpr(expr_idx)),
-        .e_tuple => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tuple.get(.elems))),
-        .e_tag => try scratch.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_tag.get(.args))),
-        .e_nominal => try scratch.append(self.gpa, store.exprView(expr_idx).e_nominal.get(.backing_expr)),
-        .e_nominal_external => try scratch.append(self.gpa, store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+        .e_block => try scratch.append(gpa, self.blockValueExpr(expr_idx)),
+        .e_tuple => try scratch.appendSlice(gpa, store.sliceExpr(store.exprView(expr_idx).e_tuple.get(.elems))),
+        .e_tag => try scratch.appendSlice(gpa, store.sliceExpr(store.exprView(expr_idx).e_tag.get(.args))),
+        .e_nominal => try scratch.append(gpa, store.exprView(expr_idx).e_nominal.get(.backing_expr)),
+        .e_nominal_external => try scratch.append(gpa, store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -50350,7 +50448,7 @@ fn retireForLoopsOverLateRejectedIterables(self: *Self) Allocator.Error!void {
                     .region = self.cir.store.getExprRegion(expr_idx),
                 } });
                 try self.replaceRejectedOperationWithRuntimeError(expr_idx, diagnostic_idx);
-                try self.erroneous_value_exprs.put(self.gpa, expr_idx, {});
+                try self.markErroneousValueExprBecause(expr_idx, .{ .operand = loop.iterable });
             },
         }
     }
@@ -50389,7 +50487,8 @@ fn retireConsumersOfLateErroneousOperands(self: *Self) Allocator.Error!void {
                     index += 1;
                     continue;
                 }
-                try self.markErroneousValueExpr(statement.operand);
+                // What the operand reads already says why it is erroneous.
+                try self.erroneous_value_exprs.put(self.gpa, statement.operand, {});
                 try self.rejectStatement(statement.statement, .some(statement.operand));
             },
         }
@@ -50408,8 +50507,13 @@ fn retireConsumerOfLateErroneousOperand(
     if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) return false;
     operands.clearRetainingCapacity();
     try self.appendEvaluationOperands(expr_idx, operands);
-    if (!try self.callLikeOperandsContainErroneousValue(operands.items)) return false;
-    try self.markErroneousValueExpr(expr_idx);
+    var retired = false;
+    for (operands.items) |operand| {
+        if (!try self.operandIsErroneousValue(operand)) continue;
+        try self.markErroneousValueExprBecause(expr_idx, .{ .operand = operand });
+        retired = true;
+    }
+    if (!retired) return false;
     try self.recordRetiredOperandSequence(expr_idx);
     return true;
 }
@@ -50449,7 +50553,7 @@ fn retireErroneousExpectCaptures(self: *Self) Allocator.Error!void {
         const start: u32 = @intCast(self.retired_operand_pool.items.len);
         try self.retired_operand_pool.append(self.gpa, capture.captured);
         try self.retired_operand_sequences.put(capture.block, .{ .start = start, .len = 1 });
-        try self.erroneous_value_exprs.put(self.gpa, capture.block, {});
+        try self.markErroneousValueExprBecause(capture.block, .{ .operand = capture.captured });
     }
     for (self.expect_slot_decls.items) |slot| {
         const statement = slot.initialized.?.statement;
@@ -50668,6 +50772,7 @@ const InstantiationMark = struct {
         // The durable records drop here; the rejection markers they mirror live
         // on descriptors the discarded probe restores.
         self.check.cir.rejected_static_dispatches.shrinkRetainingCapacity(self.rejected_static_dispatches_len);
+        self.check.rejected_dispatch_causes.shrinkRetainingCapacity(self.rejected_static_dispatches_len);
         self.check.absorbed_defaults.shrinkRetainingCapacity(self.absorbed_defaults_len);
         self.check.record_constructions.shrinkRetainingCapacity(self.record_constructions_len);
         // Constructor relations recorded during the probe name the operand var
@@ -58112,7 +58217,7 @@ fn dischargedDispatchRelationCount(
     while (fn_var_iter.next()) |fn_var| {
         if (self.settled_static_dispatch_constraint_fns.contains(fn_var) or
             self.types.varStaticDispatchRejected(fn_var) or
-            self.dispatchDerivationHasRejectedAncestor(fn_var))
+            self.rejectedDispatchAncestor(fn_var) != null)
         {
             count += 1;
         }
@@ -58660,7 +58765,8 @@ fn firstNumeralRegion(
 /// Report that `constraint` failed on a class a defaulting decision chose.
 /// The diagnostic describes the type as the program wrote it and is reported
 /// once per defaulted type; the caller still poisons the failing use and
-/// rejects the exact obligation.
+/// rejects the exact obligation. An obligation that fails after the report is
+/// rejected here as a consequence of the reported one.
 fn reportUndeterminedType(
     self: *Self,
     record_idx: usize,
@@ -58675,7 +58781,10 @@ fn reportUndeterminedType(
     const stating_idx = self.defaultDecidedRecordStating(record_idx, constraint);
     const record = self.default_decided_records.items[stating_idx];
     const reported = try self.undetermined_type_reported.getOrPut(self.gpa, record.var_);
-    if (reported.found_existing) return;
+    if (reported.found_existing) {
+        return self.markStaticDispatchFnRejectedBecause(constraint.fn_var, .{ .dispatch = reported.value_ptr.* });
+    }
+    reported.value_ptr.* = constraint.fn_var;
 
     // A literal's own conversion fails on a defaulted type only when literals
     // of both kinds share it: the default follows one kind, and the other
@@ -61015,32 +61124,38 @@ fn recordDispatchDerivations(
 /// dispatch edge was rejected. The child is not itself rejected: its raw
 /// callable may share a class with another live relation, while this explicit
 /// derivation identity belongs only to the failed target instantiation.
-fn dispatchDerivationHasRejectedAncestor(self: *const Self, fn_var: Var) bool {
+fn rejectedDispatchAncestor(self: *const Self, fn_var: Var) ?Var {
     // Error-free modules never need to walk conditional-target ancestry. The
     // durable rejection list is the exact monotone gate for this error-path
     // query, so the normal dispatch loops retain one O(1) predictable check.
-    if (self.cir.rejected_static_dispatches.items().len == 0) return false;
+    if (self.cir.rejected_static_dispatches.items().len == 0) return null;
 
     var current = fn_var;
     var followed_edges: usize = 0;
     while (self.dispatch_derivation_by_child_fn_var.get(current)) |parent| {
-        if (self.types.varStaticDispatchRejected(parent)) return true;
+        if (self.types.varStaticDispatchRejected(parent)) return parent;
         current = parent;
         followed_edges += 1;
         if (followed_edges > self.dispatch_derivations.items.len) {
             std.debug.assert(false);
-            return false;
+            return null;
         }
     }
-    return false;
+    return null;
+}
+
+/// The rejected dispatch that leaves the dispatch with the callable `fn_var`
+/// unusable: that dispatch itself, or the nearest one it derives from.
+fn rejectedDispatchOf(self: *const Self, fn_var: Var) ?Var {
+    if (self.types.varStaticDispatchRejected(fn_var)) return fn_var;
+    return self.rejectedDispatchAncestor(fn_var);
 }
 
 fn staticDispatchConstraintIsInactive(
     self: *const Self,
     constraint: StaticDispatchConstraint,
 ) bool {
-    return self.types.varStaticDispatchRejected(constraint.fn_var) or
-        self.dispatchDerivationHasRejectedAncestor(constraint.fn_var);
+    return self.rejectedDispatchOf(constraint.fn_var) != null;
 }
 
 /// The edge target for a child derived under `parent_fn_var`: the nearest
@@ -70849,7 +70964,7 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
             // builtin target (for example, an out-of-range U8 literal).
             if (maybe_fn_var) |fn_var| {
                 if (self.types.varStaticDispatchRejected(fn_var) or
-                    self.dispatchDerivationHasRejectedAncestor(fn_var))
+                    self.rejectedDispatchAncestor(fn_var) != null)
                 {
                     break :resolution .checked_error;
                 }
@@ -70862,7 +70977,7 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
                 if (context.equality_fn_var.get()) |equality_fn| {
                     visited.clearRetainingCapacity();
                     if (self.types.varStaticDispatchRejected(equality_fn) or
-                        self.dispatchDerivationHasRejectedAncestor(equality_fn) or
+                        self.rejectedDispatchAncestor(equality_fn) != null or
                         try self.varContainsError(equality_fn, &visited))
                     {
                         break :resolution .checked_error;
@@ -78073,9 +78188,15 @@ fn markStaticDispatchRejected(self: *Self, constraint: StaticDispatchConstraint)
 /// callable unified into an already-rejected class is rejected too and needs no
 /// second durable record.
 fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
+    return self.markStaticDispatchFnRejectedBecause(fn_var, self.currentErroneousCause());
+}
+
+/// `markStaticDispatchFnRejected` for a dispatch that `cause` rejected.
+fn markStaticDispatchFnRejectedBecause(self: *Self, fn_var: Var, cause: ErroneousCause) Allocator.Error!void {
     if (self.failsDerivedNeeds()) return;
     if (!try self.types.markVarStaticDispatchRejected(fn_var)) return;
     try self.cir.recordRejectedStaticDispatch(fn_var);
+    try self.rejected_dispatch_causes.append(self.gpa, cause);
 }
 
 /// Find the source region of the string literal whose `from_quote` or
@@ -78269,11 +78390,14 @@ fn constraintErrorAlreadyReported(
 ) Allocator.Error!bool {
     if (self.failsDerivedNeeds()) return true;
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
-        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and
-            !self.rejectedInPlatformUse(constraint) and
-            !self.contextUseReportsRequirement(constraint.fn_var) and
-            !try self.componentFailureAlreadyReported(dispatcher_var, constraint)) return false;
-        try self.markStaticDispatchRejected(constraint);
+        if (self.reportedExprOfLiteralType(dispatcher_var, constraint)) |reported| {
+            try self.markStaticDispatchFnRejectedBecause(constraint.fn_var, .{ .operand = reported });
+        } else {
+            if (!self.rejectedInPlatformUse(constraint) and
+                !self.contextUseReportsRequirement(constraint.fn_var) and
+                !try self.componentFailureAlreadyReported(dispatcher_var, constraint)) return false;
+            try self.markStaticDispatchRejected(constraint);
+        }
     }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
@@ -78309,17 +78433,17 @@ fn derivesFromComponent(self: *const Self, fn_var: Var) bool {
     }
 }
 
-/// Whether `constraint` converts a literal to the type of an expression that
-/// was already reported: in `g(5)`, a use of `g` its definition rejects gives
+/// The already reported expression to whose type `constraint` converts a
+/// literal, if there is one: in `g(5)`, a use of `g` its definition rejects gives
 /// `5` a type the program never meant it to have, so the literal is no mistake
 /// of its own.
-fn literalTypeComesFromReportedExpr(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) bool {
-    if (constraint.origin.literalKind() == null) return false;
+fn reportedExprOfLiteralType(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
+    if (constraint.origin.literalKind() == null) return null;
     // A reported expression's node may already have been replaced, so the map
     // of reported expressions says what the variable belongs to.
     const determining_expr: CIR.Expr.Idx = @fromBackingInt(@intCast(@backingInt(dispatcher_var)));
-    if (constraintIntroExpr(constraint)) |literal_expr| if (literal_expr == determining_expr) return false;
-    return self.erroneous_value_exprs.contains(determining_expr);
+    if (constraintIntroExpr(constraint)) |literal_expr| if (literal_expr == determining_expr) return null;
+    return if (self.erroneous_value_exprs.contains(determining_expr)) determining_expr else null;
 }
 
 /// The source region of a failed obligation's owning expression, where the

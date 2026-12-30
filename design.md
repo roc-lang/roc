@@ -2039,11 +2039,25 @@ checker recovery. The recovery rules:
   and a loop binder over `[1, 2]` whose items a later use rejects read an
   erroneous value through a name. An operand rejected in place is not read
   through a name; its rejection is reported by the relation that rejected it,
-  which may be the relation reading it. Each erroneous value records the
-  relation under which it was made erroneous, named by the expression that
-  owns the relation (`erroneous_causes`), and a relation never reads a value
-  made erroneous under its own expression as an erroneous operand, so the
-  report that rejects a value is never withdrawn as a consequence of itself.
+  which may be the relation reading it. Each erroneous value records
+  everything that made it erroneous (`erroneous_causes`): the relation that
+  rejected it, named by the expression that owns the relation; the erroneous
+  operand it was retired for; or the static dispatch it was rejected with. A
+  rejected dispatch can fail at further sites after it is reported, whenever
+  another queued entry replays it, and whatever those sites make erroneous
+  follows from the relation that first rejected the dispatch
+  (`rejected_dispatch_causes`), not from the relation being checked when it is
+  replayed. A report that rejects a value is never withdrawn as a consequence
+  of itself, and reports that reject values each other's relations read are
+  never withdrawn as consequences of one another. In `(a, b) = (1, 2)`,
+  `echo!(a)` rejects the `1` and `echo!(b)` the `2`, so the tuple and both of
+  its names are erroneous for both reasons, and each literal is a mistake of
+  its own that correcting the other would leave in place. The relations that
+  cause one another this way are the strongly connected components of the graph
+  whose nodes are the relations and the erroneous values and whose edges lead
+  from each cause to what it makes erroneous (`VoidRelationGraph`), and a
+  relation is void only when a value it reads stays erroneous without the
+  rejections of the relation's own component.
   A relation over values that are not erroneous keeps its report: genuine
   independent errors, such as `Str.concat(1.U8, "x")` or `[1.U8, "s"]` beside
   such a cascade, are still reported.
