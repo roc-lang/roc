@@ -638,6 +638,8 @@ const CustomCase = enum {
     issue_12221_static_or_fresh_list_size,
     issue_12221_static_or_fresh_list_speed,
     cli_cache_roots_distinct,
+    issue_15087_relative_xdg_build_cache,
+    issue_15087_relative_xdg_package_cache,
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
@@ -900,6 +902,7 @@ const CustomCase = enum {
     glue_unit_image_cache,
     glue_non_glue_spec_errors,
     glue_spec_with_errors,
+    glue_spec_crash,
     glue_c_tests,
     glue_type_name_plan_tests,
     glue_rust_tests,
@@ -1062,6 +1065,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_12221_static_or_fresh_list_size,
         .issue_12221_static_or_fresh_list_speed,
         .cli_cache_roots_distinct,
+        .issue_15087_relative_xdg_build_cache,
+        .issue_15087_relative_xdg_package_cache,
         .watch_inputs_reject_absolute_import,
         .absolute_platform_path_check_build_reject,
         .watch_completed_run_refresh_reruns,
@@ -1252,6 +1257,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_unit_image_cache,
         .glue_non_glue_spec_errors,
         .glue_spec_with_errors,
+        .glue_spec_crash,
         .glue_c_tests,
         .glue_type_name_plan_tests,
         .default_platform_large_copy,
@@ -1845,6 +1851,16 @@ const method_alias_to_inspect_stdout =
     \\Top(4) Local(8) top
     \\Top(4) Local(8) top
     \\Ann(7) { v: [Ann(7)] } Ann(7) Ann(7)/{ v: Ann(7) }/[Ann(7)] Ann(7) Ann(7)
+    \\
+;
+const methods_named_like_overrides_stdout =
+    \\{ item: 1 } True 7
+    \\{ item: (1, 2, 3) } True
+    \\{ x: [[{ item: (1, 2, 3) }, { item: (1, 2, 3) }]], y: [[{ item: (1, 2, 3) }, { item: (1, 2, 3) }]] }
+    \\{ item: <function> } 3
+    \\{} { item: 1 } { item: 1 }
+    \\{ item: { n: 1 } }
+    \\True False
     \\
 ;
 const to_inspect_override_forms_stdout =
@@ -3818,6 +3834,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue spec runs from cached unit images and rebuilds only what an edit changes", .body = .{ .custom = .glue_unit_image_cache } },
     .{ .id = 0, .suite = .glue, .name = "glue reports an app on another platform as not a glue spec", .body = .{ .custom = .glue_non_glue_spec_errors } },
     .{ .id = 0, .suite = .glue, .name = "glue refuses a spec with errors and writes nothing", .body = .{ .custom = .glue_spec_with_errors } },
+    .{ .id = 0, .suite = .glue, .name = "glue reports a crashing spec's dbg output and crash message and writes nothing", .body = .{ .custom = .glue_spec_crash } },
     .{ .id = 0, .suite = .glue, .name = "CGlue.roc expect tests pass", .body = .{ .custom = .glue_c_tests } },
     .{ .id = 0, .suite = .glue, .name = "TypeNamePlan.roc expect tests pass", .body = .{ .custom = .glue_type_name_plan_tests } },
     .{ .id = 0, .suite = .glue, .name = "RustGlue.roc expect tests pass", .body = .{ .custom = .glue_rust_tests } },
@@ -5351,6 +5368,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 9499: crash is valid in a match branch", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/Issue9499CrashMatchBranch.roc", .exit = .success, .not_contains = &.{ .{ .stream = .stderr, .text = "crash statement in expression" }, .{ .stream = .stderr, .text = "unexpected expression syntax" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 9544: list function parameter destructure must be exhaustive", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/Issue9544NonExhaustiveParam.roc", .exit = .failure, .contains = &non_exhaustive_destructure_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check composes an override whose where clause the nominal's arguments do not satisfy", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/unsatisfied_override_requirement.roc", .exit = .success, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (specialized, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (specialized, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13281: roc check validates a closed generic destructure before an effect", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/issue_13281_hoist_generic_destructure.roc", .exit = .success } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12897: roc check reports a non-exhaustive destructure in a function called with a constant (specialize=yes)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/issue_12897_destructure_called_with_constant.roc", .exit = .failure, .contains = &never_constructed_destructure_needles, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12897: roc check reports a non-exhaustive destructure in a function called with a constant (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/issue_12897_destructure_called_with_constant.roc", .exit = .failure, .contains = &never_constructed_destructure_needles, .not_contains = &no_panic_or_invariant_needles } } },
@@ -7329,6 +7350,16 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump fails when the new package does not compile, even if the old one does not either", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0", "--expect", "0.2.0" }, .roc_file = "test/bump/old_rejected_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "The new package" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires --old", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "No value was supplied for the --old flag." }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires an old version for non-URL sources", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "--old-version" }} } } },
+    // repro for https://github.com/roc-lang/roc/issues/15087: a relative
+    // XDG_CACHE_HOME is an error, for the build cache and the package cache.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15087: relative XDG_CACHE_HOME is an error for the build cache", .body = .{ .custom = .issue_15087_relative_xdg_build_cache } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15087: relative XDG_CACHE_HOME is an error for the package cache", .body = .{ .custom = .issue_15087_relative_xdg_package_cache } },
+    // An empty ROC_INSTALL_DIR counts as unset, so XDG_DATA_HOME names the
+    // install directory. Running an installed tool uses no cache, so the
+    // relative XDG_CACHE_HOME is not reported.
+    .{ .id = 0, .suite = .subcommands, .name = "relative XDG_DATA_HOME is an error for an installed tool", .skip = .{ .windows = "Windows installs under APPDATA and never reads XDG_DATA_HOME" }, .body = .{ .command = .{ .args = &.{ "run", "sometool" }, .env = &.{ .{ .name = "ROC_INSTALL_DIR", .value = "" }, .{ .name = "XDG_DATA_HOME", .value = "reldata" }, .{ .name = "XDG_CACHE_HOME", .value = "relcache" } }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "XDG_DATA_HOME must be an absolute path, but it is set to reldata." }}, .not_contains = &.{.{ .stream = .stderr, .text = "XDG_CACHE_HOME" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "relative XDG_CACHE_HOME does not affect a command that uses no cache", .body = .{ .command = .{ .args = &.{"version"}, .env = &.{.{ .name = "XDG_CACHE_HOME", .value = "relcache" }}, .contains = &.{.{ .stream = .stdout, .text = "Roc compiler version" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc loc counts a file with the cache enabled", .body = .{ .command = .{ .args = &.{"loc"}, .roc_file = "test/bump/parser_v1/main.roc", .contains = &.{.{ .stream = .stdout, .text = "without comments or blank lines" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install with no arguments prints usage", .body = .{ .command = .{ .args = &.{"install"}, .contains = &.{.{ .stream = .stdout, .text = "Usage: roc install" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects an invalid shorthand", .body = .{ .command = .{ .args = &.{ "install", "Bad_Name", "https://example.com/x/1.0.0/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst" }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "not a valid shorthand name" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a URL without a content hash", .body = .{ .command = .{ .args = &.{ "install", "tool", "https://example.com/tool.tar.zst" }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "Invalid URL format or missing hash" }} } } },
@@ -8837,6 +8868,8 @@ fn runCustomCase(
         .issue_12787_restored_codecs_size => customIssue12787RestoredCodecs(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
         .issue_12221_static_or_fresh_list_size => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "size"),
         .issue_12221_static_or_fresh_list_speed => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "speed"),
+        .issue_15087_relative_xdg_build_cache => customRelativeXdgCacheHome(io, allocator, &env, &timer, timeout_ms, .build),
+        .issue_15087_relative_xdg_package_cache => customRelativeXdgCacheHome(io, allocator, &env, &timer, timeout_ms, .package),
         .cli_cache_roots_distinct => customCliCacheRootsDistinct(io, allocator, &timer),
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
@@ -9113,6 +9146,7 @@ fn runCustomCase(
         .glue_unit_image_cache => customGlueUnitImageCache(io, allocator, &env, &timer, timeout_ms),
         .glue_non_glue_spec_errors => customGlueNonGlueSpecErrors(io, allocator, &env, &timer, timeout_ms),
         .glue_spec_with_errors => customGlueSpecWithErrors(io, allocator, &env, &timer, timeout_ms),
+        .glue_spec_crash => customGlueSpecCrash(io, allocator, &env, &timer, timeout_ms),
         .glue_c_tests => customGlueCTests(io, allocator, &env, &timer, timeout_ms),
         .glue_type_name_plan_tests => customGlueTypeNamePlanTests(io, allocator, &env, &timer, timeout_ms),
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
@@ -9257,6 +9291,56 @@ fn customCliCacheRootsDistinct(io: std.Io, allocator: Allocator, timer: *harness
     var second_dir = std.Io.Dir.openDirAbsolute(io, second.roc_cache_dir, .{}) catch |err|
         return customInfraFailure(allocator, timer, "failed to open second cache dir: {}", .{err});
     second_dir.close(io);
+    return null;
+}
+
+/// repro for https://github.com/roc-lang/roc/issues/15087
+///
+/// XDG_CACHE_HOME must be an absolute path. A relative value is reported as an
+/// error naming the variable and its value, and no cache is created under the
+/// working directory.
+fn customRelativeXdgCacheHome(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    cache: enum { build, package },
+) ?TestResult {
+    const relative_cache = "issue-15087-relcache";
+    var isolated = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer isolated.env_map.deinit();
+    isolated.env_map.put("XDG_CACHE_HOME", relative_cache) catch |err|
+        return customInfraFailure(allocator, timer, "failed to set XDG_CACHE_HOME: {}", .{err});
+
+    const source = "main! = |_args| {\n    echo!(\"hello\")\n    Ok({})\n}\n";
+    if (writeCaseFile(io, allocator, timer, env.dirs.work_dir, "app.roc", source)) |failure| return failure;
+
+    // ROC_CACHE_DIR takes precedence over XDG_CACHE_HOME for the build cache
+    // only, so an absolute one leaves the package cache as the sole reader.
+    if (cache == .build) _ = isolated.env_map.swapRemove("ROC_CACHE_DIR");
+    const args: []const []const u8 = &.{ "check", "app.roc" };
+    const argv = buildRocArgv(allocator, args, null, .absolute, &.{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to build arguments: {}", .{err});
+    if (runRawAndCheck(io, allocator, &isolated, timer, timeout_ms, argv, env.dirs.work_dir, .{
+        .args = args,
+        .exit = .failure,
+        .contains = &.{
+            .{ .stream = .stderr, .text = "XDG_CACHE_HOME" },
+            .{ .stream = .stderr, .text = relative_cache },
+            .{ .stream = .stderr, .text = "absolute" },
+        },
+    })) |failure| return failure;
+
+    const created = std.fs.path.join(allocator, &.{ env.dirs.work_dir, relative_cache }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    if (std.Io.Dir.cwd().access(io, created, .{})) |_| {
+        return customFailure(allocator, timer, "a relative XDG_CACHE_HOME created {s}", .{created});
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return customInfraFailure(allocator, timer, "failed to inspect {s}: {}", .{ created, err }),
+    }
     return null;
 }
 
@@ -23610,7 +23694,20 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     })) |failure| return failure;
     if (checkFrozenGlueOutput(io, allocator, timer, glue_out2)) |failure| return failure;
 
-    // 4. Kind mismatch is a specific error, not a fallback.
+    // 4. A plugin another compiler built is refused, and the error says how to
+    //    replace it.
+    if (stampPluginForAnotherCompiler(io, allocator, env.dirs.install_dir)) |message|
+        return customInfraFailure(allocator, timer, "failed to change the installed plugin's stamp: {s}", .{message});
+    const glue_out3 = createWorkSubdir(io, allocator, env, "glue-out3") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue out dir: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "glue", "glue_tool", glue_out3, "test/fx/platform/main.roc" },
+        .exit = .failure,
+        .contains = &.{.{ .stream = .stderr, .text = "Reinstall it with: roc install glue_tool <URL>" }},
+        .not_contains = &.{.{ .stream = .stdout, .text = "callable.txt" }},
+    })) |failure| return failure;
+
+    // 5. Kind mismatch is a specific error, not a fallback.
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
         .args = &.{ "run", "glue_tool" },
         .exit = .failure,
@@ -23618,6 +23715,31 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     })) |failure| return failure;
 
     return null;
+}
+
+/// Change one byte of the compiler hash in the stamp of the only plugin object
+/// installed under `install_dir`. Returns what went wrong, or null.
+fn stampPluginForAnotherCompiler(io: std.Io, allocator: Allocator, install_dir: []const u8) ?[]const u8 {
+    // `GluePluginStampV1`: an 8-byte magic, four u32 fields and the 32-byte
+    // target hash come before the compiler hash.
+    const magic = "ROCPLG1\x00";
+    const compiler_hash_offset = magic.len + 4 * @sizeOf(u32) + 32;
+
+    var dir = std.Io.Dir.cwd().openDir(io, install_dir, .{ .iterate = true }) catch |err| return @errorName(err);
+    defer dir.close(io);
+    var walker = dir.walk(allocator) catch |err| return @errorName(err);
+    defer walker.deinit();
+    while (walker.next(io) catch |err| return @errorName(err)) |entry| {
+        if (entry.kind != .file) continue;
+        const extension = std.fs.path.extension(entry.basename);
+        if (!std.mem.eql(u8, extension, ".o") and !std.mem.eql(u8, extension, ".obj")) continue;
+        const bytes = dir.readFileAlloc(io, entry.path, allocator, .unlimited) catch |err| return @errorName(err);
+        const stamp = std.mem.find(u8, bytes, magic) orelse return "the plugin has no stamp";
+        bytes[stamp + compiler_hash_offset] ^= 1;
+        dir.writeFile(io, .{ .sub_path = entry.path, .data = bytes }) catch |err| return @errorName(err);
+        return null;
+    }
+    return "no installed plugin object";
 }
 
 /// A small Zstandard frame expanding to a tar file just over the shared cap.
@@ -26472,6 +26594,25 @@ fn customGlueSpecWithErrors(io: std.Io, allocator: Allocator, env: *const CaseEn
             if (written) |entry|
                 return customFailure(allocator, timer, "glue wrote {s} for a spec with errors", .{entry.name});
         }
+    }
+    return null;
+}
+
+fn customGlueSpecCrash(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_dir = createWorkSubdir(io, allocator, env, "glue-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    // From cached unit images, from the dev backend's code in this process,
+    // and from a plugin object.
+    for ([_][]const u8{ "--opt=dev", "--no-cache", "--opt=speed" }) |flag| {
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "glue", flag, "test/glue-spec-errors/crash.roc", output_dir, "test/fx/platform/main.roc" },
+            .exit = .{ .code = 1 },
+            .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"before the crash\"\nError running glue spec: crashed with message: the spec crashed\n" }},
+        })) |failure| return failure;
+        std.Io.Dir.cwd().deleteDir(io, output_dir) catch |err|
+            return customFailure(allocator, timer, "glue output dir is not empty after a crash: {}", .{err});
+        std.Io.Dir.cwd().createDirPath(io, output_dir) catch |err|
+            return customInfraFailure(allocator, timer, "failed to recreate the glue output dir: {}", .{err});
     }
     return null;
 }
