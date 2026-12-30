@@ -31,7 +31,7 @@ const ArchiveError = std.fmt.ParseIntError || error{
 const PrepareError = ArchiveError || std.mem.Allocator.Error || error{NoSpaceLeft};
 const MainError = PrepareError || std.process.Args.ToSliceError ||
     std.Io.Dir.ReadFileAllocError || std.Io.Dir.WriteFileError || error{
-    ExpectedShimOsInputAndOutputPaths,
+    ExpectedShimArchOsInputAndOutputPaths,
     UnsupportedShim,
     UnsupportedTarget,
 };
@@ -76,14 +76,22 @@ const machine_code: Contract = .{
 };
 
 const interpreter: Contract = .{
+    // The interpreter's hosted-call trampoline is an assembly object of its
+    // own (src/eval/host_trampoline.S), so the shim's Zig object reaches it by
+    // this global name.
+    .exports = interpreter_without_trampoline.exports ++ .{"rocCallTrampoline"},
+    .imports = interpreter_without_trampoline.imports,
+    .tls = interpreter_without_trampoline.tls,
+};
+
+/// The interpreter on an architecture the hosted-call trampoline is not
+/// written for, where it calls hosted functions with a uniform signature
+/// instead (`host_trampoline.available`).
+const interpreter_without_trampoline: Contract = .{
     .exports = &.{
         symbols.roc_shim_get_ops,
         symbols.roc_entrypoint,
         symbols.roc_entrypoint_from_image,
-        // The interpreter's hosted-call trampoline is an assembly object of
-        // its own (src/eval/host_trampoline.S), so the shim's Zig object
-        // reaches it by this global name.
-        "rocCallTrampoline",
     },
     .imports = &(symbols.runtime_set ++ .{
         symbols.roc_shim_hosted_fns,
@@ -93,7 +101,7 @@ const interpreter: Contract = .{
 };
 
 comptime {
-    for ([_]Contract{ machine_code, interpreter }) |contract| {
+    for ([_]Contract{ machine_code, interpreter, interpreter_without_trampoline }) |contract| {
         if (contract.exports.len > max_exports) @compileError("raise max_exports");
     }
 }
@@ -203,29 +211,34 @@ fn contains(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+fn interpreterContract(arch: std.Target.Cpu.Arch) *const Contract {
+    return if (arch == .x86_64 or arch == .aarch64) &interpreter else &interpreter_without_trampoline;
+}
+
 /// Prepare and verify an input archive, writing output only after its contract passes.
 pub fn main(init: std.process.Init) MainError!void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 5) return error.ExpectedShimOsInputAndOutputPaths;
+    if (args.len != 6) return error.ExpectedShimArchOsInputAndOutputPaths;
+    const arch = std.meta.stringToEnum(std.Target.Cpu.Arch, args[2]) orelse return error.UnsupportedTarget;
     const contract: *const Contract = if (std.mem.eql(u8, args[1], "machine_code"))
         &machine_code
     else if (std.mem.eql(u8, args[1], "interpreter"))
-        &interpreter
+        interpreterContract(arch)
     else
         return error.UnsupportedShim;
-    const os = std.meta.stringToEnum(Os, args[2]) orelse return error.UnsupportedTarget;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], gpa, .unlimited);
+    const os = std.meta.stringToEnum(Os, args[3]) orelse return error.UnsupportedTarget;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[4], gpa, .unlimited);
     defer gpa.free(bytes);
     const prepared = if (os == .windows) try prepareCoffArchive(gpa, bytes, contract) else bytes;
     defer if (prepared.ptr != bytes.ptr) gpa.free(prepared);
     var check: Check = .{ .os = os, .contract = contract };
     scanArchive(prepared, &check) catch |err| {
-        std.debug.print("FAILED: {s}: {s}\n", .{ args[3], @errorName(err) });
+        std.debug.print("FAILED: {s}: {s}\n", .{ args[4], @errorName(err) });
         return err;
     };
     try check.finish();
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[4], .data = prepared });
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[5], .data = prepared });
 }
 
 // All byte access is checked. Truncated files, missing symbol tables, unknown
@@ -421,6 +434,22 @@ test "complete contract rejects new imports and private exports" {
     try std.testing.expectError(error.DuplicateExport, check.symbol(machine_code.exports[0], true, true));
     check.members = 1;
     try check.finish();
+}
+
+test "the interpreter exports its trampoline exactly where it has one" {
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64, .x86, .arm }) |arch| {
+        const has_trampoline = arch == .x86_64 or arch == .aarch64;
+        var check: Check = .{ .os = .linux, .contract = interpreterContract(arch), .members = 1 };
+        for ([_][]const u8{ symbols.roc_shim_get_ops, symbols.roc_entrypoint, symbols.roc_entrypoint_from_image }) |name|
+            try check.symbol(name, true, true);
+        if (has_trampoline) {
+            try std.testing.expectError(error.MissingExport, check.finish());
+            try check.symbol("rocCallTrampoline", true, true);
+        } else {
+            try std.testing.expectError(error.UnexpectedExport, check.symbol("rocCallTrampoline", true, true));
+        }
+        try check.finish();
+    }
 }
 
 test "OS dependencies are explicit and target specific" {

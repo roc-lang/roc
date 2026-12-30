@@ -6,6 +6,7 @@
 //! the LIR interpreter.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const invariant = @import("base").invariant;
 const builtins = @import("builtins");
 const eval = @import("eval");
@@ -324,9 +325,12 @@ fn shimEntrypoint(
     ret_ptr: ?*anyopaque,
     arg_ptr: ?*anyopaque,
 ) callconv(.c) void {
-    // Keeps the shim's own stack probe, which code generation calls after
-    // source reachability is settled, bound inside the shim.
+    // Keeps the shim's own stack probe and 32-bit libcalls, which code
+    // generation calls after source reachability is settled, bound inside the
+    // shim.
     stack_probe.retain();
+    if (builtin.os.tag == .linux and (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
+        @import("private_compiler_rt").retain();
     evaluateEntrypoint(entry_idx, ops, ret_ptr, arg_ptr);
 }
 

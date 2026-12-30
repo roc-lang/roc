@@ -40715,7 +40715,9 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
 object, the machine-code shim, the interpreter shim, and the default
-platforms' runtime and compiler-rt objects. The Linux process entry point
+platforms' runtime and compiler-rt objects. The two shims carry none on 32-bit
+ARM Linux, where unwind tables would make them import a personality routine
+from the platform (`shimUnwindTables` in build.zig). The Linux process entry point
 marks its return address undefined, which ends a walk of the stack. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its

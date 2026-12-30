@@ -2547,6 +2547,7 @@ pub fn build(b: *std.Build) void {
     const build_test_archive_step = b.step("build-test-archive", "Build the Roc static archive consumer and the archive checks");
     const run_test_archive_step = b.step("run-test-archive", "Build a Roc static archive, link a consumer against it, and run it");
     const run_check_machine_code_shim_archive_step = b.step("run-check-machine-code-shim-archive", "Check that the machine-code and interpreter shims keep compiler-private support local");
+    const run_check_32_bit_hosts_step = b.step("run-check-32-bit-hosts", "Type-check every Zig module and its tests for the 32-bit x86 and arm Linux hosts");
     const build_coverage_tools_step = b.step("build-coverage-tools", "Build parser coverage tools");
     const run_coverage_parser_step = b.step("run-coverage-parser", "Run parser tests with kcov code coverage");
     const run_minici_step = b.step("minici", "Run a subset of CI build and test steps");
@@ -5066,6 +5067,14 @@ pub fn build(b: *std.Build) void {
 
         const test_exe_name = module_test.test_step.name;
 
+        // Nothing reads these test binaries, so Zig analyzes them without
+        // generating code or linking.
+        for (linux_32_bit_host_queries) |query| {
+            const host_check = addTestForTarget(b, module_test.test_step, withSha256Floor(b, b.resolveTargetQuery(query), optimize));
+            unit_test_runner.configure(host_check);
+            run_check_32_bit_hosts_step.dependOn(&host_check.step);
+        }
+
         // The `base` module's tests exec a helper binary, so it must be
         // installed first. Hoisted into an explicitly typed local because
         // peer-type resolution on an inline conditional slice literal inside a
@@ -6724,6 +6733,16 @@ fn addEvalWasmRuntimeModules(
     return .{ .builtins = builtins_module };
 }
 
+/// The unwind tables of a shim for `target`. On ARM Linux, unwind tables are
+/// EHABI's, and every one depends on a personality routine the platform would
+/// have to supply. A shim has none there: RocOps crash aborts in platform
+/// hosts, so no foreign exceptions cross this boundary, and `shim_io` disables
+/// stack tracing.
+fn shimUnwindTables(target: ResolvedTarget) ?std.builtin.UnwindTables {
+    if (target.result.os.tag == .linux and target.result.cpu.arch.isArm()) return .none;
+    return programObjectUnwindTables(target);
+}
+
 /// Whether a shim for `target` carries the private libcall runtime
 /// (src/machine_code_shim/compiler_rt.zig) for the 64-bit arithmetic its
 /// 32-bit code generation calls.
@@ -6787,7 +6806,7 @@ fn addInterpreterShimLib(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
-            .unwind_tables = programObjectUnwindTables(target),
+            .unwind_tables = shimUnwindTables(target),
             .pic = true, // Enable Position Independent Code for PIE compatibility
         }),
         .linkage = .static,
@@ -6836,18 +6855,12 @@ fn addMachineCodeShimLib(
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
-            .unwind_tables = programObjectUnwindTables(target),
+            .unwind_tables = shimUnwindTables(target),
             .pic = true,
         }),
         .linkage = .static,
     });
     configureProgramObject(machine_code_shim_lib, target);
-    if (target.result.os.tag == .linux and target.result.cpu.arch.isArm()) {
-        // RocOps crash aborts in platform hosts; no foreign exceptions cross
-        // this boundary. Stack tracing is disabled by shim_io as well. Do not
-        // emit EHABI personality dependencies or substitute no-op personalities.
-        machine_code_shim_lib.root_module.unwind_tables = .none;
-    }
     // Only the modules the shim actually imports. The full compiler module set
     // would put libc in the shim's dependency graph (the bundle module links
     // zstd), and `link_libc` is resolved over the whole graph regardless of
@@ -6884,15 +6897,16 @@ fn addMachineCodeShimLib(
 
 /// Link the checked archive against a platform that owns colliding compiler-rt
 /// names. This verifies actual relocation closure, not just symbol spelling.
-fn addMachineCodeShimLinkCheck(
+fn addShimLinkCheck(
     b: *std.Build,
     roc_modules: modules.RocModules,
     target: ResolvedTarget,
     optimize: OptimizeMode,
+    shim: enum { machine_code, interpreter },
     archive: std.Build.LazyPath,
 ) *Step.Compile {
     const host = b.addObject(.{
-        .name = "machine_code_shim_link_host",
+        .name = "shim_link_host",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/machine_code_shim/test_host.zig"),
             .target = target,
@@ -6902,9 +6916,9 @@ fn addMachineCodeShimLinkCheck(
     host.root_module.addImport("builtins", roc_modules.builtins);
     configureBackend(host, target);
     const options = b.addOptions();
-    options.addOption(bool, "is_interpreter", false);
+    options.addOption(bool, "is_interpreter", shim == .interpreter);
     const consumer = b.addTest(.{
-        .name = "machine_code_shim_checked_link",
+        .name = b.fmt("{s}_shim_checked_link", .{@tagName(shim)}),
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/machine_code_shim/boundary_link_test.zig"),
             .target = target,
@@ -6925,6 +6939,32 @@ fn addMachineCodeShimLinkCheck(
     consumer.link_gc_sections = false;
     _ = consumer.getEmittedBin();
     return consumer;
+}
+
+/// The 32-bit hosts the compiler builds for.
+const linux_32_bit_host_queries = [_]std.Target.Query{
+    .{ .cpu_arch = .x86, .os_tag = .linux, .abi = .musl },
+    .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
+};
+
+/// The module test `test_step`, with the same root source and imports, compiled
+/// for `target`. It carries none of the objects and libraries `test_step`
+/// links, so it can be analyzed but not linked.
+fn addTestForTarget(b: *std.Build, test_step: *Step.Compile, target: ResolvedTarget) *Step.Compile {
+    const source = test_step.root_module;
+    const copy = b.addTest(.{
+        .name = b.fmt("{s}_{s}", .{ test_step.name, @tagName(target.result.cpu.arch) }),
+        .root_module = b.createModule(.{
+            .root_source_file = source.root_source_file,
+            .target = target,
+            .optimize = source.optimize,
+            .link_libc = true,
+        }),
+    });
+    for (source.import_table.keys(), source.import_table.values()) |name, module| {
+        copy.root_module.addImport(name, module);
+    }
+    return copy;
 }
 
 const MainExeResult = struct {
@@ -7505,6 +7545,7 @@ fn addMainExe(
     const check_interpreter_archive: ?*Step.Run = if (flag_enable_tracy == null) blk: {
         const check = b.addRunArtifact(archive_checker);
         check.addArg("interpreter");
+        check.addArg(@tagName(target.result.cpu.arch));
         check.addArg(@tagName(target.result.os.tag));
         check.addFileArg(interpreter_shim_archive);
         break :blk check;
@@ -7602,6 +7643,7 @@ fn addMainExe(
 
     const check_archive = b.addRunArtifact(archive_checker);
     check_archive.addArg("machine_code");
+    check_archive.addArg(@tagName(target.result.cpu.arch));
     check_archive.addArg(@tagName(target.result.os.tag));
     check_archive.addFileArg(bti_objects.archive(machine_code_shim_lib));
     const machine_code_shim_filename = if (target.result.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a";
@@ -7614,8 +7656,10 @@ fn addMainExe(
         if (target.result.os.tag == .linux and
             (target.result.cpu.arch == .x86 or target.result.cpu.arch.isArm()))
         {
-            const link_check = addMachineCodeShimLinkCheck(b, roc_modules, target, optimize, checked_machine_code_shim);
+            const link_check = addShimLinkCheck(b, roc_modules, target, optimize, .machine_code, checked_machine_code_shim);
             selected_check.dependOn(&link_check.step);
+            const interpreter_link_check = addShimLinkCheck(b, roc_modules, target, optimize, .interpreter, checked_interpreter_shim);
+            selected_check.dependOn(&interpreter_link_check.step);
         }
     }
     const bare_machine_code_shim = bareArchiveMemberNames(b, target.result.os.tag, checked_machine_code_shim, machine_code_shim_filename);
@@ -7647,21 +7691,20 @@ fn addMainExe(
             if (target.result.cpu.arch == cross_target.result.cpu.arch and
                 target.result.os.tag == cross_target.result.os.tag and
                 target.result.abi == cross_target.result.abi) continue;
-            // The interpreter shim ships for the 64-bit targets `roc` itself
-            // runs on. It computes type digests, so its target carries the CPU
-            // floor every Roc compiler target has.
-            if (cross_target.result.cpu.arch == .x86_64 or cross_target.result.cpu.arch == .aarch64) {
-                const cross_interpreter_shim = addInterpreterShimLib(b, roc_modules, withSha256Floor(b, cross_target, optimize), optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
-                const check_cross_interpreter = b.addRunArtifact(archive_checker);
-                check_cross_interpreter.addArg("interpreter");
-                check_cross_interpreter.addArg(@tagName(cross_target.result.os.tag));
-                check_cross_interpreter.addFileArg(bti_objects.archive(cross_interpreter_shim));
-                _ = check_cross_interpreter.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a");
-                checks.dependOn(&check_cross_interpreter.step);
-            }
+            // The interpreter shim computes type digests, so its target carries
+            // the CPU floor every Roc compiler target has.
+            const cross_interpreter_shim = addInterpreterShimLib(b, roc_modules, withSha256Floor(b, cross_target, optimize), optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
+            const check_cross_interpreter = b.addRunArtifact(archive_checker);
+            check_cross_interpreter.addArg("interpreter");
+            check_cross_interpreter.addArg(@tagName(cross_target.result.cpu.arch));
+            check_cross_interpreter.addArg(@tagName(cross_target.result.os.tag));
+            check_cross_interpreter.addFileArg(bti_objects.archive(cross_interpreter_shim));
+            const checked_cross_interpreter = check_cross_interpreter.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a");
+            checks.dependOn(&check_cross_interpreter.step);
             const cross_shim = addMachineCodeShimLib(b, roc_modules, cross_target, optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
             const check_cross = b.addRunArtifact(archive_checker);
             check_cross.addArg("machine_code");
+            check_cross.addArg(@tagName(cross_target.result.cpu.arch));
             check_cross.addArg(@tagName(cross_target.result.os.tag));
             check_cross.addFileArg(bti_objects.archive(cross_shim));
             const checked_cross = check_cross.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a");
@@ -7669,8 +7712,10 @@ fn addMainExe(
             if (cross_target.result.os.tag == .linux and
                 (cross_target.result.cpu.arch == .x86 or cross_target.result.cpu.arch.isArm()))
             {
-                const link_check = addMachineCodeShimLinkCheck(b, roc_modules, cross_target, optimize, checked_cross);
+                const link_check = addShimLinkCheck(b, roc_modules, cross_target, optimize, .machine_code, checked_cross);
                 checks.dependOn(&link_check.step);
+                const interpreter_link_check = addShimLinkCheck(b, roc_modules, cross_target, optimize, .interpreter, checked_cross_interpreter);
+                checks.dependOn(&interpreter_link_check.step);
             }
         }
         // Link real COFF consumers with deliberate platform/private collisions.
@@ -7686,6 +7731,7 @@ fn addMainExe(
             fixture.bundle_compiler_rt = false;
             const prepare_fixture = b.addRunArtifact(archive_checker);
             prepare_fixture.addArg("machine_code");
+            prepare_fixture.addArg(@tagName(arch));
             prepare_fixture.addArg("windows");
             prepare_fixture.addFileArg(fixture.getEmittedBin());
             const prepared_fixture = prepare_fixture.addOutputFileArg("shim.lib");

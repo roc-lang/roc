@@ -9,6 +9,7 @@
 //! and requiring an exact count of the work to grow about evenly. Boxy's type
 //! conversion has its own test beside it (`src/postcheck/boxy/types.zig`).
 const std = @import("std");
+const base = @import("base");
 const postcheck = @import("postcheck");
 const harness = @import("lower_to_lir_harness.zig");
 
@@ -87,14 +88,14 @@ fn writeDoublingUses(writer: *std.Io.Writer, levels: usize) std.Io.Writer.Error!
 /// Sums the bytes requested through it.
 const CountingAllocator = struct {
     child: std.mem.Allocator,
-    requested_bytes: std.atomic.Value(u64) = .init(0),
+    requested_bytes: base.ConcurrentU64 = .init(0),
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
     fn count(self: *CountingAllocator, old_len: usize, new_len: usize) void {
-        if (new_len > old_len) _ = self.requested_bytes.fetchAdd(new_len - old_len, .monotonic);
+        if (new_len > old_len) self.requested_bytes.add(new_len - old_len);
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
@@ -135,7 +136,7 @@ test "issue 14365: lambda-set solving a type that holds a shared type twice per 
             .specialization_strategy = .lss,
             .allocator = counting.allocator(),
         });
-        bytes.* = counting.requested_bytes.load(.monotonic);
+        bytes.* = counting.requested_bytes.load();
     }
     try expectLinear("bytes requested lowering doubling types under lss", requested);
 }

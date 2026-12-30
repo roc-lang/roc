@@ -324,12 +324,12 @@ jobs:
         shell: bash
         run: '"$RUNNER_TEMP/actionlint" -color'
 
-  # Keeps the fuzz and Tracy build configurations compiling on every PR (this
-  # used to run only nightly). Kept out of `static-checks` because it analyses
-  # the whole compiler, which would delay the macOS and Windows lanes that wait
-  # on `static-checks`. The 32-bit `-Dno-bin` checks stay nightly-only
-  # (ci_zig.yml `zig-cross-compile`): analysing `roc` for a 32-bit target peaks
-  # around 15 GB, too close to a standard runner's 16 GB to gate PRs on.
+  # Keeps the fuzz, Tracy and 32-bit host build configurations compiling on
+  # every PR. Kept out of `static-checks` because it analyses the whole
+  # compiler, which would delay the macOS and Windows lanes that wait on
+  # `static-checks`. Building the `roc` executable for a 32-bit host stays
+  # nightly-only (ci_zig.yml `zig-cross-compile`): it peaks around 15 GB, too
+  # close to a standard runner's 16 GB to gate PRs on.
   linux-extra-checks:
     needs: check-changes
     if: needs.check-changes.outputs.heavy == 'true'
@@ -373,6 +373,9 @@ jobs:
       # AFL++ linking, which `-Dno-bin` skips; `fuzz-link-check` covers those.
       - name: Check the fuzz and Tracy configurations
         run: zig build -Dno-bin -Dtracy=./tracy roc build-snapshot-tool build-repro
+
+      - name: Check the compiler's modules for 32-bit hosts
+        run: zig build run-check-32-bit-hosts
 
   # `-Dno-bin` links nothing, so it cannot catch a fuzz link failure like
   # the one that left every Linux fuzzer unbuildable from October to

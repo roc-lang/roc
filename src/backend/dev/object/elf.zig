@@ -988,13 +988,14 @@ test "elf object marks the stack non-executable with .note.GNU-stack" {
 
     const ehdr = std.mem.bytesToValue(Elf64_Ehdr, output.items[0..@sizeOf(Elf64_Ehdr)]);
     const shdr_size = @sizeOf(Elf64_Shdr);
-    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
-    const shstrtab = output.items[shstrtab_hdr.sh_offset..][0..shstrtab_hdr.sh_size];
+    const shdrs = output.items[@intCast(ehdr.e_shoff)..];
+    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, shdrs[@as(usize, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
+    const shstrtab = output.items[@intCast(shstrtab_hdr.sh_offset)..][0..@intCast(shstrtab_hdr.sh_size)];
 
     var found: ?Elf64_Shdr = null;
-    var i: u64 = 0;
+    var i: usize = 0;
     while (i < ehdr.e_shnum) : (i += 1) {
-        const shdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + i * shdr_size ..][0..shdr_size]);
+        const shdr = std.mem.bytesToValue(Elf64_Shdr, shdrs[i * shdr_size ..][0..shdr_size]);
         const name = std.mem.sliceTo(shstrtab[shdr.sh_name..], 0);
         if (std.mem.eql(u8, name, ".note.GNU-stack")) found = shdr;
     }
@@ -1026,13 +1027,14 @@ test "an AArch64 elf object for a BTI target carries the GNU property note" {
 
     const ehdr = std.mem.bytesToValue(Elf64_Ehdr, output.items[0..@sizeOf(Elf64_Ehdr)]);
     const shdr_size = @sizeOf(Elf64_Shdr);
-    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
-    const shstrtab = output.items[shstrtab_hdr.sh_offset..][0..shstrtab_hdr.sh_size];
+    const shdrs = output.items[@intCast(ehdr.e_shoff)..];
+    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, shdrs[@as(usize, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
+    const shstrtab = output.items[@intCast(shstrtab_hdr.sh_offset)..][0..@intCast(shstrtab_hdr.sh_size)];
 
     var found: ?Elf64_Shdr = null;
-    var i: u64 = 0;
+    var i: usize = 0;
     while (i < ehdr.e_shnum) : (i += 1) {
-        const shdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + i * shdr_size ..][0..shdr_size]);
+        const shdr = std.mem.bytesToValue(Elf64_Shdr, shdrs[i * shdr_size ..][0..shdr_size]);
         const name = std.mem.sliceTo(shstrtab[shdr.sh_name..], 0);
         if (std.mem.eql(u8, name, gnu_property.section_name)) found = shdr;
     }
@@ -1040,5 +1042,5 @@ test "an AArch64 elf object for a BTI target carries the GNU property note" {
     const note = found orelse return error.MissingGnuPropertyNote;
     try std.testing.expectEqual(@as(u32, gnu_property.SHT_NOTE), note.sh_type);
     try std.testing.expectEqual(@as(u64, 8), note.sh_addralign);
-    try std.testing.expect(try gnu_property.claimsBti(output.items[note.sh_offset..][0..note.sh_size]));
+    try std.testing.expect(try gnu_property.claimsBti(output.items[@intCast(note.sh_offset)..][0..@intCast(note.sh_size)]));
 }

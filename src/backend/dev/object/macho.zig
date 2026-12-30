@@ -440,17 +440,17 @@ pub const MachOWriter = struct {
     const section_align_log2: u32 = 4;
     const section_alignment: u32 = 1 << section_align_log2;
 
-    fn rodataAddr(text_len: usize) u64 {
+    fn rodataAddr(text_len: u64) u64 {
         return std.mem.alignForward(u64, text_len, section_alignment);
     }
 
     /// `__eh_frame` follows the debug sections, 8-byte aligned.
-    fn ehFrameAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize) u64 {
+    fn ehFrameAddr(text_len: u64, rodata_len: u64, debug_line_len: u64, debug_abbrev_len: u64, debug_info_len: u64) u64 {
         const debug_end = rodataAddr(text_len) + rodata_len + debug_line_len + debug_abbrev_len + debug_info_len;
         return std.mem.alignForward(u64, debug_end, eh_frame_alignment);
     }
 
-    fn zeroFillAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize, eh_frame_len: usize) u64 {
+    fn zeroFillAddr(text_len: u64, rodata_len: u64, debug_line_len: u64, debug_abbrev_len: u64, debug_info_len: u64, eh_frame_len: u64) u64 {
         const eh_frame_end = ehFrameAddr(text_len, rodata_len, debug_line_len, debug_abbrev_len, debug_info_len) + eh_frame_len;
         return std.mem.alignForward(u64, eh_frame_end, section_alignment);
     }

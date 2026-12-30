@@ -29156,6 +29156,8 @@ const inline_rc_atomicities = [_]RcAtomicity{ .atomic, .single_thread };
 const inline_rc_long_text = "a string that is far too long to be stored inline";
 
 test "inline rc: enabled exactly when the in-process builtins carry no runtime checks" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
