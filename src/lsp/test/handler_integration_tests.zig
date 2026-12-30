@@ -4619,7 +4619,7 @@ pub fn openingBuiltinRocDoesNotPanic() integration_spec.SpecError!void {
     cache_config.cache_dir = tmp_path;
     const cache_dir = cache_config.getModuleCacheDir(allocator) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoHomeDirectory => return,
+        error.NoHomeDirectory, error.RelativeXdgCacheHome => return,
     };
     defer allocator.free(cache_dir);
     const builtin_path = try std.fs.path.join(allocator, &.{ cache_dir, "Builtin.roc" });
