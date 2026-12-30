@@ -38989,6 +38989,31 @@ test/cli/LlvmPrivateRuntimeRoutines.roc for every native target and checks that 
 the object defines it locally, and that nothing but `roc_*` is left
 undefined.
 
+LLVM works on a module from one thread at a time, so the backend splits a large
+app module into pieces and compiles each in an `LLVMContext` of its own, on as
+many threads as `--jobs` allows. Every step that needs the whole program runs
+before the split: LLVM's module simplification pipeline (inlining, function
+attributes, constant propagation between procedures), then global optimization,
+dead code elimination and function merging. What follows works on one function
+at a time, and runs per piece: vectorization, unrolling and the cleanup around
+them, then code generation. Splitting earlier would let the cut decide what
+inlines into what; splitting later would leave most of the work on one thread.
+
+The split decides the bytes of the output, so it is a function of the module
+and nothing else. The simplified module's instruction count gives the number of
+pieces, up to the constant `max_codegen_partitions`, and one piece means no
+split. Neither the thread count nor `--timings` changes any object; a timed
+build has the same pieces and compiles them one after another, because LLVM's
+pass timers belong to the whole process. The pieces refer to each other's
+definitions through hidden globals whose names carry a hash of the module's
+exports. Each piece also has its own internal copy of every private runtime
+routine, and of whatever the routine's definition refers to, so the calls the
+code generator introduces bind inside each piece exactly as they do in a whole
+module. WebAssembly, `--debug` and fuzz builds never split: each needs its app
+code in exactly one object. The CLI test "an --opt=speed app large enough to
+split builds to the same bytes for any --jobs and with --timings, and each
+piece defines its private runtime" pins all of this.
+
 A freestanding default platform (Linux, FreeBSD, NetBSD) links no C runtime,
 so it also owns a compiler-rt carrier: one target-specific object defining
 compiler-rt and the C math and memory routines that code generation calls for
