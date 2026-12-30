@@ -23779,6 +23779,56 @@ a compiler for a target the build machine cannot run is not verified.
 rebuilds the embedded entry inside the compiler itself and compares it like
 a restored one, and hashes the Builtin to compare its embedded digests.
 
+#### Uncalled Function Values
+
+A `.boxy` function value is an erased callable holding its worker's address,
+and a type table or a constant can hold one too. Following references
+therefore keeps the worker of every function value a program builds, with
+everything the worker reaches: hosted functions, the host's own imports, and
+the runtime's helpers. A platform that hands every handler a record of
+effects would link every effect into an app that calls none.
+
+`lir/uncalled_callables.zig` decides which workers a call can enter, in
+optimized builds, where the whole program is one unit. It runs before every
+other LIR pass, so none of them spends work on a body it drops, and before
+TRMC introduces stores through addresses, so each value is built by one
+statement.
+
+It is an inclusion-based value flow over the program that enters procedures
+as it finds calls to them:
+
+- Every local that can hold a function value, by its layout, has a node: a
+  set of SHAPES. A shape is a product, a tag, a list, a callable (its worker
+  and its captures), or the address of frozen data, and its parts are nodes
+  too, so a call of one field of a record reaches only what that field holds.
+- A statement adds USES to the nodes it reads: copy, select a field, a
+  payload, an item or a table word, or call. Each use is applied once to each
+  shape of its node, whichever arrives first.
+- A direct call enters its procedure. An erased call enters the worker of each
+  callable shape its closure's node holds, and joins the arguments, captures
+  and result. A procedure's statements are read when it is entered, so a
+  function value called only from a body nothing enters is itself uncalled.
+- A box and what it holds are one value, and so are a one-field product and its
+  field, because the two sides of a call may differ in which they see: a
+  single argument is passed as its own argument block, and a recursive
+  field's box appears only where a layout is closed.
+- Type tables are read exactly: a table word is the relocation at its offset.
+  An `eq`, `hash` or `inspect` of a value calls the overrides its descriptor
+  reaches, on parts of that value.
+- An operation whose result the pass does not describe field by field (an
+  adaptation between two descriptors, a record update) yields any part of its
+  operands. So does everything the host holds: whatever it is passed or
+  returned is one value, and it may call any function value in there with
+  anything in there.
+
+Each approximation only adds shapes, so a worker the analysis does not enter
+is one no execution enters. Every function value of such a worker then names
+one shared worker that captures nothing and whose body is `runtime_error`,
+and the reachability pass before ARC removes the rest.
+
+`--opt=dev` does not run it: a unit's exports can be called with any function
+value its importers build, so no unit can decide this alone.
+
 #### Unit Pieces And Whole-Program Dead Code
 
 A `--specialize=no` dev build links one object per module, and nothing in it
@@ -23861,7 +23911,10 @@ resolved, dead-stripped from the `provides` roots, and localized").
   one unit whose lowering walks from the program's roots, so it never emits
   an unreached procedure, and the LLVM backend gives every procedure but the
   `provides` exports internal linkage, so its own global dead-code pass
-  removes what nothing reaches. The runtime objects are pruned as above.
+  removes what nothing reaches. Building a function value reaches its worker
+  as far as that walk and LLVM can tell; Uncalled Function Values decides
+  which of those workers a call can enter. The runtime objects are pruned as
+  above.
   Every optimization level therefore links only the code the program can
   reach, and the same walk decides it.
 - `wasm32` objects already carry one symbol and relocation group per

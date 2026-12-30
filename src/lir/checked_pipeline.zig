@@ -30,6 +30,7 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 /// Which runtime specializations compile-time evaluation must lower.
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
+const UncalledCallables = @import("uncalled_callables.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
@@ -312,6 +313,10 @@ pub const TargetConfig = struct {
     /// Disable this only for consumers that read requested layout metadata and
     /// never materialize requested-layout values.
     layout_request_const_plans: bool = true,
+    /// Drop the bodies of `.boxy` function values no call can reach (design.md
+    /// "Uncalled Function Values"). This is enabled for optimized builds and
+    /// kept off for dev and compile-time evaluation.
+    drop_uncalled_callables: bool = false,
     /// Delete LIR switch edges whose tag discriminants are unreachable. This
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
@@ -935,6 +940,8 @@ pub const stmt_kind_count = @typeInfo(std.meta.Tag(LIR.CFStmt)).@"enum".field_na
 /// A whole-program step of the LIR passes, or of the work after ARC, that
 /// detailed timing itemizes.
 pub const PassStep = enum {
+    /// Dropping the bodies of function values no call can reach.
+    uncalled_callables,
     /// Resolving `.boxy` erased calls' ownership sources.
     erased_owner,
     return_slot,
@@ -1578,6 +1585,7 @@ pub const LirPolicy = struct {
     reuse_boxes: bool,
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
+    drop_uncalled_callables: bool,
     tag_reachability: bool,
     scoped_gvn: bool,
     sink_pure: bool,
@@ -2313,6 +2321,15 @@ fn finishLoweredOutput(
     PassDump.program(&lowered.lir_result, "lowered");
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
+    // Every later pass skips the bodies this drops.
+    if (target.drop_uncalled_callables and target.specialization_strategy == .boxy and std.c.getenv("TMP_KEEP_UNCALLED") == null) {
+        if (frozen.*) |*data| {
+            var uncalled_scope = PassStepScope.begin(target.timing, .uncalled_callables);
+            try UncalledCallables.run(&lowered.lir_result, data);
+            uncalled_scope.end();
+            PassDump.program(&lowered.lir_result, "after_uncalled_callables");
+        } else checkedPipelineInvariant("a Boxy program has no static data");
+    }
     var local_pass_metrics: LirPassParallelMetrics = .{};
     var pass_target = target;
     pass_target.lir_pass_parallel_metrics_out = target.lir_pass_parallel_metrics_out orelse

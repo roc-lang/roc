@@ -766,6 +766,7 @@ const CustomCase = enum {
     boxy_padded_records_wasm_size,
     issue_10827_private_compiler_support,
     issue_13195_wasm_unreached_provide,
+    issue_13690_wasm_size_uncalled_effect,
     constant_pool_keeps_reached_constants_once,
     undefined_provides_reported,
     issue_11134_wasm_post_llvm_pipeline,
@@ -1035,6 +1036,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .boxy_padded_records_wasm_size,
         .issue_10827_private_compiler_support,
         .issue_13195_wasm_unreached_provide,
+        .issue_13690_wasm_size_uncalled_effect,
         .issue_11134_wasm_post_llvm_pipeline,
         => .{ .target = .wasm32 },
         .issue_11344_shared_helper,
@@ -7114,6 +7116,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 10733: LLVM speed wasm32 links the Boxy runtime", .backend = .speed, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=speed", "--no-cache", "--output=boxed_closure_speed.wasm" }, .roc_file = "test/wasm/boxed_closure_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "UnresolvedBuiltinImport" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10827: Roc compiler support is private from a strong-intrinsic wasm host", .backend = .dev, .body = .{ .custom = .issue_10827_private_compiler_support } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13195: a wasm32 module leaves out a provide its exports do not reach and the hosted import it calls", .backend = .dev, .body = .{ .custom = .issue_13195_wasm_unreached_provide } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13690: a wasm32 module leaves out an effect closure no handler calls and the host import it reaches (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13690_wasm_size_uncalled_effect } },
     // Checking reports a provide without a definition and the build
     // goes on, so the link is what has to stop, in every format.
     .{ .id = 0, .suite = .subcommands, .name = "a dev build reports the provided symbols the platform does not define", .backend = .dev, .body = .{ .custom = .undefined_provides_reported } },
@@ -8937,6 +8940,7 @@ fn runCustomCase(
         .boxy_padded_records_wasm_size => customBoxyPaddedRecordsWasm(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
         .issue_10827_private_compiler_support => customIssue10827PrivateCompilerSupport(io, allocator, &env, &timer, timeout_ms),
         .issue_13195_wasm_unreached_provide => customIssue13195WasmUnreachedProvide(io, allocator, &env, &timer, timeout_ms),
+        .issue_13690_wasm_size_uncalled_effect => customIssue13690WasmSizeUncalledEffect(io, allocator, &env, &timer, timeout_ms),
         .constant_pool_keeps_reached_constants_once => customConstantPoolKeepsReachedConstantsOnce(io, allocator, &env, &timer, timeout_ms),
         .undefined_provides_reported => customUndefinedProvidesReported(io, allocator, &env, &timer, timeout_ms),
         .issue_11134_wasm_post_llvm_pipeline => customWasmPostLlvmPipeline(io, allocator, &env, &timer, timeout_ms),
@@ -19253,6 +19257,71 @@ fn customIssue13195WasmUnreachedProvide(
             return customFailure(allocator, timer, "run failed: {}", .{err});
         if (returns[0].I64 != 42) {
             return customFailure(allocator, timer, "run returned {d}, expected 42", .{returns[0].I64});
+        }
+    }
+    return null;
+}
+
+/// A platform hands each of the app's handlers a record holding an effect
+/// closure, and no handler calls it. A default `--opt=size` build must leave
+/// out the closure, the hosted function it calls and that function's import
+/// from the embedder. The host defines everything else a Roc app needs, so
+/// the module must instantiate with no imports, and `fire` must return what
+/// the handlers compute.
+/// https://github.com/roc-lang/roc/issues/13690
+fn customIssue13690WasmSizeUncalledEffect(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue-13690.wasm" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate issue 13690 output path: {}", .{err});
+    defer allocator.free(output_path);
+    const output_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate issue 13690 output argument: {}", .{err});
+    defer allocator.free(output_arg);
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--target=wasm32", "--opt=size", "--no-cache", output_arg },
+        .roc_file = "test/wasm/issue_13690_uncalled_effect/app.roc",
+        .exit = .success,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        .not_contains = &.{.{ .stream = .stderr, .text = "panic" }},
+    })) |failure| return failure;
+
+    const wasm_bytes = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read issue 13690 wasm output: {}", .{err});
+    defer allocator.free(wasm_bytes);
+    var module_def = bytebox.createModuleDefinition(allocator, .{ .debug_name = "issue_13690" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to create wasm decoder: {}", .{err});
+    defer module_def.destroy();
+    module_def.decode(wasm_bytes) catch |err|
+        return customFailure(allocator, timer, "generated invalid wasm {s}: {}", .{ output_path, err });
+    if (module_def.imports.functions.items.len != 0) {
+        return customFailure(allocator, timer, "the {d}-byte module imports the function {s}, which only an effect closure no handler calls reaches", .{ wasm_bytes.len, module_def.imports.functions.items[0].names.import_name });
+    }
+    var module_instance = bytebox.createModuleInstance(.Stack, module_def, allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to create wasm instance: {}", .{err});
+    defer module_instance.destroy();
+    module_instance.instantiate(.{ .stack_size = 1024 * 256 }) catch |err|
+        return customFailure(allocator, timer, "the module does not instantiate without imports: {}", .{err});
+    const fire = module_instance.getFunctionHandle("fire") catch |err|
+        return customFailure(allocator, timer, "the module lost its declared fire export: {}", .{err});
+
+    const calls = [_]struct { handler: i64, n: i64, result: i64 }{
+        .{ .handler = 0, .n = 20, .result = 21 },
+        .{ .handler = 1, .n = 20, .result = 40 },
+        .{ .handler = 2, .n = 20, .result = 20 },
+    };
+    for (calls) |call| {
+        const params = [_]bytebox.Val{ .{ .I64 = call.handler }, .{ .I64 = call.n } };
+        var returns: [1]bytebox.Val = undefined;
+        _ = module_instance.invoke(fire, &params, &returns, .{}) catch |err|
+            return customFailure(allocator, timer, "firing handler {d} failed: {}", .{ call.handler, err });
+        if (returns[0].I64 != call.result) {
+            return customFailure(allocator, timer, "firing handler {d} with {d} returned {d}, expected {d}", .{ call.handler, call.n, returns[0].I64, call.result });
         }
     }
     return null;

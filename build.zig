@@ -2168,6 +2168,16 @@ fn setupTestPlatforms(
             .bundle_compiler_rt = false,
             .dest_paths = &.{"test/wasm/issue_13195_unreached_provide/platform/targets/wasm32/host.wasm"},
         }));
+
+        // A wasm host that implements its platform's hosted function with an
+        // import from the embedder.
+        prepared_hosts_step.dependOn(buildAndCopyWasmHostObject(b, wasm_target, optimize, strip, omit_frame_pointer, .{
+            .name = "uncalled_effect_host",
+            .root_source_file = "test/wasm/issue_13690_uncalled_effect/wasm_host.zig",
+            .imports = host_alloc_imports,
+            .bundle_compiler_rt = false,
+            .dest_paths = &.{"test/wasm/issue_13690_uncalled_effect/platform/targets/wasm32/host.wasm"},
+        }));
     }
 
     for (glibc_cross_targets) |cross_target| {

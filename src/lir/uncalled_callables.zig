@@ -1,0 +1,1022 @@
+//! Drops the bodies of function values no call can reach (design.md "Uncalled
+//! Function Values").
+//!
+//! A `.boxy` function value is an erased callable holding its worker's
+//! address, so following references keeps the worker of every function value
+//! the program builds, called or not, with everything that worker reaches:
+//! hosted functions, the host's own imports, and the runtime's helpers. This
+//! pass asks which function values each erased call can call, and enters a
+//! worker only when some entered procedure can call it.
+//!
+//! The analysis is an inclusion-based value flow over the whole program. Each
+//! local that can hold a function value has a node, which collects the
+//! *shapes* that can flow to it: a statement's record, tag, list or callable,
+//! a constant, or part of a value the analysis does not track field by field.
+//! A statement adds *uses* to the nodes it reads, and a use is applied to each
+//! shape that reaches its node: a copy passes the shape on, a field read
+//! passes on what the shape holds in that field, and a call enters the
+//! callable's worker with the call's arguments. Procedures are walked when
+//! they are entered, so an unentered body contributes nothing: a function
+//! value called only from code nothing calls is uncalled itself.
+//!
+//! Everything the host receives, and everything it returns, is one value: the
+//! host may call any function value it was ever given, with anything it was
+//! ever given.
+//!
+//! Every packing and constant callable of an unentered worker then names one
+//! shared worker whose body is `runtime_error`, and captures nothing.
+//! `ReachableProcs` removes the rest.
+//!
+//! It runs first, on LIR as `.boxy` lowering wrote it: before TRMC introduces
+//! stores through addresses, and before any pass spends work on a body it
+//! drops.
+
+const std = @import("std");
+const base = @import("base");
+const collections = @import("collections");
+const core = @import("lir_core");
+const layout_mod = @import("layout");
+const BodyClone = @import("body_clone.zig");
+
+const Allocator = std.mem.Allocator;
+const GuardedList = collections.GuardedList;
+const LIR = core.LIR;
+const LirProgram = core.Program;
+const LirStore = core.LirStore;
+const LocalId = LIR.LocalId;
+const ProcId = LIR.LirProcSpecId;
+const StaticId = LIR.StaticDataId;
+const ConstantId = LirProgram.StaticDataSymbolId;
+
+/// Replace the function values of `result` that no call can reach.
+pub fn run(result: *LirProgram.Result, frozen: *LirProgram.FrozenStaticData) Allocator.Error!void {
+    if (result.const_roots.items.len != 0 or result.literal_roots.items.len != 0)
+        uncalledInvariant("compile-time evaluation reads function values itself");
+    var arena = std.heap.ArenaAllocator.init(result.store.allocator);
+    defer arena.deinit();
+    var solver = try Solver.init(arena.allocator(), result, frozen);
+    try solver.solve();
+    try rewrite(&solver);
+}
+
+fn uncalledInvariant(comptime message: []const u8) noreturn {
+    base.invariant("{s}", .{"uncalled callables invariant violated: " ++ message});
+}
+
+/// One position a value can be in.
+const NodeId = enum(u32) { _ };
+const OptionalNode = collections.OptionalId(NodeId);
+
+/// One shape a value can have.
+const ShapeId = enum(u32) { _ };
+
+const Shape = union(enum) {
+    /// A record, tuple, argument block or payload of several values, one node
+    /// per field in semantic order; a field that can hold no function value
+    /// has none. A product of one field is that field's shape (`Width`).
+    product: []const OptionalNode,
+    /// A tag. Its discriminant is absent when a type table chooses it.
+    tag: struct { discriminant: collections.OptionalU32, payload: OptionalNode },
+    /// A list, whose items share one node.
+    list: NodeId,
+    /// A function value and the value its worker reads its captures from.
+    callable: struct { proc: ProcId, capture: OptionalNode },
+    /// The address of a type table, descriptor or plan: byte `offset` of a
+    /// frozen constant.
+    constant: Address,
+    /// Any part of any value in a whole-value node (`Use.whole`).
+    part: NodeId,
+};
+
+const Address = struct { constant: ConstantId, offset: u64 };
+
+/// How many fields the product a read selects from has, as far as the reader
+/// knows. A product of one field is the field itself everywhere, because an
+/// argument block of one argument is passed as the argument, and either side
+/// of an erased call may be the one that knows it.
+const Width = enum {
+    one,
+    many,
+    unknown,
+
+    fn of(count: usize) Width {
+        return if (count == 1) .one else .many;
+    }
+};
+
+const Select = struct {
+    /// Absent when a type table chooses the field.
+    index: collections.OptionalU32,
+    width: Width,
+};
+
+const Use = union(enum) {
+    /// The value is also at `to`.
+    copy: NodeId,
+    /// The value's field is at `to`.
+    field: struct { select: Select, to: NodeId },
+    /// The payload of the value's tag is at `to`: the whole payload, or one
+    /// field of it.
+    payload: struct { discriminant: collections.OptionalU32, field: ?Select, to: NodeId },
+    /// Every item of the value is at `to`.
+    item: NodeId,
+    /// Word `index` of the type table at this address is at `to`.
+    word: struct { index: u32, to: NodeId },
+    /// The value is called with the argument block `args`.
+    call: struct { args: OptionalNode, result: OptionalNode },
+    /// This node holds every part of its values too, so a `part` shape naming
+    /// it can stand for any of them.
+    whole,
+    /// Every part of the frozen value at this address is in the whole-value
+    /// node `image`.
+    image: NodeId,
+    /// The runtime runs an operation this descriptor guides on the values of
+    /// the whole-value node `operands`, calling the overrides it reaches.
+    describes: NodeId,
+};
+
+const Node = struct {
+    shapes: std.ArrayList(ShapeId) = .empty,
+    uses: std.ArrayList(Use) = .empty,
+    /// How many of `shapes` every use has been applied to.
+    applied: u32 = 0,
+};
+
+const Edge = struct { from: NodeId, to: NodeId };
+
+const Solver = struct {
+    arena: Allocator,
+    result: *LirProgram.Result,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    frozen: *LirProgram.FrozenStaticData,
+
+    nodes: std.ArrayList(Node) = .empty,
+    shapes: std.ArrayList(Shape) = .empty,
+    held: std.AutoHashMapUnmanaged(struct { node: NodeId, shape: ShapeId }, void) = .empty,
+    copies: std.AutoHashMapUnmanaged(Edge, void) = .empty,
+    /// The uses each whole-value node has from `part` shapes naming it.
+    /// Whole values can hold parts of each other.
+    whole_uses: std.AutoHashMapUnmanaged(struct { whole: NodeId, use: Use }, void) = .empty,
+    pending: std.ArrayList(NodeId) = .empty,
+
+    local_nodes: collections.OptionalIndexColumn(NodeId),
+    result_nodes: collections.OptionalIndexColumn(NodeId),
+    slot_nodes: collections.OptionalIndexColumn(NodeId),
+    /// Whether a value of each layout can hold a function value.
+    layout_holds: []Holds,
+    /// The shape at each address of a frozen constant that a relocation names.
+    address_shapes: std.AutoHashMapUnmanaged(Address, ShapeId) = .empty,
+    /// The whole-value node of the operands of each constant descriptor.
+    described: std.AutoHashMapUnmanaged(ConstantId, NodeId) = .empty,
+    /// Which frozen constants each whole-value node holds the parts of.
+    imaged: std.AutoHashMapUnmanaged(struct { constant: ConstantId, whole: NodeId }, void) = .empty,
+    /// The export of each static data slot frozen data defines.
+    slot_exports: collections.OptionalIndexColumn(ConstantId),
+
+    entered: std.DynamicBitSetUnmanaged,
+    to_walk: std.ArrayList(ProcId) = .empty,
+    visited: std.DynamicBitSetUnmanaged,
+    walk: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// Everything the host holds.
+    host: NodeId = undefined,
+    host_part: ShapeId = undefined,
+
+    const Holds = enum(u8) { unknown, computing, no, yes };
+
+    fn init(arena: Allocator, result: *LirProgram.Result, frozen: *LirProgram.FrozenStaticData) Allocator.Error!Solver {
+        const store = &result.store;
+        const slots = result.static_data_values.items.len;
+        const layout_holds = try arena.alloc(Holds, result.layouts.layoutCount());
+        @memset(layout_holds, .unknown);
+        var self: Solver = .{
+            .arena = arena,
+            .result = result,
+            .store = store,
+            .layouts = &result.layouts,
+            .frozen = frozen,
+            .local_nodes = try .initFilled(arena, store.localCount()),
+            .result_nodes = try .initFilled(arena, store.procSpecCount()),
+            .slot_nodes = try .initFilled(arena, slots),
+            .layout_holds = layout_holds,
+            .slot_exports = try .initFilled(arena, slots),
+            .entered = try .initEmpty(arena, store.procSpecCount()),
+            .visited = try .initEmpty(arena, store.cfStmtCount()),
+        };
+        for (frozen.exports, 0..) |item, index| {
+            if (item.value_id) |id| self.slot_exports.set(@backingInt(id), @fromBackingInt(@intCast(index)));
+        }
+        self.host = try self.addWholeNode();
+        self.host_part = try self.addShape(.{ .part = self.host });
+        try self.addUse(self.host, .{ .call = .{ .args = .some(try self.nodeOf(self.host_part)), .result = .some(self.host) } });
+        return self;
+    }
+
+    fn solve(self: *Solver) Allocator.Error!void {
+        for (self.result.root_procs.items) |proc| try self.enterFromHost(proc);
+        for (self.result.exported_procs.items) |proc| try self.enterFromHost(proc);
+        for (self.result.requested_layouts.items) |request| {
+            if (request.initializer.get()) |initializer| try self.enterFromHost(initializer);
+        }
+        for (self.frozen.exports, 0..) |item, index| {
+            if (!item.is_exported) continue;
+            try self.addCopy(try self.nodeOf(try self.addressShape(.{ .constant = @fromBackingInt(@intCast(index)), .offset = item.symbol_offset })), self.host);
+        }
+        while (true) {
+            if (self.pending.pop()) |node| {
+                try self.settle(node);
+            } else if (self.to_walk.pop()) |proc| {
+                try self.walkProc(proc);
+            } else break;
+        }
+    }
+
+    // -- Nodes, shapes and uses --
+
+    fn addNode(self: *Solver) Allocator.Error!NodeId {
+        const id: NodeId = @fromBackingInt(@intCast(self.nodes.items.len));
+        try self.nodes.append(self.arena, .{});
+        return id;
+    }
+
+    fn addWholeNode(self: *Solver) Allocator.Error!NodeId {
+        const node = try self.addNode();
+        try self.addUse(node, .whole);
+        return node;
+    }
+
+    fn nodeOf(self: *Solver, shape: ShapeId) Allocator.Error!NodeId {
+        const node = try self.addNode();
+        try self.hold(node, shape);
+        return node;
+    }
+
+    fn addShape(self: *Solver, shape: Shape) Allocator.Error!ShapeId {
+        const id: ShapeId = @fromBackingInt(@intCast(self.shapes.items.len));
+        try self.shapes.append(self.arena, shape);
+        return id;
+    }
+
+    fn hold(self: *Solver, node: NodeId, shape: ShapeId) Allocator.Error!void {
+        if ((try self.held.getOrPut(self.arena, .{ .node = node, .shape = shape })).found_existing) return;
+        const entry = &self.nodes.items[@backingInt(node)];
+        if (entry.applied == entry.shapes.items.len) try self.pending.append(self.arena, node);
+        try entry.shapes.append(self.arena, shape);
+    }
+
+    fn addCopy(self: *Solver, from: NodeId, to: NodeId) Allocator.Error!void {
+        if (from == to) return;
+        if ((try self.copies.getOrPut(self.arena, .{ .from = from, .to = to })).found_existing) return;
+        try self.addUse(from, .{ .copy = to });
+    }
+
+    fn addUse(self: *Solver, node: NodeId, use: Use) Allocator.Error!void {
+        try self.nodes.items[@backingInt(node)].uses.append(self.arena, use);
+        var index: usize = 0;
+        while (index < self.nodes.items[@backingInt(node)].applied) : (index += 1) {
+            try self.apply(node, use, self.nodes.items[@backingInt(node)].shapes.items[index]);
+        }
+    }
+
+    /// Use whichever parts of the values in `whole` a `part` shape stands for.
+    fn useWhole(self: *Solver, whole: NodeId, use: Use) Allocator.Error!void {
+        if ((try self.whole_uses.getOrPut(self.arena, .{ .whole = whole, .use = use })).found_existing) return;
+        try self.addUse(whole, use);
+    }
+
+    /// Apply every use of `node` to the shapes that reached it since it last
+    /// settled. A use added while a shape is applied applies itself to it.
+    fn settle(self: *Solver, node: NodeId) Allocator.Error!void {
+        while (true) {
+            const entry = &self.nodes.items[@backingInt(node)];
+            if (entry.applied == entry.shapes.items.len) return;
+            const shape = entry.shapes.items[entry.applied];
+            entry.applied += 1;
+            const use_count = entry.uses.items.len;
+            for (0..use_count) |index| {
+                try self.apply(node, self.nodes.items[@backingInt(node)].uses.items[index], shape);
+            }
+        }
+    }
+
+    fn apply(self: *Solver, node: NodeId, use: Use, shape_id: ShapeId) Allocator.Error!void {
+        const shape = self.shapes.items[@backingInt(shape_id)];
+        switch (use) {
+            .copy => |to| try self.hold(to, shape_id),
+            .field => |read| try self.applyField(read.select, read.to, shape_id),
+            .payload => |read| switch (shape) {
+                .tag => |tag| {
+                    const payload = tag.payload.get() orelse return;
+                    if (tag.discriminant.get()) |made| {
+                        if (read.discriminant.get()) |wanted| if (made != wanted) return;
+                    }
+                    if (read.field) |select| {
+                        try self.addUse(payload, .{ .field = .{ .select = select, .to = read.to } });
+                    } else try self.addCopy(payload, read.to);
+                },
+                .part => try self.hold(read.to, shape_id),
+                .product, .list, .callable, .constant => {},
+            },
+            .item => |to| switch (shape) {
+                .list => |items| try self.addCopy(items, to),
+                .part => try self.hold(to, shape_id),
+                .product, .tag, .callable, .constant => {},
+            },
+            .word => |read| switch (shape) {
+                .constant => |address| {
+                    const offset = address.offset + LIR.tableEntryOffset(read.index, self.pointerSize());
+                    for (self.constantExport(address.constant).relocations) |relocation| {
+                        if (relocation.offset == offset) try self.holdTarget(read.to, relocation);
+                    }
+                },
+                .part => |whole| try self.useWhole(whole, use),
+                .product, .tag, .list, .callable => {},
+            },
+            .call => |call| switch (shape) {
+                .callable => |callable| try self.enterCallable(callable.proc, callable.capture, call.args, call.result),
+                .part => |whole| try self.useWhole(whole, use),
+                .product, .tag, .list, .constant => {},
+            },
+            // A callable's captures are read by its worker alone, and a
+            // constant's words by type table reads alone.
+            .whole => switch (shape) {
+                .product => |fields| for (fields) |field| {
+                    if (field.get()) |part| try self.addCopy(part, node);
+                },
+                .tag => |tag| if (tag.payload.get()) |payload| try self.addCopy(payload, node),
+                .list => |items| try self.addCopy(items, node),
+                .callable, .constant, .part => {},
+            },
+            .image => |whole| switch (shape) {
+                .constant => |address| {
+                    if ((try self.imaged.getOrPut(self.arena, .{ .constant = address.constant, .whole = whole })).found_existing) return;
+                    for (self.constantExport(address.constant).relocations) |relocation| try self.holdImage(whole, relocation);
+                },
+                .product, .tag, .list, .callable, .part => {},
+            },
+            .describes => |operands| switch (shape) {
+                .constant => |address| try self.describe(address.constant, operands),
+                .part => |whole| try self.useWhole(whole, use),
+                .product, .tag, .list, .callable => {},
+            },
+        }
+    }
+
+    fn applyField(self: *Solver, select: Select, to: NodeId, shape_id: ShapeId) Allocator.Error!void {
+        if (select.width != .many) try self.hold(to, shape_id);
+        if (select.width == .one) return;
+        switch (self.shapes.items[@backingInt(shape_id)]) {
+            .product => |fields| if (select.index.get()) |index| {
+                if (index < fields.len) {
+                    if (fields[index].get()) |field| try self.addCopy(field, to);
+                }
+            } else for (fields) |field| {
+                if (field.get()) |part| try self.addCopy(part, to);
+            },
+            .part => try self.hold(to, shape_id),
+            .tag, .list, .callable, .constant => {},
+        }
+    }
+
+    // -- Constants --
+
+    fn pointerSize(self: *const Solver) u32 {
+        return self.layouts.targetUsize().size();
+    }
+
+    fn constantExport(self: *const Solver, id: ConstantId) *const LirProgram.StaticDataExport {
+        return &self.frozen.exports[@backingInt(id)];
+    }
+
+    fn holdTarget(self: *Solver, to: NodeId, relocation: LirProgram.StaticDataRelocation) Allocator.Error!void {
+        const constant = switch (relocation.target) {
+            .data_symbol => |id| id,
+            .named => return,
+        };
+        const base_offset = self.constantExport(constant).symbol_offset;
+        const offset: u64 = @intCast(@as(i64, base_offset) + relocation.addend);
+        try self.hold(to, try self.addressShape(.{ .constant = constant, .offset = offset }));
+    }
+
+    /// The shape of the value whose representation is `address`: the callable
+    /// whose function pointer is there, or the address itself.
+    fn addressShape(self: *Solver, address: Address) Allocator.Error!ShapeId {
+        if (self.address_shapes.get(address)) |existing| return existing;
+        const item = self.constantExport(address.constant);
+        for (item.relocations) |relocation| {
+            if (relocation.offset != address.offset) continue;
+            const proc = relocation.procedure.get() orelse continue;
+            const capture_offset = relocation.callable_capture_offset.get() orelse
+                uncalledInvariant("a constant callable names no capture offset");
+            // The bytes do not say which capture each word is of. A callable
+            // can capture itself, so its shape is recorded before its
+            // captures are read.
+            const start = address.offset + capture_offset;
+            const captures = try self.addWholeNode();
+            const capture = try self.nodeOf(try self.addShape(.{ .part = captures }));
+            const shape = try self.addShape(.{ .callable = .{ .proc = proc, .capture = .some(capture) } });
+            try self.address_shapes.put(self.arena, address, shape);
+            for (item.relocations) |captured| {
+                if (captured.offset >= start) try self.holdImage(captures, captured);
+            }
+            return shape;
+        }
+        const shape = try self.addShape(.{ .constant = address });
+        try self.address_shapes.put(self.arena, address, shape);
+        return shape;
+    }
+
+    fn holdWord(self: *Solver, node: NodeId, item: *const LirProgram.StaticDataExport, offset: u64) Allocator.Error!void {
+        for (item.relocations) |relocation| {
+            if (relocation.offset == offset) try self.holdTarget(node, relocation);
+        }
+    }
+
+    /// `whole` holds every part of the value whose bytes hold `relocation`,
+    /// as far as the relocation leads.
+    fn holdImage(self: *Solver, whole: NodeId, relocation: LirProgram.StaticDataRelocation) Allocator.Error!void {
+        const target = try self.addNode();
+        try self.holdTarget(target, relocation);
+        try self.addCopy(target, whole);
+        try self.addUse(target, .{ .image = whole });
+    }
+
+    /// The runtime walks `constant`, a descriptor, over the values of
+    /// `operands`, and the descriptors it names over their parts.
+    fn describe(self: *Solver, constant: ConstantId, operands: NodeId) Allocator.Error!void {
+        const entry = try self.described.getOrPut(self.arena, constant);
+        if (entry.found_existing) return self.addCopy(operands, entry.value_ptr.*);
+        const whole = try self.addWholeNode();
+        entry.value_ptr.* = whole;
+        try self.addCopy(operands, whole);
+        const args = try self.nodeOf(try self.addShape(.{ .part = whole }));
+        for (self.constantExport(constant).relocations) |relocation| {
+            const target = try self.addNode();
+            try self.holdTarget(target, relocation);
+            try self.addUse(target, .{ .call = .{ .args = .some(args), .result = .none } });
+            try self.addUse(target, .{ .describes = whole });
+        }
+    }
+
+    /// The node of the value static data slot `id` holds.
+    fn slotNode(self: *Solver, id: StaticId) Allocator.Error!NodeId {
+        const index = @backingInt(id);
+        if (self.slot_nodes.get(index)) |existing| return existing;
+        const node = try self.addNode();
+        self.slot_nodes.set(index, node);
+        const value = self.result.static_data_values.items[index];
+        if (self.slot_exports.get(index)) |constant| {
+            const item = self.constantExport(constant);
+            switch (self.layouts.getLayout(value.layout_idx).tag) {
+                // The slot's bytes are one pointer, the value itself.
+                .erased_callable, .scalar => try self.holdWord(node, item, item.symbol_offset),
+                else => {
+                    const whole = try self.addWholeNode();
+                    for (item.relocations) |relocation| try self.holdImage(whole, relocation);
+                    try self.hold(node, try self.addShape(.{ .part = whole }));
+                },
+            }
+        } else if (value.initializer.get()) |initializer| {
+            try self.enter(initializer);
+            if (try self.resultNode(initializer)) |made| try self.addCopy(made, node);
+        } else if (value.parts) |parts| {
+            const children = parts.children;
+            switch (parts.kind) {
+                .word => {},
+                .product => try self.holdProduct(node, StaticId, children),
+                .box => try self.addCopy(try self.slotNode(children[0]), node),
+                .list => {
+                    const items = try self.addNode();
+                    for (children) |child| {
+                        if (try self.partNode(child)) |part| try self.addCopy(part, items);
+                    }
+                    try self.hold(node, try self.addShape(.{ .list = items }));
+                },
+                .tag => |discriminant| {
+                    const payload = try self.addNode();
+                    try self.holdProduct(payload, StaticId, children);
+                    try self.hold(node, try self.addShape(.{ .tag = .{ .discriminant = .some(discriminant), .payload = .some(payload) } }));
+                },
+                .callable => |callable| try self.hold(node, try self.addShape(.{ .callable = .{
+                    .proc = callable.proc,
+                    .capture = if (children.len == 0) .none else .some(try self.slotNode(children[0])),
+                } })),
+            }
+        } else if (value.callable.get()) |proc| {
+            try self.hold(node, try self.addShape(.{ .callable = .{ .proc = proc, .capture = .none } }));
+        } else if (value.representation_of) |source| {
+            try self.addCopy(try self.slotNode(source.slot), node);
+        } else if (value.stored == null) {
+            uncalledInvariant("a static data slot has no producer");
+        }
+        return node;
+    }
+
+    // -- Values --
+
+    fn layoutHolds(self: *Solver, idx: layout_mod.Idx) bool {
+        const index = @backingInt(idx);
+        switch (self.layout_holds[index]) {
+            .yes => return true,
+            // A layout that contains itself holds what its other parts hold.
+            .no, .computing => return false,
+            .unknown => {},
+        }
+        // An opaque pointer is a type table word, a descriptor, or a capture
+        // record.
+        if (idx == .opaque_ptr) {
+            self.layout_holds[index] = .yes;
+            return true;
+        }
+        self.layout_holds[index] = .computing;
+        const value = self.layouts.getLayout(idx);
+        const holds = switch (value.tag) {
+            .erased_callable, .dynamic, .closure, .ptr => true,
+            .scalar, .zst, .hole, .list_of_zst, .box_of_zst => false,
+            .list, .box => self.layoutHolds(value.getIdx()),
+            .struct_ => holds: {
+                const struct_idx = value.getStruct().idx;
+                const count = self.layouts.getStructData(struct_idx).getFields().count;
+                for (0..count) |position| {
+                    if (self.layouts.getStructFieldIsPadding(struct_idx, @intCast(position))) continue;
+                    if (self.layoutHolds(self.layouts.getStructFieldLayout(struct_idx, @intCast(position)))) break :holds true;
+                }
+                break :holds false;
+            },
+            .tag_union => holds: {
+                const variants = self.layouts.getTagUnionVariants(self.layouts.getTagUnionData(value.getTagUnion().idx));
+                for (0..variants.len) |position| {
+                    if (self.layoutHolds(variants.get(@intCast(position)).payload_layout)) break :holds true;
+                }
+                break :holds false;
+            },
+        };
+        self.layout_holds[index] = if (holds) .yes else .no;
+        return holds;
+    }
+
+    /// The node of `local`, or null when it can hold no function value.
+    fn localNode(self: *Solver, local: LocalId) Allocator.Error!?NodeId {
+        const index = @backingInt(local);
+        if (self.local_nodes.get(index)) |existing| return existing;
+        if (!self.layoutHolds(self.store.localLayout(local))) return null;
+        const node = try self.addNode();
+        self.local_nodes.set(index, node);
+        return node;
+    }
+
+    /// The node of a part of a value, a local or a static data slot.
+    fn partNode(self: *Solver, part: anytype) Allocator.Error!?NodeId {
+        if (@TypeOf(part) == LocalId) return try self.localNode(part);
+        if (!self.layoutHolds(self.result.static_data_values.items[@backingInt(part)].layout_idx)) return null;
+        return try self.slotNode(part);
+    }
+
+    /// The node of what `proc` returns, or null when it can hold no function
+    /// value.
+    fn resultNode(self: *Solver, proc: ProcId) Allocator.Error!?NodeId {
+        const index = @backingInt(proc);
+        if (self.result_nodes.get(index)) |existing| return existing;
+        if (!self.layoutHolds(self.store.getProcSpecImmediate(proc).ret_layout)) return null;
+        const node = try self.addNode();
+        self.result_nodes.set(index, node);
+        return node;
+    }
+
+    fn holdProduct(self: *Solver, node: NodeId, comptime Part: type, parts: []const Part) Allocator.Error!void {
+        if (parts.len == 1) {
+            if (try self.partNode(parts[0])) |part| try self.addCopy(part, node);
+            return;
+        }
+        const fields = try self.arena.alloc(OptionalNode, parts.len);
+        var any = false;
+        for (parts, fields) |part, *field| {
+            field.* = .of(try self.partNode(part));
+            any = any or field.get() != null;
+        }
+        if (any) try self.hold(node, try self.addShape(.{ .product = fields }));
+    }
+
+    fn spanLocals(self: *Solver, span: LIR.LocalSpan) Allocator.Error![]LocalId {
+        const borrowed = self.store.getLocalSpan(span);
+        const locals = try self.arena.alloc(LocalId, borrowed.len);
+        for (locals, 0..) |*local, index| local.* = GuardedList.at(borrowed, index);
+        return locals;
+    }
+
+    fn holdList(self: *Solver, node: NodeId, locals: []const LocalId) Allocator.Error!void {
+        const items = try self.addNode();
+        for (locals) |item| {
+            if (try self.localNode(item)) |part| try self.addCopy(part, items);
+        }
+        try self.hold(node, try self.addShape(.{ .list = items }));
+    }
+
+    /// `node` holds some part of the values `locals` hold.
+    fn holdParts(self: *Solver, node: NodeId, locals: []const LocalId) Allocator.Error!void {
+        const whole = try self.wholeOf(locals) orelse return;
+        try self.hold(node, try self.addShape(.{ .part = whole }));
+    }
+
+    fn wholeOf(self: *Solver, locals: []const LocalId) Allocator.Error!?NodeId {
+        var whole: ?NodeId = null;
+        for (locals) |local| {
+            const node = try self.localNode(local) orelse continue;
+            if (whole == null) whole = try self.addWholeNode();
+            try self.addCopy(node, whole.?);
+        }
+        return whole;
+    }
+
+    fn structWidth(self: *const Solver, idx: layout_mod.Idx) Width {
+        const value = self.layouts.getLayout(idx);
+        if (value.tag != .struct_) return .unknown;
+        const struct_idx = value.getStruct().idx;
+        const count = self.layouts.getStructData(struct_idx).getFields().count;
+        var fields: usize = 0;
+        for (0..count) |position| {
+            if (!self.layouts.getStructFieldIsPadding(struct_idx, @intCast(position))) fields += 1;
+        }
+        return .of(fields);
+    }
+
+    /// How a read of field `index` of `source` selects its field.
+    fn fieldOf(self: *Solver, source: LocalId, index: u32) Select {
+        const local = self.store.getLocal(source);
+        if (local.dyn == null) return .{ .index = .some(index), .width = self.structWidth(local.layout_idx) };
+        const product = self.store.optionalStmtRow(local.product) orelse return .{ .index = .some(index), .width = .unknown };
+        // An open row's fields are at the positions its descriptor gives
+        // them, and its last field is the rest of the record.
+        if (!product.positions.isEmpty()) return .{ .index = .none, .width = .unknown };
+        return .{ .index = .some(index), .width = .of(product.layouts.len) };
+    }
+
+    fn payloadField(self: *Solver, source: LocalId, op: LIR.RefOp) Select {
+        const local = self.store.getLocal(source);
+        const value = self.layouts.getLayout(local.layout_idx);
+        const width: Width = if (value.tag != .tag_union) .unknown else width: {
+            const variants = self.layouts.getTagUnionVariants(self.layouts.getTagUnionData(value.getTagUnion().idx));
+            break :width self.structWidth(variants.get(op.variant_index).payload_layout);
+        };
+        return .{ .index = .some(op.index), .width = width };
+    }
+
+    // -- Procedures --
+
+    fn enter(self: *Solver, proc: ProcId) Allocator.Error!void {
+        if (self.entered.isSet(@backingInt(proc))) return;
+        self.entered.set(@backingInt(proc));
+        try self.to_walk.append(self.arena, proc);
+    }
+
+    fn enterFromHost(self: *Solver, proc: ProcId) Allocator.Error!void {
+        try self.enter(proc);
+        for (try self.spanLocals(self.store.getProcSpecImmediate(proc).args)) |param| {
+            if (try self.localNode(param)) |node| try self.hold(node, self.host_part);
+        }
+        if (try self.resultNode(proc)) |node| try self.addCopy(node, self.host);
+    }
+
+    /// Enter the worker of a called function value.
+    fn enterCallable(self: *Solver, proc: ProcId, capture: OptionalNode, args: OptionalNode, result_node: OptionalNode) Allocator.Error!void {
+        const spec = self.store.getProcSpecImmediate(proc).*;
+        if (spec.abi != .erased_record) uncalledInvariant("a function value's worker has another ABI");
+        try self.enter(proc);
+        const capture_param = spec.erased_capture_arg.get() orelse uncalledInvariant("a function value's worker takes no captures");
+        const reuse_param = spec.erased_reuse_arg.get();
+        if (capture.get()) |from| if (try self.localNode(capture_param)) |to| try self.addCopy(from, to);
+        if (args.get()) |from| for (try self.spanLocals(spec.args)) |param| {
+            if (param == capture_param or (reuse_param != null and param == reuse_param.?)) continue;
+            if (try self.localNode(param)) |to| try self.addCopy(from, to);
+        };
+        if (result_node.get()) |to| if (try self.resultNode(proc)) |from| try self.addCopy(from, to);
+    }
+
+    fn walkProc(self: *Solver, proc: ProcId) Allocator.Error!void {
+        const spec = self.store.getProcSpecImmediate(proc).*;
+        const returned = try self.resultNode(proc);
+        const body = spec.body.get() orelse {
+            // The host's own code, or another object's.
+            for (try self.spanLocals(spec.args)) |param| {
+                if (try self.localNode(param)) |node| try self.addCopy(node, self.host);
+            }
+            if (returned) |node| try self.hold(node, self.host_part);
+            return;
+        };
+        if (spec.dyn_result.get()) |storage| if (try self.localNode(storage)) |node| if (returned) |to| try self.addCopy(node, to);
+        try self.walk.append(self.arena, body);
+        const join_points = self.store.getJoinPointSpan(spec.join_points);
+        for (0..join_points.len) |index| try self.walk.append(self.arena, GuardedList.at(join_points, index).body);
+        while (self.walk.pop()) |stmt_id| {
+            const index = @backingInt(stmt_id);
+            if (self.visited.isSet(index)) continue;
+            self.visited.set(index);
+            try BodyClone.appendSuccessors(self.store, &self.walk, stmt_id, self.arena);
+            try self.readStmt(self.store.getCFStmt(stmt_id), returned);
+        }
+    }
+
+    fn copyLocal(self: *Solver, from: LocalId, to: LocalId) Allocator.Error!void {
+        const target = try self.localNode(to) orelse return;
+        if (try self.localNode(from)) |source| try self.addCopy(source, target);
+    }
+
+    fn readStmt(self: *Solver, stmt: LIR.CFStmt, returned: ?NodeId) Allocator.Error!void {
+        switch (stmt) {
+            .assign_ref => |s| {
+                const to = try self.localNode(s.target) orelse return;
+                const source = try self.localNode(s.op.source) orelse return;
+                switch (s.op.kind) {
+                    .local, .nominal, .list_reinterpret => try self.addCopy(source, to),
+                    .discriminant => {},
+                    .field => try self.addUse(source, .{ .field = .{ .select = self.fieldOf(s.op.source, s.op.index), .to = to } }),
+                    .tag_payload => try self.addUse(source, .{ .payload = .{ .discriminant = .some(s.op.tag_discriminant), .field = self.payloadField(s.op.source, s.op), .to = to } }),
+                    .tag_payload_struct => try self.addUse(source, .{ .payload = .{ .discriminant = .some(s.op.tag_discriminant), .field = null, .to = to } }),
+                }
+            },
+            .set_local => |s| try self.copyLocal(s.value, s.target),
+            .assign_literal => |s| {
+                const to = try self.localNode(s.target) orelse return;
+                switch (s.value) {
+                    .static_data => |read| try self.addCopy(try self.slotNode(read.id), to),
+                    .proc_ref => uncalledInvariant("a body reads a procedure's address"),
+                    .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal => {},
+                }
+            },
+            .assign_call => |s| {
+                try self.enter(s.proc);
+                const params = try self.spanLocals(self.store.getProcSpecImmediate(s.proc).args);
+                const args = try self.spanLocals(s.args);
+                if (params.len != args.len) uncalledInvariant("a call and its procedure have different argument counts");
+                for (args, params) |arg, param| try self.copyLocal(arg, param);
+                const to = try self.localNode(s.target) orelse return;
+                if (try self.resultNode(s.proc)) |from| try self.addCopy(from, to);
+            },
+            .assign_call_erased => uncalledInvariant("a body calls a function value outside the packed-record ABI"),
+            .assign_packed_erased_fn => |s| {
+                const data = self.store.stmtRow(s.data);
+                try self.holdCallable(s.target, data.proc, data.capture.get());
+            },
+            .assign_low_level => |s| try self.readLowLevel(s),
+            .assign_list => |s| if (try self.localNode(s.target)) |node| try self.holdList(node, try self.spanLocals(s.elems)),
+            .assign_struct => |s| if (try self.localNode(s.target)) |node| {
+                const fields = try self.spanLocals(s.fields);
+                if (self.store.getLocal(s.target).dyn == null) switch (self.structWidth(self.store.localLayout(s.target))) {
+                    .one => if (fields.len != 1) uncalledInvariant("a struct is built from another number of fields than its layout has"),
+                    .many => if (fields.len == 1) uncalledInvariant("a struct is built from another number of fields than its layout has"),
+                    .unknown => {},
+                };
+                try self.holdProduct(node, LocalId, fields);
+            },
+            .assign_tag => |s| if (try self.localNode(s.target)) |node| try self.holdTag(node, s.discriminant, s.payload),
+            .store_struct => |s| if (try self.localNode(s.dest)) |node| try self.holdProduct(node, LocalId, try self.spanLocals(s.fields)),
+            .store_tag => |s| if (try self.localNode(s.dest)) |node| try self.holdTag(node, s.discriminant, s.payload),
+            .dyn => |s| try self.readDyn(s.target, self.store.stmtRow(s.data)),
+            .ret => |s| if (returned) |to| {
+                if (try self.localNode(s.value)) |from| try self.addCopy(from, to);
+            },
+            .init_uninitialized,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .crash,
+            => {},
+        }
+    }
+
+    fn holdCallable(self: *Solver, target: LocalId, proc: ProcId, capture: ?LocalId) Allocator.Error!void {
+        const node = try self.localNode(target) orelse uncalledInvariant("a function value's layout holds none");
+        const captured = if (capture) |record| try self.localNode(record) else null;
+        try self.hold(node, try self.addShape(.{ .callable = .{ .proc = proc, .capture = .of(captured) } }));
+    }
+
+    fn holdTag(self: *Solver, node: NodeId, discriminant: u32, payload: ?LocalId) Allocator.Error!void {
+        const value = try self.localNode(payload orelse return) orelse return;
+        try self.hold(node, try self.addShape(.{ .tag = .{ .discriminant = .some(discriminant), .payload = .some(value) } }));
+    }
+
+    fn readLowLevel(self: *Solver, s: @FieldType(LIR.CFStmt, "assign_low_level")) Allocator.Error!void {
+        const args = try self.spanLocals(s.args);
+        if (s.op.rcEffect().args_stored_into != 0) uncalledInvariant("a body stores through an address before TRMC");
+        const to = try self.localNode(s.target) orelse return;
+        switch (s.op) {
+            // A box and its payload are one value: boxing a function value is
+            // the function value, and the runtime boxes a recursive field's
+            // slot without a statement saying so.
+            .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update => try self.copyLocal(args[0], s.target),
+            // The first operand addresses the capture record.
+            .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take => try self.copyLocal(args[0], s.target),
+            .list_get_unsafe, .list_move_out_unsafe, .list_map_extract_unsafe => {
+                if (try self.localNode(args[0])) |list| try self.addUse(list, .{ .item = to });
+            },
+            .list_append_unsafe, .list_prepend => {
+                try self.copyLocal(args[0], s.target);
+                try self.holdList(to, args[1..2]);
+            },
+            .list_set, .list_set_in_place_unsafe, .list_map_write_unsafe => {
+                try self.copyLocal(args[0], s.target);
+                try self.holdList(to, args[2..3]);
+            },
+            .list_concat, .list_append_sublist => {
+                try self.copyLocal(args[0], s.target);
+                try self.copyLocal(args[1], s.target);
+            },
+            .list_drop_at,
+            .list_sublist,
+            .list_sublist_borrowed,
+            .list_swap,
+            .list_reverse,
+            .list_reserve,
+            .list_reserve_for_append,
+            .list_release_excess_capacity,
+            .list_clear,
+            .list_append_range_within,
+            .list_append_range_within_unsafe,
+            .list_copy_range_within,
+            .list_map_prepare_reuse,
+            .list_map_cast_unsafe,
+            .list_set_len_unsafe,
+            => try self.copyLocal(args[0], s.target),
+            .list_with_capacity => {},
+            // Any other operation's result holds some part of its operands.
+            else => try self.holdParts(to, args),
+        }
+    }
+
+    fn dynField(index: LIR.DynIndex) Select {
+        return .{
+            .index = switch (index) {
+                .immediate => |value| .some(value),
+                .local => .none,
+            },
+            .width = .unknown,
+        };
+    }
+
+    fn readDyn(self: *Solver, target: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
+        switch (op) {
+            .eq => |eq| return self.readDescribed(eq.desc, &.{ eq.lhs, eq.rhs }),
+            .hash => |hash| return self.readDescribed(hash.desc, &.{hash.value}),
+            .inspect => |inspect| return self.readDescribed(inspect.desc, &.{inspect.value}),
+            .call_erased => |call| {
+                const closure = try self.localNode(call.closure) orelse uncalledInvariant("a called value's layout holds no function value");
+                const args = if (call.args) |record| try self.localNode(record) else null;
+                const result_node = if (target) |local| try self.localNode(local) else null;
+                return self.addUse(closure, .{ .call = .{ .args = .of(args), .result = .of(result_node) } });
+            },
+            .closure => |closure| return self.holdCallable(target orelse uncalledInvariant("a packing has no target"), closure.proc, closure.capture),
+            .frame_alloc, .erased_slot => return,
+            .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .view, .adapt => {},
+        }
+        const to_local = target orelse uncalledInvariant("a dynamic operation has no target");
+        const to = try self.localNode(to_local) orelse return;
+        switch (op) {
+            .table_entry => |entry| if (try self.localNode(entry.table)) |table| {
+                try self.addUse(table, .{ .word = .{ .index = entry.index, .to = to } });
+            },
+            .copy => |copy| try self.copyLocal(copy.src, to_local),
+            .field_addr => |field| if (try self.localNode(field.base)) |source| {
+                try self.addUse(source, .{ .field = .{ .select = dynField(field.field_index), .to = to } });
+            },
+            .list_item_addr => |item| if (try self.localNode(item.list)) |list| try self.addUse(list, .{ .item = to }),
+            .box_payload_addr => |payload| try self.copyLocal(payload.box, to_local),
+            .tag_payload_addr => |payload| if (try self.localNode(payload.base)) |source| {
+                try self.addUse(source, .{ .payload = .{ .discriminant = .none, .field = .{ .index = .some(payload.payload_index), .width = .unknown }, .to = to } });
+            },
+            .record => |record| try self.holdProduct(to, LocalId, try self.spanLocals(record.fields)),
+            .record_update => |update| {
+                const values = try self.spanLocals(update.values);
+                try self.holdParts(to, try std.mem.concat(self.arena, LocalId, &.{ &.{update.base}, values }));
+            },
+            .tag => |tag| {
+                const payload = try self.addNode();
+                try self.holdProduct(payload, LocalId, try self.spanLocals(tag.payloads));
+                try self.hold(to, try self.addShape(.{ .tag = .{ .discriminant = .none, .payload = .some(payload) } }));
+            },
+            .list => |list| try self.holdList(to, try self.spanLocals(list.elems)),
+            .box => |box| try self.copyLocal(box.payload, to_local),
+            .view => |view| try self.copyLocal(view.address, to_local),
+            .adapt => |adapt| try self.holdParts(to, &.{adapt.src}),
+            .tag_discriminant => {},
+            .eq, .hash, .inspect, .call_erased, .closure, .frame_alloc, .erased_slot => unreachable, // handled above
+        }
+    }
+
+    fn readDescribed(self: *Solver, desc: LocalId, operands: []const LocalId) Allocator.Error!void {
+        const descriptor = try self.localNode(desc) orelse uncalledInvariant("a descriptor is not an address");
+        try self.addUse(descriptor, .{ .describes = try self.wholeOf(operands) orelse try self.addWholeNode() });
+    }
+};
+
+/// Point every function value of an unentered worker at one worker that
+/// captures nothing and whose body is `runtime_error`.
+fn rewrite(solver: *Solver) Allocator.Error!void {
+    const result = solver.result;
+    const store = solver.store;
+    var uncalled: Uncalled = .{ .solver = solver };
+    var visited = solver.visited.iterator(.{});
+    while (visited.next()) |index| {
+        const id: LIR.CFStmtId = @fromBackingInt(@intCast(index));
+        const target, const proc, const next = switch (store.getCFStmtImmediate(id).*) {
+            .assign_packed_erased_fn => |s| .{ s.target, store.stmtRow(s.data).proc, s.next },
+            .dyn => |s| switch (store.stmtRow(s.data)) {
+                .closure => |closure| .{ s.target orelse uncalledInvariant("a packing has no target"), closure.proc, s.next },
+                else => continue,
+            },
+            else => continue,
+        };
+        if (solver.entered.isSet(@backingInt(proc))) continue;
+        const slot = try uncalled.slot(proc, store.localLayout(target));
+        store.getCFStmtPtr(id).* = .{ .assign_literal = .{ .target = target, .value = .{ .static_data = .{ .id = slot } }, .next = next } };
+    }
+    for (result.static_data_values.items) |*value| {
+        if (value.callable.get()) |proc| {
+            if (!solver.entered.isSet(@backingInt(proc))) value.callable = .some(try uncalled.worker(proc));
+        }
+        if (value.parts) |*parts| if (parts.kind == .callable) {
+            const proc = parts.kind.callable.proc;
+            if (solver.entered.isSet(@backingInt(proc))) continue;
+            parts.kind = .{ .callable = .{ .proc = try uncalled.worker(proc) } };
+            store.allocator.free(parts.children);
+            parts.children = &.{};
+        };
+    }
+    for (solver.frozen.exports) |*item| {
+        for (item.relocations) |relocation| {
+            const proc = relocation.procedure.get() orelse continue;
+            if (solver.entered.isSet(@backingInt(proc))) continue;
+            try uncalled.retarget(solver.frozen.allocator, item, relocation.offset, proc);
+            break;
+        }
+    }
+}
+
+/// The worker every uncalled function value names, chosen when the first one
+/// is found.
+const Uncalled = struct {
+    solver: *Solver,
+    proc: ?ProcId = null,
+    shared: ?StaticId = null,
+
+    fn worker(self: *Uncalled, unentered: ProcId) Allocator.Error!ProcId {
+        if (self.proc) |proc| return proc;
+        const store = self.solver.store;
+        const spec = store.getProcSpecPtr(unentered);
+        const body = spec.body.get() orelse uncalledInvariant("a function value's worker has no body");
+        spec.join_points = .empty();
+        spec.tail_calls = .none;
+        try store.replaceCFStmt(body, .runtime_error, store.stmtOrigin(body));
+        self.proc = unentered;
+        return unentered;
+    }
+
+    fn slot(self: *Uncalled, unentered: ProcId, layout_idx: layout_mod.Idx) Allocator.Error!StaticId {
+        if (self.shared) |shared| return shared;
+        const result = self.solver.result;
+        const shared: StaticId = @fromBackingInt(@intCast(result.static_data_values.items.len));
+        try result.static_data_values.append(result.store.allocator, .{
+            .initializer = .none,
+            .layout_idx = layout_idx,
+            .callable = .some(try self.worker(unentered)),
+        });
+        self.shared = shared;
+        return shared;
+    }
+
+    /// Name the shared worker in the constant callable of `unentered` whose
+    /// function pointer is at `offset` of `item`, and drop its captures.
+    fn retarget(self: *Uncalled, allocator: Allocator, item: *LirProgram.StaticDataExport, offset: u64, unentered: ProcId) Allocator.Error!void {
+        const proc = try self.worker(unentered);
+        var kept: std.ArrayList(LirProgram.StaticDataRelocation) = try .initCapacity(allocator, item.relocations.len);
+        errdefer kept.deinit(allocator);
+        const name = try self.solver.store.getProcSpecImmediate(proc).identity.symbolName(allocator);
+        errdefer allocator.free(name);
+        for (item.relocations) |relocation| {
+            if (relocation.offset == offset) {
+                var renamed = relocation;
+                renamed.procedure = .some(proc);
+                renamed.target_symbol_name = name;
+                renamed.owns_target_symbol_name = true;
+                kept.appendAssumeCapacity(renamed);
+            } else if (relocation.offset < offset) kept.appendAssumeCapacity(relocation);
+        }
+        const relocations = try kept.toOwnedSlice(allocator);
+        for (item.relocations) |relocation| {
+            if (relocation.offset >= offset and relocation.owns_target_symbol_name) allocator.free(relocation.target_symbol_name);
+        }
+        allocator.free(item.relocations);
+        item.relocations = relocations;
+    }
+};
