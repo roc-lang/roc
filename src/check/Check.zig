@@ -1671,10 +1671,12 @@ settled_applications: SettledApplications = .{},
 scratch_settled_application_key: std.ArrayListUnmanaged(u32) = .empty,
 scratch_settled_relations: std.ArrayListUnmanaged(Var) = .empty,
 scratch_settled_roots: std.AutoHashMapUnmanaged(Var, bool) = .empty,
-/// The component failures each comparison or hash has reported
-/// (`componentFailureAlreadyReported`). Written only where a problem is
-/// appended, which no discarded solver probe does.
-reported_component_failures: std.AutoHashMapUnmanaged(ComponentFailure, void) = .empty,
+/// The component failures each comparison or hash has reported, and the last
+/// one of each `ComponentFailure.Key` (`componentFailureAlreadyReported`).
+/// Written only where a problem is appended, which no discarded solver probe
+/// does.
+reported_component_failures: std.ArrayListUnmanaged(ComponentFailure) = .empty,
+last_reported_component_failure: std.AutoHashMapUnmanaged(ComponentFailure.Key, u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -2544,6 +2546,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_settled_relations = .scratch,
     .scratch_settled_roots = .scratch,
     .reported_component_failures = .keyed,
+    .last_reported_component_failure = .keyed,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -3450,12 +3453,16 @@ const DerivedRelation = struct {
 /// A type that lacks the `is_eq` or `to_hash` which one comparison or hash
 /// needs of its components.
 const ComponentFailure = struct {
-    /// The root of the comparison's or hash's lineage
-    /// (`dispatchDerivationRoot`).
-    root: Var,
-    /// The type's class.
     component: Var,
-    method_name: Ident.Idx,
+    /// The failure reported before it for the same key.
+    previous: collections.OptionalU32,
+
+    const Key = struct {
+        /// The root of the comparison's or hash's lineage
+        /// (`dispatchDerivationRoot`).
+        root: Var,
+        method_name: Ident.Idx,
+    };
 };
 
 /// An expression dispatching a comparison or hash that is derived.
@@ -50900,7 +50907,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.derived_comparison_exprs.items.len,
         self.component_derived_relations.items.len,
         self.derived_applications.items.len,
-        self.reported_component_failures.count(),
+        self.reported_component_failures.items.len,
         self.dispatch_relation_owner_log.items.len,
         self.problems.len(),
     };
@@ -78392,18 +78399,26 @@ fn constraintErrorAlreadyReported(
 /// Record that `constraint`, an `is_eq` or `to_hash`, fails on
 /// `dispatcher_var` in the structural comparison or hash it is derived from,
 /// returning whether that comparison or hash already reported the same type
-/// for the same method. A type argument, for example, is reached both as an
-/// argument and inside the backing that uses it. Any other method is one that
-/// a component's own method calls, and each such call is a mistake of its own.
+/// for the same method, as it did for one written in two of its fields. Any
+/// other method is one that a component's own method calls, and each such call
+/// is a mistake of its own.
 fn componentFailureAlreadyReported(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
     if (!constraint.fn_name.eql(self.cir.idents.is_eq) and !constraint.fn_name.eql(self.cir.idents.to_hash)) return false;
     if (!self.derivesFromComponent(constraint.fn_var)) return false;
-    const reported = try self.reported_component_failures.getOrPut(self.gpa, .{
+    const key: ComponentFailure.Key = .{
         .root = self.dispatchDerivationRoot(constraint.fn_var),
-        .component = self.types.resolveVar(dispatcher_var).var_,
         .method_name = constraint.fn_name,
-    });
-    return reported.found_existing;
+    };
+    const last: collections.OptionalU32 = if (self.last_reported_component_failure.get(key)) |index| .some(index) else .none;
+    var next = last;
+    while (next.get()) |index| {
+        const earlier = self.reported_component_failures.items[index];
+        if (try self.typesIdentical(.structure, dispatcher_var, earlier.component)) return true;
+        next = earlier.previous;
+    }
+    try self.last_reported_component_failure.put(self.gpa, key, @intCast(self.reported_component_failures.items.len));
+    try self.reported_component_failures.append(self.gpa, .{ .component = dispatcher_var, .previous = last });
+    return false;
 }
 
 /// Whether `fn_var` is a component relation of a structural comparison or

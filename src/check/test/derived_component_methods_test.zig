@@ -477,6 +477,30 @@ test "one comparison reports each type variable without the method once" {
     try testing.expectEqual(2, try env.typeProblemCount());
 }
 
+test "one comparison reports a type that several components share once" {
+    try expectOneError(
+        \\Holder := { items : List(Box(U64)), last : Try(Box(U64), Str), by_name : Dict(Str, Box(U64)) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Holder -> Bool
+        \\same = |x| x == x
+    , "Missing Method");
+}
+
+test "one comparison reports each argument that several components share once" {
+    var env = try TestEnv.init("Test",
+        \\Pair(a, b) := { first : a, lefts : List(a), rights : List(b), again : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Pair(a, b) -> Bool
+        \\same = |x| x == x
+    );
+    defer env.deinit();
+    try testing.expectEqual(2, try env.typeProblemCount());
+}
+
 test "each comparison reports a type without the method" {
     var env = try TestEnv.init("Test",
         \\Holder(a) := { items : List(a) }.{
