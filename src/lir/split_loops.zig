@@ -18,13 +18,14 @@
 //! for an unknown discriminant keeps the test. A jump entering the loop with a
 //! computed tag makes the first pass's test itself, and goes to the copy for
 //! what it finds, when that is the first thing the pass decides and the
-//! loop's own jumps account for every tag it can find. Copies are made only for the
-//! states a jump reaches, found by following the procedure's own control flow
-//! from the loop's entries. LIR joins are lexically scoped, so states whose
-//! copies would jump to each other with no nesting that expresses it share
-//! one copy, which keeps the tests that tell them apart. A loop is left as it
-//! is when its copies would exceed `max_copies`, or add more statements than
-//! `max_added_stmts` in all or `max_added_stmts_per_copy` each.
+//! loop's own jumps account for every tag it can find. Copies are made only
+//! for the states a jump reaches, found by following the procedure's own
+//! control flow from the loop's entries. LIR joins are lexically scoped, so
+//! states whose copies would jump to each other with no nesting that expresses
+//! it share one copy, which keeps the tests that tell them apart. A loop is
+//! left as it is when its copies would exceed `max_copies`, or add more
+//! statements than `max_added_stmts` in all or `max_added_stmts_per_copy`
+//! each.
 
 const std = @import("std");
 const core = @import("lir_core");
@@ -866,7 +867,9 @@ const Region = struct {
             const arrival = pending.items[next];
             if (named.len != 0) if (try self.firstTest(root, arrival.state)) |tag| {
                 if (try self.outcomesOf(GuardedList.at(self.store.getLocalSpan(self.plan.joinOf(self.loop.id).params), tags[tag]), named[tag])) |discriminants| {
-                    if (self.arrivals.items.len + discriminants.len > max_copies * 2) {
+                    // Each test has two outcomes or more, so an entry reaching
+                    // `max_copies` copies has fewer than twice as many arrivals.
+                    if (self.arrivals.items.len - first + discriminants.len > max_copies * 2) {
                         self.tests_entry = true;
                         return false;
                     }
