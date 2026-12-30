@@ -1357,7 +1357,10 @@ const Check = struct {
     /// the local again.
     fn reachedFrom(check: *Check, home: ExitIndex.Home) ResourceError![]const Region {
         if (!check.analysis.region(home.at).contains(check.exit.first)) return &.{};
-        while (check.climbed != home.at) {
+        // The home dominates the exit too, so the climb either meets it or, for
+        // an earlier local, has already gone past it. A dominator comes before
+        // what it dominates in the tour.
+        while (check.climbed > home.at) {
             const below = check.climbed;
             const at = check.analysis.tour[below].parent;
             check.analysis.stats.statement_visits += 1;
@@ -1370,7 +1373,6 @@ const Check = struct {
             const itself = check.index.entry_at[at];
             if (itself != none) try check.met.append(check.analysis.scratch, .{ .entry = itself, .at = at, .is_dominator = true });
             check.climbed = at;
-            if (at < home.at) base.invariant("{s}", .{"a dominator climb passed the home it was bound for"});
         }
         var count = check.met.items.len;
         while (count != 0) : (count -= 1) {
