@@ -478,29 +478,35 @@ const BtiObjects = struct {
 
     fn toolArtifact(self: *BtiObjects) *Step.Compile {
         if (self.tool) |tool| return tool;
-        const b = self.b;
-        const target = hostToolTarget(b, .ReleaseFast);
-        const tool = b.addExecutable(.{
-            .name = "bti_object",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/build/bti_object.zig"),
-                .target = target,
-                .optimize = .ReleaseFast,
-                .link_libc = true,
-                .link_libcpp = true,
-            }),
-        });
-        configureBackend(tool, target);
-        const llvm_paths = llvmPaths(b, target, self.dependency_source);
-        tool.root_module.addLibraryPath(llvm_paths.lib);
-        tool.root_module.addIncludePath(llvm_paths.include);
-        addStaticLlvmOptionsToModule(b, tool.root_module, llvm_paths.include);
-        // LLVM's compression support calls zstd.
-        tool.root_module.linkLibrary(b.dependency("zstd", .{ .target = target, .optimize = .fast }).artifact("zstd"));
+        const tool = addLlvmHostTool(self.b, self.dependency_source, "bti_object", "src/build/bti_object.zig");
         self.tool = tool;
         return tool;
     }
 };
+
+/// Bitcode preparation runs on the build host, even when neither the
+/// compiler being built nor the generated code runs there.
+fn addLlvmHostTool(b: *std.Build, source: DependencySource, name: []const u8, root: []const u8) *Step.Compile {
+    const target = hostToolTarget(b, .fast);
+    const tool = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(root),
+            .target = target,
+            .optimize = .fast,
+            .link_libc = true,
+            .link_libcpp = true,
+        }),
+    });
+    configureBackend(tool, target);
+    const llvm_paths = llvmPaths(b, target, source);
+    tool.root_module.addLibraryPath(llvm_paths.lib);
+    tool.root_module.addIncludePath(llvm_paths.include);
+    addStaticLlvmOptionsToModule(b, tool.root_module, llvm_paths.include);
+    // LLVM's compression support calls zstd.
+    tool.root_module.linkLibrary(b.dependency("zstd", .{ .target = target, .optimize = .fast }).artifact("zstd"));
+    return tool;
+}
 
 fn configureBackend(step: *Step.Compile, target: ResolvedTarget) void {
     if (mustUseLlvm(target)) {
@@ -3714,11 +3720,16 @@ pub fn build(b: *std.Build) void {
     const llvm_embedded = addLlvmEmbeddedModule(b, roc_modules, if (host_only_flag) target else null);
     const llvm_embedded_files = llvm_embedded.files;
     const llvm_embedded_module = llvm_embedded.module;
-    const full_llvm_private_runtimes = addLlvmPrivateRuntimesModule(b, roc_modules, null);
-    const host_only_llvm_private_runtimes = addLlvmPrivateRuntimesModule(b, roc_modules, target);
+    const pruner = addLlvmHostTool(b, dependency_source, "prune_llvm_runtime", "src/build/prune_llvm_runtime.zig");
+    pruner.root_module.addImport("vendor_llvm_compile_bindings", roc_modules.vendor_llvm_compile_bindings);
+    pruner.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+    pruner.root_module.addImport("roc_target", roc_modules.roc_target);
+    const full_llvm_private_runtimes = addLlvmPrivateRuntimesModule(b, roc_modules, pruner, null);
+    const host_only_llvm_private_runtimes = addLlvmPrivateRuntimesModule(b, roc_modules, pruner, target);
+    const llvm_private_runtimes = if (host_only_flag) host_only_llvm_private_runtimes else full_llvm_private_runtimes;
     roc_exe.step.dependOn(&llvm_embedded_files.step);
     roc_exe.root_module.addImport("llvm_embedded", llvm_embedded_module);
-    roc_exe.root_module.addImport("llvm_private_runtimes", if (host_only_flag) host_only_llvm_private_runtimes else full_llvm_private_runtimes);
+    roc_exe.root_module.addImport("llvm_private_runtimes", llvm_private_runtimes);
     if (roc_debug_exe) |exe| {
         exe.step.dependOn(&llvm_embedded_files.step);
         exe.root_module.addImport("llvm_embedded", llvm_embedded_module);
@@ -5281,6 +5292,7 @@ pub fn build(b: *std.Build) void {
     compiler_suites_test.root_module.addImport("compiler_version", compiler_version_module);
     compiler_suites_test.root_module.addImport("compiler_identity", roc_modules.compiler_identity);
     compiler_suites_test.root_module.addOptions("cli_test_helpers", cli_test_helpers);
+    compiler_suites_test.root_module.addImport("llvm_private_runtimes", llvm_private_runtimes);
     modules.linkWatchPlatformLibs(compiler_suites_test, target);
 
     {
@@ -7358,6 +7370,7 @@ fn addLlvmEmbeddedModule(
 fn addLlvmPrivateRuntimesModule(
     b: *std.Build,
     roc_modules: modules.RocModules,
+    pruner: *Step.Compile,
     host_only_target: ?ResolvedTarget,
 ) *std.Build.Module {
     const files = b.addWriteFiles();
@@ -7371,8 +7384,12 @@ fn addLlvmPrivateRuntimesModule(
         }
         const file_name = b.fmt("private_runtime_{s}.bc", .{@tagName(runtime_target)});
         const size_file = b.fmt("private_runtime_{s}_size.bc", .{@tagName(runtime_target)});
-        _ = files.addCopyFile(addLlvmPrivateRuntimeBitcode(b, runtime_target, .fast), file_name);
-        _ = files.addCopyFile(addLlvmPrivateRuntimeBitcode(b, runtime_target, .small), size_file);
+        for ([_]OptimizeMode{ .fast, .small }, [_][]const u8{ file_name, size_file }) |mode, output| {
+            const run = b.addRunArtifact(pruner);
+            run.addArg(@tagName(runtime_target));
+            run.addFileArg(addLlvmPrivateRuntimeBitcode(b, runtime_target, mode));
+            _ = files.addCopyFile(run.addOutputFileArg(output), output);
+        }
         entries.print(b.allocator, "    .{{ .target = .{s}, .bitcode = @embedFile(\"{s}\"), .size_bitcode = @embedFile(\"{s}\") }},\n", .{ @tagName(runtime_target), file_name, size_file }) catch @panic("OOM");
     }
     const source = b.fmt(

@@ -19801,6 +19801,8 @@ const llvm_runtime_targets = [_]LlvmRuntimeTarget{
     .{ .name = "x64v1freebsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64netbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64v1netbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64openbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1openbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64mac", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64v1mac", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64win", .called = &llvm_runtime_base_chkstk, .defined = &.{"_fltused"} },

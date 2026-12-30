@@ -558,13 +558,6 @@ fn privateRuntimeBitcode(runtime_target: target.RocTarget, opt: OptimizationLeve
     unreachable; // build.zig embeds a runtime for every target available in this build that llvmPrivateRuntimeTarget names
 }
 
-fn isPrivateRuntimeRoutine(name: []const u8) bool {
-    for (builtins.shim_symbols.llvm_private_runtime_set) |routine| {
-        if (std.mem.eql(u8, name, routine)) return true;
-    }
-    return false;
-}
-
 /// Parse bitcode embedded in this executable into a new module. The memory
 /// buffer only views `bitcode`, and parsing materializes the whole module, so
 /// the buffer is disposed of before returning.
@@ -581,36 +574,14 @@ fn parseEmbeddedBitcode(bitcode: []const u8, name: [*:0]const u8, out_module: *?
 /// these routines after optimization; listing them there keeps the
 /// definitions until then, without retaining them in a final link that
 /// references none of them, so each call the code generator emits binds to
-/// the object's own definition. Everything else in the runtime is internal
-/// before linking and remains only where a routine uses it.
+/// the object's own definition. The build tool `prune_llvm_runtime` already
+/// internalized the other definitions, removed CPU attributes and ran DCE.
 fn linkPrivateRuntime(module: ?*anyopaque, bitcode: []const u8, target_triple_z: [*:0]const u8) bool {
     const externs = llvm_externs;
     var runtime_module: ?*anyopaque = null;
     if (!parseEmbeddedBitcode(bitcode, "roc-llvm-private-runtime-bc", &runtime_module)) return false;
     externs.LLVMSetTarget(runtime_module, target_triple_z);
     externs.LLVMSetDataLayout(runtime_module, externs.LLVMGetDataLayoutStr(module));
-    if (externs.LLVMGetNamedGlobal(runtime_module, "llvm.used")) |used| externs.LLVMDeleteGlobal(used);
-    if (externs.LLVMGetNamedGlobal(runtime_module, "llvm.compiler.used")) |compiler_used| externs.LLVMDeleteGlobal(compiler_used);
-
-    var func = externs.LLVMGetFirstFunction(runtime_module);
-    while (func) |fv| : (func = externs.LLVMGetNextFunction(fv)) {
-        if (externs.LLVMIsDeclaration(fv) != 0) continue;
-        // The runtime is compiled for the lowest CPU its target names; the
-        // target machine supplies the CPU this object is built for.
-        externs.LLVMRemoveStringAttributeAtIndex(fv, LLVMAttributeFunctionIndex, "target-features", "target-features".len);
-        externs.LLVMRemoveStringAttributeAtIndex(fv, LLVMAttributeFunctionIndex, "target-cpu", "target-cpu".len);
-        if (!isPrivateRuntimeRoutine(valueName(fv))) externs.LLVMSetLinkage(fv, LLVMInternalLinkage);
-    }
-    var global = externs.LLVMGetFirstGlobal(runtime_module);
-    while (global) |gv| : (global = externs.LLVMGetNextGlobal(gv)) {
-        if (externs.LLVMIsDeclaration(gv) != 0) continue;
-        if (!isPrivateRuntimeRoutine(valueName(gv))) externs.LLVMSetLinkage(gv, LLVMInternalLinkage);
-    }
-    var alias = externs.LLVMGetFirstGlobalAlias(runtime_module);
-    while (alias) |av| : (alias = externs.LLVMGetNextGlobalAlias(av)) {
-        if (!isPrivateRuntimeRoutine(valueName(av))) externs.LLVMSetLinkage(av, LLVMInternalLinkage);
-    }
-    externs.ZigLLVMRunGlobalDCE(runtime_module);
 
     // Linking resolves the module's declarations of these routines to the
     // runtime's definitions and destroys runtime_module.
@@ -639,10 +610,46 @@ fn linkPrivateRuntime(module: ?*anyopaque, bitcode: []const u8, target_triple_z:
     return true;
 }
 
-fn valueName(value: ?*anyopaque) []const u8 {
-    var name_len: usize = 0;
-    const name_ptr = llvm_externs.LLVMGetValueName2(value, &name_len);
-    return name_ptr[0..name_len];
+test "LLVM private runtimes contain only definitions reachable from the late codegen roots" {
+    const llvm = @import("llvm_compile").bindings;
+    for (@import("llvm_private_runtimes").private_runtimes) |runtime| {
+        for ([_][]const u8{ runtime.bitcode, runtime.size_bitcode }) |bytes| {
+            const context = llvm.Context.create();
+            defer context.dispose();
+            const buffer = llvm.MemoryBuffer.createMemoryBufferWithMemoryRange(bytes.ptr, bytes.len, @tagName(runtime.target), .False);
+            defer buffer.dispose();
+            var module: *llvm.Module = undefined;
+            try std.testing.expect(!context.parseBitcodeInContext2(buffer, &module).toBool());
+            defer module.dispose();
+            try std.testing.expect(module.getNamedGlobal("llvm.used") == null);
+            try std.testing.expect(module.getNamedGlobal("llvm.compiler.used") == null);
+            const before = try privateRuntimeDefinitionCount(module);
+            try std.testing.expect(before > 0);
+            llvm.runGlobalDCE(module);
+            try std.testing.expectEqual(before, try privateRuntimeDefinitionCount(module));
+        }
+    }
+}
+
+/// A repeated DCE must remove nothing, and no extra exported symbol can
+/// act as a root that masks otherwise unreachable definitions.
+fn privateRuntimeDefinitionCount(module: *@import("llvm_compile").bindings.Module) error{TestUnexpectedResult}!usize {
+    const llvm = @import("llvm_compile").bindings;
+    var count: usize = 0;
+    inline for (.{ "Function", "Global", "GlobalAlias" }) |kind| {
+        var next = @field(llvm.Module, "getFirst" ++ kind)(module);
+        while (next) |value| : (next = @field(llvm.Value, "getNext" ++ kind)(value)) {
+            if (value.isDeclaration().toBool()) continue;
+            count += 1;
+            if (value.getLinkage() == llvm.internal_linkage or value.getLinkage() == llvm.private_linkage) continue;
+            var len: usize = undefined;
+            const name = value.getName(&len);
+            for (builtins.shim_symbols.llvm_private_runtime_set) |root| {
+                if (std.mem.eql(u8, root, name[0..len])) break;
+            } else return error.TestUnexpectedResult;
+        }
+    }
+    return count;
 }
 
 /// Initialize LLVM targets (must be called once before using LLVM)

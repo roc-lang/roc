@@ -38839,7 +38839,13 @@ when optimizing for size, and a stack frame larger than a page on Windows to
 `__chkstk` or `___chkstk_ms`. Every such object therefore links a private runtime,
 src/builtins/llvm_private_runtime.zig (Zig's compiler-rt, plus `bzero` on
 Darwin), compiled to bitcode for the lowest CPU of each target
-`RocTarget.llvmPrivateRuntimeTarget` names. The backend links it after the
+`RocTarget.llvmPrivateRuntimeTarget` names. The host tool `prune_llvm_runtime`
+prepares both speed and size payloads before embedding. The root set is
+`shim_symbols.llvm_private_runtime_set`, never the calls visible in an app's
+IR. The tool removes Zig's retention lists and CPU attributes, internalizes
+non-roots, runs global DCE and checks that the target's required roots survive
+with no unresolved non-intrinsic references. This work depends only on the
+target runtime, not on the program. The backend links it after the
 builtins, gives every routine `shim_symbols.llvm_private_runtime_set` names
 internal linkage, and lists them in `llvm.compiler.used`. That keeps each
 definition until the code generator has introduced its calls, so every call
