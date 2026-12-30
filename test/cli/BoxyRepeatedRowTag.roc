@@ -133,3 +133,70 @@ through_destructured_twice = |value| {
 
 expect through_destructured_twice(lookup("kept")) == ((Ok("kept"), Ok("kept")), Ok("kept"))
 expect through_destructured_twice(lookup("missing")) == ((Err(Refused), Err(Refused)), Err(Missing("no value has this name in the table")))
+
+## The requiring function returns its argument itself, and its caller passes one
+## value both to it and through its own `?`.
+kept = |value| {
+	_ = value.map_err(|_| Refused)?
+	value
+}
+
+after_both = |first, second| {
+	_ = second?
+	_ = kept(first)?
+	Ok("both were found")
+}
+
+shared = |value| after_both(value, value)
+
+expect shared(lookup("kept")) == Ok("both were found")
+expect shared(lookup("missing")) == Err(Missing("no value has this name in the table"))
+
+## The rows pass through a local function that another function returns, and
+## through a method that is called on a type variable.
+find : Str -> Try(Str, [Missing(Str), Locked(Str)])
+find = |name| if (name == "missing") Err(Missing("no value has this name in the table")) else if (name == "locked") Err(Locked("the value of this name is locked")) else Ok(name)
+
+make_kept = |_| {
+	run = |value| {
+		outer = || {
+			_ = value.map_err(|_| Refused)?
+			inner = || value
+			inner()
+		}
+		outer()
+	}
+	run
+}
+
+through_made = |value| {
+	run = make_kept({})
+	run(value)
+}
+
+Store := { name : Str }.{
+	load = |store, first, second| {
+		outer = || {
+			_ = second?
+			inner = || {
+				_ = through_made(first)?
+				if (store.name == "locked") Err(Locked("the store itself is locked")) else Ok("the store was read")
+			}
+			inner()
+		}
+		outer()
+	}
+}
+
+load_from = |store, first, second| store.load(first, second)
+
+through_method = |value| {
+	store : Store
+	store = { name: "open" }
+	_ = load_from(store, value, value)?
+	value
+}
+
+expect through_method(find("kept")) == Ok("kept")
+expect through_method(find("missing")) == Err(Missing("no value has this name in the table"))
+expect through_method(find("locked")) == Err(Locked("the value of this name is locked"))
