@@ -1670,37 +1670,40 @@ test "a list the callee never reads is left out of the record built for it" {
     }
 }
 
-test "a list only asked for its length is stored as an empty list of that length" {
-    var program = try TestProgram.init();
-    defer program.deinit();
-    const pair = try program.layouts.putStructFields(&.{
-        .{ .index = 0, .layout = program.list },
-        .{ .index = 1, .layout = program.list },
-    });
-    // The question passes through a second helper that receives the list alone.
-    const measured_param = try program.local(program.list);
-    const inner_len = try program.local(.u64);
-    const measure = try program.proc(&.{measured_param}, try program.lowLevel(inner_len, .list_len, &.{measured_param}, try program.ret(inner_len)), .u64);
-    const param = try program.local(pair);
-    const field = try program.local(program.list);
-    const len = try program.local(.u64);
-    const helper = try program.proc(&.{param}, try program.field(field, param, 1, try program.call(len, measure, &.{field}, try program.ret(len))), .u64);
+test "a list only asked for its length is stored as an empty list of that length, whichever layout asks" {
+    // A procedure many item types share takes its list by another layout.
+    for ([_]bool{ false, true }) |shared| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const pair = try program.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = program.list },
+            .{ .index = 1, .layout = program.list },
+        });
+        // The question passes through a second helper that receives the list alone.
+        const measured_param = try program.local(if (shared) try program.layouts.insertList(.u8) else program.list);
+        const inner_len = try program.local(.u64);
+        const measure = try program.proc(&.{measured_param}, try program.lowLevel(inner_len, .list_len, &.{measured_param}, try program.ret(inner_len)), .u64);
+        const param = try program.local(pair);
+        const field = try program.local(program.list);
+        const len = try program.local(.u64);
+        const helper = try program.proc(&.{param}, try program.field(field, param, 1, try program.call(len, measure, &.{field}, try program.ret(len))), .u64);
 
-    const first = try program.local(program.list);
-    const second = try program.local(program.list);
-    const built = try program.local(pair);
-    const result = try program.local(.u64);
-    const caller = try program.proc(&.{ first, second }, try program.build(built, &.{ first, second }, try program.call(result, helper, &.{built}, try program.ret(result))), .u64);
-    try runTest(&program, &.{caller});
+        const first = try program.local(program.list);
+        const second = try program.local(program.list);
+        const built = try program.local(pair);
+        const result = try program.local(.u64);
+        const caller = try program.proc(&.{ first, second }, try program.build(built, &.{ first, second }, try program.call(result, helper, &.{built}, try program.ret(result))), .u64);
+        try runTest(&program, &.{caller});
 
-    try program.expectEmptyList(caller, try program.storedAt(caller, built, 0));
-    const sized = (try program.definitionOf(caller, try program.storedAt(caller, built, 1))).assign_low_level;
-    try std.testing.expectEqual(LIR.LowLevel.list_set_len_unsafe, sized.op);
-    const sized_args = program.store.getLocalSpan(sized.args);
-    try program.expectEmptyList(caller, GuardedList.at(sized_args, 0));
-    const asked = (try program.definitionOf(caller, GuardedList.at(sized_args, 1))).assign_low_level;
-    try std.testing.expectEqual(LIR.LowLevel.list_len, asked.op);
-    try std.testing.expectEqual(second, GuardedList.at(program.store.getLocalSpan(asked.args), 0));
+        try program.expectEmptyList(caller, try program.storedAt(caller, built, 0));
+        const sized = (try program.definitionOf(caller, try program.storedAt(caller, built, 1))).assign_low_level;
+        try std.testing.expectEqual(LIR.LowLevel.list_set_len_unsafe, sized.op);
+        const sized_args = program.store.getLocalSpan(sized.args);
+        try program.expectEmptyList(caller, GuardedList.at(sized_args, 0));
+        const asked = (try program.definitionOf(caller, GuardedList.at(sized_args, 1))).assign_low_level;
+        try std.testing.expectEqual(LIR.LowLevel.list_len, asked.op);
+        try std.testing.expectEqual(second, GuardedList.at(program.store.getLocalSpan(asked.args), 0));
+    }
 }
 
 test "a string and a tag union nothing reads are left out, whole records field by field" {
