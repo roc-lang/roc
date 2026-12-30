@@ -24672,19 +24672,15 @@ const InstantiatingNodeMap = struct {
 /// type instantiation can swap this small state without constructing another
 /// body context.
 /// How an instantiation context instantiates a closed checked type.
-const ClosedTypeInstantiation = union(enum) {
-    /// Its whole structure, like every other checked type.
-    structure,
+const ClosedTypeInstantiation = enum {
     /// An unread leaf of the Monotype it denotes, shared by every closed type
-    /// of that Monotype the context instantiates through this leaf scope. A
-    /// codec contract or structural-evidence context relates a whole checked
-    /// codec shape at every boundary; only the parts of it something reads
-    /// are ever built.
-    leaves: solve.LeafScopeId,
+    /// of that Monotype the context instantiates (its `leaf_scope`). Only the
+    /// parts of it something reads are ever built.
+    leaves,
     /// Learning the Monotypes closed types denote. A closed type whose
-    /// Monotype is already known is a leaf in this scope; any other builds
-    /// its structure and is recorded in `measured`.
-    measuring: solve.LeafScopeId,
+    /// Monotype is already known is a leaf; any other builds its structure and
+    /// is recorded in `measured`.
+    measuring,
 };
 
 const TypeInstantiationContext = struct {
@@ -24737,7 +24733,14 @@ const TypeInstantiationContext = struct {
     /// Nodes this scope instantiated as pure instances under its evidence
     /// (see `BodyContext.recordPureInstance`).
     pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
-    closed_types: ClosedTypeInstantiation = .structure,
+    closed_types: ClosedTypeInstantiation = .leaves,
+    /// The memo of this context's leaves, made with its first one. A context
+    /// that forks another's node map shares its scope: an inherited leaf read
+    /// later reaches the same cells from either, as it would had its whole
+    /// structure been in the forked map.
+    leaf_scope: ?solve.LeafScopeId = null,
+    /// Debug-only: whether another context may share `leaf_scope`.
+    leaf_scope_shared: if (@import("builtin").mode == .debug) bool else void = if (@import("builtin").mode == .debug) false else {},
     /// Closed checked types a `.measuring` context built, each with its node,
     /// in the order their builds finished.
     measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
@@ -24791,13 +24794,13 @@ const TypeInstantiationContext = struct {
         return context;
     }
 
-    /// A context using an already-constructed (e.g. forked) `node_map`, while
+    /// A context that starts from `parent`'s completed instantiations, while
     /// pooling its non-forking auxiliary maps from `builder`.
-    fn initPooledWithNodeMap(
+    fn initPooledForkOf(
         builder: *Builder,
         id: InstantiationScopeId,
         module_bytes: [32]u8,
-        node_map: InstantiatingNodeMap,
+        parent: *TypeInstantiationContext,
     ) Allocator.Error!TypeInstantiationContext {
         if (builder.inst_maps_pool.items.len == 0) {
             try builder.inst_maps_pool.ensureTotalCapacity(builder.allocator, builder.inst_maps_pool_outstanding + 1);
@@ -24807,10 +24810,11 @@ const TypeInstantiationContext = struct {
             .allocator = builder.allocator,
             .id = id,
             .module_bytes = module_bytes,
-            .node_map = node_map,
+            .node_map = parent.node_map.forkCompleted(),
             .node_map_pool_owner = null,
             .maps_pool_owner = builder,
         };
+        context.shareLeafScope(parent);
         if (builder.inst_maps_pool.pop()) |maps| {
             context.field_kind_map = maps.field_kind_map;
             context.direct_call_requests = maps.direct_call_requests;
@@ -24839,6 +24843,23 @@ const TypeInstantiationContext = struct {
     fn replaceNodeMap(self: *TypeInstantiationContext, node_map: InstantiatingNodeMap) void {
         self.releaseNodeMap();
         self.node_map = node_map;
+    }
+
+    /// Start this fresh context from `parent`'s completed instantiations.
+    fn forkInstantiations(self: *TypeInstantiationContext, parent: *TypeInstantiationContext) void {
+        self.replaceNodeMap(parent.node_map.forkCompleted());
+        self.shareLeafScope(parent);
+    }
+
+    /// Reconnect the leaves this context inherits from `parent` through the
+    /// scope that made them.
+    fn shareLeafScope(self: *TypeInstantiationContext, parent: *TypeInstantiationContext) void {
+        std.debug.assert(self.leaf_scope == null);
+        self.leaf_scope = parent.leaf_scope;
+        if (@import("builtin").mode == .debug and parent.leaf_scope != null) {
+            parent.leaf_scope_shared = true;
+            self.leaf_scope_shared = true;
+        }
     }
 
     fn deinit(self: *TypeInstantiationContext) void {
@@ -29425,7 +29446,7 @@ const BodyContext = struct {
             child.owned_relation_base = owned;
             break :owned owned;
         } else try self.nestedRelationBase();
-        child.instantiation.replaceNodeMap(relation_base.ctx.instantiation.node_map.forkCompleted());
+        child.instantiation.forkInstantiations(&relation_base.ctx.instantiation);
         var kinds = relation_base.ctx.instantiation.field_kind_map.iterator();
         while (kinds.next()) |entry| try child.instantiation.field_kind_map.put(child.allocator, entry.key_ptr.*, entry.value_ptr.*);
         child.evidence = switch (evidence.origin) {
@@ -29670,11 +29691,11 @@ const BodyContext = struct {
         self.builder.countBodyDiagnostic("body_contexts_created");
         if (self.draft.sequencing_origin == null) self.draft.sequencing_origin = .{ .view = self.view, .owner_template = self.owner_template };
         const instantiation = if (copy_type_cells)
-            try TypeInstantiationContext.initPooledWithNodeMap(
+            try TypeInstantiationContext.initPooledForkOf(
                 self.builder,
                 self.builder.allocateInstantiationScope(),
                 self.view.key.bytes,
-                self.instantiation.node_map.forkCompleted(),
+                &self.instantiation,
             )
         else
             try TypeInstantiationContext.initPooled(
@@ -31362,37 +31383,58 @@ const BodyContext = struct {
             self.builder.countBodyDiagnostic("checked_node_cache_hits");
             return node;
         }
-        if (self.instantiation.closed_types != .structure) {
-            if (try self.closedTypeLeaf(scoped_ty, .shared)) |leaf| return leaf;
-        }
+        if (try self.closedTypeLeaf(scoped_ty, .shared)) |leaf| return leaf;
         task.probed = true;
         return null;
     }
 
-    /// The leaf a closed checked type instantiates to in a leaf-instantiating
-    /// context; null when the type builds its structure instead. A shared
-    /// occurrence is the leaf scope's cell, recorded as the type's node; an
-    /// owned one is a leaf of its own.
+    /// The leaf a closed checked type instantiates to; null when the type
+    /// builds its structure instead: it is open, is still to be measured, or
+    /// is a single node, which a leaf would only stand in front of. A
+    /// shared occurrence is the leaf scope's cell, recorded as the type's
+    /// node; an owned one is a leaf of its own.
     fn closedTypeLeaf(self: *BodyContext, checked_ty: checked.CheckedTypeId, occurrence: InstOccurrence) Allocator.Error!?NodeId {
-        const scope, const mono = switch (self.instantiation.closed_types) {
-            .structure => return null,
-            .leaves => |scope| blk: {
-                if (!try self.checkedTypeIsClosed(checked_ty)) return null;
-                break :blk .{ scope, try self.closedCheckedMono(checked_ty) };
-            },
-            .measuring => |scope| blk: {
-                if (!try self.checkedTypeIsClosed(checked_ty)) return null;
-                break :blk .{ scope, self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null };
-            },
+        if (!try self.checkedTypeIsClosed(checked_ty)) return null;
+        if (self.checkedTypeIsSingleNode(checked_ty)) return null;
+        const mono = switch (self.instantiation.closed_types) {
+            .leaves => try self.closedCheckedMono(checked_ty),
+            .measuring => self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null,
         };
+        const scope = try self.leafScope();
         switch (occurrence) {
             .shared => {
                 const node = try self.graph.checkedLeaf(scope, mono);
                 try self.instantiation.node_map.put(checked_ty, .{ .node = node });
+                // Every part of a closed type no representation evidence can
+                // attach to is pure, read or not.
+                if (self.instantiation.decl_scopes.items.len == 0 and try self.checkedTypeRepresentationFixed(checked_ty)) {
+                    try self.recordPureInstance(checked_ty, node);
+                }
                 return node;
             },
             .owned => return try self.graph.ownedCheckedLeaf(scope, mono),
         }
+    }
+
+    /// Whether a closed checked type instantiates to one node with no
+    /// components.
+    fn checkedTypeIsSingleNode(self: *BodyContext, checked_ty: checked.CheckedTypeId) bool {
+        return switch (self.view.types.payloadTag(checked_ty)) {
+            .empty_record, .empty_tag_union => true,
+            .nominal => switch (checkedPayload(self.view, checked_ty).nominal.representation) {
+                .builtin => |builtin| checked.builtinRuntimeEncoding(builtin) == .primitive,
+                .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => false,
+            },
+            .flex, .rigid, .alias, .record, .tag_union, .function, .tuple, .pending, .field_kind, .err => false,
+        };
+    }
+
+    /// The memo of the current instantiation context's leaves.
+    fn leafScope(self: *BodyContext) Allocator.Error!solve.LeafScopeId {
+        if (self.instantiation.leaf_scope) |scope| return scope;
+        const scope = try self.graph.newLeafScope();
+        self.instantiation.leaf_scope = scope;
+        return scope;
     }
 
     /// The Monotype a closed checked type of this context's module denotes.
@@ -31409,7 +31451,7 @@ const BodyContext = struct {
             self.instantiation.deinit();
             self.instantiation = previous;
         }
-        self.instantiation.closed_types = .{ .measuring = try self.graph.newLeafScope() };
+        self.instantiation.closed_types = .measuring;
         _ = try self.instNode(checked_ty);
         try self.graph.recordClosedCheckedMonos(checkedTypeAddress(self.view, checked_ty).module, self.instantiation.measured.items);
         return self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse
@@ -31422,9 +31464,7 @@ const BodyContext = struct {
                 // An owned closed occurrence neither reads nor registers
                 // the scope's cell for its type.
                 task.scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
-                if (self.instantiation.closed_types != .structure) {
-                    if (try self.closedTypeLeaf(task.scoped_ty, .owned)) |leaf| return .{ .ret = .{ .node = leaf } };
-                }
+                if (try self.closedTypeLeaf(task.scoped_ty, .owned)) |leaf| return .{ .ret = .{ .node = leaf } };
             } else {
                 task.occurrence = .shared;
                 if (!task.probed) {
@@ -31574,7 +31614,7 @@ const BodyContext = struct {
             try self.recordPureInstance(task.scoped_ty, node);
         }
         switch (self.instantiation.closed_types) {
-            .structure, .leaves => {},
+            .leaves => {},
             .measuring => if (try self.checkedTypeIsClosed(task.scoped_ty)) {
                 try self.instantiation.measured.append(self.allocator, .{ .checked_ty = task.scoped_ty, .node = node });
             },
@@ -31661,7 +31701,7 @@ const BodyContext = struct {
     /// Use `node`, whose class holds a pure instance of `checked_ty` under
     /// this context's evidence, as this context's instance of that type.
     fn adoptPureInstance(self: *BodyContext, checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
-        try self.putScopedNode(self.scopedCheckedType(checked_ty), node);
+        try self.putFixedScopedNode(self.scopedCheckedType(checked_ty), node);
         try self.instantiation.pure_nodes.put(self.allocator, node, {});
     }
 
@@ -32182,14 +32222,26 @@ const BodyContext = struct {
     fn putScopedNode(self: *BodyContext, any_checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         const checked_ty = try self.nodeMapType(any_checked_ty);
         try (try self.scopedNodeMap(checked_ty)).put(checked_ty, .{ .node = node });
+        if (!try self.checkedTypeIsClosed(checked_ty)) return;
         // A leaf read later reaches a closed component through its leaf
         // scope, so the scope names the same node for it.
         switch (self.instantiation.closed_types) {
-            .structure, .measuring => {},
-            .leaves => |scope| if (try self.checkedTypeIsClosed(checked_ty)) {
-                try self.graph.bindCheckedLeaf(scope, try self.closedCheckedMono(checked_ty), node);
+            .measuring => {},
+            .leaves => {
+                if (@import("builtin").mode == .debug and self.instantiation.leaf_scope_shared) {
+                    Common.invariant("a closed checked type was bound to an explicit node in a leaf scope another context shares");
+                }
+                try self.graph.bindCheckedLeaf(try self.leafScope(), try self.closedCheckedMono(checked_ty), node);
             },
         }
+    }
+
+    /// `putScopedNode` for a type no representation evidence can attach to
+    /// (`checkedTypeRepresentationFixed`). Every cell of such a closed type
+    /// is interchangeable, so the leaf scope keeps its own.
+    fn putFixedScopedNode(self: *BodyContext, any_checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
+        const checked_ty = try self.nodeMapType(any_checked_ty);
+        try (try self.scopedNodeMap(checked_ty)).put(checked_ty, .{ .node = node });
     }
 
     /// Field-kind memoization scopes exactly like `scopedNode`. A kind cell
@@ -36543,7 +36595,7 @@ const BodyContext = struct {
         if (!try self.checkedTypeRepresentationFixed(task.source_fn_ty)) return null;
         const node = try task.caller.instNode(task.source_fn_ty);
         if (try self.graph.containsGeneratedPrivate(node)) return null;
-        try self.putScopedNode(self.scopedCheckedType(task.source_fn_ty), node);
+        try self.putFixedScopedNode(self.scopedCheckedType(task.source_fn_ty), node);
         return node;
     }
 
@@ -60139,12 +60191,10 @@ const BodyContext = struct {
             self.draft,
         );
         defer evidence_ctx.deinit();
-        const scope = try self.graph.newLeafScope();
-        evidence_ctx.instantiation.closed_types = .{ .leaves = scope };
         const evidence_node = try evidence_ctx.instNode(structural.evidence.callable_ty);
         const constraint_node = try scheme_ctx.instNode(param.callable_ty);
         try relateRequestComponent(self.graph, evidence_node, constraint_node);
-        if (@import("builtin").mode == .debug) try self.graph.debugAssertLeafScopeJoined(scope);
+        if (@import("builtin").mode == .debug) if (evidence_ctx.instantiation.leaf_scope) |scope| try self.graph.debugAssertLeafScopeJoined(scope);
     }
 
     /// Parameters that retain the checked target's exact callable instantiation
@@ -65478,8 +65528,6 @@ const BodyContext = struct {
         );
         defer contract_ctx.deinit();
         contract_ctx.evidence = self.evidence;
-        const scope = try self.graph.newLeafScope();
-        contract_ctx.instantiation.closed_types = .{ .leaves = scope };
         const body_shape_node = try self.bindCodecContractBoundary(
             &contract_ctx,
             derivation,
@@ -65510,7 +65558,7 @@ const BodyContext = struct {
         }
         const instantiated_calls = self.instantiated_codec_calls.items[calls_start..];
         try self.readCodecContractRegion(checked_view, boundary.shape_node, body_shape_node, instantiated_calls);
-        if (@import("builtin").mode == .debug) try self.graph.debugAssertLeafScopeJoined(scope);
+        if (@import("builtin").mode == .debug) if (contract_ctx.instantiation.leaf_scope) |scope| try self.graph.debugAssertLeafScopeJoined(scope);
         const method_call_slots = try self.codecMethodCallSlots(instantiated_calls);
         // An instantiation that consulted no enclosing evidence is determined
         // by its boundary classes alone, so later uses of this contract at
@@ -68419,8 +68467,6 @@ const BodyContext = struct {
             contract_ctx.evidence = self.evidence;
             contract_ctx.comparison_forwarded = &forwarded;
             try contract_ctx.restoreCodecLexicalContext(lexical);
-            const scope = try self.graph.newLeafScope();
-            contract_ctx.instantiation.closed_types = .{ .leaves = scope };
             try self.relateCheckedCodecContractType(&contract_ctx, derivations[@backingInt(root_id)].shape_ty, contract.node);
 
             // The contracts its components nest are of its own module and
@@ -68460,7 +68506,7 @@ const BodyContext = struct {
                     });
                 }
             }
-            if (@import("builtin").mode == .debug) try self.graph.debugAssertLeafScopeJoined(scope);
+            if (@import("builtin").mode == .debug) if (contract_ctx.instantiation.leaf_scope) |scope| try self.graph.debugAssertLeafScopeJoined(scope);
         }
         return try self.graph.arena().dupe(ComparedComponent, components.items);
     }
@@ -79085,7 +79131,7 @@ test "issue 11362: checked instantiation reserves only recursive node identities
         .backing = function,
     } });
     const recursive = try checked_types.reserveSyntheticTypeRoot(gpa);
-    try checked_types.fillSyntheticTypeRoot(gpa, recursive, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ recursive, recursive }) });
+    try checked_types.fillSyntheticTypeRoot(gpa, recursive, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ recursive, recursive, variable }) });
 
     var program = Ast.Program.init(gpa);
     defer program.deinit();
@@ -79128,7 +79174,7 @@ test "issue 11362: checked instantiation reserves only recursive node identities
     const cycle = try ctx.instNode(recursive);
     try std.testing.expectEqual(before + 2, diagnostics.graph.nodes_created);
     try std.testing.expectEqual(@as(u64, 1), diagnostics.graph.unify_requests);
-    for ((try graph.content(cycle)).tuple) |child| try std.testing.expect(graph.sameClass(cycle, child));
+    for ((try graph.content(cycle)).tuple[0..2]) |child| try std.testing.expect(graph.sameClass(cycle, child));
     try std.testing.expectEqual(cycle, try ctx.instNode(recursive));
     var entries = ctx.instantiation.node_map.valueIterator();
     while (entries.next()) |entry| try std.testing.expect(entry.* == .node);
@@ -79296,7 +79342,9 @@ fn testLazyCheckedInstantiationAliases(gpa: Allocator) (Allocator.Error || error
     checked_types.key_names = &name_store;
     const leaf = try checked_types.reserveSyntheticTypeRoot(std.testing.allocator);
     try checked_types.fillSyntheticTypeRoot(std.testing.allocator, leaf, .empty_record);
-    const acyclic = try checked_types.appendSyntheticFunctionRoot(std.testing.allocator, .pure, &.{leaf}, leaf);
+    const variable = try checked_types.reserveSyntheticTypeRoot(std.testing.allocator);
+    try checked_types.fillSyntheticTypeRoot(std.testing.allocator, variable, .{ .flex = .{} });
+    const acyclic = try checked_types.appendSyntheticFunctionRoot(std.testing.allocator, .pure, &.{variable}, variable);
     const recursive = try checked_types.reserveSyntheticTypeRoot(std.testing.allocator);
     try checked_types.fillSyntheticTypeRoot(std.testing.allocator, recursive, .{ .tuple = try std.testing.allocator.dupe(checked.CheckedTypeId, &.{ recursive, recursive, acyclic }) });
     const open = try checked_types.reserveSyntheticTypeRoot(std.testing.allocator);
@@ -79346,6 +79394,8 @@ fn testLazyCheckedInstantiationAliases(gpa: Allocator) (Allocator.Error || error
     try std.testing.expect(!graph.sameClass(fresh, recursive_node));
     try std.testing.expectEqual(recursive_node, try ctx.instNode(recursive));
 
+    const closed_node = try ctx.instNode(leaf);
+
     var outer = InstantiatingNodeMap.init(gpa);
     defer outer.deinit();
     var inner = InstantiatingNodeMap.init(gpa);
@@ -79357,7 +79407,7 @@ fn testLazyCheckedInstantiationAliases(gpa: Allocator) (Allocator.Error || error
     defer _ = ctx.instantiation.decl_scopes.pop();
     const inner_node = try ctx.instNode(open);
     try std.testing.expect(!graph.sameClass(outer_node, inner_node));
-    try std.testing.expectEqual(fn_node, try ctx.instNode(acyclic));
+    try std.testing.expectEqual(closed_node, try ctx.instNode(leaf));
 }
 
 test "issue 11362: checked instantiation allocates placeholders only for recursion" {
@@ -79374,8 +79424,9 @@ test "issue 11362: checked instantiation allocates placeholders only for recursi
     defer checked_types.deinit(gpa);
     checked_types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
     checked_types.key_names = &name_store;
-    const leaf = try checked_types.appendSyntheticPayloadRoot(gpa, .empty_record);
-    const pair = try checked_types.appendSyntheticPayloadRoot(gpa, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ leaf, leaf }) });
+    const variable = try checked_types.reserveSyntheticTypeRoot(gpa);
+    try checked_types.fillSyntheticTypeRoot(gpa, variable, .{ .flex = .{} });
+    const pair = try checked_types.appendSyntheticPayloadRoot(gpa, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ variable, variable }) });
     const alias = try checked_types.appendSyntheticPayloadRoot(gpa, .{ .alias = .{
         .name = try name_store.internTypeName("Pair"),
         .origin_module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0x62)))),
@@ -79383,7 +79434,7 @@ test "issue 11362: checked instantiation allocates placeholders only for recursi
         .backing = pair,
     } });
     const recursive = try checked_types.reserveSyntheticTypeRoot(gpa);
-    try checked_types.fillSyntheticTypeRoot(gpa, recursive, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ recursive, recursive }) });
+    try checked_types.fillSyntheticTypeRoot(gpa, recursive, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ recursive, recursive, variable }) });
 
     var program = Ast.Program.init(gpa);
     defer program.deinit();
@@ -79405,7 +79456,7 @@ test "issue 11362: checked instantiation allocates placeholders only for recursi
     const recursive_node = try ctx.instNode(recursive);
     try std.testing.expectEqual(@as(u64, 4), diagnostics.nodes_created);
     try std.testing.expectEqual(@as(u64, 1), diagnostics.unify_requests);
-    for ((try graph.content(recursive_node)).tuple) |child| try std.testing.expect(graph.sameClass(child, recursive_node));
+    for ((try graph.content(recursive_node)).tuple[0..2]) |child| try std.testing.expect(graph.sameClass(child, recursive_node));
     try std.testing.expectEqual(recursive_node, try ctx.instNode(recursive));
     // Evidence remains attached to permanent nodes even when a placeholder
     // redirects. Fresh contexts allocate independent cells in this same graph.
