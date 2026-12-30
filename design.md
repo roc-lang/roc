@@ -32495,7 +32495,15 @@ branches.
   bind one parameter the rule holds for each of them. The parameter's anchors are the union
   of its definitions' anchors, found as the least fixpoint over back edges;
   a definition whose anchor is bound inside the join, or a definition that
-  is a fresh allocation, leaves the parameter owned, as before. Likewise a
+  is a fresh allocation, leaves the parameter owned, as before. An owned
+  parameter lends itself in place of its anchors, so a parameter that borrows
+  through it is judged by that single anchor: these decisions run over the
+  strongly connected components of the bindings' borrows, lenders first, and
+  the parameters of one component that fail together are owned together. A
+  binding's solution therefore depends on the bindings outside its component
+  only through their final modes and anchors, so re-solving just the bindings
+  that may borrow through a changed one gives exactly what solving every
+  binding again would. Likewise a
   direct call whose callee returns a borrow of several parameters borrows
   from every matching argument, and a procedure whose every return is
   immortal or borrows from its borrowed parameters returns a borrow whose

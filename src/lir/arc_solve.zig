@@ -3018,11 +3018,6 @@ const AnchorSets = struct {
         self.scratch.deinit(allocator);
     }
 
-    fn reset(self: *AnchorSets) void {
-        self.rows.clearRetainingCapacity();
-        self.items.clearRetainingCapacity();
-    }
-
     fn members(self: *const AnchorSets, ref: Ref, single: *[1]u32) []const u32 {
         const raw = @backingInt(ref);
         if (raw == 0) return &.{};
@@ -3209,8 +3204,10 @@ const EnclosingJoinWalk = struct {
 /// is an owned local that can anchor; its anchors are the union of its
 /// lenders' (an owned lender anchors itself), found as the least fixpoint
 /// over back edges. A borrowed join parameter whose anchors include an owned
-/// local bound inside its join is owned instead, and the anchors are solved
-/// again, until no join parameter changes.
+/// local bound inside its join is owned instead. That is decided one strongly
+/// connected component of bindings at a time, lenders first, so each binding
+/// depends on its lenders outside its component only through their final
+/// modes and anchors (`settleOwnedJoinParams`).
 fn resolveBindings(solver: *Solver) SolveError!BindingResult {
     const allocator = solver.allocator;
     const local_count = solver.domain.arc_to_local.len;
@@ -3478,77 +3475,47 @@ fn solveBindingRegion(
 
     var sets: AnchorSets = .{};
     defer sets.deinit(allocator);
-    var queued = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, member_count);
-    defer queued.deinit(allocator);
-    var work = std.ArrayList(u32).empty;
-    defer work.deinit(allocator);
-    while (true) {
-        sets.reset();
-        @memset(anchors.by_slot, .empty);
-        // Lenders outside the region keep the anchors `result` holds.
-        if (region != null) {
-            anchors.outside.clearRetainingCapacity();
-            for (sources.items) |lender| {
-                if (anchors.slotOf(lender) != null or !borrowed.isSet(lender)) continue;
-                const entry = try anchors.outside.getOrPut(allocator, lender);
-                if (entry.found_existing) continue;
-                entry.value_ptr.* = try heldAnchors(solver, result, &sets, lender);
-            }
+    // Lenders outside the region keep the anchors `result` holds.
+    if (region != null) {
+        for (sources.items) |lender| {
+            if (anchors.slotOf(lender) != null or !borrowed.isSet(lender)) continue;
+            const entry = try anchors.outside.getOrPut(allocator, lender);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = try heldAnchors(solver, result, &sets, lender);
         }
-        var slot = member_count;
-        while (slot > 0) {
-            slot -= 1;
-            const local = memberAt(region, slot);
-            if (!borrowed.isSet(local)) continue;
-            if (paramIsBorrowed(solver, local)) {
-                anchors.by_slot[slot] = AnchorSets.Ref.single(local);
-                continue;
-            }
-            queued.set(slot);
-            try work.append(allocator, @intCast(slot));
-        }
-        while (work.pop()) |current| {
-            queued.unset(current);
-            const lenders = sources.items[source_offsets[current]..source_offsets[current + 1]];
-            const updated: AnchorSets.Ref = if (lenders.len == 1)
-                anchors.lendSet(borrowed, lenders[0])
-            else updated: {
-                sets.scratch.clearRetainingCapacity();
-                for (lenders) |lender| {
-                    var single: [1]u32 = undefined;
-                    try sets.scratch.appendSlice(allocator, sets.members(anchors.lendSet(borrowed, lender), &single));
-                }
-                break :updated try sets.internScratch(allocator);
-            };
-            if (sets.eql(updated, anchors.by_slot[current])) continue;
-            anchors.by_slot[current] = updated;
-            for (dependents.targets[dependents.starts[current]..dependents.starts[current + 1]]) |dependent| {
-                if (!borrowed.isSet(memberAt(region, dependent)) or queued.isSet(dependent)) continue;
-                queued.set(dependent);
-                try work.append(allocator, dependent);
-            }
-        }
-
-        var owned_any = false;
-        for (0..member_count) |param_slot| {
-            const param = memberAt(region, param_slot);
-            if (!solver.join_param.isSet(param) or !borrowed.isSet(param)) continue;
-            var single: [1]u32 = undefined;
-            for (sets.members(anchors.by_slot[param_slot], &single)) |anchor| {
-                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoins(solver, anchor, param)) continue;
-                borrowed.unset(param);
-                owned_any = true;
-                break;
-            }
-        }
-        if (!owned_any) break;
     }
 
-    for (0..member_count) |slot| {
-        const local = memberAt(region, slot);
+    var spread: AnchorSpread = .{
+        .solver = solver,
+        .borrowed = borrowed,
+        .source_offsets = source_offsets,
+        .sources = sources.items,
+        .dependents = &dependents,
+        .anchors = &anchors,
+        .sets = &sets,
+        .queued = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, member_count),
+    };
+    defer spread.deinit(allocator);
+    @memset(anchors.by_slot, .empty);
+    var slot = member_count;
+    while (slot > 0) {
+        slot -= 1;
+        try spread.seed(@intCast(slot));
+    }
+    try spread.run(null);
+
+    var failing = std.ArrayList(u32).empty;
+    defer failing.deinit(allocator);
+    for (0..member_count) |param_slot| {
+        if (spread.anchoredInsideJoin(@intCast(param_slot))) try failing.append(allocator, @intCast(param_slot));
+    }
+    if (failing.items.len != 0) try settleOwnedJoinParams(&spread, failing.items);
+
+    for (0..member_count) |held_slot| {
+        const local = memberAt(region, held_slot);
         if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
         var single: [1]u32 = undefined;
-        const held = sets.members(anchors.by_slot[slot], &single);
+        const held = sets.members(anchors.by_slot[held_slot], &single);
         if (held.len == 0) continue;
         var primary = held[0];
         for (held) |anchor| {
@@ -3564,6 +3531,161 @@ fn solveBindingRegion(
             if (anchor != primary) try result.extra_items.append(allocator, anchor);
         }
         try result.extras.put(allocator, local, .{ .start = start, .len = @intCast(held.len - 1) });
+    }
+}
+
+/// Spreads anchors from lenders to the bindings that borrow through them, over
+/// the members of one binding solve.
+const AnchorSpread = struct {
+    solver: *const Solver,
+    borrowed: *std.bit_set.DynamicBitSetUnmanaged,
+    /// Each qualifying member's lenders, flat by slot.
+    source_offsets: []const u32,
+    sources: []const u32,
+    /// The slots of the members borrowing from each member, by slot.
+    dependents: *const collections.csr.Csr,
+    anchors: *SolveAnchors,
+    sets: *AnchorSets,
+    queued: std.bit_set.DynamicBitSetUnmanaged,
+    work: std.ArrayList(u32) = .empty,
+
+    /// Which members a spread stays inside: those `component_of` assigns
+    /// `component`.
+    const Within = struct {
+        component_of: []const OptionalU32,
+        component: u32,
+
+        fn holds(self: Within, slot: u32) bool {
+            return self.component_of[slot] == OptionalU32.some(self.component);
+        }
+    };
+
+    fn deinit(self: *AnchorSpread, allocator: Allocator) void {
+        self.queued.deinit(allocator);
+        self.work.deinit(allocator);
+    }
+
+    fn localAt(self: *const AnchorSpread, slot: u32) u32 {
+        return memberAt(self.anchors.region, slot);
+    }
+
+    /// Starts `slot` from what it holds before any lender reaches it, and
+    /// queues it when its anchors come from its lenders.
+    fn seed(self: *AnchorSpread, slot: u32) Allocator.Error!void {
+        const local = self.localAt(slot);
+        self.anchors.by_slot[slot] = .empty;
+        if (!self.borrowed.isSet(local)) return;
+        if (paramIsBorrowed(self.solver, local)) {
+            self.anchors.by_slot[slot] = AnchorSets.Ref.single(local);
+            return;
+        }
+        self.queued.set(slot);
+        try self.work.append(self.solver.allocator, slot);
+    }
+
+    /// Solves the queued members' anchors to their least fixpoint, spreading
+    /// each change to the borrowing members `within` holds, or to all of them
+    /// when it is null.
+    fn run(self: *AnchorSpread, within: ?Within) Allocator.Error!void {
+        const allocator = self.solver.allocator;
+        const sets = self.sets;
+        while (self.work.pop()) |current| {
+            self.queued.unset(current);
+            const lenders = self.sources[self.source_offsets[current]..self.source_offsets[current + 1]];
+            const updated: AnchorSets.Ref = if (lenders.len == 1)
+                self.anchors.lendSet(self.borrowed, lenders[0])
+            else updated: {
+                sets.scratch.clearRetainingCapacity();
+                for (lenders) |lender| {
+                    var single: [1]u32 = undefined;
+                    try sets.scratch.appendSlice(allocator, sets.members(self.anchors.lendSet(self.borrowed, lender), &single));
+                }
+                break :updated try sets.internScratch(allocator);
+            };
+            if (sets.eql(updated, self.anchors.by_slot[current])) continue;
+            self.anchors.by_slot[current] = updated;
+            for (self.dependents.targets[self.dependents.starts[current]..self.dependents.starts[current + 1]]) |dependent| {
+                if (!self.borrowed.isSet(self.localAt(dependent)) or self.queued.isSet(dependent)) continue;
+                if (within) |members| if (!members.holds(dependent)) continue;
+                self.queued.set(dependent);
+                try self.work.append(allocator, dependent);
+            }
+        }
+    }
+
+    /// Whether the member at `slot` is a borrowed join parameter with an
+    /// owned anchor bound inside its join.
+    fn anchoredInsideJoin(self: *const AnchorSpread, slot: u32) bool {
+        const param = self.localAt(slot);
+        if (!self.solver.join_param.isSet(param) or !self.borrowed.isSet(param)) return false;
+        var single: [1]u32 = undefined;
+        for (self.sets.members(self.anchors.by_slot[slot], &single)) |anchor| {
+            if (!paramIsBorrowed(self.solver, anchor) and !anchorBoundOutsideJoins(self.solver, anchor, param)) return true;
+        }
+        return false;
+    }
+};
+
+/// Owns the join parameters whose anchors include an owned local bound
+/// inside their join, given those (`failing`) that do while every qualifying
+/// parameter borrows. Owning a parameter replaces the anchors it lends with
+/// itself, so a parameter that borrows through it may qualify after all.
+/// Each strongly connected component of the bindings that borrow through a
+/// failing parameter is therefore decided after the components it borrows
+/// from: its failing parameters are owned together and its anchors solved
+/// again, until none fails. Every other binding borrows through no failing
+/// parameter, so its anchors stand.
+fn settleOwnedJoinParams(spread: *AnchorSpread, failing: []const u32) Allocator.Error!void {
+    var arena = std.heap.ArenaAllocator.init(spread.solver.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // The bindings that borrow through a failing parameter, each at its
+    // node of the graph of their borrows.
+    const node_of = try allocator.alloc(OptionalU32, spread.anchors.by_slot.len);
+    @memset(node_of, .none);
+    var nodes = std.ArrayList(u32).empty;
+    for (failing) |slot| {
+        node_of[slot] = .some(@intCast(nodes.items.len));
+        try nodes.append(allocator, slot);
+    }
+    var borrower_starts = std.ArrayList(u32).empty;
+    var borrowers = std.ArrayList(u32).empty;
+    try borrower_starts.append(allocator, 0);
+    var next: usize = 0;
+    while (next < nodes.items.len) : (next += 1) {
+        const slot = nodes.items[next];
+        for (spread.dependents.targets[spread.dependents.starts[slot]..spread.dependents.starts[slot + 1]]) |dependent| {
+            if (!spread.borrowed.isSet(spread.localAt(dependent))) continue;
+            const node = node_of[dependent].get() orelse node: {
+                const added: u32 = @intCast(nodes.items.len);
+                node_of[dependent] = .some(added);
+                try nodes.append(allocator, dependent);
+                break :node added;
+            };
+            try borrowers.append(allocator, node);
+        }
+        try borrower_starts.append(allocator, @intCast(borrowers.items.len));
+    }
+    const lenders = try collections.csr.transpose(allocator, borrower_starts.items, borrowers.items);
+    const components = try collections.scc.compute(allocator, borrower_starts.items, borrowers.items, lenders.starts, lenders.targets);
+
+    const component_of = node_of;
+    for (nodes.items, 0..) |slot, node| component_of[slot] = .some(components.component_of[node]);
+    for (0..components.count()) |component| {
+        const within: AnchorSpread.Within = .{ .component_of = component_of, .component = @intCast(component) };
+        var settled = false;
+        while (!settled) {
+            for (components.membersOf(component)) |node| try spread.seed(nodes.items[node]);
+            try spread.run(within);
+            settled = true;
+            for (components.membersOf(component)) |node| {
+                const slot = nodes.items[node];
+                if (!spread.anchoredInsideJoin(slot)) continue;
+                spread.borrowed.unset(spread.localAt(slot));
+                settled = false;
+            }
+        }
     }
 }
 
@@ -10096,6 +10218,61 @@ test "binding: a parameter two separate loops share owns the lists either loop's
             try listLoop(&f, flag, state, rebinds[1], 1, list),
         );
         try std.testing.expectEqual(!rebinds[0] and !rebinds[1], try solvesBorrowed(&f, flag, list, body, state));
+    }
+}
+
+test "binding: an inner loop parameter borrows from the outer loop parameter that owns the lists the inner body makes" {
+    // The outer parameter lends to the inner one directly, or through a call
+    // whose result borrows only once the callee's return is solved as
+    // borrowed, so that an incremental update solves the inner one alone.
+    for ([_]bool{ false, true }) |through_call| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const outer = try f.local(f.list);
+        const inner = try f.local(f.list);
+        const outer_id: LIR.JoinPointId = @fromBackingInt(@as(u32, 0));
+        const inner_id: LIR.JoinPointId = @fromBackingInt(@as(u32, 1));
+        const outer_jump = try f.store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
+        const inner_jump = try f.store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture);
+
+        // The inner body returns or continues the outer loop with a new list.
+        const fresh = try f.local(f.list);
+        const rebind = try f.store.addCFStmt(.{ .set_local = .{ .target = outer, .value = fresh, .mode = .initialize_join_param, .next = outer_jump } }, .test_fixture);
+        const make = try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh, .elems = LIR.LocalSpan.empty(), .next = rebind } }, .test_fixture);
+        const inner_body = try f.store.addCFStmt(.{ .expect = .{ .condition = inner, .next = try listSwitch(&f, flag, try f.ret(flag), make) } }, .test_fixture);
+
+        const lent = if (through_call) try f.local(f.list) else outer;
+        var entry = try f.store.addCFStmt(.{ .set_local = .{ .target = inner, .value = lent, .mode = .initialize_join_param, .next = inner_jump } }, .test_fixture);
+        if (through_call) {
+            const param = try f.local(f.list);
+            const callee = try f.proc(&.{param}, try f.ret(param), f.list);
+            entry = try f.call(lent, callee, &.{outer}, entry);
+        }
+        const outer_body = try f.store.addCFStmt(.{ .join = .{
+            .id = inner_id,
+            .params = try f.store.addLocalSpan(&.{inner}),
+            .body = inner_body,
+            .remainder = entry,
+        } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .join = .{
+            .id = outer_id,
+            .params = try f.store.addLocalSpan(&.{outer}),
+            .body = outer_body,
+            .remainder = try f.store.addCFStmt(.{ .set_local = .{ .target = outer, .value = list, .mode = .initialize_join_param, .next = outer_jump } }, .test_fixture),
+        } }, .test_fixture);
+
+        const root = try f.proc(&.{ flag, list }, body, .u64);
+        const rc_local = try std.testing.allocator.alloc(bool, f.store.localCount());
+        defer std.testing.allocator.free(rc_local);
+        @memset(rc_local, true);
+        rc_local[@backingInt(flag)] = false;
+        var solution = try solve(std.testing.allocator, &f.store, &f.layouts, rc_local, &.{root}, true);
+        defer solution.deinit();
+        try std.testing.expect(!solution.isBorrowed(outer));
+        try std.testing.expect(solution.isBorrowed(inner));
+        try std.testing.expectEqual(outer, solution.leaderOf(inner));
     }
 }
 
