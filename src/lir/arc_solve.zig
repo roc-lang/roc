@@ -3496,26 +3496,21 @@ fn solveBindingRegion(
         .queued = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, member_count),
     };
     defer spread.deinit(allocator);
-    @memset(anchors.by_slot, .empty);
-    var slot = member_count;
-    while (slot > 0) {
-        slot -= 1;
-        try spread.seed(@intCast(slot));
-    }
+    for (0..member_count) |slot| try spread.seed(@intCast(member_count - 1 - slot));
     try spread.run(null);
 
     var failing = std.ArrayList(u32).empty;
     defer failing.deinit(allocator);
-    for (0..member_count) |param_slot| {
-        if (spread.anchoredInsideJoin(@intCast(param_slot))) try failing.append(allocator, @intCast(param_slot));
+    for (0..member_count) |slot| {
+        if (spread.anchoredInsideJoin(@intCast(slot))) try failing.append(allocator, @intCast(slot));
     }
     if (failing.items.len != 0) try settleOwnedJoinParams(&spread, failing.items);
 
-    for (0..member_count) |held_slot| {
-        const local = memberAt(region, held_slot);
+    for (0..member_count) |slot| {
+        const local = memberAt(region, slot);
         if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
         var single: [1]u32 = undefined;
-        const held = sets.members(anchors.by_slot[held_slot], &single);
+        const held = sets.members(anchors.by_slot[slot], &single);
         if (held.len == 0) continue;
         var primary = held[0];
         for (held) |anchor| {
