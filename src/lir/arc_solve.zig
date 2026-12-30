@@ -2598,14 +2598,17 @@ const OutcomeParam = struct {
         return (carried & self.bit) == 0;
     }
 
-    /// Records a call that borrows `local` and takes it wherever it may. A part
-    /// of the parameter then does not come back, while the parameter itself is
-    /// still held.
+    /// Records a call that borrows `local` and takes it wherever it may. To hand
+    /// back the parameter, or a part of it, the procedure would have to hold a
+    /// further unit through the call, and the callee would copy what it changes.
     fn lend(self: *const OutcomeParam, state: *OutcomeWalkState, local: LIR.LocalId) void {
         if (state.unit != .present) return;
         const origin = self.origins.originOf(local);
-        if (origin == self.local) return;
-        if (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin) or self.isLentOut(origin)) state.unit = .components_spent;
+        if (origin == self.local) {
+            state.unit = .spent;
+        } else if (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin) or self.isLentOut(origin)) {
+            state.unit = .components_spent;
+        }
     }
 
     /// Whether `origin` was read out of a call's owned result that the parameter
@@ -6287,7 +6290,7 @@ const CalleeReads = struct {
     }
 };
 
-/// The borrowed parameters a procedure may consume the components of on some
+/// The borrowed parameters a procedure may consume, whole or in part, on some
 /// outcomes and hand back untouched on others (design.md "Mode
 /// Specialization"), with the components it reads out of each.
 const HandedBackParams = struct {
@@ -6602,11 +6605,12 @@ const ReusedArguments = struct {
 };
 
 /// Demands each borrowed parameter that a demanded component holds some unit
-/// of, in a procedure that would hand the parameter back on some outcome that
-/// leaves it untouched, to a caller that can use it again. Owning it lets a
-/// caller that needs it again only on such outcomes move its unit in and get it
-/// back. Borrowing it, the procedure would retain the component where it
-/// consumes it, and an update would copy (design.md "Mode Specialization").
+/// of, or that a callee takes whole wherever it may, in a procedure that would
+/// hand the parameter back on some outcome that leaves it untouched, to a
+/// caller that can use it again. Owning it lets a caller that needs it again
+/// only on such outcomes move its unit in and get it back. Borrowing it, the
+/// procedure would retain what it consumes, and an update would copy
+/// (design.md "Mode Specialization").
 /// Appends each newly demanded parameter to
 /// `demanded`. A parameter the procedure already owns for the parts it consumes
 /// takes its arguments whole instead, so that each can come back whole, and
@@ -6623,11 +6627,14 @@ fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params:
     while (next > 0) {
         next -= 1;
         const container = &containers[next];
-        if (container.consumed == 0) continue;
         switch (container.source) {
-            .payload => |payload| containers[payload.container].consumed |= payload.slots,
+            .payload => |payload| if (container.consumed != 0) {
+                containers[payload.container].consumed |= payload.slots;
+            },
             .param => |index| {
                 if (container.never_handed_back) continue;
+                // A parameter passed on whole is read by nothing here.
+                if (container.consumed == 0 and !solver.takeable.isSet(index)) continue;
                 const proc_index = solver.param_proc[index].get().?;
                 const position = solver.param_position.get(index);
                 const owns_parts = solver.owned_parts[proc_index] & arc_sig.paramBit(position).? != 0;

@@ -222,6 +222,11 @@ const Pass = struct {
         for (self.own_reads.dead.items) |stmt_id| try self.deleted.put(stmt_id, BodyClone.linearNextOrNull(self.store.getCFStmtImmediate(stmt_id).*).?);
         try self.stmts.appendSlice(self.allocator, self.own_reads.moved.items);
         try self.rewrite(proc_id);
+        // A read made later instead still defines what it reads.
+        for (self.own_reads.late_reads.items) |read| {
+            const target = self.store.getCFStmtImmediate(read).assign_ref.target;
+            if (!self.own_reads.is_chosen.contains(target)) _ = self.undefined_locals.remove(target);
+        }
     }
 
     /// Make each record built of every field of another one an alias of it.
@@ -779,14 +784,8 @@ test "every read of a value goes by its first name" {
     try program.expectField(start, part, s, 1);
     try std.testing.expectEqual(part, program.argument(try program.first(start, .assign_call), 0));
     // The other names have no definition left, and no place in the frame.
-    var kept: [4]bool = @splat(false);
-    const frame = program.store.getLocalSpan(program.store.getProcSpecImmediate(caller).frame_locals);
-    for (0..frame.len) |index| {
-        for ([_]LocalId{ part, result, w, named }, &kept) |local, *is_kept| {
-            if (GuardedList.at(frame, index) == local) is_kept.* = true;
-        }
-    }
-    try std.testing.expectEqual([_]bool{ true, true, false, false }, kept);
+    for ([_]LocalId{ s, part, result }) |local| try std.testing.expect(program.isInFrame(caller, local));
+    for ([_]LocalId{ w, named }) |local| try std.testing.expect(!program.isInFrame(caller, local));
 }
 
 test "a record built of every field of another is that record" {

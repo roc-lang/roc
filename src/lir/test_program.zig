@@ -179,6 +179,13 @@ pub fn declare(self: *TestProgram, args: []const LocalId, ret_layout: layout_mod
     }, .none);
 }
 
+/// Whether the frame of `proc` holds `local`.
+pub fn isInFrame(self: *const TestProgram, proc: LIR.LirProcSpecId, local: LocalId) bool {
+    const frame = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).frame_locals);
+    for (0..frame.len) |index| if (GuardedList.at(frame, index) == local) return true;
+    return false;
+}
+
 /// Give a declared procedure its body.
 pub fn define(self: *TestProgram, declared: LIR.LirProcSpecId, body: CFStmtId) Allocator.Error!void {
     const gpa = std.testing.allocator;

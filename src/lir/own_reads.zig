@@ -998,6 +998,9 @@ test "a tag is taken apart behind the branch whose other arm needs the state" {
             try program.expectField(takes, payload_read.source, s, 0);
             try program.expectField(takes, b, held, 1);
             try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(reads_tag, held));
+            // The reads that moved still define what they read.
+            try std.testing.expect(program.isInFrame(proc, held) and program.isInFrame(proc, b));
+            try std.testing.expect(!program.isInFrame(proc, tag));
         } else {
             try std.testing.expectEqual(tag, (try program.definitionFrom(reads_tag, held)).assign_ref.op.source);
             try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(takes, held));
