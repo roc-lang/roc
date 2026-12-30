@@ -25354,11 +25354,11 @@ stop: a deferred request replays nothing, and a dependency edge to a closed
 template enters neither the summary memo below nor an expansion. An edge
 relates nothing at all when no use varies its call type or the root
 (Synthesized Types), both have one checked content key, and neither depends on
-a producer-chosen representation, because both sides name one immutable type. Any other edge to a closed template relates a fresh
-instance of the root directly to the request. A caller's specialization work
-therefore never grows with the bodies of its closed callees, and transitive
-replay is bounded by the open templates
-it actually reaches. A request that lowers the callee body in the caller's own
+a producer-chosen representation, because both sides name one immutable type.
+Any other edge to a closed template relates a fresh instance of the root
+directly to the request. A caller's specialization work therefore never grows
+with the bodies of its closed callees, and transitive replay is bounded by the
+open templates it actually reaches. A request that lowers the callee body in the caller's own
 draft (a caller-owned lexical specialization) still replays them, because that replay is the body's own relation production.
 
 Repeated dependency requests are memoized by the procedure family (template),
