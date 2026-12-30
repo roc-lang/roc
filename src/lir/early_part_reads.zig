@@ -839,6 +839,7 @@ const Moved = struct {
 
     /// Put `reads` in front of `stmt`.
     fn insert(self: *Moved, stmt: CFStmtId, reads: *std.ArrayList(LIR.CFStmt)) Allocator.Error!void {
+        if (reads.items.len == 0) return;
         const store = self.pass.store;
         const origin = store.stmtOrigin(stmt);
         var head = stmt;
