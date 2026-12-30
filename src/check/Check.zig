@@ -46278,32 +46278,40 @@ fn leaveRowToEnclosingChoice(self: *Self, row: Var, env: *Env) Allocator.Error!v
     var signature: std.ArrayListUnmanaged(Var) = .empty;
     defer signature.deinit(self.gpa);
     for (try self.pendingMethodReceivers()) |receiver| {
+        if (!self.rankIsOutside(receiver, owner)) continue;
         signature.clearRetainingCapacity();
         try self.appendReceiverConstraintSignatures(receiver, &signature);
-        owner = try self.outermostOwnerOfRow(row, receiver, signature.items, owner);
+        if (try self.anyReaches(signature.items, row)) owner = self.types.resolveVar(receiver).desc.rank;
     }
     for (env.deferred_static_dispatch_constraints.items()) |deferred| {
+        if (!self.rankIsOutside(deferred.var_, owner)) continue;
         signature.clearRetainingCapacity();
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature.append(self.gpa, constraint.fn_var);
-        owner = try self.outermostOwnerOfRow(row, deferred.var_, signature.items, owner);
+        if (try self.anyReaches(signature.items, row)) owner = self.types.resolveVar(deferred.var_).desc.rank;
     }
     for (self.open_row_holders.items) |holder| {
+        if (!self.rankIsOutside(holder, owner)) continue;
         signature.clearRetainingCapacity();
         try self.appendHeldMethodResults(holder, &signature);
-        owner = try self.outermostOwnerOfRow(row, holder, signature.items, owner);
+        if (try self.anyReaches(signature.items, row)) owner = self.types.resolveVar(holder).desc.rank;
     }
     try self.pinVarAtRank(row, owner, env);
 }
 
-/// The rank of `receiver` when it is outside `owner` and the types `signature`
-/// of its pending method choices reach `row`, and `owner` otherwise.
-fn outermostOwnerOfRow(self: *Self, row: Var, receiver: Var, signature: []const Var, owner: Rank) Allocator.Error!Rank {
-    const rank = self.types.resolveVar(receiver).desc.rank;
-    if (signature.len == 0 or @backingInt(rank) >= @backingInt(owner)) return owner;
+/// Whether `var_` belongs to a scope enclosing the one `rank` names. A
+/// quantified variable belongs to none: each use of its scheme has its own.
+fn rankIsOutside(self: *Self, var_: Var, rank: Rank) bool {
+    const var_rank = self.types.resolveVar(var_).desc.rank;
+    return var_rank != .generalized and @backingInt(var_rank) < @backingInt(rank);
+}
+
+/// Whether any of `roots` reaches the class of `var_`.
+fn anyReaches(self: *Self, roots: []const Var, var_: Var) Allocator.Error!bool {
+    if (roots.len == 0) return false;
     var reached: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer reached.deinit(self.gpa);
-    try self.collectReachedVars(signature, &reached);
-    return if (reached.contains(self.types.resolveVar(row).var_)) rank else owner;
+    try self.collectReachedVars(roots, &reached);
+    return reached.contains(self.types.resolveVar(var_).var_);
 }
 
 /// Whether a judgment waits for the pending method choice that decides
