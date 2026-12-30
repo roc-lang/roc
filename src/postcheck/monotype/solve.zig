@@ -13431,23 +13431,23 @@ test "issue 15073: tails that hold one tag together keep their own repeats apart
 }
 
 test "issue 15073: deciding one tag of a tail leaves its other shared tags open" {
-    // `e` and `f` agree on `A` and on `D`. Relating `[A, ..e]` to `e` decides
-    // `A` alone, for both, and `f` then decides `D` for both.
-    for ([_]bool{ false, true }) |has_d| {
+    // `e` and `f` agree on `A` and on `E`. Relating `[A, ..e]` to `e` decides
+    // `A` alone, for both, and `f` then decides `E` for both.
+    for ([_]bool{ false, true }) |has_e| {
         var fixture: TagTailFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
         const graph = fixture.graph;
         const e = try fixture.openTail();
         const f = try fixture.openTail();
-        try graph.unify(try fixture.row("ABD", e), try fixture.row("ABCD", null));
-        try graph.unify(try fixture.row("ACD", f), try fixture.row("ABCD", null));
+        try graph.unify(try fixture.row("ABE", e), try fixture.row("ABCE", null));
+        try graph.unify(try fixture.row("ACE", f), try fixture.row("ABCE", null));
         try graph.unify(try fixture.row("B", e), try fixture.row("C", f));
         try graph.unify(try fixture.row("A", e), try fixture.row("", e));
-        try graph.unify(f, try fixture.row(if (has_d) "ABD" else "AB", null));
+        try graph.unify(f, try fixture.row(if (has_e) "ABE" else "AB", null));
         try graph.freezeRelations();
-        try fixture.expectSeals(if (has_d) "ACD" else "AC", e);
-        try fixture.expectSeals(if (has_d) "ABD" else "AB", f);
+        try fixture.expectSeals(if (has_e) "ACE" else "AC", e);
+        try fixture.expectSeals(if (has_e) "ABE" else "AB", f);
     }
 }
 
