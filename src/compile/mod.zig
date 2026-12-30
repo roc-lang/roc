@@ -176,6 +176,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13793_test.zig"));
     std.testing.refAllDecls(@import("test/monotype_sharing_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13010_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15068_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13997_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14298_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14336_test.zig"));
@@ -433,6 +434,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13835_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13580_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14871_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15067_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14459_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13749_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14067_test.zig"));
