@@ -235,7 +235,8 @@ pub const SealedTypeKeys = struct {
     }
 
     /// The lowest reached checked representative of `view`'s store whose key
-    /// is `key`, if any.
+    /// is `key`, if any, preferring one whose type reaches no quantified tag
+    /// tail: its key is that of the closed type it renders as.
     pub fn varForKey(self: *SealedTypeKeys, view: sealed_type_view.SealedTypeView, key: canonical.CanonicalTypeKey) Allocator.Error!?Var {
         const index = try self.index.getOrCompute(self.io, Allocator.Error, IndexRequest{ .keys = self, .view = view }, IndexRequest.build);
         return index.get(key.bytes);
@@ -259,7 +260,8 @@ pub const SealedTypeKeys = struct {
                 const var_: Var = @fromBackingInt(@intCast(raw));
                 if (request.view.representative(var_) != var_) continue;
                 const entry = try index.getOrPut(allocator, (try keys.info(var_)).key.bytes);
-                if (!entry.found_existing) entry.value_ptr.* = var_;
+                if (!entry.found_existing or
+                    (request.view.reachesUncommittedTagTail(entry.value_ptr.*) and !facts.uncommitted_tag_tail)) entry.value_ptr.* = var_;
             }
             return index;
         }
