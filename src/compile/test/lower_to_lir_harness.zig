@@ -193,6 +193,9 @@ pub const LirLoweringOptions = struct {
     /// Remove the procedure parameters nothing reads
     /// (`CheckedPipeline.TargetConfig.prune_proc_params`), as every build does.
     prune_proc_params: bool = true,
+    /// Substitute small helpers at their calls
+    /// (`CheckedPipeline.TargetConfig.inline_builders`), as every build does.
+    inline_builders: bool = true,
     /// Restore eligible stored constants as internal readonly static values,
     /// the way a linked output does.
     include_internal_static_data: bool = false,
@@ -1291,6 +1294,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .prove_uniqueness = !opts.dev_lir,
         .specialize_arc_modes = opts.optimized_lir,
         .prune_proc_params = .{ .value = opts.prune_proc_params },
+        .inline_builders = .{ .value = opts.inline_builders },
         .site_code_keys = opts.dev_lir,
         .own_consumed_params = opts.dev_lir and opts.specialization_strategy == .lss,
         .zero_dict_seed = opts.dev_lir,

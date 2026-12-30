@@ -218,11 +218,11 @@ const destructure_source =
 ;
 
 test "issue 13609: a top-level destructure's lambdas are named by their binders (lss)" {
-    try harness.runLoweredInspection(destructure_source, .{ .specialization_strategy = .lss }, expectDestructureNames);
+    try harness.runLoweredInspection(destructure_source, .{ .specialization_strategy = .lss, .inline_builders = false }, expectDestructureNames);
 }
 
 test "issue 13609: a top-level destructure's lambdas are named by their binders (boxy)" {
-    try harness.runLoweredInspection(destructure_source, .{ .specialization_strategy = .boxy }, expectDestructureNames);
+    try harness.runLoweredInspection(destructure_source, .{ .specialization_strategy = .boxy, .inline_builders = false }, expectDestructureNames);
 }
 
 fn expectDestructureNames(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {

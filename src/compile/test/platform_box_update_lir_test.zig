@@ -37,7 +37,7 @@ const Counts = struct {
 test "platform boxed model without inlining transfers checked mutation field ownership" {
     try harness.runAppPathLirInspection(
         "test/box-model-uniqueness/app.roc",
-        .{ .inline_mode = .none, .consume_dead_boxes = true },
+        .{ .inline_mode = .none, .consume_dead_boxes = true, .inline_builders = false },
         expectNoInlineOwnership,
     );
 }

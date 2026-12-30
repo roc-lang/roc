@@ -301,6 +301,9 @@ pub const TargetConfig = struct {
     /// Remove the procedure parameters nothing reads. Always on outside tests;
     /// tests turn it off to inspect a parameter their program never reads.
     prune_proc_params: base.TestSwitch(true) = .{},
+    /// Substitute small helpers that only arrange their arguments. Always on
+    /// outside tests; tests turn it off to inspect such a helper's procedure.
+    inline_builders: base.TestSwitch(true) = .{},
     /// Let Monotype replay completed interface summaries. Always on outside
     /// tests; tests turn it off to expand every interface request freshly,
     /// which must lower the same program.
@@ -1599,6 +1602,7 @@ pub const LirPolicy = struct {
     own_consumed_params: bool,
     promote_loop_appends: base.TestSwitch(true),
     prune_proc_params: base.TestSwitch(true),
+    inline_builders: base.TestSwitch(true),
     fuse_tag_cases: bool,
     reuse_boxes: bool,
     thread_confined_rc: bool,
@@ -2394,7 +2398,7 @@ fn finishLoweredOutput(
     // so a list passed through a small helper would look shared and be copied
     // (design.md "Record Helpers").
     var inline_builders_scope = PassStepScope.begin(target.timing, .inline_builders);
-    try InlineBuilders.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+    if (target.inline_builders.enabled()) try InlineBuilders.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
     inline_builders_scope.end();
     PassDump.program(&lowered.lir_result, "after_inline_builders");
     // No procedure-local rewrite runs after this, and the steps below append
