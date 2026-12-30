@@ -7443,7 +7443,7 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 14);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 8);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -7554,11 +7554,15 @@ fn localLoopStateIsSplitToTwoLeaves(shape: ProcShape) bool {
         shape.jump_count >= 2;
 }
 
-fn whileRecordStateWithCallableCapturesIsSpecialized(shape: ProcShape) bool {
+/// Loop state of a counter and a callable no pass changes: the callable and
+/// its captures are the same on every pass, so the loop carries only the
+/// counter and builds no struct.
+fn whileRecordStateCarriesOnlyCounter(shape: ProcShape) bool {
     return shape.self_call_count == 0 and
         shape.join_count >= 1 and
-        shape.max_join_param_count == 3 and
-        shape.jump_count >= 2;
+        shape.max_join_param_count == 1 and
+        shape.jump_count >= 2 and
+        shape.struct_assign_count == 0;
 }
 
 fn whileRecordStateWithZeroCaptureCallableIsSpecialized(shape: ProcShape) bool {
@@ -7567,13 +7571,6 @@ fn whileRecordStateWithZeroCaptureCallableIsSpecialized(shape: ProcShape) bool {
         shape.max_join_param_count == 1 and
         shape.jump_count >= 2 and
         shape.direct_call_count == 0;
-}
-
-fn whileRecordStateWithOpaqueCallableIsSpecialized(shape: ProcShape) bool {
-    return shape.self_call_count == 0 and
-        shape.join_count >= 1 and
-        shape.max_join_param_count == 2 and
-        shape.jump_count >= 2;
 }
 
 fn branchJoinedRecordStateWorkerIsSpecialized(shape: ProcShape) bool {
@@ -8742,7 +8739,7 @@ test "static record list iter append loop avoids direct-list append allocation" 
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 8);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 4);
 }
 
 test "static primitive list iter append loop avoids direct-list append allocation" {
@@ -8785,7 +8782,7 @@ test "static primitive list iter append loop avoids direct-list append allocatio
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 8);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 3);
 }
 
 /// One fused pipeline for an iterator operation on one public iterator type.
@@ -9220,12 +9217,8 @@ test "spec constr splits loop record state with direct callable captures" {
     var unoptimized = try lowerModule(allocator, source, .none);
     defer unoptimized.deinit(allocator);
 
-    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
-
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsGeneric));
-    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsScalarizedUnspecialized));
+    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateCarriesOnlyCounter));
+    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateCarriesOnlyCounter));
 }
 
 test "spec constr splits loop record state with returned callable captures" {
@@ -9257,12 +9250,8 @@ test "spec constr splits loop record state with returned callable captures" {
     var unoptimized = try lowerModule(allocator, source, .none);
     defer unoptimized.deinit(allocator);
 
-    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
-
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsGeneric));
-    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsScalarizedUnspecialized));
+    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateCarriesOnlyCounter));
+    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateCarriesOnlyCounter));
 }
 
 test "spec constr splits loop record state with annotated returned callable captures" {
@@ -9295,12 +9284,8 @@ test "spec constr splits loop record state with annotated returned callable capt
     var unoptimized = try lowerModule(allocator, source, .none);
     defer unoptimized.deinit(allocator);
 
-    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
-
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsGeneric));
-    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsScalarizedUnspecialized));
+    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateCarriesOnlyCounter));
+    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateCarriesOnlyCounter));
 }
 
 test "spec constr exposes direct call record result for field access" {
@@ -10165,7 +10150,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
 
 fn bareListIterCollectLoopIsScalar(shape: ProcShape) bool {
     return shape.join_count >= 1 and
-        shape.max_join_param_count >= 4 and
+        shape.max_join_param_count >= 3 and
         shape.list_get_unsafe_count >= 1 and
         shape.list_append_unsafe_count >= 1 and
         shape.erased_call_count == 0 and
@@ -10182,8 +10167,8 @@ test "bare list iter collect carries scalar list state in the loop" {
     defer optimized.deinit(allocator);
 
     // The consumer loop carries the list-iter state as scalar loop variables
-    // (length payload, list, index) plus the output list, and indexes the
-    // list directly per element. No reachable proc dispatches through the
+    // (length payload, index) plus the output list, and indexes the source
+    // list, which no pass changes, directly per element. No reachable proc dispatches through the
     // erased step callable and no per-element call remains.
     try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, bareListIterCollectLoopIsScalar));
     try std.testing.expect(!try reachableIterCollectShape(allocator, &optimized.lowered, .generic));
