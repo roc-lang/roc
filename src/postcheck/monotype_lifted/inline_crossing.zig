@@ -2819,7 +2819,8 @@ test "an argument the callee returns meets the caller's match" {
 }
 
 test "what one call returns does not reach another call of the same function" {
-    var t = try TestProgram.init(std.testing.allocator);
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
     defer t.deinit();
     const y = try t.local();
     const identity = try t.function(&.{y}, &.{}, try t.ref(y));
@@ -2832,7 +2833,20 @@ test "what one call returns does not reach another call of the same function" {
     const second = try t.let(wrapped, try t.call(identity, &.{try t.record("held", try t.ref(x))}), matched);
     const callee = try t.function(&.{x}, &.{}, try t.let(plain, try t.call(identity, &.{try t.ref(x)}), second));
     var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
-    try std.testing.expect(!try testConsumes(&t, &seed, callee));
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+    const slot: Slot = .{ .kind = .arg, .index = 0 };
+    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), callee, slot));
+
+    // The walk that merges both calls cannot tell them apart.
+    try session.walk.begin(&session, seed.oracle(), argument_consumers, callee, &.{}, .merged);
+    defer session.walk.end();
+    try session.walk.seed(.{ .body = .{ .callee = callee, .slot = slot } });
+    try std.testing.expect(try session.walk.run());
 }
 
 test "an argument of a called function value meets what the function does with it" {
