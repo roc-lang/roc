@@ -1670,7 +1670,8 @@ pub fn solveWithOptions(
             try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
             try solveCheckedParams(&solver);
             while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding) or
-                try demandLentParts(&solver, &binding_updates, &binding))
+                try demandLentParts(&solver, &binding_updates, &binding) or
+                try demandKeptParts(&solver, &binding_updates, &binding, &outcomes))
             {
                 try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
                 // A demanded slice result makes its slice consume the list, which
@@ -6397,6 +6398,136 @@ const LentPart = struct {
         } };
     }
 };
+
+/// A call hands a record back on the outcomes that leave it alone, where
+/// nothing reads the record on the others (design.md "Outcome-Conditioned
+/// Argument Restitution"). A part of the record read before the call and
+/// borrowed from it is such a read wherever the part is used after the call,
+/// and keeping the record for it shares every other part with the callee. Each
+/// such part is demanded, so it retains itself alone and the record's unit is
+/// free to move.
+///
+/// Returns whether any part was demanded.
+fn demandKeptParts(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult, outcomes: *OutcomeSolver) SolveError!bool {
+    const allocator = solver.allocator;
+    const Site = struct {
+        record: u32,
+        proc: u32,
+        stmt: u32,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.proc < b.proc;
+        }
+    };
+    var sites: std.ArrayList(Site) = .empty;
+    defer sites.deinit(allocator);
+    var places: ?BorrowPlaces = null;
+    defer if (places) |*active| active.deinit(allocator);
+    // The positions each callee can hand back, solved when first asked for.
+    var untouched = collections.DenseMap(LIR.LirProcSpecId, arc_sig.ParamMask).init(allocator);
+    defer untouched.deinit();
+    for (solver.direct_calls.items) |call| {
+        const result_layout = solver.layouts.getLayout(solver.store.getLocal(call.target).layout_idx);
+        if (result_layout.tag != .tag_union and result_layout.tag != .dynamic) continue;
+        const callee_sig = solver.sigs[@backingInt(call.callee)];
+        const args = solver.store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if (callee_sig.paramMode(position) != .owned) continue;
+            const arg = GuardedList.at(args, position);
+            const record = solver.domain.indexOf(arg) orelse continue;
+            if (binding.borrowed.isSet(record) or !try storesParts(solver, arg)) continue;
+            if (places == null) places = try BorrowPlaces.init(solver, binding);
+            if (!lendsPart(solver, &places.?, record)) continue;
+            const known = try untouched.getOrPut(call.callee);
+            if (!known.found_existing) known.value_ptr.* = try untouchedParams(solver, outcomes, call.callee);
+            if (known.value_ptr.* & arc_sig.paramBit(position).? == 0) continue;
+            try sites.append(allocator, .{ .record = record, .proc = call.caller, .stmt = @backingInt(call.stmt) });
+        }
+    }
+    if (sites.items.len == 0) return false;
+    // One procedure's calls together, so that its uses are ordered once.
+    std.mem.sort(Site, sites.items, {}, Site.lessThan);
+
+    const Member = struct { local: u32, part: OptionalU32 };
+    var members: std.ArrayList(Member) = .empty;
+    defer members.deinit(allocator);
+    var demanded: std.ArrayList(u32) = .empty;
+    defer demanded.deinit(allocator);
+    for (sites.items) |site| {
+        try places.?.orderUses(site.proc);
+        var name = site.record;
+        while (true) {
+            try members.append(allocator, .{ .local = name, .part = .none });
+            while (members.pop()) |member| {
+                for (places.?.borrowers.row(member.local)) |borrower| {
+                    if (solver.demand[borrower]) continue;
+                    // The part itself where the borrower is one, else the part
+                    // it was borrowed out of.
+                    const part: OptionalU32 = if (readsPart(solver, borrower)) .some(borrower) else member.part;
+                    const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(borrower)));
+                    if (part.get()) |kept| if (try places.?.order.?.usesAfter(site.stmt, local)) {
+                        if (solver.demand[kept]) continue;
+                        solver.demand[kept] = true;
+                        try demanded.append(allocator, kept);
+                        continue;
+                    };
+                    try members.append(allocator, .{ .local = borrower, .part = part });
+                }
+            }
+            // The unit the call takes can come from another name of the record.
+            name = solver.alias_source[name].get() orelse break;
+            if (binding.borrowed.isSet(name)) break;
+        }
+    }
+    if (demanded.items.len == 0) return false;
+    try updateBindings(solver, updates, binding, demanded.items);
+    return true;
+}
+
+/// Whether `local` is a product storing several units, which can come apart.
+fn storesParts(solver: *const Solver, local: LIR.LocalId) Allocator.Error!bool {
+    if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, local) == null) return false;
+    return @popCount(try arc_read_slots.refcountedSlots(solver.allocator, solver.store, solver.layouts, local)) >= 2;
+}
+
+/// Whether some borrow of `record`, or of the names its unit came through,
+/// reads a part of it.
+fn lendsPart(solver: *const Solver, places: *const BorrowPlaces, record: u32) bool {
+    var name = record;
+    while (true) {
+        for (places.borrowers.row(name)) |borrower| {
+            if (!solver.demand[borrower]) return true;
+        }
+        name = solver.alias_source[name].get() orelse return false;
+    }
+}
+
+/// Whether the borrowed `local` is read out of what it borrows from, and owns
+/// what it read once demanded.
+fn readsPart(solver: *const Solver, local: u32) bool {
+    const stmt = solver.store.getCFStmtImmediate(@fromBackingInt(solver.def_stmt[local].get() orelse return false));
+    if (stmt.* != .assign_ref or !ownsOnceDemanded(solver, local)) return false;
+    return switch (stmt.assign_ref.op.kind) {
+        .field, .tag_payload, .tag_payload_struct => true,
+        .local, .discriminant, .list_reinterpret, .nominal => false,
+    };
+}
+
+/// The parameters `proc_id` owns that some outcome of it leaves untouched.
+fn untouchedParams(solver: *const Solver, outcomes: *OutcomeSolver, proc_id: LIR.LirProcSpecId) SolveError!arc_sig.ParamMask {
+    const proc = solver.store.getProcSpec(proc_id);
+    if (!proc.external) {
+        if (solver.pinned.isSet(@backingInt(proc_id)) and !solver.stability_pinned.isSet(@backingInt(proc_id))) return 0;
+        return try outcomes.solveProc(.{ .solver = solver }, proc_id, solver.proc_stmts.of(@backingInt(proc_id)), 0) orelse 0;
+    }
+    var published: std.ArrayList(arc_sig.Outcome) = .empty;
+    defer published.deinit(solver.allocator);
+    var span: arc_sig.OutcomeSpan = .{};
+    try appendPublishedOutcomes(solver.allocator, solver.store, proc, &published, &span);
+    var handed_back: arc_sig.ParamMask = 0;
+    for (published.items) |outcome| handed_back |= outcome.restituted_params;
+    return handed_back;
+}
 
 /// The statements that give each container's units away, in part or whole: the
 /// definition of a demanded binding read out of it or holding it, and a call
