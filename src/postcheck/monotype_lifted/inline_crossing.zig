@@ -150,6 +150,8 @@ const Use = union(enum) {
     scrutinee: Ast.ExprId,
     callee: Ast.ExprId,
     proc_arg: struct { call: Ast.ExprId, callee: Ast.FnId, slot: Slot },
+    /// Argument `index` of a call of a function value.
+    value_arg: struct { call: Ast.ExprId, index: u32 },
     loop_init: struct { loop: Ast.ExprId, local: Ast.LocalId },
     /// A jump or `continue` value. `loop` is the loop a back edge re-enters.
     into_local: struct { local: Ast.LocalId, loop: ?Ast.ExprId },
@@ -543,7 +545,7 @@ pub const Index = struct {
                     .call_value => |call| {
                         try push(&tasks, gpa, call.callee, .{ .callee = e });
                         const as = p.exprSpan(call.args);
-                        for (0..as.len) |i| try push(&tasks, gpa, GuardedList.at(as, i), .stop);
+                        for (0..as.len) |i| try push(&tasks, gpa, GuardedList.at(as, i), .{ .value_arg = .{ .call = e, .index = @intCast(i) } });
                     },
                     .call_proc => |call| {
                         const as = p.exprSpan(call.args);
@@ -1134,7 +1136,7 @@ pub const Session = struct {
         if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
         try self.walk.begin(self, oracle, argument_consumers, callee, &.{});
         defer self.walk.end();
-        try self.walk.enterCall(null, callee, slot, .root, 0);
+        _ = try self.walk.enterCall(null, callee, slot, .root, 0);
         return self.walk.run();
     }
 
@@ -1151,7 +1153,7 @@ pub const Session = struct {
         if (std.debug.runtime_safety and !self.index.bodyHolds(self.walk.entries.items[root].fn_id, call_expr)) {
             Common.invariant("a crossing query's call lies outside the body its inline frames name");
         }
-        try self.walk.enterCall(.{ .entry = root, .call = call_expr }, callee, slot, .root, 0);
+        _ = try self.walk.enterCall(.{ .entry = root, .call = call_expr }, callee, slot, .root, 0);
         return self.walk.run();
     }
 
@@ -1653,6 +1655,13 @@ const Item = struct {
 /// beneath-sets grow. Calls are summarized per entry (callee, slot, seed
 /// path, top node): every caller of an entry receives each of its exits at
 /// its own call site, so a walk returns where it was called from.
+///
+/// An argument of a call of a function value enters every function the value
+/// can be, which a trace finds by reading the callee backward: through the
+/// plain bindings of its body, from a parameter to what each caller of the
+/// entry passes, and from a capture to what each site that built the entry's
+/// function value stores. An entry gains callers and builders as the walk
+/// goes on, and each one resumes the traces that wait on the entry.
 const Walk = struct {
     arena: collections.SingleThreadArena,
     session: *Session = undefined,
@@ -1674,6 +1683,8 @@ const Walk = struct {
     seen: std.AutoHashMapUnmanaged(Config, void) = .empty,
     work: std.ArrayList(Config) = .empty,
     applies: std.ArrayList(Apply) = .empty,
+    traces: std.ArrayList(Trace) = .empty,
+    traced: std.AutoHashMapUnmanaged(Trace, void) = .empty,
 
     const Node = struct {
         frame: Frame,
@@ -1685,6 +1696,11 @@ const Walk = struct {
         loop: collections.OptionalU32,
         below: std.ArrayList(u32) = .empty,
         watchers: std.ArrayList(Watcher) = .empty,
+        /// The entries that pushed the frame.
+        pushers: std.ArrayList(u32) = .empty,
+        /// For a capture frame, the entries made by calling the function
+        /// value it is part of.
+        called: std.ArrayList(u32) = .empty,
     };
 
     const NodeKey = struct { body: Ast.FnId, site: Ast.ExprId, frame: Frame, path: PathId };
@@ -1698,7 +1714,24 @@ const Walk = struct {
         root_depth: collections.OptionalU32,
         callers: std.ArrayList(Caller) = .empty,
         exits: std.ArrayList(Exit) = .empty,
+        /// Where the function values this entry was called through are built.
+        builders: std.ArrayList(Builder) = .empty,
+        /// The traces that read one of this entry's parameters or captures.
+        waiting: std.ArrayList(SlotTrace) = .empty,
     };
+
+    /// The `fn_ref` expression `site`, read in `entry`.
+    const Builder = struct { entry: u32, site: Ast.ExprId };
+
+    /// The known part, at `path` under `node`, passed as argument `index` of
+    /// a call of a function value.
+    const ValueArg = struct { caller: Caller, index: u32, path: PathId, node: u32 };
+
+    /// A search for the functions that the value at `part` of `expr`, read in
+    /// `entry`, can be. `part` holds capture steps only.
+    const Trace = struct { entry: u32, expr: Ast.ExprId, part: PathId, arg: ValueArg };
+
+    const SlotTrace = struct { slot: Slot, part: PathId, arg: ValueArg };
 
     /// A root entry has a `root_depth` and no `slot`; a call's entry has a
     /// `slot` and no `root_depth`.
@@ -1750,6 +1783,8 @@ const Walk = struct {
         self.seen = .empty;
         self.work = .empty;
         self.applies = .empty;
+        self.traces = .empty;
+        self.traced = .empty;
         // Node 0, the empty stack, has no frame; its fields are never read.
         try self.nodes.append(self.alloc(), .{ .frame = undefined, .site = undefined, .path = .root, .body = undefined, .loop = .none });
     }
@@ -1792,7 +1827,8 @@ const Walk = struct {
         return gop.value_ptr.*;
     }
 
-    fn pushNode(self: *Walk, body: Ast.FnId, loop: collections.OptionalU32, site: Ast.ExprId, frame: Frame, path: PathId, beneath: u32) Allocator.Error!u32 {
+    fn pushNode(self: *Walk, entry: u32, loop: collections.OptionalU32, site: Ast.ExprId, frame: Frame, path: PathId, beneath: u32) Allocator.Error!u32 {
+        const body = self.entries.items[entry].fn_id;
         const key: NodeKey = .{ .body = body, .site = site, .frame = frame, .path = path };
         const gop = try self.node_map.getOrPut(self.alloc(), key);
         if (!gop.found_existing) {
@@ -1800,6 +1836,10 @@ const Walk = struct {
             try self.nodes.append(self.alloc(), .{ .frame = frame, .site = site, .path = path, .body = body, .loop = loop });
         }
         const node = gop.value_ptr.*;
+        if (std.mem.findScalar(u32, self.nodes.items[node].pushers.items, entry) == null) {
+            try self.nodes.items[node].pushers.append(self.alloc(), entry);
+            for (self.nodes.items[node].called.items) |called| try self.addBuilder(called, .{ .entry = entry, .site = site });
+        }
         if (!(try self.below_set.getOrPut(self.alloc(), .{ node, beneath })).found_existing) {
             try self.nodes.items[node].below.append(self.alloc(), beneath);
             for (self.nodes.items[node].watchers.items) |watcher| {
@@ -1818,17 +1858,18 @@ const Walk = struct {
     }
 
     /// Enter `callee` at `slot` with the known part at `path` under `node`.
-    /// A caller, when there is one, receives the callee's exits.
-    fn enterCall(self: *Walk, caller: ?Caller, callee: Ast.FnId, slot: Slot, path: PathId, node: u32) Allocator.Error!void {
+    /// A caller, when there is one, receives the callee's exits. Returns the
+    /// entry, or null when the walk does not follow the call.
+    fn enterCall(self: *Walk, caller: ?Caller, callee: Ast.FnId, slot: Slot, path: PathId, node: u32) Allocator.Error!?u32 {
         const index = self.session.index;
-        if (!index.isOriginal(callee)) return;
-        if (index.bodies[@backingInt(callee)] == null) return;
+        if (!index.isOriginal(callee)) return null;
+        if (index.bodies[@backingInt(callee)] == null) return null;
         if (caller) |c| {
             // Within a call cycle, a part wrapped in a frame the cycle
             // itself pushed grows on every round, and the clone never
             // inlines a recursive call whose argument grows.
             if (node != 0 and index.sameScc(self.entries.items[c.entry].fn_id, callee) and
-                index.sameScc(self.nodes.items[node].body, callee)) return;
+                index.sameScc(self.nodes.items[node].body, callee)) return null;
         }
         const key: EntryKey = .{ .fn_id = callee, .slot_kind = slot.kind, .slot = .some(slot.index), .path = path, .node = node, .root_depth = .none };
         const gop = try self.entry_map.getOrPut(self.alloc(), key);
@@ -1844,13 +1885,139 @@ const Walk = struct {
             try self.addConfig(id, Item.local(local), path, node);
             break :blk id;
         };
-        const c = caller orelse return;
+        const c = caller orelse return entry;
         for (self.entries.items[entry].callers.items) |existing| {
-            if (existing.entry == c.entry and existing.call == c.call) return;
+            if (existing.entry == c.entry and existing.call == c.call) return entry;
         }
         try self.entries.items[entry].callers.append(self.alloc(), c);
         for (self.entries.items[entry].exits.items) |exit| {
             try self.addConfig(c.entry, Item.expr(c.call), exit.path, exit.node);
+        }
+        for (self.entries.items[entry].waiting.items) |waiting| try self.traceIntoCaller(c, callee, waiting);
+        return entry;
+    }
+
+    fn addBuilder(self: *Walk, entry: u32, builder: Builder) Allocator.Error!void {
+        for (self.entries.items[entry].builders.items) |existing| {
+            if (existing.entry == builder.entry and existing.site == builder.site) return;
+        }
+        try self.entries.items[entry].builders.append(self.alloc(), builder);
+        for (self.entries.items[entry].waiting.items) |waiting| try self.traceIntoBuilder(builder, waiting);
+    }
+
+    fn addTrace(self: *Walk, trace: Trace) Allocator.Error!void {
+        if ((try self.traced.getOrPut(self.alloc(), trace)).found_existing) return;
+        try self.traces.append(self.alloc(), trace);
+    }
+
+    /// Continue a trace of a slot of `callee` at what `caller` passes there.
+    fn traceIntoCaller(self: *Walk, caller: Caller, callee: Ast.FnId, trace: SlotTrace) Allocator.Error!void {
+        const p = self.session.program;
+        switch (p.getExpr(caller.call).data) {
+            .call_proc => |call| switch (trace.slot.kind) {
+                .arg => try self.addTrace(.{ .entry = caller.entry, .expr = GuardedList.at(p.exprSpan(call.args), trace.slot.index), .part = trace.part, .arg = trace.arg }),
+                .capture => {
+                    const ops = p.captureOperandSpan(call.captures);
+                    for (0..ops.len) |i| {
+                        const op = GuardedList.at(ops, i);
+                        if (captureSlot(p, callee, op.id) != trace.slot.index) continue;
+                        try self.addTrace(.{ .entry = caller.entry, .expr = op.value, .part = trace.part, .arg = trace.arg });
+                    }
+                },
+            },
+            .call_value => |call| switch (trace.slot.kind) {
+                .arg => try self.addTrace(.{ .entry = caller.entry, .expr = GuardedList.at(p.exprSpan(call.args), trace.slot.index), .part = trace.part, .arg = trace.arg }),
+                // The site that built the function value answers for its
+                // captures.
+                .capture => {},
+            },
+            else => Common.invariant("an inline crossing caller is not a call"),
+        }
+    }
+
+    /// Continue a trace of a capture at what `builder` stores there.
+    fn traceIntoBuilder(self: *Walk, builder: Builder, trace: SlotTrace) Allocator.Error!void {
+        if (trace.slot.kind != .capture) return;
+        const p = self.session.program;
+        const built = p.getExpr(builder.site).data.fn_ref;
+        const ops = p.captureOperandSpan(built.captures);
+        for (0..ops.len) |i| {
+            const op = GuardedList.at(ops, i);
+            if (captureSlot(p, built.fn_id, op.id) != trace.slot.index) continue;
+            try self.addTrace(.{ .entry = builder.entry, .expr = op.value, .part = trace.part, .arg = trace.arg });
+        }
+    }
+
+    fn stepTrace(self: *Walk, t: Trace) Allocator.Error!void {
+        const p = self.session.program;
+        const index = self.session.index;
+        const follow = struct {
+            fn follow(walk: *Walk, from: Trace, expr: Ast.ExprId) Allocator.Error!void {
+                try walk.addTrace(.{ .entry = from.entry, .expr = expr, .part = from.part, .arg = from.arg });
+            }
+        }.follow;
+        switch (p.getExpr(t.expr).data) {
+            .fn_ref => |built| {
+                const builder: Builder = .{ .entry = t.entry, .site = t.expr };
+                if (self.session.firstStep(t.part)) |first| {
+                    if (first.label != @backingInt(built.fn_id)) return;
+                    return self.traceIntoBuilder(builder, .{
+                        .slot = .{ .kind = .capture, .index = first.index },
+                        .part = try self.session.suffix(t.part),
+                        .arg = t.arg,
+                    });
+                }
+                const entry = try self.enterCall(t.arg.caller, built.fn_id, .{ .kind = .arg, .index = t.arg.index }, t.arg.path, t.arg.node) orelse return;
+                try self.addBuilder(entry, builder);
+            },
+            .local => |local| {
+                const e = &self.entries.items[t.entry];
+                const fn_id = e.fn_id;
+                const slot = index.slots.get(.{ .body = @backingInt(fn_id), .local = local }) orelse {
+                    const maybe_def = index.defs.get(local) orelse return;
+                    return follow(self, t, maybe_def.get() orelse return);
+                };
+                const waiting: SlotTrace = .{ .slot = slot, .part = t.part, .arg = t.arg };
+                if (e.root_depth.get()) |depth| {
+                    // The frame of an inlined body records the call that
+                    // supplied its parameters and captures.
+                    if (depth == 0) return;
+                    const call = self.frames[depth - 1].call_expr orelse return;
+                    const caller: Caller = .{ .entry = try self.rootEntry(depth - 1), .call = call };
+                    const data = p.getExpr(call).data;
+                    if (slot.kind == .arg or data != .call_value) return self.traceIntoCaller(caller, fn_id, waiting);
+                    // The walk never saw the inlined function value being
+                    // built, so its captures are parts of the callee. `part`
+                    // deepens only here, so by at most the number of frames.
+                    const part = try self.session.appendPath(try self.session.paths.push(self.session.gpa, .root, Step.capture(fn_id, slot.index)), t.part);
+                    return self.addTrace(.{ .entry = caller.entry, .expr = data.call_value.callee, .part = part, .arg = t.arg });
+                }
+                try e.waiting.append(self.alloc(), waiting);
+                // Following a caller or a builder only adds traces, so the
+                // entry's lists hold still.
+                for (e.callers.items) |caller| try self.traceIntoCaller(caller, fn_id, waiting);
+                for (e.builders.items) |builder| try self.traceIntoBuilder(builder, waiting);
+            },
+            .typed_boundary => |b| try follow(self, t, b.value),
+            .row_widen => |w| try follow(self, t, w.value),
+            .nominal => |b| try follow(self, t, b),
+            .static_data_candidate => |c| switch (c.value) {
+                .runtime => |r| try follow(self, t, r),
+                .stored => {},
+            },
+            .let_ => |let_| try follow(self, t, let_.rest),
+            .block => |block| try follow(self, t, block.final_expr),
+            .if_ => |if_| {
+                const bs = p.ifBranchSpan(if_.branches);
+                for (0..bs.len) |i| try follow(self, t, GuardedList.at(bs, i).body);
+                try follow(self, t, if_.final_else);
+            },
+            .match_ => |m| {
+                const bs = p.branchSpan(m.branches);
+                for (0..bs.len) |i| try follow(self, t, GuardedList.at(bs, i).body);
+            },
+            // Any other callee names no function the walk can enter.
+            else => {},
         }
     }
 
@@ -1911,7 +2078,13 @@ const Walk = struct {
         switch (a.watcher) {
             .pop => |w| try self.addConfig(w.entry, w.target, path, a.beneath),
             .descend => |w| try self.descend(w.entry, w.target, path, a.beneath, w.step),
-            .call_capture => |w| try self.enterCall(w.caller, w.target, .{ .kind = .capture, .index = w.slot }, path, a.beneath),
+            .call_capture => |w| {
+                const entry = try self.enterCall(w.caller, w.target, .{ .kind = .capture, .index = w.slot }, path, a.beneath) orelse return;
+                const node = &self.nodes.items[a.node];
+                if (std.mem.findScalar(u32, node.called.items, entry) != null) return;
+                try node.called.append(self.alloc(), entry);
+                for (node.pushers.items) |pusher| try self.addBuilder(entry, .{ .entry = pusher, .site = node.site });
+            },
             .escape => try self.escape(a.beneath),
         }
     }
@@ -1920,6 +2093,10 @@ const Walk = struct {
         while (!self.hit) {
             if (self.applies.pop()) |a| {
                 try self.apply(a);
+                continue;
+            }
+            if (self.traces.pop()) |trace| {
+                try self.stepTrace(trace);
                 continue;
             }
             const config = self.work.pop() orelse break;
@@ -1977,11 +2154,11 @@ const Walk = struct {
                 .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected, .comptime_value => Common.invariant("a receiver use named a parent that reads no part"),
             },
             .operand => |o| {
-                const node = try self.pushNode(self.entries.items[c.entry].fn_id, o.loop, o.parent, .{ .step = o.step }, c.path, c.node);
+                const node = try self.pushNode(c.entry, o.loop, o.parent, .{ .step = o.step }, c.path, c.node);
                 try self.addConfig(c.entry, Item.expr(o.parent), c.path, node);
             },
             .update_base => |u| {
-                const node = try self.pushNode(self.entries.items[c.entry].fn_id, u.loop, u.parent, .{ .update = u.parent }, c.path, c.node);
+                const node = try self.pushNode(c.entry, u.loop, u.parent, .{ .update = u.parent }, c.path, c.node);
                 try self.addConfig(c.entry, Item.expr(u.parent), c.path, node);
             },
             .pattern => |pat_id| try self.addConfig(c.entry, Item.pat(pat_id), c.path, c.node),
@@ -2006,7 +2183,13 @@ const Walk = struct {
                     .update => {},
                 };
             },
-            .proc_arg => |pa| try self.enterCall(.{ .entry = c.entry, .call = pa.call }, pa.callee, pa.slot, c.path, c.node),
+            .value_arg => |va| try self.addTrace(.{
+                .entry = c.entry,
+                .expr = p.getExpr(va.call).data.call_value.callee,
+                .part = .root,
+                .arg = .{ .caller = .{ .entry = c.entry, .call = va.call }, .index = va.index, .path = c.path, .node = c.node },
+            }),
+            .proc_arg => |pa| _ = try self.enterCall(.{ .entry = c.entry, .call = pa.call }, pa.callee, pa.slot, c.path, c.node),
             .loop_init => |li| {
                 try self.consume(c, .loop);
                 try self.addConfig(c.entry, Item.local(li.local), c.path, c.node);
