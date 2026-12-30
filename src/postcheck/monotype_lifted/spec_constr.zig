@@ -8000,7 +8000,8 @@ const Cloner = struct {
                     const tail_expr = if (branch_expr.data == .block) branch_expr.data.block.final_expr else task.branch_body;
                     if (structure == .expr) {
                         task.opaque_value = structure;
-                        if (self.isDistributableCase(structure.expr)) {
+                        // The tail is a case, or a leaf rewritten in place.
+                        if (self.block_tail_values.contains(structure.expr) or self.isDistributableCase(structure.expr)) {
                             frame.cursor = 1;
                             return .{ .call = .{ .let_case_arms = .{
                                 .value_expr = structure.expr,
