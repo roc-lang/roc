@@ -16788,7 +16788,12 @@ word's layout is the actual row's committed layout. The variable also takes
 every tag of its checked instance (the call's scheme-use substitution): a
 composed `?` row's tail can be a method's error row that repeats a tag the
 open row names (Row Union Normalization), and the variable's other
-occurrences, such as that method's requirement, carry the repeated tag.
+occurrences, such as that method's requirement, carry the repeated tag. This
+holds whatever the residual is, including the caller's own row variable alone,
+which lists no tag: `[Tb, ..err]` called at `[Tb, ..c]` with `err` instantiated
+at `[Tb, ..c]` binds `err` to that whole row, not to `c`. It holds alike for a
+template's call, a generalized local function's use, and codec evidence
+(`Program.rowWithTagsOf`).
 Substituting such a binding into the open row lists the repeated tag once, so
 the word's layout is still the actual row's. A `where` result
 opened per use is such an open row. A ground value that flows into an

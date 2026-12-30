@@ -1221,7 +1221,7 @@ pub const Program = struct {
     /// The row nodes of each worker a type has been read in
     /// (`rowNodesAsVariables`), by type.
     row_node_indexes: collections.DenseMapUnmanaged(WorkerId, RowNodeIndex) = .empty,
-    /// `Builder.convert`'s conversions under one worker scope environment.
+    /// `convertIn`'s conversions under one worker scope environment.
     scope_conversions: ScopeConversions = .{},
     /// The Builtin module, found on first use (`builtinModule`).
     builtin_module: ?ModuleIndex = null,
@@ -3045,7 +3045,25 @@ pub const Program = struct {
         return try self.substitute(self.allocator, try self.rowNodesAsVariables(id, ty), bound);
     }
 
-    /// Instantiate `callee`'s scheme variables at `checked_subst` and `call_fn` in `env`.
+    /// The type `ty` of `module_index` is in the scope `env`.
+    pub fn convertIn(self: *Program, module_index: ModuleIndex, ty: checked.CheckedTypeId, env: types.Env) Allocator.Error!TypeId {
+        const positions = env.positions orelse return self.converter().convert(module_index, ty, env);
+        const memo = &self.scope_conversions;
+        if (memo.env != positions or memo.module != module_index) {
+            memo.types.clearRetainingCapacity();
+            memo.env = positions;
+            memo.module = module_index;
+        }
+        if (memo.types.get(ty)) |known| return known;
+        const converted = try self.converter().convert(module_index, ty, env);
+        (try memo.types.getOrPut(self.allocator, ty)).value_ptr.* = converted;
+        return converted;
+    }
+
+    /// The types the scheme variables of `callee` take at a call in the scope
+    /// `env` of `site_module`: the checked substitution's, where an erroneous
+    /// entry takes what the call's function type `call_fn` relates it to, or
+    /// seals.
     pub fn boundTypesIn(
         self: *Program,
         site_module: ModuleIndex,
@@ -3056,11 +3074,20 @@ pub const Program = struct {
     ) Allocator.Error![]TypeId {
         const target = self.worker(callee).*;
         const subst = try self.keptSubstitution(callee, checked_subst);
+        // A use the checker recorded no instantiation for (a platform's use
+        // of a procedure the app provides) takes every variable from the
+        // call's function type.
         const recorded = subst.len != 0;
+        // The row nodes follow the variables; each takes the type at its
+        // position of the call's function type, or the plain value
+        // (`fillRowNodes`).
         const first_node = target.scheme_vars.len - target.row_nodes.len;
         if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
         errdefer self.allocator.free(bound);
+        // A row variable takes its open row's remainder of the call's row
+        // representative, whose layout the caller's values have (design.md
+        // "Row Joins").
         const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
         defer self.allocator.free(row_vars);
         @memset(row_vars, false);
@@ -3072,12 +3099,18 @@ pub const Program = struct {
             break :blk try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
         } else try self.allocator.alloc(Related, 0);
         defer self.allocator.free(related);
+        // Without a recorded instantiation, a variable the function type
+        // doesn't mention is one the target's own requirements fix.
         if (!recorded and related.len != 0) try self.relateThroughTargetRequirementsDefaulting(callee, related, captured);
         const site_types = self.module(site_module).types();
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
-                slot.* = ty.?;
+                // A field's kind variable takes the field's storage instead.
+                slot.* = if (recorded and target.kinds.payloads.get(index) == null and site_types.payloadTag(subst[index]) != .err)
+                    try self.rowWithTagsOf(ty.?, try self.convertIn(site_module, subst[index], env))
+                else
+                    ty.?;
                 continue;
             }
             if (index >= first_node) {
@@ -3085,7 +3118,7 @@ pub const Program = struct {
                 continue;
             }
             if (recorded and site_types.payloadTag(subst[index]) != .err) {
-                slot.* = try self.converter().convert(site_module, subst[index], env);
+                slot.* = try self.convertIn(site_module, subst[index], env);
                 continue;
             }
             slot.* = ty orelse try self.converter().sealedScheme(target.module, target.scheme_vars[index]);
@@ -3593,12 +3626,18 @@ pub const Program = struct {
     /// not list. A tag of one label and arity in both is one tag (design.md
     /// "Row Union Normalization"), as `rewriteType` reads a row whose
     /// remainder repeats a tag the row names.
+    ///
+    /// This is the type an open row's variable takes at a use: `row` is the
+    /// use's remainder, which omits every tag the open row names, and `other`
+    /// the variable's checked instance, which can list one of them again. A
+    /// composed `?` row's tail can be a method's error row that repeats a tag
+    /// the row's heads list, and the variable's other occurrences, such as
+    /// that method's requirement, need every tag of its instance.
     pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
-        const own = switch (self.store.get(row)) {
-            .tag_union => |tag_union| tag_union,
-            // The remainder is the caller's own row variable, which the
-            // variable's instance is too.
-            .variable => return row,
+        const own_tags: []const types.Tag, const own_ext: ?TypeId = switch (self.store.get(row)) {
+            .tag_union => |tag_union| .{ self.store.tagSpan(tag_union.tags), tag_union.ext },
+            // A caller's own row variable lists no tag and ends the row.
+            .variable => .{ &.{}, row },
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder is not a tag row"),
         };
         const extra = switch (self.store.get(other)) {
@@ -3607,7 +3646,6 @@ pub const Program = struct {
             .variable => return row,
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a row variable's checked instance is not a tag row"),
         };
-        const own_tags = self.store.tagSpan(own.tags);
         const extra_tags = self.store.tagSpan(extra.tags);
         var tags: std.ArrayList(types.TagInput) = .empty;
         defer tags.deinit(self.allocator);
@@ -3625,7 +3663,7 @@ pub const Program = struct {
                 return s.nameLessThan(a.name, b.name);
             }
         }.lessThan);
-        return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own.ext } });
+        return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own_ext } });
     }
 
     /// Bool's tags: the tag union `[False, True]` it is.

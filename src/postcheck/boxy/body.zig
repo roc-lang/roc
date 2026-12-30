@@ -1496,17 +1496,7 @@ pub const Builder = struct {
     }
 
     pub fn convert(self: *Builder, ty: checked.CheckedTypeId) Allocator.Error!TypeId {
-        const positions = self.env.positions orelse return self.program.converter().convert(self.module, ty, self.env);
-        const memo = &self.program.scope_conversions;
-        if (memo.env != positions or memo.module != self.module) {
-            memo.types.clearRetainingCapacity();
-            memo.env = positions;
-            memo.module = self.module;
-        }
-        if (memo.types.get(ty)) |known| return known;
-        const converted = try self.program.converter().convert(self.module, ty, self.env);
-        (try memo.types.getOrPut(self.program.allocator, ty)).value_ptr.* = converted;
-        return converted;
+        return try self.program.convertIn(self.module, ty, self.env);
     }
 
     /// The type of `expr`'s own value.
@@ -7283,18 +7273,29 @@ pub const Builder = struct {
 
     /// The scheme `declared`, declared in the scope `outer`, as `use`
     /// instantiates it. Each variable takes what the use's type relates it
-    /// to; where that relates nothing, the use's checked instantiation of
-    /// it, or, the checker having fixed none, the variable sealed as one no
-    /// use relates. Each row node takes the whole type at its position of
-    /// the use's type (`Program.fillRowNodes`).
+    /// to, a row variable with the tags of its checked instantiation too
+    /// (`Program.rowWithTagsOf`); where that relates nothing, the use's
+    /// checked instantiation of it, or, the checker having fixed none, the
+    /// variable sealed as one no use relates. Each row node takes the whole
+    /// type at its position of the use's type (`Program.fillRowNodes`).
     fn instantiateLocal(self: *Builder, declared: *const lower.DeclaredScheme, outer: LocalOuter, use: LocalUse) Allocator.Error!LocalInstance {
         const scope = &declared.scope;
         const count = outer.vars.len + scope.vars.len;
         const captured = try self.allocator.alloc(lower.Related, scope.row_nodes.len);
         defer self.allocator.free(captured);
         @memset(captured, .none);
-        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, use.use_ty }}, count, null, scope.row_nodes, captured);
+        const row_vars = try self.allocator.alloc(bool, count);
+        defer self.allocator.free(row_vars);
+        @memset(row_vars, false);
+        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, use.use_ty }}, count, row_vars, scope.row_nodes, captured);
         defer self.allocator.free(related);
+        const variables = declared.scheme.scheme_vars;
+        const use_types = use.site.view.types();
+        for (use.subst, outer.vars.len..) |checked_ty, position| {
+            if (!row_vars[position] or scope.kinds.payloads.get(position) != null or use_types.payloadTag(checked_ty) == .err) continue;
+            const remainder = related[position].get() orelse continue;
+            related[position] = .some(try self.program.rowWithTagsOf(remainder, try self.program.convertIn(use.site.module, checked_ty, use.site.env)));
+        }
         if (use.through_requirements) {
             const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ outer.vars, scope.vars });
             defer self.allocator.free(vars);
@@ -7310,14 +7311,11 @@ pub const Builder = struct {
         @memcpy(bound[0..outer.bound.len], outer.bound);
         const own = bound[outer.bound.len..];
         const own_related = related[outer.bound.len..];
-        const variables = declared.scheme.scheme_vars;
         for (own[0..variables.len], own_related[0..variables.len], variables, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty.get() orelse if (index < use.subst.len and use.site.view.types().payloadTag(use.subst[index]) != .err) blk: {
-                const declared_site = self.readingScope();
-                defer self.setReadingScope(declared_site);
-                self.setReadingScope(use.site);
-                break :blk try self.convert(use.subst[index]);
-            } else try self.program.converter().sealedScheme(self.module, variable);
+            own_ty.* = ty.get() orelse if (index < use.subst.len and use_types.payloadTag(use.subst[index]) != .err)
+                try self.program.convertIn(use.site.module, use.subst[index], use.site.env)
+            else
+                try self.program.converter().sealedScheme(self.module, variable);
         }
         return try self.finishLocalInstance(declared, outer, bound, captured);
     }
@@ -9640,69 +9638,9 @@ pub const Builder = struct {
         return (try self.instantiationCallable(node.instantiation)) orelse try self.convert(callable_ty);
     }
 
-    /// The types the scheme variables of `callee` take at a call: the
-    /// checked substitution's, where an erroneous entry takes what the call's
-    /// function type `call_fn` relates it to, or seals.
+    /// `Program.boundTypesIn` at a call in this body's scope.
     pub fn boundTypesAt(self: *Builder, callee: WorkerId, checked_subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error![]TypeId {
-        const target = self.program.worker(callee).*;
-        const subst = try self.program.keptSubstitution(callee, checked_subst);
-        // A use the checker recorded no instantiation for (a platform's use
-        // of a procedure the app provides) takes every variable from the
-        // call's function type.
-        const recorded = subst.len != 0;
-        // The row nodes follow the variables; each takes the type at its
-        // position of the call's function type, or the plain value
-        // (`Program.fillRowNodes`).
-        const first_node = target.scheme_vars.len - target.row_nodes.len;
-        if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
-        const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
-        errdefer self.allocator.free(bound);
-        // A row variable takes its open row's remainder of the call's row
-        // representative, whose layout the caller's values have (design.md
-        // "Row Joins").
-        const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
-        defer self.allocator.free(row_vars);
-        @memset(row_vars, false);
-        const captured = try self.allocator.alloc(lower.Related, target.row_nodes.len);
-        defer self.allocator.free(captured);
-        @memset(captured, .none);
-        const related: []lower.Related = if (call_fn) |actual| blk: {
-            const formal = try self.program.store.intern(.{ .function = .{ .args = target.params, .ret = target.ret, .effectful = false } });
-            break :blk try self.program.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
-        } else try self.allocator.alloc(lower.Related, 0);
-        defer self.allocator.free(related);
-        // Without a recorded instantiation, a variable the function type
-        // doesn't mention is one the target's own requirements fix.
-        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related, captured);
-        for (bound, 0..) |*slot, index| {
-            const ty = if (index < related.len) related[index].get() else null;
-            if (row_vars[index] and ty != null) {
-                // The residual omits every tag the open row names, but the
-                // variable's checked instance can list one of them again: a
-                // composed `?` row's tail can be a method's error row that
-                // repeats a tag the row's heads list (design.md "Row Union
-                // Normalization"). The variable's other occurrences, such as
-                // that method's requirement, need every tag of its instance.
-                // A field's kind variable takes the field's storage instead.
-                slot.* = if (recorded and target.kinds.payloads.get(index) == null and self.view.types().payloadTag(subst[index]) != .err)
-                    try self.program.rowWithTagsOf(ty.?, try self.convert(subst[index]))
-                else
-                    ty.?;
-                continue;
-            }
-            if (index >= first_node) {
-                slot.* = try self.program.store.emptyRecord();
-                continue;
-            }
-            if (recorded and self.view.types().payloadTag(subst[index]) != .err) {
-                slot.* = try self.convert(subst[index]);
-                continue;
-            }
-            slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
-        }
-        try self.program.fillRowNodes(callee, bound, captured);
-        try self.program.resolveKindSlots(target.kinds, bound);
-        return bound;
+        return try self.program.boundTypesIn(self.module, self.env, callee, checked_subst, call_fn);
     }
 
     /// The worker of a method target: the procedure template the target
