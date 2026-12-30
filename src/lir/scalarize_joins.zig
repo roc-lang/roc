@@ -37,12 +37,12 @@
 //! value. Such a read copies every field. When no field is reference counted,
 //! a struct built from the field parameters is that same copy, so the
 //! parameter splits and the read becomes the build. When one is, building
-//! retains it, and only one case splits: a loop that hands its finished state
-//! on, to a call after the loop or into the value it returns. Where the loop
-//! cannot be entered again after the read, the fields are finished with too,
-//! so the build moves them. It happens once, and every iteration saves its
-//! own. A read inside the loop would retain on each iteration instead, and a
-//! join that is no loop has no iterations to save in.
+//! retains each field that is used again, and two cases split. In one, every
+//! whole read is the last use of the value the parameter holds: the build
+//! moves the fields. In the other, a loop hands its finished state on, to
+//! calls after the loop or into the value it returns: the loop cannot be
+//! entered again after any of the reads, so what they retain is retained once,
+//! and every iteration saves its own.
 //!
 //! The pass iterates to a fixpoint so nested wrappers dissolve layer by
 //! layer. Parameters with any other whole-value use or a shared initializer
@@ -1823,7 +1823,8 @@ const Pass = struct {
         }
 
         if (whole_reads.len != 0 and self.layouts.layoutContainsRefcounted(param_layout) and
-            !try self.usedOnlyAfterLoop(listing_joins, whole_reads)) return false;
+            !try self.usedOnlyAfterLoop(listing_joins, whole_reads) and
+            !try self.lastUses(listing_joins, whole_reads, &.{ direct_reads, closure.reads.items, closure.stmts.items, whole_reads, direct_forwards, closure.struct_forwards.items })) return false;
 
         var claimed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
         defer claimed.deinit();
@@ -2047,6 +2048,50 @@ const Pass = struct {
             if (stmt.* == .jump) {
                 if (entered.contains(stmt.jump.target)) return false;
                 if (inner_bodies.get(stmt.jump.target)) |inner| try pending.append(self.allocator, inner);
+            }
+            try body_clone.appendSuccessors(self.store, &pending, stmt_id, self.allocator);
+        }
+        return true;
+    }
+
+    /// Whether no statement of `uses` follows one of `reads` before `joins`,
+    /// whose bodies hold them all, are entered again. Entering them gives
+    /// their parameter another value.
+    fn lastUses(self: *Pass, joins: []const LIR.CFStmtId, reads: []const LIR.CFStmtId, uses: []const []const LIR.CFStmtId) ScalarizeError!bool {
+        var used = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
+        defer used.deinit();
+        for (uses) |list| for (list) |stmt_id| try used.put(stmt_id, {});
+        var entered = collections.DenseMap(LIR.JoinPointId, void).init(self.allocator);
+        defer entered.deinit();
+        for (joins) |join_id| try entered.put(self.store.getCFStmtImmediate(join_id).join.id, {});
+        var inner_bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(self.allocator);
+        defer inner_bodies.deinit();
+        for (joins) |join_id| {
+            var scope = try body_clone.ReachableStmts.init(self.store, self.store.getCFStmtImmediate(join_id).join.body);
+            defer scope.deinit();
+            while (try scope.next()) |stmt_id| {
+                const stmt = self.store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .join) try inner_bodies.put(stmt.join.id, stmt.join.body);
+            }
+        }
+        var followed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
+        defer followed.deinit();
+        var pending = std.ArrayList(LIR.CFStmtId).empty;
+        defer pending.deinit(self.allocator);
+        for (reads) |read| try pending.append(self.allocator, self.store.getCFStmtImmediate(read).assign_ref.next);
+        while (pending.pop()) |stmt_id| {
+            if (used.contains(stmt_id)) return false;
+            if ((try followed.getOrPut(stmt_id)).found_existing) continue;
+            const stmt = self.store.getCFStmtImmediate(stmt_id);
+            if (stmt.* == .jump) {
+                if (entered.contains(stmt.jump.target)) continue;
+                if (inner_bodies.get(stmt.jump.target)) |inner| try pending.append(self.allocator, inner);
+                continue;
+            }
+            // A join's body follows only what jumps to it.
+            if (stmt.* == .join) {
+                try pending.append(self.allocator, stmt.join.remainder);
+                continue;
             }
             try body_clone.appendSuccessors(self.store, &pending, stmt_id, self.allocator);
         }
@@ -3668,7 +3713,13 @@ test "scalarize alias roots share resolved tails and identify cycles explicitly"
     }
 }
 
-const WholeRead = enum { inside_loop, after_loop };
+const WholeRead = enum {
+    /// Before the iteration reads the fields.
+    inside_loop,
+    /// After the iteration has read the fields.
+    last_in_iteration,
+    after_loop,
+};
 
 /// `join j [state] { if more { state := struct(state.0, state.1); jump j } else ret }`,
 /// where one of the two arms also reads `state` whole into a list. Returns how
@@ -3697,12 +3748,18 @@ fn testLoopWithWholeRead(pair: enum { counted, uncounted }, read: WholeRead) (Al
     const jump_back = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     var again = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = next_state, .mode = .initialize_join_param, .next = jump_back } }, .test_fixture);
     again = try store.addCFStmt(.{ .assign_struct = .{ .target = next_state, .fields = try store.addLocalSpan(&.{ first, rest }), .next = again } }, .test_fixture);
+    const list_whole = struct {
+        fn add(to: *LirStore, target: LIR.LocalId, copy: LIR.LocalId, param: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+            const use = try to.addCFStmt(.{ .assign_list = .{ .target = target, .elems = try to.addLocalSpan(&.{copy}), .next = next } }, .test_fixture);
+            return to.addCFStmt(.{ .assign_ref = .{ .target = copy, .op = .local(param), .next = use } }, .test_fixture);
+        }
+    }.add;
+    if (read == .last_in_iteration) again = try list_whole(store, held, whole, state, again);
     again = try store.addCFStmt(.{ .assign_ref = .{ .target = rest, .op = .field(state, 1), .next = again } }, .test_fixture);
     again = try store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(state, 0), .next = again } }, .test_fixture);
+    if (read == .inside_loop) again = try list_whole(store, held, whole, state, again);
     var done = try store.addCFStmt(.{ .ret = .{ .value = first_in } }, .test_fixture);
-    const reader = if (read == .inside_loop) &again else &done;
-    reader.* = try store.addCFStmt(.{ .assign_list = .{ .target = held, .elems = try store.addLocalSpan(&.{whole}), .next = reader.* } }, .test_fixture);
-    reader.* = try store.addCFStmt(.{ .assign_ref = .{ .target = whole, .op = .local(state), .next = reader.* } }, .test_fixture);
+    if (read == .after_loop) done = try list_whole(store, held, whole, state, done);
     const body = try store.addCFStmt(.{ .switch_stmt = .{
         .cond = more,
         .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = again }}),
@@ -3739,7 +3796,13 @@ test "scalarize splits loop state that is read whole only after the loop" {
     try testing.expectEqual(@as(usize, 1), split.builds);
 }
 
-test "scalarize keeps counted loop state that is read whole inside the loop" {
+test "scalarize splits counted loop state whose last use in an iteration reads it whole" {
+    const split = try testLoopWithWholeRead(.counted, .last_in_iteration);
+    try testing.expectEqual(@as(usize, 2), split.params);
+    try testing.expectEqual(@as(usize, 1), split.builds);
+}
+
+test "scalarize keeps counted loop state that is read whole before its fields are read" {
     const kept = try testLoopWithWholeRead(.counted, .inside_loop);
     try testing.expectEqual(@as(usize, 1), kept.params);
     try testing.expectEqual(@as(usize, 2), kept.builds);

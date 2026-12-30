@@ -30766,12 +30766,15 @@ never a candidate: its fields have no static layout to split into.
 A statement can also read a parameter whole, through a local alias. The read
 copies every field, so when no field is reference counted the parameter still
 splits and the read becomes a struct built from the field parameters: the same
-copy. When a field is reference counted, the build retains it, and the
-parameter splits only if it belongs to a loop and no path from the read enters
-the loop again. That is a loop handing its finished state to a call or to its
-result: the build moves the fields, once, and every iteration keeps them
-separate. A read inside the loop, or in a join that is no loop, keeps the
-parameter whole, as does a whole-value use of the parameter itself.
+copy. When a field is reference counted, the build retains it if it is used
+again, and the parameter splits in two cases. In one, no use of the parameter
+follows any of the whole reads before a jump gives it another value, so each
+build moves the fields, as when a branch's record has its fields inspected and
+is then handed to a call. In the other, the parameter belongs to a loop and no
+path from any of the reads enters the loop again: what the builds retain is
+retained once, and every iteration keeps the fields separate. Any other whole
+read of a counted parameter keeps it whole, as does a whole-value use of the
+parameter itself.
 
 A local tag that one statement builds is taken apart too, when every use of it
 reads its discriminant or the payload of the variant it was built as: the
