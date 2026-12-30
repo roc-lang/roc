@@ -917,9 +917,10 @@ pub const InterfaceConstraints = struct {
                 .mono => continue,
                 .open => |index| self.open_nodes[index],
             };
-            const node_content = try mapValue(&instance, InstNode, node.content);
-            _ = try graph.replaceContentWithoutSnapshotInvalidation(id, node_content);
-            if (node_content == .unresolved) if (node_content.unresolved.repeats) |repeats| try graph.indexRepeatCells(id, repeats);
+            _ = try graph.replaceContentWithoutSnapshotInvalidation(id, try mapValue(&instance, InstNode, node.content));
+            if (node.content == .unresolved and node.content.unresolved.repeats != null) {
+                try graph.indexRepeatCells(id, graph.nodes.items[@backingInt(id)].unresolved.repeats.?);
+            }
             if (node.finished.get()) |ty| try graph.registerImportedMono(id, try domain.mapScalar(Type.TypeId, ty));
             graph.private_backing_roots.items[@backingInt(id)] = graph.private_backing_roots.items[@backingInt(id)] or node.private_backing;
             if (node.constructor_evidence) graph.registerConstructorEvidenceRequest(id);
