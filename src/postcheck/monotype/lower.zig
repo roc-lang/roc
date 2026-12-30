@@ -4061,6 +4061,8 @@ const CheckedMonoRequestPair = struct {
 const CheckedMonoRequestOp = union(enum) {
     relate: CheckedMonoRequestPair,
     field_kind: struct { checked: InstField, request: InstField },
+    /// The tails of two tag rows with the same labels.
+    tag_tails: CheckedMonoRequestPair,
     join_container: CheckedMonoRequestPair,
     named_instances: CheckedMonoRequestPair,
     unify: CheckedMonoRequestPair,
@@ -4107,6 +4109,13 @@ fn relateCheckedMonoRequestNodeAt(
         switch (op) {
             .relate => |pair| try beginCheckedMonoRequestPair(graph, pair.checked, pair.request, row_width, true, seen, &ops, &frames),
             .field_kind => |fields| try graph.relateRecordFieldKind(fields.checked, fields.request),
+            .tag_tails => |pair| if (try graph.unequalTagTails(pair.checked, pair.request)) |tails| {
+                if (tails.repeat_heads) {
+                    try unifyRequestComponentAtWidth(graph, pair.checked, pair.request, row_width);
+                } else {
+                    try beginCheckedMonoRequestPair(graph, tails.left, tails.right, row_width, true, seen, &ops, &frames);
+                }
+            },
             .join_container => |pair| try graph.joinRelatedRequestContainer(pair.checked, pair.request),
             .named_instances => |pair| try graph.relateNamedInstances(pair.checked, pair.request),
             .unify => |pair| switch (row_width) {
@@ -4278,7 +4287,7 @@ fn beginCheckedMonoRequestPair(
                         try ops.append(allocator, .{ .relate = .{ .checked = checked_payload, .request = request_payload } });
                     }
                 }
-                try ops.append(allocator, .{ .relate = .{ .checked = checked_row.ext, .request = request_row.ext } });
+                try ops.append(allocator, .{ .tag_tails = roots });
                 try ops.append(allocator, .{ .join_container = roots });
                 break :structural true;
             },
@@ -29815,6 +29824,7 @@ const BodyContext = struct {
             .related = collections.DenseMap(BinderId, DraftLocalId).init(self.allocator),
         };
         self.nested_relation_base = relation_base;
+        relation_base.ctx.resolves_enclosing_variables = true;
         relation_base.ctx.relation_variables = &relation_base.variables;
         const entries = try self.unrelatedBinderEntries(relation_base);
         defer self.allocator.free(entries);
@@ -29836,6 +29846,7 @@ const BodyContext = struct {
             relation_base.ctx.deinit();
             relation_base.related.deinit();
         }
+        relation_base.ctx.resolves_enclosing_variables = true;
         relation_base.ctx.relation_variables = &relation_base.variables;
         const entries = try self.allocator.alloc(BinderMap.Entry, self.binders.count());
         defer self.allocator.free(entries);

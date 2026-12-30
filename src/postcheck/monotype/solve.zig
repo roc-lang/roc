@@ -163,6 +163,12 @@ pub const InstVariable = struct {
     /// closes its row unless a use lifts the union it ends (design.md
     /// "Uncommitted Tag Tails").
     tag_tail: bool = false,
+    /// For the tail of a tag row that closed, the tags the tail can still
+    /// hold, as a closed row: tags the rows around it already name, so
+    /// holding them changes no such row (design.md "Tag Tails Solved Up To
+    /// Repeats"). The variable closes its row to every other tag, and
+    /// denotes the empty tag union unless a relation says it holds one.
+    repeats: MaybeNodeId = .none,
 
     /// The variable an instance of a quantified tag tail is.
     pub fn tagTail() InstVariable {
@@ -185,6 +191,11 @@ pub const InstVariable = struct {
             .origin = .row_extension,
             .row_default = default,
         };
+    }
+
+    /// The tail of a closed tag row, which can repeat the tags of `repeats`.
+    fn repeatingTail(repeats: NodeId) InstVariable {
+        return .{ .origin = .row_extension, .row_default = .empty_tag_union, .repeats = .of(repeats) };
     }
 
     pub fn interfaceParameter() InstVariable {
@@ -5645,17 +5656,28 @@ pub const InstGraph = struct {
             }
         }
 
-        _ = try self.joinRowRests(
-            kind,
-            relateOpaqueChild,
-            .right_additions_first,
-            public_ext,
-            private_ext,
-            if (public_absorbs_private) &.{} else only_private.items,
-            if (private_absorbs_public) &.{} else only_public.items,
-            row_width,
-            pending,
-        );
+        _ = switch (kind) {
+            .tag_union => try self.joinTagTails(
+                relateOpaqueChild,
+                .{ .tags = public_entries, .ext = public_ext },
+                .{ .tags = private_entries, .ext = private_ext },
+                only_private.items,
+                only_public.items,
+                row_width,
+                pending,
+            ),
+            .record => try self.joinRowRests(
+                kind,
+                relateOpaqueChild,
+                .right_additions_first,
+                public_ext,
+                private_ext,
+                if (public_absorbs_private) &.{} else only_private.items,
+                if (private_absorbs_public) &.{} else only_public.items,
+                row_width,
+                pending,
+            ),
+        };
     }
 
     fn relateOpaqueChild(
@@ -6186,7 +6208,7 @@ pub const InstGraph = struct {
         if (structural_content != .tag_union) Common.invariant("instantiation tag-row closure read had a non-tag-union node");
         return switch ((try self.content((try self.flattenTagRow(structural)).ext))) {
             .empty_tag_union => true,
-            .unresolved => |variable| variable.tag_tail,
+            .unresolved => |variable| variable.tag_tail or variable.repeats != .none,
             .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
         };
     }
@@ -6894,11 +6916,12 @@ pub const InstGraph = struct {
             try self.drainLeafScopeCellJoins();
             return;
         }
-        if ((left_content == .unresolved and !(right_content == .named and right_content.named.kind == .alias) and
+        if (!self.relatesAsTagRows(left, left_content, right, right_content) and
+            ((left_content == .unresolved and !(right_content == .named and right_content.named.kind == .alias) and
             !(right_content == .leaf and !self.leafJoinsVariable(right_content.leaf, left_content))) or
             (right_content == .unresolved and !(left_content == .named and left_content.named.kind == .alias) and
                 !(left_content == .leaf and !self.leafJoinsVariable(left_content.leaf, right_content))) or
-            (left_content == .primitive and right_content == .primitive and left_content.primitive == right_content.primitive))
+            (left_content == .primitive and right_content == .primitive and left_content.primitive == right_content.primitive)))
         {
             const left_generated_private = self.contentIsGeneratedPrivateRoot(left_content);
             const right_generated_private = self.contentIsGeneratedPrivateRoot(right_content);
@@ -7019,6 +7042,10 @@ pub const InstGraph = struct {
         }
 
         if (left_content == .redirect) unreachable; // left is a find root
+        if (self.relatesAsTagRows(left, left_content, right, right_content)) {
+            left_content = try self.openTagTail(left, left_content);
+            right_content = try self.openTagTail(right, right_content);
+        }
         if (left_content == .unresolved) {
             if (right_content == .unresolved) {
                 try self.setContent(right, .{ .unresolved = mergeVariables(left_content.unresolved, right_content.unresolved) });
@@ -7046,12 +7073,15 @@ pub const InstGraph = struct {
     }
 
     /// Whether relating `leaf` to `other` only makes a variable denote the
-    /// leaf's type. A transparent alias relates through its backing instead.
+    /// leaf's type. A transparent alias relates through its backing instead,
+    /// and a tail that can only repeat certain tags relates to a tag union as
+    /// a row, which reads its tags.
     fn leafJoinsVariable(self: *InstGraph, leaf: InstLeaf, other: InstNode) bool {
         if (other != .unresolved) return false;
         return switch (self.types.get(leaf.ty)) {
             .named => |named| named.kind != .alias,
-            .primitive, .zst, .hole, .erased, .func, .record, .tuple, .tag_union, .list, .box => true,
+            .tag_union => other.unresolved.repeats == .none,
+            .primitive, .zst, .hole, .erased, .func, .record, .tuple, .list, .box => true,
         };
     }
 
@@ -7079,12 +7109,51 @@ pub const InstGraph = struct {
         };
     }
 
+    /// Whether a relation of a variable must go through the tags of the rows
+    /// it relates, rather than make the variable denote the other side. That
+    /// is so when a tail that can only repeat certain tags meets tags or
+    /// another such tail, since only a row relation compares the tags, and
+    /// when a tail meets a row that ends in it, since that row would otherwise
+    /// contain itself.
+    fn relatesAsTagRows(self: *InstGraph, left: NodeId, left_content: InstNode, right: NodeId, right_content: InstNode) bool {
+        if (left_content == .unresolved) return switch (right_content) {
+            .unresolved => |variable| left_content.unresolved.repeats != .none and variable.repeats != .none,
+            .tag_union => |row| left_content.unresolved.repeats != .none or self.tagTailIs(row.ext, left),
+            .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => false,
+        };
+        return right_content == .unresolved and left_content == .tag_union and
+            (right_content.unresolved.repeats != .none or self.tagTailIs(left_content.tag_union.ext, right));
+    }
+
+    /// Whether the extension chain from `raw_ext` ends in the variable class
+    /// `tail`.
+    fn tagTailIs(self: *InstGraph, raw_ext: NodeId, tail: NodeId) bool {
+        var ext = self.find(raw_ext);
+        while (ext != tail) switch (self.nodes.items[@backingInt(ext)]) {
+            .tag_union => |part| ext = self.find(part.ext),
+            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => return false,
+        };
+        return true;
+    }
+
+    /// Give a variable the content of a row with no tags of its own and a
+    /// tail that is the same variable; any other content is returned as it is.
+    fn openTagTail(self: *InstGraph, node: NodeId, node_content: InstNode) Allocator.Error!InstNode {
+        if (node_content != .unresolved) return node_content;
+        const tail = try self.newNode(node_content);
+        try self.setContent(node, .{ .tag_union = .{ .tags = &.{}, .ext = tail, .tags_sorted = true } });
+        return self.nodes.items[@backingInt(node)];
+    }
+
     fn mergeVariables(a: InstVariable, b: InstVariable) InstVariable {
         return .{
             .origin = mergeVariableOrigin(a.origin, b.origin),
             .numeric_default_phase = a.numeric_default_phase orelse b.numeric_default_phase,
             .row_default = a.row_default orelse b.row_default,
             .tag_tail = a.tag_tail and b.tag_tail,
+            // Two variables that both have `repeats` relate as rows instead
+            // (`relatesAsTagRows`), so at most one side has it here.
+            .repeats = if (a.repeats != .none) a.repeats else b.repeats,
         };
     }
 
@@ -7669,6 +7738,7 @@ pub const InstGraph = struct {
         const ext_content = try self.rootContent(ext);
         if (ext_content == .unresolved or ext_content == .empty_tag_union) {
             self.sortTagHead(root);
+            ext = try self.tailBeyondTags(row.tags, ext);
             if (row.ext != ext) {
                 const flattened: InstNode = .{ .tag_union = .{ .tags = row.tags, .ext = ext, .tags_sorted = true } };
                 _ = try self.replaceContentWithoutSnapshotInvalidation(root, flattened);
@@ -7722,10 +7792,54 @@ pub const InstGraph = struct {
             unique += 1;
         }
         const flat_tags = try self.arena().dupe(InstTag, tags.items[0..unique]);
+        ext = try self.tailBeyondTags(flat_tags, ext);
         const flattened: InstNode = .{ .tag_union = .{ .tags = flat_tags, .ext = ext, .tags_sorted = true } };
         _ = try self.replaceContentWithoutSnapshotInvalidation(root, flattened);
         return .{ .tags = flat_tags, .ext = ext };
     }
+
+    /// The tail of a row with the sorted `tags` and the resolved tail `ext`. A
+    /// tail that can only repeat tags the row names adds nothing to it, so the
+    /// row ends in the empty tag union.
+    fn tailBeyondTags(self: *InstGraph, tags: []const InstTag, ext: NodeId) Allocator.Error!NodeId {
+        const repeats = try self.repeatedRow(ext) orelse return ext;
+        var iter = RowTagIterator{ .left = repeats.tags, .right = tags, .name_store = self.name_store };
+        while (iter.next()) |entry| if (entry.right == null) return ext;
+        return repeats.ext;
+    }
+
+    /// The tags a tail can still repeat, or null when `ext` is any other tail.
+    fn repeatedRow(self: *InstGraph, ext: NodeId) Allocator.Error!?FlatTagRow {
+        return switch (try self.content(ext)) {
+            .unresolved => |variable| if (variable.repeats.get()) |repeats| try self.flattenTagRow(repeats) else null,
+            .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => null,
+        };
+    }
+
+    /// The labels of two flattened tag rows in order, each with the tag either
+    /// row holds under it.
+    const RowTagIterator = struct {
+        left: []const InstTag,
+        right: []const InstTag,
+        name_store: *const names.NameStore,
+
+        const Entry = struct { left: ?InstTag, right: ?InstTag };
+
+        fn next(self: *RowTagIterator) ?Entry {
+            if (self.left.len == 0 and self.right.len == 0) return null;
+            const takes_left = self.right.len == 0 or
+                (self.left.len != 0 and !instTagLessThan(self.name_store, self.right[0], self.left[0]));
+            const takes_right = self.left.len == 0 or
+                (self.right.len != 0 and !instTagLessThan(self.name_store, self.left[0], self.right[0]));
+            const entry: Entry = .{
+                .left = if (takes_left) self.left[0] else null,
+                .right = if (takes_right) self.right[0] else null,
+            };
+            if (takes_left) self.left = self.left[1..];
+            if (takes_right) self.right = self.right[1..];
+            return entry;
+        }
+    };
 
     /// The fields a record row names. In an instance whose row names a field
     /// again along its chain (design.md "Hidden Row Instances"), each inner
@@ -7931,12 +8045,10 @@ pub const InstGraph = struct {
             Common.compilerBug("instantiation widened a closed tag union");
         }
 
-        const merged_ext = try self.joinRowRests(
-            .tag_union,
+        const merged_ext = try self.joinTagTails(
             queueExtPair,
-            .right_additions_first,
-            flat_left.ext,
-            flat_right.ext,
+            flat_left,
+            flat_right,
             only_right.items,
             only_left.items,
             row_width,
@@ -8068,6 +8180,197 @@ pub const InstGraph = struct {
             try self.writeOrQueueRowRest(kind, right_ext, add_to_right, new_ext, row_width, pending);
         }
         return new_ext;
+    }
+
+    /// Join two flattened tag rows' tails, as `joinRowRests` does, where a
+    /// tail that closes stays able to repeat the tags its row already names
+    /// (design.md "Tag Tails Solved Up To Repeats"). Returns the joined tail.
+    fn joinTagTails(
+        self: *InstGraph,
+        comptime relate_tails: fn (*InstGraph, NodeId, NodeId, RowWidthRelation, *std.ArrayList(NodePair)) Allocator.Error!void,
+        left: FlatTagRow,
+        right: FlatTagRow,
+        add_to_left: []const InstTag,
+        add_to_right: []const InstTag,
+        row_width: RowWidthRelation,
+        pending: *std.ArrayList(NodePair),
+    ) Allocator.Error!NodeId {
+        const left_repeats = try self.repeatedRow(left.ext);
+        const right_repeats = try self.repeatedRow(right.ext);
+        if (left_repeats) |repeats| try self.relateRepeatedTags(relate_tails, repeats, add_to_left, row_width, pending);
+        if (right_repeats) |repeats| try self.relateRepeatedTags(relate_tails, repeats, add_to_right, row_width, pending);
+
+        if (self.sameClass(left.ext, right.ext)) {
+            if (add_to_left.len == 0 and add_to_right.len == 0) return left.ext;
+            // The one tail makes up for what each row lacks. It holds the
+            // tags only one of them names, and its rest is what it was.
+            var additions = std.ArrayList(InstTag).empty;
+            defer additions.deinit(self.allocator);
+            var missing = RowTagIterator{ .left = add_to_left, .right = add_to_right, .name_store = self.name_store };
+            while (missing.next()) |entry| try additions.append(self.allocator, entry.left orelse entry.right.?);
+            const rest = try self.newNode(try self.content(left.ext));
+            try self.solveTail(left.ext, additions.items, .{ .tail = rest });
+            return rest;
+        }
+        const left_closed = (try self.content(left.ext)) == .empty_tag_union;
+        const right_closed = (try self.content(right.ext)) == .empty_tag_union;
+        if (left_closed != right_closed) {
+            // The closed row settles which tags the other row has, and leaves
+            // open only which of them its tail holds too.
+            const open, const open_repeats, const additions, const closed_tail = if (right_closed)
+                .{ left, left_repeats, add_to_left, right.ext }
+            else
+                .{ right, right_repeats, add_to_right, left.ext };
+            if (try self.repeatsAfterClosing(open, open_repeats, closed_tail)) |repeats| {
+                try self.solveTail(open.ext, additions, .{ .variable = .repeatingTail(repeats) });
+                return closed_tail;
+            }
+        } else if (left_repeats != null or right_repeats != null) {
+            return try self.joinRepeatingTails(left, right, left_repeats, right_repeats, add_to_left, add_to_right);
+        }
+        return try self.joinRowRests(
+            .tag_union,
+            relate_tails,
+            .right_additions_first,
+            left.ext,
+            right.ext,
+            add_to_left,
+            add_to_right,
+            row_width,
+            pending,
+        );
+    }
+
+    /// Relate the tags a relation adds to a tail to the ones it can repeat.
+    fn relateRepeatedTags(
+        self: *InstGraph,
+        comptime relate_payloads: fn (*InstGraph, NodeId, NodeId, RowWidthRelation, *std.ArrayList(NodePair)) Allocator.Error!void,
+        repeats: FlatTagRow,
+        additions: []const InstTag,
+        row_width: RowWidthRelation,
+        pending: *std.ArrayList(NodePair),
+    ) Allocator.Error!void {
+        var tags = RowTagIterator{ .left = repeats.tags, .right = additions, .name_store = self.name_store };
+        while (tags.next()) |entry| {
+            const added = entry.right orelse continue;
+            // Not `invariant`, as for a closed row: the tail's row is closed
+            // to every other tag.
+            const repeated = entry.left orelse Common.compilerBug("instantiation widened a closed tag union");
+            if (repeated.payloads.len != added.payloads.len) {
+                Common.invariant("instantiation unified one tag at two different payload arities");
+            }
+            for (repeated.payloads, added.payloads) |repeated_payload, added_payload| {
+                try relate_payloads(self, repeated_payload, added_payload, row_width, pending);
+            }
+        }
+    }
+
+    /// The tags `row`'s tail can still repeat once a relation to a closed row
+    /// settles which tags `row` has, as a closed row: every tag `row` names,
+    /// less those a tail with `earlier` repeats could not hold. Null when
+    /// there is none, so the tail closes outright.
+    fn repeatsAfterClosing(self: *InstGraph, row: FlatTagRow, earlier: ?FlatTagRow, closed_tail: NodeId) Allocator.Error!?NodeId {
+        if (row.tags.len == 0) return null;
+        const variable = switch (try self.content(row.ext)) {
+            .unresolved => |variable| variable,
+            .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
+        };
+        // A quantified tag tail is an empty tag union, never a variable that
+        // stands for a row of its own.
+        if (variable.tag_tail) return null;
+        var tags = row.tags;
+        if (earlier) |repeats| {
+            var shared = std.ArrayList(InstTag).empty;
+            var iter = RowTagIterator{ .left = repeats.tags, .right = row.tags, .name_store = self.name_store };
+            while (iter.next()) |entry| if (entry.left != null and entry.right != null) try shared.append(self.arena(), entry.left.?);
+            if (shared.items.len == 0) return null;
+            tags = shared.items;
+        }
+        return try self.newNode(.{ .tag_union = .{ .tags = tags, .ext = closed_tail, .tags_sorted = true } });
+    }
+
+    /// Join the tails of two rows neither of which is closed, where at least
+    /// one tail can only repeat certain tags. Both rows end in one tail that
+    /// can hold what each side's tail could: a tag either row names, or one
+    /// both tails can hold.
+    fn joinRepeatingTails(
+        self: *InstGraph,
+        left: FlatTagRow,
+        right: FlatTagRow,
+        left_repeats: ?FlatTagRow,
+        right_repeats: ?FlatTagRow,
+        add_to_left: []const InstTag,
+        add_to_right: []const InstTag,
+    ) Allocator.Error!NodeId {
+        const closed_tail = (left_repeats orelse right_repeats.?).ext;
+        var both = std.ArrayList(InstTag).empty;
+        if (left_repeats != null and right_repeats != null) {
+            var iter = RowTagIterator{ .left = left_repeats.?.tags, .right = right_repeats.?.tags, .name_store = self.name_store };
+            while (iter.next()) |entry| if (entry.left != null and entry.right != null) try both.append(self.arena(), entry.left.?);
+        } else {
+            both.items = (left_repeats orelse right_repeats.?).tags;
+        }
+        var named = std.ArrayList(InstTag).empty;
+        var rows = RowTagIterator{ .left = left.tags, .right = right.tags, .name_store = self.name_store };
+        while (rows.next()) |entry| try named.append(self.arena(), entry.left orelse entry.right.?);
+        var tags = std.ArrayList(InstTag).empty;
+        var all = RowTagIterator{ .left = named.items, .right = both.items, .name_store = self.name_store };
+        while (all.next()) |entry| try tags.append(self.arena(), entry.left orelse entry.right.?);
+        if (tags.items.len == 0) {
+            try self.solveTail(left.ext, &.{}, .{ .tail = closed_tail });
+            try self.solveTail(right.ext, &.{}, .{ .tail = closed_tail });
+            return closed_tail;
+        }
+        const repeats = try self.newNode(.{ .tag_union = .{ .tags = tags.items, .ext = closed_tail, .tags_sorted = true } });
+        const tail = try self.newNode(.{ .unresolved = .repeatingTail(repeats) });
+        try self.solveTail(left.ext, add_to_left, .{ .tail = tail });
+        try self.solveTail(right.ext, add_to_right, .{ .tail = tail });
+        return tail;
+    }
+
+    /// Bind an unresolved tail to a row of `additions` ending in `rest`.
+    fn solveTail(
+        self: *InstGraph,
+        tail: NodeId,
+        additions: []const InstTag,
+        rest: union(enum) { variable: InstVariable, tail: NodeId },
+    ) Allocator.Error!void {
+        const root = self.find(tail);
+        if (additions.len == 0) switch (rest) {
+            .variable => |variable| return self.setContent(root, .{ .unresolved = variable }),
+            .tail => |node| return self.union_(node, root),
+        };
+        const ext = switch (rest) {
+            .variable => |variable| try self.newNode(.{ .unresolved = variable }),
+            .tail => |node| node,
+        };
+        try self.setContent(root, try self.rowNode(.tag_union, additions, ext));
+    }
+
+    /// How the tails of two flattened tag rows with the same labels relate.
+    pub const TagTails = struct {
+        left: NodeId,
+        right: NodeId,
+        /// Whether a tail can repeat tags its row names, so that only a
+        /// relation of the whole rows solves it.
+        repeat_heads: bool,
+    };
+
+    /// The tails of two tag rows that list the same labels, or null when the
+    /// rows already share one tail.
+    pub fn unequalTagTails(self: *InstGraph, left_row: NodeId, right_row: NodeId) Allocator.Error!?TagTails {
+        if (self.sameClass(left_row, right_row)) return null;
+        const left = try self.flattenTagRow(left_row);
+        const right = try self.flattenTagRow(right_row);
+        if (self.sameClass(left.ext, right.ext)) return null;
+        const left_closed = (try self.content(left.ext)) == .empty_tag_union;
+        const right_closed = (try self.content(right.ext)) == .empty_tag_union;
+        return .{
+            .left = left.ext,
+            .right = right.ext,
+            .repeat_heads = left_closed != right_closed or
+                try self.repeatedRow(left.ext) != null or try self.repeatedRow(right.ext) != null,
+        };
     }
 
     /// Queue two row extensions as a pending pair.
@@ -9677,7 +9980,7 @@ const OpenFunctionInterfaceShapeWriter = struct {
     }
 
     fn writeFunctionInterface(self: *OpenFunctionInterfaceShapeWriter, node: NodeId) Allocator.Error!void {
-        try self.writeBytes("roc.monotype.open_function_interface_shape.v3");
+        try self.writeBytes("roc.monotype.open_function_interface_shape.v4");
         try self.writeFunctionNodes(try self.graph.functionNodes(node));
         if (self.graph.requestSourceInterface(node)) |source| {
             try self.writeBytes("source-interface");
@@ -9769,6 +10072,7 @@ const OpenFunctionInterfaceShapeWriter = struct {
                 try self.writeBytes("unresolved-new");
                 try self.writeU32(entry.value_ptr.*);
                 try self.writeVariable(content.unresolved);
+                if (content.unresolved.repeats.get()) |repeats| try actions.append(allocator, .{ .node = repeats });
             } else {
                 try self.writeBytes("unresolved-ref");
                 try self.writeU32(entry.value_ptr.*);
@@ -9903,6 +10207,7 @@ const OpenFunctionInterfaceShapeWriter = struct {
         try self.writeOptionalTagName(variable.numeric_default_phase);
         try self.writeOptionalTagName(variable.row_default);
         try self.writeU8(@intFromBool(variable.tag_tail));
+        try self.writeU8(@intFromBool(variable.repeats != .none));
     }
 
     fn writeTypeDef(self: *OpenFunctionInterfaceShapeWriter, def: Type.TypeDef) Allocator.Error!void {
