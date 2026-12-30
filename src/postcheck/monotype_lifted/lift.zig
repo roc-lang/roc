@@ -1328,10 +1328,10 @@ fn rebuildCaptureOperandSpan(
     return try program.addCaptureOperandSpan(operands);
 }
 
-/// Rebuild every function reference / direct call's capture operand span to
+/// Set every function reference / direct call's capture operand span to
 /// match the solved capture slots in `fn_captures`, reading the locals bound at
 /// the reference. Only a body recorded as carrying capture operands
-/// (`Ast.FnShapes.capture_operands`) has a span to rebuild.
+/// (`Ast.FnShapes.capture_operands`) has a span to set.
 fn finalizeProgramFunctionReferenceCaptures(
     program: *Ast.Program,
     fn_captures: []const []const Ast.TypedLocal,
@@ -3278,10 +3278,15 @@ fn topLevelBodyLiftBytes(items: usize, calls: bool) (Common.LowerError || error{
     const fn_ty = try mono.types.add(.{ .func = .{ .args = .empty(), .ret = ty } });
     const callee = try mono.addFn(.{
         .fn_def = .{ .local_template = .{
-            .proc_base = @fromBackingInt(@intCast(0)),
-            .template = @fromBackingInt(@intCast(0)),
+            .proc_base = try mono.names.internProcBase(.{
+                .module_name = try mono.names.internModuleName("TopLevelCallee"),
+                .export_name = .none,
+                .kind = .checked_source,
+                .ordinal = 0,
+            }),
+            .template = @fromBackingInt(@intCast(1)),
         } },
-        .source_fn_ty = @fromBackingInt(@intCast(0)),
+        .source_fn_ty = @fromBackingInt(@intCast(1)),
         .source_fn_key = .{},
         .mono_fn_ty = fn_ty,
     });
