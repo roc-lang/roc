@@ -46,7 +46,7 @@ fn buildChecksRun(b: *std.Build, command: []const u8) *Step.Run {
     {
         const inputs = b.addWriteFiles();
         _ = inputs.addCopyDirectory(b.path("src"), "src", .{ .include_extensions = &.{ ".zig", ".roc", ".pl" } });
-        _ = inputs.addCopyDirectory(b.path("test"), "test", .{ .include_extensions = &.{".roc"} });
+        _ = inputs.addCopyDirectory(b.path("test"), "test", .{ .include_extensions = &.{ ".zig", ".roc" } });
         _ = inputs.addCopyDirectory(b.path("ci"), "ci", .{ .exclude_extensions = &.{ ".pyc", ".pyo" } });
         _ = inputs.addCopyFile(b.path("design.md"), "design.md");
         run.setCwd(inputs.getDirectory());

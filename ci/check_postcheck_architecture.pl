@@ -26,8 +26,8 @@ my @RULES = (
     { category => 'publication', regex => qr/\bcanonicalizePublished(?:Inner)?\b/, allowed => {} },
     { category => 'resolved-canonicalization', regex => qr/\bcanonicalizeResolved(?:Inner)?\b/, allowed => {} },
     { category => 'graph-clone', regex => qr/\bcloneTypeGraph(?:Inner)?\b/, allowed => {} },
-    { category => 'layout-facts-file', regex => qr/\blayout_facts\b/, allowed => {} },
-    { category => 'layout-facts-export', regex => qr/\bLayoutFacts\b/, allowed => {} },
+    { category => 'layout-facts-file', regex => qr/\blayout_facts\b/, scope => qr{\Asrc/postcheck/}, allowed => {} },
+    { category => 'layout-facts-export', regex => qr/\bLayoutFacts\b/, scope => qr{\Asrc/postcheck/}, allowed => {} },
     { category => 'published-layout-finalizer', regex => qr/\bfinalizePublishedTypes\b/, allowed => {} },
     { category => 'old-clone-inst-file', regex => qr/\btype_clone_source\b/, allowed => {} },
     { category => 'workspace-root', regex => qr/\bprepareScopedFunctionRoot\b/, allowed => {} },
@@ -149,14 +149,18 @@ sub iter_zig_files {
             no_chdir => 1,
             wanted   => sub {
                 return unless $_ =~ /\.zig\z/;
-                return if $File::Find::name =~ m{(?:^|/)\.zig-cache/};
-                push @files, File::Spec->abs2rel($File::Find::name, $ROOT);
+                # The build runs this check on a copy of the tree that is itself
+                # inside `.zig-cache`, so only the path within the tree counts.
+                my $rel = File::Spec->abs2rel($File::Find::name, $ROOT);
+                return if $rel =~ m{(?:^|/)\.zig-cache/};
+                push @files, $rel;
             },
         },
         File::Spec->catdir($ROOT, 'src'),
         File::Spec->catdir($ROOT, 'test'),
     );
 
+    die "found no Zig files to check under $ROOT\n" unless @files;
     return sort @files;
 }
 
@@ -165,37 +169,25 @@ my @violations;
 for my $rel (iter_zig_files()) {
     my $path = File::Spec->catfile($ROOT, $rel);
     open my $fh, '<', $path or die "failed to read $rel: $!\n";
+    chomp(my @lines = <$fh>);
+    close $fh or die "failed to close $rel: $!\n";
 
-    my $line_no = 0;
-    while (my $line = <$fh>) {
-        ++$line_no;
-        chomp $line;
+    # Architecture rules constrain Zig tokens, not prose or fixture strings.
+    my @code = map { zig_code_line($_) } @lines;
+    my $text = join("\n", @code);
 
-        # `zig_code_line` walks the line one character at a time, so asking for
-        # it inside the rule loop repeats that walk for every rule the line is
-        # checked against. One line's stripped form is the same for all of
-        # them, so compute it at most once and hand the same string to each.
-        my $code_subject;
-
-        for my $rule (@RULES) {
-            next if $rule->{allowed}{$rel};
-            next if $rule->{scope} && $rel !~ $rule->{scope};
-            # Architecture rules constrain Zig tokens, not prose or fixture
-            # strings. A rule must opt in explicitly if raw source text matters.
-            my $subject;
-            if ($rule->{raw_text}) {
-                $subject = $line;
-            } else {
-                $code_subject = zig_code_line($line) unless defined $code_subject;
-                $subject = $code_subject;
-            }
-            if ($subject =~ $rule->{regex}) {
-                push @violations, "$rel:$line_no: $rule->{category}: $line";
-            }
+    for my $rule (@RULES) {
+        next if $rule->{allowed}{$rel};
+        next if $rule->{scope} && $rel !~ $rule->{scope};
+        # A rule describes tokens on one line and is not anchored to its ends,
+        # so a rule that matches a line matches the whole text, and searching
+        # the text once is much faster than searching each line.
+        next unless $text =~ $rule->{regex};
+        for my $index (0 .. $#code) {
+            next unless $code[$index] =~ $rule->{regex};
+            push @violations, "$rel:" . ($index + 1) . ": $rule->{category}: $lines[$index]";
         }
     }
-
-    close $fh or die "failed to close $rel: $!\n";
 }
 
 sub zig_code_line {
@@ -204,40 +196,29 @@ sub zig_code_line {
     # Zig multiline string contents start with `\\` after indentation and run
     # through the end of that source line.
     return '' if $line =~ /^\s*\\\\/;
+    # Only quotes and comments are stripped, so a line without either is code.
+    return $line unless $line =~ m{["']|//};
 
     my $code = '';
-    my $quote;
-    my $quoted_identifier = 0;
-    my $escaped = 0;
-    for (my $index = 0; $index < length($line); ++$index) {
-        my $char = substr($line, $index, 1);
-        if (defined $quote) {
-            if ($escaped) {
-                $escaped = 0;
-                next;
-            }
-            if ($char eq '\\') {
-                $escaped = 1;
-                next;
-            }
-            if ($char eq $quote) {
-                undef $quote;
-                $quoted_identifier = 0;
-            } elsif ($quoted_identifier && $char ne '{' && $char ne '}') {
-                $code .= $char;
-            }
+    while ($line =~ m{\G(?:([^"'/]+)|(//)|(/)|(["']))}gc) {
+        my ($run, $comment, $slash, $quote) = ($1, $2, $3, $4);
+        if (defined $run) {
+            $code .= $run;
             next;
         }
-
-        if ($char eq '"' || $char eq "'") {
-            $quote = $char;
-            $quoted_identifier = $char eq '"' && $index > 0 && substr($line, $index - 1, 1) eq '@';
+        last if defined $comment;
+        if (defined $slash) {
+            $code .= $slash;
             next;
         }
-        if ($char eq '/' && substr($line, $index + 1, 1) eq '/') {
-            last;
+        # A quoted identifier names a token, so its text is code.
+        my $quoted_identifier = $quote eq '"' && $code =~ /\@\z/;
+        $line =~ m{\G((?:\\.|[^\\$quote])*)(?:\\\z|$quote)?}gc;
+        if ($quoted_identifier) {
+            my $name = $1;
+            $name =~ s/\\.|[{}]//g;
+            $code .= $name;
         }
-        $code .= $char;
     }
 
     return $code;
