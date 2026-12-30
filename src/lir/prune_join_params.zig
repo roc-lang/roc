@@ -36,6 +36,7 @@ const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
 const BodyClone = @import("body_clone.zig");
+const KnownTagJump = @import("known_tag_jump.zig");
 const PureTotal = @import("pure_total.zig");
 
 const LIR = core.LIR;
@@ -97,11 +98,15 @@ const Reached = struct {
 
 /// Prune one procedure with task-local scratch; rewritten LIR stays in the store.
 /// `guarded_reads` holds the static data slots whose reads can fail (see
-/// `ProcPasses.runSegmentTimed`); a read of one is never deleted.
-pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+/// `ProcPasses.runSegmentTimed`); a read of one is never deleted. Returns
+/// whether a switch that stays decides on a tag some statement names, which
+/// known-tag jumps and loop splitting both need to change anything.
+pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!bool {
     var pass = Pass.init(store, proc_id, scratch_allocator, guarded_reads);
     defer pass.deinit();
-    try pass.run();
+    if (!try pass.markNeeded()) return false;
+    try pass.deleteUnneeded();
+    return pass.testsNamedTag();
 }
 
 const Pass = struct {
@@ -155,15 +160,16 @@ const Pass = struct {
         self.deleted.deinit();
     }
 
-    /// Delete everything nothing needs.
-    fn run(self: *Pass) Allocator.Error!void {
+    /// Find everything something needs. Returns false for a procedure without
+    /// join parameters.
+    fn markNeeded(self: *Pass) Allocator.Error!bool {
         const store = self.store;
         const proc = store.getProcSpecImmediate(self.proc_id);
-        const body = proc.body.get() orelse return;
+        const body = proc.body.get() orelse return false;
 
         try self.needSpan(proc.args);
         try self.walk(body);
-        if (self.joins.items.len == 0) return;
+        if (self.joins.items.len == 0) return false;
 
         // A switch comes after the ones whose arms it is in, so going
         // backwards decides the inner ones first.
@@ -182,7 +188,11 @@ const Pass = struct {
                 cursor = compute.previous.get();
             }
         }
+        return true;
+    }
 
+    fn deleteUnneeded(self: *Pass) Allocator.Error!void {
+        const store = self.store;
         for (self.computes.items) |compute| {
             if (!self.needed.contains(compute.target)) try self.deleted.put(compute.stmt, compute.next);
         }
@@ -196,7 +206,37 @@ const Pass = struct {
             if (self.deleted.contains(stmt_id)) continue;
             BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
         }
-        store.getProcSpecPtr(self.proc_id).body = .some(resolve(self, body));
+        const proc = store.getProcSpecPtr(self.proc_id);
+        proc.body = .some(resolve(self, proc.body.get().?));
+    }
+
+    /// Whether a needed switch's condition can hold a tag some statement
+    /// names, following the statements that define it through copies and
+    /// reads of a tag's discriminant. The statements deleting left out define
+    /// only locals nothing needs, so none of them is on the way.
+    fn testsNamedTag(self: *Pass) Allocator.Error!bool {
+        var seen = LocalSet.init(self.allocator);
+        defer seen.deinit();
+        self.pending.clearRetainingCapacity();
+        for (self.decisions.items) |decision| {
+            if (decision.needed) try self.pending.append(self.allocator, self.store.getCFStmtImmediate(decision.stmt).switch_stmt.cond);
+        }
+        while (self.pending.pop()) |local| {
+            if ((try seen.getOrPut(local)).found_existing) continue;
+            var cursor = self.last_compute.get(local);
+            while (cursor) |index| {
+                const compute = self.computes.items[index];
+                const stmt = self.store.getCFStmt(compute.stmt);
+                if (stmt == .set_local) {
+                    try self.pending.append(self.allocator, stmt.set_local.value);
+                } else if (KnownTagJump.knownDefOf(self.store, stmt)) |def| switch (def) {
+                    .tag, .literal => return true,
+                    .not, .alias, .discriminant_of => |source| try self.pending.append(self.allocator, source),
+                };
+                cursor = compute.previous.get();
+            }
+        }
+        return false;
     }
 
     /// Record every statement and count the edges into it.
