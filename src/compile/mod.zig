@@ -462,6 +462,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14072_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14081_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14086_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15137_test.zig"));
     std.testing.refAllDecls(@import("test/issue_15071_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
