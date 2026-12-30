@@ -2543,12 +2543,14 @@ test "issue 9802 same-type map2 specialization counters are bounded" {
         .exact_type_checks = 0,
         // A template miss relates its open interface through a summarized
         // expansion, which instantiates the template's root on detached
-        // copies of the request.
-        .nominal_backing_reuses = 10,
+        // copies of the request. A closed type such as `Boxed(I64)` is a leaf
+        // wherever nothing reads inside it, so its backing is neither
+        // looked up nor instantiated.
+        .nominal_backing_reuses = 8,
         // Each direct call instantiates its callee's checked type once per
         // body and shares that request across its result-type queries and
         // its own lowering.
-        .nominal_backing_instantiations = 25,
+        .nominal_backing_instantiations = 8,
     });
 }
 
@@ -3036,8 +3038,10 @@ test "issue 9802 growing-structural map2 specialization counters are bounded" {
         // substitution adds one nominal backing instantiation. `const` and
         // `map2` are not shaped: a scalar is its own representative, and
         // `map2`'s function argument demands all of every variable.
-        .nominal_backing_reuses = 31,
-        .nominal_backing_instantiations = 59,
+        // Closed instances of `Boxed` are leaves wherever nothing reads inside
+        // them, so their backings are neither looked up nor instantiated.
+        .nominal_backing_reuses = 15,
+        .nominal_backing_instantiations = 44,
     });
 }
 
