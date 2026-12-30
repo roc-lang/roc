@@ -939,7 +939,7 @@ test "LIR proc pass prunes a loop's length that only feeds itself and the switch
     const params = store.getLocalSpan(pruned.params);
     try testing.expectEqual(@as(usize, 1), params.len);
     try testing.expectEqual(count, core.LirStore.GuardedList.at(params, 0));
-    // The switch on `is_full` decides nothing once both arms only jump, and
+    // The switch on `is_full` decides only the next length, so it goes, and
     // the comparison it read goes with it. The subtraction can crash, so it
     // would stay even if nothing read it.
     const pruned_merge = store.getCFStmtImmediate(store.getCFStmtImmediate(loop_body).switch_stmt.default_branch).join;
