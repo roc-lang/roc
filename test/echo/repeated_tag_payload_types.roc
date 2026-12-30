@@ -86,6 +86,33 @@ str_fn = if asks(True) {
 	ask(send)
 }
 
+try_num : [Mid([Text]), Stop(Try(U64, U64))]
+try_num = if asks(True) {
+	Stop(Ok(2))
+} else {
+	ask(send)
+}
+
+try_str : [Mid([Text]), Stop(Try(Str, U64))]
+try_str = if asks(True) {
+	Stop(Ok("p"))
+} else {
+	ask(send)
+}
+
+plain_str : [Mid([Text]), Stop([Ok(Str)])]
+plain_str = if asks(True) {
+	Stop(Ok("a"))
+} else {
+	ask(send)
+}
+
+read_plain : [Mid([Text]), Stop([Ok(Str)])] -> Str
+read_plain = |v| match v {
+	Stop(Ok(s)) => s
+	Mid(_) => "mid"
+}
+
 run_num : [Mid([Text]), Stop(U64 -> Str)], U64 -> Str
 run_num = |v, n| match v {
 	Stop(f) => f(n)
@@ -141,6 +168,7 @@ main! = |args| {
 	echo!("${Str.inspect((record_a(b), record_x(b), record_str(b), record_bool(b)))}\n")
 	echo!("${run_num(num_fn, n)} ${run_str(str_fn, "s")}\n")
 	echo!("${run_try(lifted_ok, 5)} ${run_try(made_ok(b), 6)} ${run_plain(plain_ok(b), 3)}\n")
+	echo!("${read_plain(plain_str)} ${Str.inspect((try_str, try_num))}\n")
 	echo!("${Str.inspect((one(!b), record_a(!b)))}\n")
 	Ok({})
 }
