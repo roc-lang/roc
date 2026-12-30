@@ -274,7 +274,7 @@ const TaskContext = struct {
         switch (phase) {
             .branch_expectation => try BranchExpectation.runProc(shard, self.proc, scratch_allocator),
             .trmc => self.trmc_report = try Trmc.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(Trmc.LaneScratch, lane), next_join),
-            .static_reads => if (self.static_shapes) |shapes| try StaticReads.runProc(shard, shapes, self.proc, scratch_allocator),
+            .static_reads => if (self.static_shapes) |shapes| try StaticReads.runProc(shard, self.layouts, shapes, self.proc, scratch_allocator),
             .tag_fusion => {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
