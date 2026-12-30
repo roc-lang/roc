@@ -7354,6 +7354,8 @@ pub const CheckedTypeStore = struct {
         source: CheckedTypeId,
         substitution: *CheckedTypeSubstitution,
     ) Allocator.Error!union(enum) { done: CheckedTypeId, clone: struct { target: CheckedTypeId, snapshot: CheckedTypePayloadBuild } } {
+        if (substitution.rows) |rows| if (rows.images.get(rows.origin(source))) |image| return .{ .done = image };
+
         // Every formal reaches a variable, so a root settled to reach none
         // is no formal, holds none, and is its own image.
         if (self.rootIdentity(source) == .free) return .{ .done = source };
@@ -7371,10 +7373,14 @@ pub const CheckedTypeStore = struct {
         // A closed root cannot contain any formal. Reusing it is both the
         // semantic result and the DAG-preserving representation; hashing and
         // cloning it would manufacture an equal tree for no substitution.
-        if (!try self.rootContainsIdentityVariables(source)) return .{ .done = source };
+        if (substitution.rows == null and !try self.rootContainsIdentityVariables(source)) return .{ .done = source };
 
         const target = try self.reserveSyntheticTypeRoot(allocator);
         try substitution.images.put(source, target);
+        if (substitution.rows) |rows| switch (self.payloadTag(source)) {
+            .record, .tag_union => try rows.origins.put(allocator, target, rows.origin(source)),
+            .pending, .field_kind, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union => {},
+        };
 
         // Snapshot the source into owned build memory: cloning its children
         // appends to the store's pools, which can reallocate slices that
@@ -9714,6 +9720,8 @@ fn checkedTypeIdentityChildren(children: anytype, payload: CheckedTypePayload) A
     return null;
 }
 
+const TypeIdMap = collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId);
+
 /// One substitution applied across any number of clones into one store:
 /// each formal stands for its actual. It keeps each cloned source root's
 /// image, so a root reached again reuses it.
@@ -9731,6 +9739,23 @@ pub const CheckedTypeSubstitution = struct {
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
+    /// When set, the rows a use gives a type of its own, which no formal
+    /// names.
+    rows: ?RowImages = null,
+
+    /// The type each row of a scheme has at one use (design.md "Uncommitted
+    /// Tag Tails").
+    const RowImages = struct {
+        /// By the row's `origins` source.
+        images: *const TypeIdMap,
+        /// The row each row a substitution copied was copied from, which is
+        /// never a copy itself.
+        origins: *TypeIdMap,
+
+        fn origin(self: RowImages, row: CheckedTypeId) CheckedTypeId {
+            return self.origins.get(row) orelse row;
+        }
+    };
 
     /// Every formal is a flex or rigid variable, or an alias a platform
     /// requirement names one by, so every formal reaches a variable. `formals`
@@ -24419,6 +24444,195 @@ fn platformRequiredPayloadForDeclaration(
     };
 }
 
+/// The anonymous rows checked types reach whose type can differ from one use
+/// of a scheme to the next though no variable of the scheme says so: a row a
+/// use may lift into a nominal type (design.md "Uncommitted Tag Tails").
+const UseRows = struct {
+    allocator: Allocator,
+    store: *const CheckedTypeStore,
+    /// Each scheme root walked so far.
+    schemes: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// Each row a use of a walked scheme may lift, with that scheme.
+    lifted: std.AutoHashMapUnmanaged(SchemeRow, void) = .empty,
+    /// Whether each type asked about reaches a row a use can give another
+    /// type.
+    varying: std.AutoHashMapUnmanaged(ModuleType, bool) = .empty,
+    /// `CheckedTypeSubstitution.RowImages.origins` of this store's rows.
+    origins: TypeIdMap = .empty,
+    /// The rows `reached` found last.
+    found: std.ArrayListUnmanaged(Row) = .empty,
+    pending: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
+    seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+
+    const SchemeRow = struct { scheme: CheckedTypeId, row: CheckedTypeId };
+    /// A type of the module `module`, or of this store's own for null.
+    const ModuleType = struct { module: ?[32]u8, ty: CheckedTypeId };
+    const Row = struct {
+        ty: CheckedTypeId,
+        /// Whether a use may lift the row (`CheckedTypeStoreView.mayLift`).
+        /// Any other row ends in a variable, which can take a use's row to
+        /// the whole backing of a nominal type.
+        lifts: bool,
+        /// The type the row's extension chain ends in; the row itself when
+        /// it has no extension.
+        tail: CheckedTypeId,
+    };
+
+    fn deinit(self: *UseRows) void {
+        self.schemes.deinit(self.allocator);
+        self.lifted.deinit(self.allocator);
+        self.varying.deinit(self.allocator);
+        self.origins.deinit(self.allocator);
+        self.found.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+    }
+
+    /// The rows `root` reaches that a use can give another type, each once.
+    /// A variable's constraints are part of the type. The answer is valid
+    /// until the next call.
+    fn reached(self: *UseRows, view: *const CheckedTypeStoreView, root: CheckedTypeId) Allocator.Error![]const Row {
+        self.found.clearRetainingCapacity();
+        self.pending.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
+        try self.pending.append(self.allocator, root);
+        while (self.pending.pop()) |ty| {
+            if (view.rootIsFixed(ty)) continue;
+            if ((try self.seen.getOrPut(self.allocator, ty)).found_existing) continue;
+            switch (view.payload(ty)) {
+                .pending => checkedArtifactInvariant("a walk of a type's rows reached a pending checked type", .{}),
+                .field_kind, .err, .empty_record => {},
+                .empty_tag_union => try self.row(view, ty, null),
+                .flex, .rigid => |variable| for (0..variable.constraints.len()) |index| {
+                    try self.pending.append(self.allocator, variable.constraints.get(index).fn_ty);
+                },
+                .alias => |alias| {
+                    try self.pending.appendSlice(self.allocator, alias.args);
+                    try self.pending.append(self.allocator, alias.backing);
+                },
+                .record => |record| {
+                    try self.row(view, ty, record.ext);
+                    for (0..record.fields.len()) |index| try self.pending.append(self.allocator, record.fields.get(index).ty);
+                    try self.pending.append(self.allocator, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    try self.row(view, ty, tag_union.ext);
+                    for (0..tag_union.tags.len()) |index| try self.pending.appendSlice(self.allocator, tag_union.tags.get(index).args);
+                    try self.pending.append(self.allocator, tag_union.ext);
+                },
+                .tuple => |items| try self.pending.appendSlice(self.allocator, items),
+                .nominal => |nominal| {
+                    try self.pending.appendSlice(self.allocator, nominal.args);
+                    try self.pending.appendSlice(self.allocator, nominal.padding_field_types);
+                },
+                .function => |function| {
+                    try self.pending.appendSlice(self.allocator, function.args);
+                    try self.pending.append(self.allocator, function.ret);
+                },
+            }
+        }
+        return self.found.items;
+    }
+
+    fn row(self: *UseRows, view: *const CheckedTypeStoreView, ty: CheckedTypeId, ext: ?CheckedTypeId) Allocator.Error!void {
+        var tail = ext orelse ty;
+        const open = while (true) switch (view.payload(tail)) {
+            .record => |record| tail = record.ext,
+            .tag_union => |tag_union| tail = tag_union.ext,
+            .alias => |alias| tail = alias.backing,
+            .flex, .rigid => break true,
+            .pending, .field_kind, .err, .tuple, .nominal, .function, .empty_record, .empty_tag_union => break false,
+        };
+        const lifts = view.mayLift(ty);
+        if (lifts or open) try self.found.append(self.allocator, .{ .ty = ty, .lifts = lifts, .tail = tail });
+    }
+
+    /// Whether a use can give a row `ty` reaches another type. `ty` is
+    /// `view`'s, the view of `module` (null for this store's).
+    fn varies(self: *UseRows, module: ?CheckedModuleDigest, view: *const CheckedTypeStoreView, ty: CheckedTypeId) Allocator.Error!bool {
+        if (view.rootIsFixed(ty)) return false;
+        const slot = try self.varying.getOrPut(self.allocator, .{ .module = if (module) |digest| digest.bytes else null, .ty = ty });
+        if (!slot.found_existing) {
+            errdefer self.varying.removeByPtr(slot.key_ptr);
+            slot.value_ptr.* = (try self.reached(view, ty)).len != 0;
+        }
+        return slot.value_ptr.*;
+    }
+
+    /// Whether each use of the scheme at `scheme` may lift the row `row_ty`,
+    /// or a row it was copied from.
+    fn schemeLifts(self: *UseRows, scheme: CheckedTypeId, row_ty: CheckedTypeId) Allocator.Error!bool {
+        try self.walkScheme(scheme);
+        return self.lifted.contains(.{ .scheme = scheme, .row = self.origins.get(row_ty) orelse row_ty });
+    }
+
+    /// Whether each use of the scheme at `scheme` may lift a row of it.
+    fn schemeLiftsAny(self: *UseRows, scheme: CheckedTypeId) Allocator.Error!bool {
+        const view = self.store.view();
+        for (try self.reached(&view, scheme)) |found| {
+            if (found.lifts) return true;
+        }
+        return false;
+    }
+
+    fn walkScheme(self: *UseRows, scheme: CheckedTypeId) Allocator.Error!void {
+        if (self.schemes.contains(scheme)) return;
+        const view = self.store.view();
+        for (try self.reached(&view, scheme)) |found| {
+            if (found.lifts) try self.lifted.put(self.allocator, .{ .scheme = scheme, .row = self.origins.get(found.ty) orelse found.ty }, {});
+        }
+        try self.schemes.put(self.allocator, scheme, {});
+    }
+
+    /// `ty`, whose rows no scheme's use lifts any more, with each row it
+    /// could have lifted committed: the type a value has where it is made
+    /// once.
+    fn commit(self: *UseRows, store: *CheckedTypeStore, ty: CheckedTypeId) Allocator.Error!CheckedTypeId {
+        std.debug.assert(self.store == store);
+        const view = store.view();
+        const rows = try self.reached(&view, ty);
+        var images: TypeIdMap = .empty;
+        defer images.deinit(self.allocator);
+        for (rows) |found| {
+            if (!found.lifts) continue;
+            const slot = try images.getOrPut(self.allocator, found.tail);
+            if (slot.found_existing) continue;
+            slot.value_ptr.* = try store.appendSyntheticPayloadRoot(self.allocator, switch (store.payloadTag(found.tail)) {
+                .empty_record => .empty_record,
+                .empty_tag_union => .empty_tag_union,
+                .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union => checkedArtifactInvariant("a row a use may lift ends in no empty row", .{}),
+            });
+        }
+        if (images.count() == 0) return ty;
+        var origins: TypeIdMap = .empty;
+        defer origins.deinit(self.allocator);
+        var substitution = CheckedTypeSubstitution.init(self.allocator, &.{}, &.{});
+        defer substitution.deinit();
+        substitution.rows = .{ .images = &images, .origins = &origins };
+        return try store.cloneCheckedTypeRootSubstituting(self.allocator, ty, &substitution);
+    }
+};
+
+/// Whether each use of procedure template `template` copies its type, so a
+/// row of the type a use may lift is that use's own. The entry wrapper of a
+/// root is used at the root's one type, except where the root is a top-level
+/// binding that checked generalized (design.md "Polymorphic Constants").
+fn templateTypeCopiedPerUse(
+    module: TypedCIR.Module,
+    roots: *const CompileTimeRootTable,
+    wrappers: *const EntryWrapperTable,
+    template: *const CheckedProcedureTemplate,
+) bool {
+    const wrapper = switch (template.body) {
+        .entry_wrapper => |wrapper| wrapper,
+        .checked_body, .intrinsic_wrapper, .unimplemented => return true,
+    };
+    return switch (roots.root(wrappers.get(wrapper).root).source) {
+        .def => |def_idx| module.typeStoreConst().resolveVar(ModuleEnv.varFrom(module.def(def_idx).pattern.idx)).desc.rank == .generalized,
+        .expr, .statement, .hoisted, .required_binding, .literal, .literal_argument => false,
+    };
+}
+
 /// Per-scheme identity origins for `EnclosingDispatchIdentity`, computed on
 /// first use and pooled. Each set is the key builder's own identity
 /// enumeration of the scheme root (`CheckedIdentityOrderer`),
@@ -24434,6 +24648,7 @@ const EnclosingIdentityIndex = struct {
     spans_by_root: collections.DenseMap(CheckedTypeId, artifact_serialize.Span),
     pool: std.ArrayList(CheckedTypeId),
     orderer: CheckedIdentityOrderer,
+    rows: UseRows,
 
     fn init(
         allocator: Allocator,
@@ -24447,10 +24662,12 @@ const EnclosingIdentityIndex = struct {
             .spans_by_root = collections.DenseMap(CheckedTypeId, artifact_serialize.Span).init(allocator),
             .pool = .empty,
             .orderer = CheckedIdentityOrderer.init(allocator, names, store),
+            .rows = .{ .allocator = allocator, .store = store },
         };
     }
 
     fn deinit(self: *EnclosingIdentityIndex) void {
+        self.rows.deinit();
         self.pool.deinit(self.allocator);
         self.spans_by_root.deinit();
         self.orderer.deinit();
@@ -24496,6 +24713,9 @@ const EnclosingIdentityIndex = struct {
 /// the generalized-local scope that owns the reference.
 const EnclosingDispatchSite = struct {
     template_root: ?CheckedTypeId,
+    /// Whether each use of the enclosing scheme copies its type
+    /// (`templateTypeCopiedPerUse`).
+    copied_per_use: bool = true,
     scope: DispatchScope,
 };
 
@@ -24536,6 +24756,26 @@ const EnclosingDispatchIdentity = struct {
         }
         return false;
     }
+
+    /// Whether a use of any referencing context may lift the row `row`.
+    fn lifts(self: EnclosingDispatchIdentity, row: CheckedTypeId) Allocator.Error!bool {
+        const rows = &self.index.rows;
+        for (self.sites) |site| {
+            if (site.template_root) |template_root| {
+                if (site.copied_per_use and try rows.schemeLifts(template_root, row)) return true;
+            }
+            var current: ?DispatchScopeId = switch (site.scope) {
+                .root => null,
+                .generalized => |id| id,
+            };
+            while (current) |id| {
+                const scope = self.scopes[@backingInt(id)];
+                if (try rows.schemeLifts(scope.scheme_root, row)) return true;
+                current = scope.parent.get();
+            }
+        }
+        return false;
+    }
 };
 
 /// Whether a resolved direct-dispatch callable specializes without any input
@@ -24547,8 +24787,8 @@ const EnclosingDispatchIdentity = struct {
 /// exactly one instantiation, which the closed path seals it to, and does
 /// not: its row default, or the empty tag union when it carries none, for a
 /// type variable, and `required` for an undetermined field kind's variable.
-/// A row a use may lift is an input as well: each use of an enclosing scheme
-/// can lift it into a nominal type (design.md "Uncommitted Tag Tails").
+/// A row each use of an enclosing scheme may lift into a nominal type is an
+/// input as well (design.md "Uncommitted Tag Tails").
 /// `rootContainsIdentityVariables` keeps
 /// answering the digest-identity question (is any variable reachable at
 /// all); this answers the specialization question.
@@ -24574,14 +24814,14 @@ fn callableIdentityIsSpecializationIndependent(
         switch (payload) {
             .pending => checkedArtifactInvariant("direct dispatch classification reached a pending checked type", .{}),
             .field_kind, .err, .empty_record => {},
-            .empty_tag_union => if (view.mayLift(root)) return false,
+            .empty_tag_union => if (view.mayLift(root) and try enclosing.lifts(root)) return false,
             .flex, .rigid => if (!payload.variableSealsWithoutSpecialization() or try enclosing.quantifies(root)) return false,
             .alias => |alias| {
                 try pending.appendSlice(allocator, alias.args);
                 try pending.append(allocator, alias.backing);
             },
             .record => |record| {
-                if (view.mayLift(root)) return false;
+                if (view.mayLift(root) and try enclosing.lifts(root)) return false;
                 for (0..record.fields.len()) |field_index| {
                     const field = record.fields.get(field_index);
                     try pending.append(allocator, field.ty);
@@ -24600,7 +24840,7 @@ fn callableIdentityIsSpecializationIndependent(
                 try pending.append(allocator, function.ret);
             },
             .tag_union => |tag_union| {
-                if (view.mayLift(root)) return false;
+                if (view.mayLift(root) and try enclosing.lifts(root)) return false;
                 for (0..tag_union.tags.len()) |tag_index| {
                     const tag = tag_union.tags.get(tag_index);
                     try pending.appendSlice(allocator, tag.args);
@@ -24801,6 +25041,9 @@ fn specializeResolvedStaticDispatchPlanCallables(
     plans: *static_dispatch.StaticDispatchPlanTable,
     templates: *const CheckedProcedureTemplateTable,
     template_refs: *const TemplateIteratorRefs,
+    module: TypedCIR.Module,
+    roots: *const CompileTimeRootTable,
+    wrappers: *const EntryWrapperTable,
 ) Allocator.Error!void {
     var chains = try EnclosingDispatchSiteChains.init(allocator, plans.plans.items().len, plans.iterator_for_plans.items().len);
     defer chains.deinit();
@@ -24811,6 +25054,7 @@ fn specializeResolvedStaticDispatchPlanCallables(
             plans,
             template_refs,
             template.checked_fn_root,
+            templateTypeCopiedPerUse(module, roots, wrappers, &template),
             .{ .start = template.static_dispatch_plans.start, .len = template.static_dispatch_plans.len },
             template_refs.spans[template_index],
         );
@@ -24827,6 +25071,7 @@ fn specializeResolvedStaticDispatchPlanCallables(
             plans,
             template_refs,
             root.scheme_root,
+            true,
             .{ .start = template_refs.default_plan_refs.start + plan_start, .len = root.plan_end - plan_start },
             .{ .start = template_refs.default_iterator_refs.start + iterator_start, .len = root.iterator_end - iterator_start },
         );
@@ -24880,18 +25125,19 @@ fn appendEnclosingDispatchSites(
     plans: *const static_dispatch.StaticDispatchPlanTable,
     template_refs: *const TemplateIteratorRefs,
     template_root: ?CheckedTypeId,
+    copied_per_use: bool,
     plan_span: artifact_serialize.Span,
     iterator_span: artifact_serialize.Span,
 ) Allocator.Error!void {
     const plan_refs = plans.template_refs.items()[plan_span.start .. plan_span.start + plan_span.len];
     const plan_scopes = template_refs.plan_scopes[plan_span.start .. plan_span.start + plan_span.len];
     for (plan_refs, plan_scopes) |plan_id, scope| {
-        try chains.append(chains.plan_heads, @backingInt(plan_id), .{ .template_root = template_root, .scope = scope });
+        try chains.append(chains.plan_heads, @backingInt(plan_id), .{ .template_root = template_root, .copied_per_use = copied_per_use, .scope = scope });
     }
     const iterator_refs = template_refs.pool[iterator_span.start .. iterator_span.start + iterator_span.len];
     const iterator_scopes = template_refs.iterator_scopes[iterator_span.start .. iterator_span.start + iterator_span.len];
     for (iterator_refs, iterator_scopes) |iterator_plan_id, scope| {
-        try chains.append(chains.iterator_plan_heads, @backingInt(iterator_plan_id), .{ .template_root = template_root, .scope = scope });
+        try chains.append(chains.iterator_plan_heads, @backingInt(iterator_plan_id), .{ .template_root = template_root, .copied_per_use = copied_per_use, .scope = scope });
     }
 }
 
@@ -25159,21 +25405,29 @@ fn planConvertsInterpolationSegments(plans: *const static_dispatch.StaticDispatc
 
 /// What makes two literal requirements of one literal the same: the type's
 /// key, which names its variables only up to renaming, and the variables
-/// themselves. Instantiating an open type gives a new root every time, even
+/// themselves, with the rows a use may lift, which the key does not tell
+/// apart. Instantiating an open type gives a new root every time, even
 /// around a recursive cycle that maps each variable back to itself.
 fn literalRequirementTypeIdentity(
     store: *const CheckedTypeStore,
     orderer: *CheckedIdentityOrderer,
+    rows: *UseRows,
     ty: CheckedTypeId,
 ) Allocator.Error![32]u8 {
-    const key = try store.view().rootKey(ty);
-    if (!try store.rootContainsIdentityVariables(ty)) return key.bytes;
+    const view = store.view();
+    const key = try view.rootKey(ty);
+    if (view.rootIsFixed(ty)) return key.bytes;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(&key.bytes);
-    for (try orderer.identityRoots(ty)) |variable| {
+    if (try store.rootContainsIdentityVariables(ty)) for (try orderer.identityRoots(ty)) |variable| {
         const origin: u32 = @backingInt(store.identityOrigin(variable));
         hasher.update(std.mem.asBytes(&origin));
-    }
+    };
+    if (try rows.varies(null, &view, ty)) for (try rows.reached(&view, ty)) |row| {
+        if (!row.lifts) continue;
+        const origin: u32 = @backingInt(rows.origins.get(row.ty) orelse row.ty);
+        hasher.update(std.mem.asBytes(&origin));
+    };
     return hasher.finalResult();
 }
 
@@ -25223,6 +25477,45 @@ fn literalRequirementVariableIsBound(
     if (key.default) |ordinal| {
         for (templates.defaultSchemeVars(&templates.default_schemes.items()[ordinal])) |bound| {
             if (store.identityOrigin(bound) == origin) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether each use of the scheme `key` names, or of one enclosing it, may
+/// lift a row `ty` reaches, so `ty` is that use's own.
+fn literalRequirementIsLifted(
+    store: *const CheckedTypeStore,
+    rows: *UseRows,
+    templates: *const CheckedProcedureTemplateTable,
+    key: anytype,
+    ty: CheckedTypeId,
+    publication: struct { module: TypedCIR.Module, roots: *const CompileTimeRootTable, wrappers: *const EntryWrapperTable },
+) Allocator.Error!bool {
+    const scheme = key orelse return false;
+    const view = store.view();
+    if (!try rows.varies(null, &view, ty)) return false;
+    // Asking a scheme about a row walks the scheme, which reuses `found`.
+    const found = try rows.allocator.dupe(UseRows.Row, try rows.reached(&view, ty));
+    defer rows.allocator.free(found);
+    for (found) |row| {
+        if (!row.lifts) continue;
+        var current: ?u32 = scheme.scope;
+        while (current) |id| {
+            const scope = templates.dispatch_scopes.items()[id];
+            if (try rows.schemeLifts(scope.scheme_root, row.ty)) return true;
+            current = if (scope.parent.get()) |parent| @backingInt(parent) else null;
+        }
+        if (scheme.inspect_use) |use| {
+            if (try rows.schemeLifts(use.callable_ty, row.ty)) return true;
+        }
+        if (scheme.template) |template_index| {
+            const template = &templates.templates.items()[template_index];
+            if (templateTypeCopiedPerUse(publication.module, publication.roots, publication.wrappers, template) and
+                try rows.schemeLifts(template.checked_fn_root, row.ty)) return true;
+        }
+        if (scheme.default) |ordinal| {
+            if (try rows.schemeLifts(templates.default_schemes.items()[ordinal].ty, row.ty)) return true;
         }
     }
     return false;
@@ -25388,6 +25681,9 @@ const Omissions = struct {
             .key = .{ .omission = omission },
             .callee = .{ .default = .{ .artifact = default.artifact, .expr_node = default.expr_node } },
             .subst = self.substs[omission],
+            // A default's type is its field's declared type, which holds no
+            // row a use may lift.
+            .used_at = null,
             .scope = scope,
             .owner_expr = omitted.expr,
         });
@@ -25470,6 +25766,27 @@ fn defaultInstanceSubstitution(
     const images = try allocator.alloc(?CheckedTypeId, vars.len);
     defer allocator.free(images);
     @memset(images, null);
+    try relateInstance(allocator, store, names, formal, actual, vars, images, null);
+    const out = try allocator.alloc(CheckedTypeId, vars.len);
+    for (images, out) |image, *slot| slot.* = image orelse checkedArtifactInvariant("a default's type variable has no position in its field's type", .{});
+    return out;
+}
+
+/// Relate the scheme type `formal` to `actual`, an instance of it: the image
+/// of each of `vars` is the type at its position in `actual`, and so is the
+/// image of each row of `formal`, where `rows` asks for them, by the row's
+/// origin. An instance can hold a nominal type where the scheme has a row,
+/// which a use lifted into it.
+fn relateInstance(
+    allocator: Allocator,
+    store: *CheckedTypeStore,
+    names: *const canonical.CanonicalNameStore,
+    formal: CheckedTypeId,
+    actual: CheckedTypeId,
+    vars: []const CheckedTypeId,
+    images: []?CheckedTypeId,
+    rows: ?struct { images: *TypeIdMap, origins: *const TypeIdMap },
+) Allocator.Error!void {
     const Pair = struct { formal: CheckedTypeId, actual: CheckedTypeId };
     var pending: std.ArrayListUnmanaged(Pair) = .empty;
     defer pending.deinit(allocator);
@@ -25484,8 +25801,25 @@ fn defaultInstanceSubstitution(
     var actual_tags: std.ArrayListUnmanaged(CheckedTag) = .empty;
     defer actual_tags.deinit(allocator);
     try pending.append(allocator, .{ .formal = formal, .actual = actual });
-    while (pending.pop()) |pair| {
-        if ((try visited.getOrPut(allocator, pair)).found_existing) continue;
+    while (pending.pop()) |next| {
+        if ((try visited.getOrPut(allocator, next)).found_existing) continue;
+        var pair = next;
+        if (rows) |wanted| switch (store.payloadTag(pair.formal)) {
+            .record, .tag_union => {
+                const slot = try wanted.images.getOrPut(allocator, wanted.origins.get(pair.formal) orelse pair.formal);
+                if (!slot.found_existing) slot.value_ptr.* = pair.actual;
+                // A lifted row's parts are at their positions in the
+                // nominal's backing. A builtin nominal without one is over
+                // tags that hold nothing.
+                const lifted = while (true) switch (store.payload(pair.actual)) {
+                    .alias => |alias| pair.actual = alias.backing,
+                    .nominal => |nominal| pair.actual = try store.ensureInstantiatedNominalBackingRootForPayload(allocator, nominal) orelse break false,
+                    .pending, .field_kind, .err, .flex, .rigid, .record, .tuple, .function, .empty_record, .tag_union, .empty_tag_union => break true,
+                };
+                if (!lifted) continue;
+            },
+            .pending, .field_kind, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union => {},
+        };
         const formal_payload = store.payload(pair.formal);
         switch (formal_payload) {
             .flex, .rigid => {
@@ -25625,9 +25959,6 @@ fn defaultInstanceSubstitution(
             .pending, .err, .flex, .rigid, .empty_record, .empty_tag_union, .field_kind => unreachable, // handled above
         }
     }
-    const out = try allocator.alloc(CheckedTypeId, vars.len);
-    for (images, out) |image, *slot| slot.* = image orelse checkedArtifactInvariant("a default's type variable has no position in its field's type", .{});
-    return out;
 }
 
 /// How the variables of a literal requirement's type stand at the edge that
@@ -25868,7 +26199,7 @@ fn publishLiteralArgumentRoots(
     // of an override whose owner takes type arguments is in no body: it is a
     // scheme of its own, over the variables of the owner (design.md "Inspect
     // Overrides").
-    const InspectScope = struct { entry: u32, vars: []const CheckedTypeId };
+    const InspectScope = struct { entry: u32, callable_ty: CheckedTypeId, vars: []const CheckedTypeId };
     const ScopeKey = struct { template: ?u32, scope: ?u32, default: ?u32 = null, inspect_use: ?InspectScope = null };
     // A scheme whose literal requirements are collected: a template's own,
     // a defaulted field expression's own, a generalized local scope's, or
@@ -25898,6 +26229,8 @@ fn publishLiteralArgumentRoots(
     var scope_states = std.AutoHashMapUnmanaged(SchemeKey, ScopeState).empty;
     var identity_orderer = CheckedIdentityOrderer.init(allocator, names, store);
     defer identity_orderer.deinit();
+    var rows: UseRows = .{ .allocator = allocator, .store = store };
+    defer rows.deinit();
     // The one root each literal requirement type identity is recorded at.
     // Requirements forwarded along a chain of edges then name a few roots
     // that each edge instantiates once, rather than one root per
@@ -26035,7 +26368,7 @@ fn publishLiteralArgumentRoots(
             .numeral, .quote => bodies.literalConversion(plan.node).ty,
             .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
         };
-        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, &rows, ty);
         const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
         if (slot.found_existing) continue;
         slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
@@ -26059,7 +26392,7 @@ fn publishLiteralArgumentRoots(
     // instantiates.
     var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
     defer valueless_wrappers.deinit(allocator);
-    for (roots.roots.items()) |root| {
+    for (roots.roots.items()) |*root| {
         if (root.completion == .valueless) {
             const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's own root has no entry wrapper", .{});
             if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
@@ -26067,7 +26400,14 @@ fn publishLiteralArgumentRoots(
         }
         switch (root.kind) {
             .constant => {},
-            .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
+            .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) {
+                // Each use of an alias lowers its forwarded lookup at the
+                // use's own type.
+                const wrapper = wrappers.lookupByRoot(root.id) orelse continue;
+                const template = templates.get(wrapper.template.template);
+                if (templateTypeCopiedPerUse(module, roots, wrappers, &template) and try rows.schemeLiftsAny(template.checked_fn_root)) root.request_eligibility = .ineligible;
+                continue;
+            },
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
             // read shares its one type, so its own root is its one value.
@@ -26086,7 +26426,10 @@ fn publishLiteralArgumentRoots(
         if (!wrapper.template.artifact.eql(owner_artifact)) continue;
         const template_index = @backingInt(wrapper.template.template);
         const template = templates.templates.items()[template_index];
-        if (template.scheme_vars.len == 0) continue;
+        // A row a use may lift is that use's own, as a variable is: the
+        // constant's value at one use can print the nominal type the use
+        // lifted it into, and no single value could for every use.
+        if (template.scheme_vars.len == 0 and !try rows.schemeLiftsAny(template.checked_fn_root)) continue;
         // A platform's abstract type (`[Model : model] for main`) is the
         // type of the app it is paired with, which checking the platform
         // does not know: a constant whose type mentions one has no instance
@@ -26103,7 +26446,7 @@ fn publishLiteralArgumentRoots(
         const entry = try scope_states.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const site: LiteralSite = .{ .module = owner_artifact, .node = @backingInt(root.id), .kind = .constant_instance };
-        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, &rows, ty);
         const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
         if (slot.found_existing) checkedArtifactInvariant("a polymorphic constant's own value was required twice", .{});
         slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
@@ -26115,6 +26458,8 @@ fn publishLiteralArgumentRoots(
             .ty = ty,
             .owner_expr = root.expr.get() orelse checkedArtifactInvariant("a polymorphic constant's root has no expression", .{}),
         });
+        // Its instances are evaluated instead of its own root.
+        root.request_eligibility = .ineligible;
     }
 
     // The edges: every instantiation of a scheme inside this module.
@@ -26127,6 +26472,10 @@ fn publishLiteralArgumentRoots(
         key: LiteralEdge,
         callee: CalleeRef,
         subst: []const CheckedTypeId,
+        /// The type the edge uses the callee at, whose rows are the edge's
+        /// own; null where checking recorded none, and the edge uses the
+        /// callee at its own type.
+        used_at: ?CheckedTypeId,
         /// The scheme the edge is in; null for an edge no scheme encloses.
         scope: ?ScopeKey,
         owner_expr: CIR.Expr.Idx,
@@ -26182,6 +26531,7 @@ fn publishLiteralArgumentRoots(
         /// The substitution each destructured use instantiates its
         /// declaration's lookup at, published once the edges are done.
         destructured_substs: *DestructuredSubsts,
+        rows: *UseRows,
 
         fn add(self: *@This(), edge: EdgeRec) Allocator.Error!void {
             const seen = try self.keys.getOrPut(self.allocator, edge.key);
@@ -26193,6 +26543,14 @@ fn publishLiteralArgumentRoots(
             const template = (edge.scope orelse return).template orelse return;
             const pair = try self.edge_template_pairs.getOrPut(self.allocator, .{ .edge = seen.value_ptr.*, .template = template });
             if (!pair.found_existing) try self.edge_templates.items[seen.value_ptr.*].append(self.allocator, template);
+        }
+
+        /// The type a dispatch edge uses its target at.
+        fn instantiatedCallable(node: static_dispatch.EvidenceNode) ?CheckedTypeId {
+            return switch (node.instantiation) {
+                .monomorphic => null,
+                .callable, .alias, .derived_from_callable => |callable| callable,
+            };
         }
 
         /// The dispatch edges of `node_id` and of every node its evidence
@@ -26213,6 +26571,7 @@ fn publishLiteralArgumentRoots(
                             .key = .{ .node = id },
                             .callee = .{ .template = procedure.template },
                             .subst = subst,
+                            .used_at = instantiatedCallable(node),
                             .scope = scope,
                             .owner_expr = owner_expr,
                         });
@@ -26220,6 +26579,7 @@ fn publishLiteralArgumentRoots(
                         .key = .{ .node = id },
                         .callee = .{ .template = procedure.template },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .used_at = instantiatedCallable(node),
                         .scope = scope,
                         .owner_expr = owner_expr,
                     }),
@@ -26232,6 +26592,7 @@ fn publishLiteralArgumentRoots(
                             .key = .{ .node = id },
                             .callee = .{ .template = wrapper },
                             .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                            .used_at = instantiatedCallable(node),
                             .scope = scope,
                             .owner_expr = owner_expr,
                         }),
@@ -26244,6 +26605,7 @@ fn publishLiteralArgumentRoots(
                         .key = .{ .node = id },
                         .callee = .{ .scope = .{ .module = local.module, .id = scope_id } },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .used_at = instantiatedCallable(node),
                         .scope = scope,
                         .owner_expr = owner_expr,
                     }),
@@ -26542,6 +26904,7 @@ fn publishLiteralArgumentRoots(
                 .key = edge,
                 .callee = instantiation.callee,
                 .subst = instantiation.subst,
+                .used_at = instantiation.used_at,
                 .scope = scope,
                 .owner_expr = record.expr,
             });
@@ -26555,7 +26918,7 @@ fn publishLiteralArgumentRoots(
             return LiteralEdge.forUse(self.roots, self.entry_wrappers.get(body.entry_wrapper).root, expr);
         }
 
-        const UseInstantiation = struct { callee: CalleeRef, subst: []const CheckedTypeId };
+        const UseInstantiation = struct { callee: CalleeRef, subst: []const CheckedTypeId, used_at: CheckedTypeId };
 
         /// The scheme a value reference instantiates and its substitution.
         /// A use of a name a destructuring scheme alias binds instantiates
@@ -26566,8 +26929,8 @@ fn publishLiteralArgumentRoots(
         fn useInstantiation(self: *@This(), record: ResolvedValueRefRecord) Allocator.Error!?UseInstantiation {
             const binder: CIR.Pattern.Idx = switch (record.ref) {
                 .pattern_binder, .local_value => |binding| binding.binder,
-                .local_proc => |local| return .{ .callee = .{ .scope = .{ .module = self.owner, .id = local.dispatch_scope orelse return null } }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
-                .top_level_proc, .imported_proc, .promoted_top_level_proc, .platform_required_proc, .hosted_proc, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_const, .local_param, .local_mutable_version, .platform_required_declaration, .platform_required_checked_error => return .{ .callee = .{ .template = self.templateOfValueRef(record.ref) orelse return null }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
+                .local_proc => |local| return .{ .callee = .{ .scope = .{ .module = self.owner, .id = local.dispatch_scope orelse return null } }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{}, .used_at = self.bodies.exprType(record.expr) },
+                .top_level_proc, .imported_proc, .promoted_top_level_proc, .platform_required_proc, .hosted_proc, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_const, .local_param, .local_mutable_version, .platform_required_declaration, .platform_required_checked_error => return .{ .callee = .{ .template = self.templateOfValueRef(record.ref) orelse return null }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{}, .used_at = self.bodies.exprType(record.expr) },
             };
             const formals = self.plans.destructuredUseFormals(record.expr) orelse return null;
             const statement = self.bodies.index().destructuredAliasDecl(binder) orelse checkedArtifactInvariant("a destructured use's name is bound by no destructuring scheme alias", .{});
@@ -26581,12 +26944,21 @@ fn publishLiteralArgumentRoots(
             if (actuals.len != formals.len) checkedArtifactInvariant("a destructured use's substitution differs from its name's scheme", .{});
             var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
             defer substitution.deinit();
+            // The rows of the declaration's type are at the name's type in
+            // the use.
+            var row_images: TypeIdMap = .empty;
+            defer row_images.deinit(self.allocator);
+            const own_view = self.store.view();
+            if (try self.rows.varies(null, &own_view, inner.used_at)) {
+                try relateInstance(self.allocator, self.store, self.names, self.bodies.patternType(binder), self.bodies.exprType(record.expr), &.{}, &.{}, .{ .images = &row_images, .origins = &self.rows.origins });
+                substitution.rows = .{ .images = &row_images, .origins = &self.rows.origins };
+            }
             const composed = try self.allocator.alloc(CheckedTypeId, inner.subst.len);
             errdefer self.allocator.free(composed);
             for (inner.subst, composed) |ty, *out| out.* = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, ty, &substitution);
             try self.composed_substs.append(self.allocator, composed);
             try self.destructured_substs.record(self.allocator, record.expr, composed);
-            return .{ .callee = inner.callee, .subst = composed };
+            return .{ .callee = inner.callee, .subst = composed, .used_at = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, inner.used_at, &substitution) };
         }
 
         fn scopeSite(self: *@This(), site: CollectedScopeConstructionSite, scope: ?ScopeKey) Allocator.Error!void {
@@ -26595,6 +26967,7 @@ fn publishLiteralArgumentRoots(
                 .key = .{ .use = site.checked_expr },
                 .callee = .{ .scope = .{ .module = self.owner, .id = site.scope } },
                 .subst = self.plans.siteSubstitution(site.checked_expr) orelse &.{},
+                .used_at = self.bodies.exprType(site.checked_expr),
                 .scope = scope,
                 .owner_expr = site.checked_expr,
             });
@@ -26619,6 +26992,7 @@ fn publishLiteralArgumentRoots(
         .bodies = bodies,
         .destructured_lookups = &destructured_lookups,
         .destructured_substs = &destructured_substs,
+        .rows = &rows,
     };
     defer collector.edge_template_pairs.deinit(allocator);
     defer collector.stack.deinit(allocator);
@@ -26649,6 +27023,7 @@ fn publishLiteralArgumentRoots(
             .key = .{ .canonical = @fromBackingInt(constant.template) },
             .callee = .{ .template = templates.templateRef(owner_artifact, @fromBackingInt(constant.template)) },
             .subst = actuals,
+            .used_at = null,
             .scope = null,
             .owner_expr = constant.owner_expr,
         });
@@ -26806,6 +27181,7 @@ fn publishLiteralArgumentRoots(
             .scope = null,
             .inspect_use = .{
                 .entry = @intCast(entry_index),
+                .callable_ty = callable_ty,
                 .vars = try inspect_vars.allocator().dupe(CheckedTypeId, try identity_orderer.identityRoots(callable_ty)),
             },
         } else null;
@@ -26852,6 +27228,8 @@ fn publishLiteralArgumentRoots(
             } },
             .callee = .{ .template = template },
             .subst = plans.site_substitutions.items()[subst.start..][0..subst.len],
+            .used_at = checked_types.rootForSourceVar(module, solution.solved_var) orelse
+                checkedArtifactInvariant("a solved platform requirement's type was not published", .{}),
             .scope = null,
             .owner_expr = module.def(solution.def).expr.idx,
         });
@@ -26879,6 +27257,11 @@ fn publishLiteralArgumentRoots(
         key: ?SchemeKey,
         obligations: []const LiteralRequirement,
         vars: []const CheckedTypeId,
+        /// The scheme's type, over `vars`.
+        root: CheckedTypeId,
+        /// Whether `root` is an entry wrapper's function type, whose result
+        /// is the type a use has.
+        wrapped: bool,
         artifact: ?CheckedModuleDigest,
     };
     const resolveCallee = struct {
@@ -26892,6 +27275,8 @@ fn publishLiteralArgumentRoots(
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
                             .vars = templates_.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len],
+                            .root = template.checked_fn_root,
+                            .wrapped = template.body == .entry_wrapper,
                             .artifact = null,
                         };
                     }
@@ -26902,6 +27287,8 @@ fn publishLiteralArgumentRoots(
                         .key = null,
                         .obligations = table.literal_requirements_pool.items()[template.literal_requirements.start..][0..template.literal_requirements.len],
                         .vars = table.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len],
+                        .root = template.checked_fn_root,
+                        .wrapped = template.body == .entry_wrapper,
                         .artifact = tref.artifact,
                     };
                 },
@@ -26914,6 +27301,8 @@ fn publishLiteralArgumentRoots(
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
                             .vars = templates_.defaultSchemeVars(scheme),
+                            .root = scheme.ty,
+                            .wrapped = false,
                             .artifact = null,
                         };
                     }
@@ -26924,6 +27313,8 @@ fn publishLiteralArgumentRoots(
                         .key = null,
                         .obligations = table.defaultLiteralRequirements(scheme),
                         .vars = table.defaultSchemeVars(scheme),
+                        .root = scheme.ty,
+                        .wrapped = false,
                         .artifact = default.artifact,
                     };
                 },
@@ -26934,6 +27325,8 @@ fn publishLiteralArgumentRoots(
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
                             .vars = templates_.scopeSchemeVars(&templates_.dispatch_scopes.items()[@backingInt(sref.id)]),
+                            .root = templates_.dispatch_scopes.items()[@backingInt(sref.id)].scheme_root,
+                            .wrapped = false,
                             .artifact = null,
                         };
                     }
@@ -26944,6 +27337,8 @@ fn publishLiteralArgumentRoots(
                         .key = null,
                         .obligations = table.scopeLiteralRequirements(scope),
                         .vars = table.scopeSchemeVars(scope),
+                        .root = scope.scheme_root,
+                        .wrapped = false,
                         .artifact = sref.module,
                     };
                 },
@@ -26966,6 +27361,9 @@ fn publishLiteralArgumentRoots(
         ty: CheckedTypeId,
         identity: [32]u8,
     };
+    // The type each row of the callee's scheme has at the edge.
+    var row_images: TypeIdMap = .empty;
+    defer row_images.deinit(allocator);
     var edge_types = collections.DenseMapUnmanaged(CheckedTypeId, EdgeType).empty;
     defer edge_types.deinit(allocator);
     // The edges instantiating each of this module's scopes, so an edge is
@@ -27065,8 +27463,10 @@ fn publishLiteralArgumentRoots(
                     try actuals.appendSlice(allocator, vars);
                 }
             };
-            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, actuals.items) else null;
-            defer if (substitution) |*s| s.deinit();
+            if (edge.subst.len == 0) formals.clearRetainingCapacity();
+            var substitution = CheckedTypeSubstitution.init(allocator, formals.items, actuals.items);
+            defer substitution.deinit();
+            const callee_view = if (callee.artifact) |artifact| import_views.viewForKey(artifact).?.checked_types else store.view();
             // The callee's requirements name few distinct types: each is
             // instantiated and classified once for this edge.
             edge_types.clearRetainingCapacity();
@@ -27077,17 +27477,30 @@ fn publishLiteralArgumentRoots(
                 const edge_type = try edge_types.getOrPut(allocator, obligation.ty);
                 if (!edge_type.found_existing) {
                     const projected = if (projector) |p| try p.project(obligation.ty) else obligation.ty;
-                    const instantiated = if (substitution) |*s| try store.cloneCheckedTypeRootSubstituting(allocator, projected, s) else projected;
+                    if (substitution.rows == null) if (edge.used_at) |used_at| if (try rows.varies(callee.artifact, &callee_view, obligation.ty)) {
+                        const scheme_ty = if (!callee.wrapped) callee.root else switch (callee_view.payload(callee.root)) {
+                            .function => |function| function.ret,
+                            .pending, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .empty_record, .tag_union, .empty_tag_union, .field_kind => checkedArtifactInvariant("an entry wrapper's type is not a function", .{}),
+                        };
+                        row_images.clearRetainingCapacity();
+                        try relateInstance(allocator, store, names, if (projector) |p| try p.project(scheme_ty) else scheme_ty, used_at, &.{}, &.{}, .{ .images = &row_images, .origins = &rows.origins });
+                        substitution.rows = .{ .images = &row_images, .origins = &rows.origins };
+                    };
+                    const instantiated = try store.cloneCheckedTypeRootSubstituting(allocator, projected, &substitution);
                     // A type that names no variable is closed, and so is one
                     // whose every variable is decided at the edge: its root
                     // converts the literal at the type those variables seal to.
-                    const instance: ?LiteralRequirementInstance = if (try store.rootContainsIdentityVariables(instantiated))
+                    // A row each use of a scheme around the edge may lift is
+                    // that scheme's, as a variable it quantifies is.
+                    const instance: ?LiteralRequirementInstance = if (try literalRequirementIsLifted(store, &rows, templates, edge.scope, instantiated, .{ .module = module, .roots = roots, .wrappers = wrappers }))
+                        .open
+                    else if (try store.rootContainsIdentityVariables(instantiated))
                         try literalRequirementInstance(store, &identity_orderer, templates, edge.scope, instantiated)
                     else
                         null;
                     const closed = instance == null or instance.? == .decided;
-                    const sealed_ty = if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated;
-                    const identity = try literalRequirementTypeIdentity(store, &identity_orderer, sealed_ty);
+                    const sealed_ty = if (instance == .open) instantiated else try rows.commit(store, if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated);
+                    const identity = try literalRequirementTypeIdentity(store, &identity_orderer, &rows, sealed_ty);
                     edge_type.value_ptr.* = .{
                         .instance = instance,
                         .instantiated_is_flex = store.payloadTag(instantiated) == .flex,
@@ -42295,6 +42708,9 @@ pub fn publishFromTypedModule(
         &static_dispatch_plans,
         &checked_procedure_templates,
         &template_iterator_refs,
+        module,
+        &compile_time_roots,
+        &entry_wrappers,
     );
     resolved_tables.roots = &compile_time_roots;
     clock.lap(.dispatch_callables);
