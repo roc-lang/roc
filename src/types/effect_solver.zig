@@ -324,7 +324,11 @@ test "recorded effects follow every kind of change to a random graph" {
                 } else {
                     try store.setVarContent(target, content);
                 }
-                if (random.boolean()) _ = try recorded.resolveRecorded(&store, vars[random.uintLessThan(usize, vars.len)]);
+                if (random.boolean()) {
+                    const var_ = vars[random.uintLessThan(usize, vars.len)];
+                    fresh.reset();
+                    try std.testing.expectEqual(try fresh.resolve(&store, var_), try recorded.resolveRecorded(&store, var_));
+                }
             }
             if (mark) |*open| if (random.boolean()) try store.endProbeYes() else store.endProbeNo(open);
             fresh.reset();
