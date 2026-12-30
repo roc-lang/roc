@@ -67783,19 +67783,26 @@ fn dispatchStateVarIsSettled(self: *Self, var_: Var, env: *Env) Allocator.Error!
     return true;
 }
 
-/// Inference has finished, so judge every repeated state it left undecided:
-/// a state whose types still aren't known is a recursive dispatch error.
-///
-/// Inspection's use of an override is a function `T -> Str`: it is called at
-/// every instantiation of its owner, and the rest of the instance is fixed by
-/// nothing else. So a variable a requirement of that use still exposes is
-/// quantified, as one in the body of a function making the same call is.
+/// Inference has finished, so judge every repeated state it left undecided,
+/// and then every lineage that passes through a shared one.
 fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     self.settling_dispatch_repeats = true;
     defer self.settling_dispatch_repeats = false;
     if (env.deferred_static_dispatch_constraints.items().len > 0) {
         try self.checkStaticDispatchConstraints(env, true);
     }
+    try self.rejectUnsettledDispatchRepeats(env);
+    try self.settleSharedDispatches(env);
+}
+
+/// A repeated state whose types still aren't known once inference has
+/// finished is a recursive dispatch error.
+///
+/// Inspection's use of an override is a function `T -> Str`: it is called at
+/// every instantiation of its owner, and the rest of the instance is fixed by
+/// nothing else. So a variable a requirement of that use still exposes is
+/// quantified, as one in the body of a function making the same call is.
+fn rejectUnsettledDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     if (self.open_recursive_dispatches.items.len == 0) return;
     var inspect_uses: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer inspect_uses.deinit(self.gpa);
@@ -67812,7 +67819,6 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
     self.open_recursive_dispatches.clearRetainingCapacity();
-    try self.settleSharedDispatches(env);
 }
 
 fn localProcedureMethodBinding(self: *const Self, method_lookup: StaticDispatchMethodBinding) bool {
