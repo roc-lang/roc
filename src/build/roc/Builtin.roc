@@ -3433,7 +3433,7 @@ Builtin :: [].{
 				Iter.{
 					len_if_known: match remaining_first.len_if_known {
 						Ok(first_len) => match remaining_second.len_if_known {
-							Ok(second_len) => if second_len > 18446744073709551615.U64.minus_wrap(first_len) {
+							Ok(second_len) => if second_len > (18446744073709551615.U64).minus_wrap(first_len) {
 								Err(Unknown)
 							} else {
 								Ok(first_len.plus_wrap(second_len))
