@@ -180,6 +180,11 @@ const Extractor = struct {
     /// All `.self` named-reference paths seen in public signatures, for the
     /// closure check. Slices are arena-owned.
     self_refs: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Set while `derivedNeeds` converts what a derived method needs, which
+    /// names types that need not themselves be public. Aliases are then seen
+    /// through, a type of any package may be named, and a new variable is a
+    /// backing variable.
+    converting_needs: bool = false,
 
     const RenamingAlias = struct {
         input: usize,
@@ -390,14 +395,6 @@ const Extractor = struct {
         var seen_paths = std.StringHashMapUnmanaged(void).empty;
         defer seen_paths.deinit(self.gpa);
 
-        // The type declarations that ask the compiler to derive a method.
-        var deriving_decls = collections.DenseMapUnmanaged(can.CIR.Statement.Idx, void).empty;
-        defer deriving_decls.deinit(self.gpa);
-        for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
-            const expr = module_env.store.getExpr(module_env.store.getDef(def_idx).expr);
-            if (expr == .e_derived_method) try deriving_decls.put(self.gpa, expr.e_derived_method.owner, {});
-        }
-
         // Type declaration statements (nominal and alias, including nested
         // associated types—their names are already dotted).
         const stmts_slice = module_env.store.sliceStatements(module_env.all_statements);
@@ -430,11 +427,7 @@ const Extractor = struct {
                 return self.fail(.unpublished_public_type, "exposed type declaration has no published checked root");
 
             const non_exhaustive = stmt == .s_nominal_decl and stmt.s_nominal_decl.is_non_exhaustive;
-            var kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
-            switch (kind) {
-                .nominal => |*nominal| nominal.derives_methods = deriving_decls.contains(stmt_idx),
-                .value, .alias => {},
-            }
+            const kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
             try self.api.addItem(module_index, .{ .path = path, .kind = kind });
         }
 
@@ -456,6 +449,12 @@ const Extractor = struct {
             const gop = try seen_paths.getOrPut(self.gpa, path);
             if (gop.found_existing) continue;
 
+            if (module_env.store.exprAs(def.expr, .e_derived_method)) |derived| {
+                const needs = try self.derivedNeeds(input, def_idx, derived.owner);
+                try self.api.addItem(module_index, .{ .path = path, .kind = .{ .derived = needs } });
+                continue;
+            }
+
             const root = view.sourceTypeRoot(ModuleEnv.varFrom(def_idx)) orelse
                 return self.fail(.unpublished_public_type, "public value has no published checked type");
 
@@ -464,6 +463,145 @@ const Extractor = struct {
             const ty = try self.convertType(&view, names, root, &memo);
             try self.api.addItem(module_index, .{ .path = path, .kind = .{ .value = ty } });
         }
+    }
+
+    /// What the compiler-derived method `def_idx` of the type `owner` needs, as
+    /// checking recorded it (design.md "Derived Method Needs").
+    fn derivedNeeds(
+        self: *Extractor,
+        input: ModuleInput,
+        def_idx: can.CIR.Def.Idx,
+        owner: can.CIR.Statement.Idx,
+    ) ExtractError!PackageApi.Derived {
+        const module_env = input.module_env;
+        const view = input.artifact.typesView();
+        const names = &input.artifact.canonical_names;
+        const entry = module_env.derivedMethodNeeds(def_idx) orelse
+            return self.fail(.unpublished_public_type, "derived method has no published needs");
+        if (!entry.isAvailable()) return .unavailable;
+
+        const owner_root = view.sourceTypeRoot(ModuleEnv.varFrom(owner)) orelse
+            return self.fail(.unpublished_public_type, "type with a derived method has no published checked type");
+        const owner_payload = view.payload(owner_root);
+        if (owner_payload != .nominal) {
+            return self.fail(.unpublished_public_type, "type with a derived method is not a nominal type");
+        }
+        const formals = owner_payload.nominal.args;
+        const root = view.sourceTypeRoot(entry.rootVar()) orelse
+            return self.fail(.unpublished_public_type, "derived method's needs have no published checked type");
+        const root_payload = view.payload(root);
+        if (root_payload != .function) {
+            return self.fail(.unpublished_public_type, "derived method's needs are not published as a function type");
+        }
+
+        std.debug.assert(!self.converting_needs);
+        self.converting_needs = true;
+        defer self.converting_needs = false;
+        const alloc = self.api.allocator();
+        const parameters = root_payload.function.args[0..entry.parameters_len];
+        var types = root_payload.function.args[entry.parameters_len..];
+        var memo = ConvertMemo.empty;
+        defer memo.deinit(self.gpa);
+        var needs = std.ArrayListUnmanaged(PackageApi.Need).empty;
+        var payloads = std.ArrayListUnmanaged(PackageApi.TypeText).empty;
+
+        // The variables a caller chooses are numbered by position. One that is
+        // no variable, or is an earlier one, is fixed by the derivation.
+        const FixedParameter = struct { variable: PackageApi.TypeId, required: PackageApi.TypeId };
+        var fixed = std.ArrayListUnmanaged(FixedParameter).empty;
+        for (parameters, 0..) |parameter, index| {
+            const variable: PackageApi.Variable = .{
+                .index = @intCast(index),
+                .display_name = try self.parameterName(&view, formals, index),
+            };
+            const seen = memo.contains(parameter);
+            const id = try self.convertType(&view, names, parameter, &memo);
+            const ty = self.api.getType(id);
+            if (!seen and ty.* == .variable) {
+                ty.* = .{ .variable = variable };
+            } else {
+                try fixed.append(alloc, .{ .variable = try self.api.addType(.{ .variable = variable }), .required = id });
+            }
+        }
+        for (fixed.items) |parameter| {
+            const variable = try self.api.describeTypes(&.{parameter.variable});
+            const required = try self.api.describeTypes(&.{parameter.required});
+            try needs.append(alloc, .{
+                .method = try std.fmt.allocPrint(alloc, "is {s}", .{variable.canonical}),
+                .signature = required.canonical,
+                .rendered = try std.fmt.allocPrint(alloc, "{s} is {s}", .{ variable.rendered, required.rendered }),
+            });
+        }
+
+        for (module_env.derivedMethodNeedItems(entry)) |need| {
+            const subject = try self.api.describeTypes(&.{try self.convertType(&view, names, types[0], &memo)});
+            types = types[1..];
+            const callable: ?PackageApi.TypeText = if (need.kind().hasCallable()) callable: {
+                const id = try self.convertType(&view, names, types[0], &memo);
+                types = types[1..];
+                break :callable try self.api.describeTypes(&.{id});
+            } else null;
+            const role = switch (need.kind()) {
+                .method, .format => "",
+                .dict_key => "Dict key ",
+                .payload => {
+                    try payloads.append(alloc, subject);
+                    continue;
+                },
+                .payload_row => {
+                    try payloads.append(alloc, .{
+                        .canonical = try std.fmt.allocPrint(alloc, "(row {s})", .{subject.canonical}),
+                        .rendered = try std.fmt.allocPrint(alloc, "..{s}", .{subject.rendered}),
+                    });
+                    continue;
+                },
+            };
+            const method = module_env.getIdentText(need.method());
+            const name = try std.fmt.allocPrint(alloc, "{s}{s}.{s}", .{ role, subject.rendered, method });
+            try needs.append(alloc, .{
+                .method = try std.fmt.allocPrint(alloc, "{s}{s} {s}", .{ role, subject.canonical, method }),
+                .signature = if (callable) |text| text.canonical else null,
+                .rendered = if (callable) |text| try std.fmt.allocPrint(alloc, "{s} : {s}", .{ name, text.rendered }) else name,
+            });
+        }
+        std.debug.assert(types.len == 0);
+
+        // The order and repetition of the needs follow the backing's own
+        // order, which no caller can see, so neither is kept.
+        if (payloads.items.len > 0) {
+            std.debug.assert(needs.items.len == 0);
+            std.mem.sort(PackageApi.TypeText, payloads.items, {}, PackageApi.TypeText.lessThan);
+            return .{ .payloads = payloads.items };
+        }
+        std.mem.sort(PackageApi.Need, needs.items, {}, PackageApi.Need.lessThan);
+        var kept: usize = 0;
+        for (needs.items) |need| {
+            // Of one method's needs, those that state its type sort first and
+            // state all that one without a type does.
+            const repeats = kept > 0 and std.mem.eql(u8, needs.items[kept - 1].method, need.method) and
+                (need.signature == null or std.mem.eql(u8, needs.items[kept - 1].signature.?, need.signature.?));
+            if (repeats) continue;
+            needs.items[kept] = need;
+            kept += 1;
+        }
+        return .{ .needs = needs.items[0..kept] };
+    }
+
+    /// The name shown for a derived method's parameter `index`: its type's
+    /// declared parameters come first, then a codec's own three.
+    fn parameterName(
+        self: *Extractor,
+        view: *const CheckedTypeStoreView,
+        formals: []const CheckedTypeId,
+        index: usize,
+    ) ExtractError!?[]const u8 {
+        if (index >= formals.len) {
+            return ([_][]const u8{ "encoding", "state", "err" })[index - formals.len];
+        }
+        return switch (view.payload(formals[index])) {
+            .flex, .rigid => |variable| if (variable.name) |name| try self.api.allocator().dupe(u8, name) else null,
+            .pending, .field_kind, .err, .alias, .nominal, .record, .tuple, .function, .empty_record, .tag_union, .empty_tag_union => self.fail(.unpublished_public_type, "type parameter is not published as a type variable"),
+        };
     }
 
     /// Build the item kind for an exposed type declaration from its published
@@ -553,7 +691,10 @@ const Extractor = struct {
                 // constraint signature that mentions its own variable
                 // terminates.
                 const display_name = if (variable.name) |name| try alloc.dupe(u8, name) else null;
-                const api_id = try self.api.addType(.{ .variable = .{ .display_name = display_name } });
+                const api_id = if (self.converting_needs)
+                    try self.addBackingVariable(display_name)
+                else
+                    try self.api.addType(.{ .variable = .{ .display_name = display_name } });
                 try memo.put(self.gpa, id, api_id);
                 const constraints = try alloc.alloc(PackageApi.Constraint, variable.constraints.len());
                 for (0..variable.constraints.len()) |i| {
@@ -567,6 +708,11 @@ const Extractor = struct {
                 return api_id;
             },
             .alias => |alias| {
+                if (self.converting_needs) {
+                    const target = try self.convertType(view, names, alias.backing, memo);
+                    try memo.put(self.gpa, id, target);
+                    return target;
+                }
                 const api_id = try self.convertNamedType(
                     view,
                     names,
@@ -668,6 +814,14 @@ const Extractor = struct {
         }
     }
 
+    /// Add a variable for a type no caller chooses.
+    fn addBackingVariable(self: *Extractor, display_name: ?[]const u8) Allocator.Error!PackageApi.TypeId {
+        return try self.api.addType(.{ .variable = .{
+            .index = PackageApi.first_backing_variable + @as(u32, @intCast(self.api.types.items.len)),
+            .display_name = display_name,
+        } });
+    }
+
     fn convertFieldKind(
         self: *Extractor,
         view: *const CheckedTypeStoreView,
@@ -678,7 +832,8 @@ const Extractor = struct {
         return switch (kind.tag) {
             .required => .required,
             .optional => .optional,
-            .defaulted => .{ .defaulted = try self.defaultLiteralSource(names, kind) },
+            // Only a public field's default is part of what consumers see.
+            .defaulted => .{ .defaulted = if (self.converting_needs) "" else try self.defaultLiteralSource(names, kind) },
             .undetermined => blk: {
                 const checked_var = kind.undeterminedVariable() orelse
                     return self.fail(.unpublished_public_type, "generalized record field kind has no published presence variable");
@@ -775,7 +930,12 @@ const Extractor = struct {
                     .major = external.major,
                     .minor = external.minor,
                 } },
-                .unstable => |spec| return self.fail(.unstable_dependency_in_public_api, spec),
+                // A path dependency's source is part of the package, so what
+                // a derived method reaches in one is this package's own.
+                .unstable => |spec| if (self.converting_needs)
+                    .self
+                else
+                    return self.fail(.unstable_dependency_in_public_api, spec),
             };
         } else {
             const origin_hex = std.fmt.bytesToHex(origin_hash.*, .lower);
@@ -795,7 +955,7 @@ const Extractor = struct {
             public_path
         else
             try qualifiedPath(alloc, origin, path_module, type_name);
-        if (origin == .self) {
+        if (origin == .self and !self.converting_needs) {
             try self.self_refs.put(self.api.allocator(), path, {});
         }
 

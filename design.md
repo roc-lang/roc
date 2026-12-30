@@ -6064,7 +6064,9 @@ declaration is transparent with the same parameters and lists every tag the
 old one listed with the same payload (`PackageApi.keepsNonExhaustiveTags`):
 it may add tags, and it may drop its `..`, since by the invariant above no
 accepted consumer depends on the exact tags, and with the `..` gone a
-consumer's default branches only become redundant, which warns. Adding a
+consumer's default branches only become redundant, which warns. What an added
+tag makes the type's derived methods need is a change to those methods
+("Derived Methods In Package APIs"). Adding a
 `..` is major, since every consumer's match without a default branch stops
 being accepted, and so is every other change. Docs render the backing with
 its `..`.
@@ -6083,6 +6085,91 @@ diagnostic), `src/bump/test/diff_test.zig`, the snapshots
 `test/snapshots/docs_non_exhaustive_nominal.md`, and the CLI specs on
 `test/cli/NonExhaustiveNominalCompileTime.roc`,
 `test/cli/NonExhaustiveNominalRuntime.roc`, and `test/bump/*exhaustive*`.
+
+## Derived Methods In Package APIs
+
+A method declared `encoder_for : _` has no written type, yet a use of it is
+accepted only when the types the caller chose have the methods the derived
+code calls. `roc bump` therefore records what a derived method needs, not
+only that it exists. This is the one way an opaque type's backing reaches its
+package's API: the needs are recorded, and the backing is not.
+
+The checker publishes the needs with the module (Derived Method Needs), and
+`roc bump` only reads and describes them, so it holds no derivation rule of
+its own. They come out as follows.
+
+- `is_eq` and `to_hash` need the same method of every parameter, whether or
+  not the backing stores one, and of every part of the backing.
+- `encoder_for` and `parser_for` need the same method of each parameter the
+  backing stores, `is_eq` and `to_hash` of one that a parsed `Set` or `Dict`
+  is keyed by, and of the format each method the codec protocol calls for the
+  backing's shapes (`encode_list` for a `List`). The format is a type the
+  caller chooses too, and formats that omit methods are allowed, so a backing
+  that gains a shape no earlier one had needs something new of callers.
+- A nominal type in the backing contributes what its own method needs: its
+  backing's needs when the method is derived, and what the signature's
+  `where` clauses require when it is written out. A declared signature can
+  also fix a parameter or the format to one type, which is itself a need.
+- `map` and `map!` record the payload types, since which payload they map
+  follows from all of them at each use's arguments.
+- A backing that no caller can satisfy, such as one holding a function under
+  `is_eq`, makes the method unavailable.
+
+A derived method is a dispatch and never a value, so needing less breaks no
+caller. Needing the same is no change, needing strictly less is minor, and
+any new need is major, as is becoming unavailable. For `map`, any difference
+in the payload types is major. A method that was unavailable had no callers,
+so whatever it becomes is at most minor. Replacing a derived method with a
+written one, or the reverse, is major. The rules are pinned in
+`src/bump/test/diff_test.zig` and the CLI specs on `test/bump/*derived*`.
+
+### Derived Method Needs
+
+A derived method is checked at each use, against the types that use supplies,
+so no use says what the declaration itself needs. The checker therefore
+derives each compiler-derived method of a top-level type once more, when the
+module is settled, at the type's own parameters
+(`Check.recordDerivedMethodNeeds`), and records what that derivation required
+in `ModuleEnv.derived_method_needs`.
+
+Only `roc bump` reads the needs, so a module records them only when the command
+asks (`ModuleEnv.derived_needs_recording`), and `roc bump` asks for the modules
+of the package it compares (`BuildEnv.record_derived_needs`). The choice is
+part of the module's canonicalized and checked cache keys, so a module checked
+both ways has two entries. Every other command records nothing and does none
+of this work.
+
+The derivation is the one a use runs, in the same functions. What differs is
+that the variables a caller chooses are open (`DerivedNeedsRun`): the type's
+parameters and, for a codec, its encoding, state and error. Where an ordinary
+derivation waits for an undecided variable or rejects it, this one requires
+the method of it (`openDerivationNeeds`), as the derivation at every use will:
+
+- a part of the type that is an open variable, or a row that ends in one,
+  gets the method as a requirement on that variable;
+- a method of an open format is recorded by name, since the codec protocol
+  gives its type;
+- a dict key that is an open variable is recorded as one, since the key's
+  type decides which of the format's key methods are called;
+- a method written with a signature is instantiated and related as always, so
+  its `where` clauses land on the open variables, or determine them.
+
+A relation can determine an open variable, or make two of them one, after the
+derivation has already met it as open. The derivation then runs again with the
+variables that are still open, until a round changes none of them. Each round
+determines or joins at least one variable, so there are at most as many rounds
+as variables, and one round is the ordinary case.
+
+The derivation runs in an instantiating probe that is always discarded
+(Probes), so it changes nothing about the module. A relation that fails in it
+reports nothing and rejects nothing: it means no caller can satisfy the
+derivation, and the method is recorded as unavailable.
+
+An entry holds one type, a function whose arguments are the parameters and
+then the types its needs name, so one root keeps everything the entry says
+through sealing and publication. Variables in it carry no constraints, because
+the needs state each one. A parameter the derivation determined appears as the
+type it became.
 
 ## Module Completion Boundary
 
@@ -15143,7 +15230,9 @@ when it begins (`ProbeMark`) is the lengths of the lists the unifier can
 grow: variables, record fields, tags, interpolation parts and metadata
 (which a nominal backing the unifier opens, or a deferred requirement
 callable it links, can copy), numeral facts, static dispatch constraints,
-folded dispatch relations and pattern-only tag copies. The baselines are
+folded dispatch relations, pattern-only tag copies, and the nominal
+declarations a scheme imported inside the probe registers, with their
+unlisted tag tails. The baselines are
 the slot and descriptor counts, and the log needs no length, since it is
 empty whenever a probe begins. While the probe is open the type store's
 free list is set aside, so every class created is appended, and the
@@ -15166,10 +15255,10 @@ it has one. A site whose probe holds one relation, or that relates first
 and then reads, probes again; a site whose probe holds several relations
 treats the probe as failed.
 
-Five sites instantiate schemes inside their probe (an inspect override's
+Six sites instantiate schemes inside their probe (an inspect override's
 instance, a flexible constraint's default method, a rejected call's fresh
 function type, an interpolation part's method, the constructor an owned tag
-lifts into). Such a probe (`InstantiatingProbe`) also holds the lengths of
+lifts into, and the derivation that finds what a derived method needs). Such a probe (`InstantiatingProbe`) also holds the lengths of
 the checker lists instantiation grows (`InstantiationMark`: scheme uses,
 dispatchers, open literals and the like) and truncates them when
 discarded, and sets the probe flags (`probe_depth`, `commit_probe_active`)
@@ -20822,6 +20911,11 @@ site to any family below must classify it here.
   would have copied.
 
 Other solved-graph mutations:
+
+- `findDerivedMethodNeeds`—mechanism: Derived Method Needs (above). It strips
+  the constraints of variables in the scratch type store that holds one
+  probe's copied types, never in the module's own store, whose every write
+  inside the probe is discarded with it.
 
 - `relateInferredResultPositions` and `holdResultHolesAtRank`—policy: Row
   Subsumption, "Deferred result relations". A result relation waiting for an

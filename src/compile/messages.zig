@@ -129,6 +129,10 @@ pub const ParseTask = struct {
     /// Which top-level `expect`s record their intermediate values. A
     /// canonicalization input, so the parse task's cache probe keys on it.
     expect_diagrams: ModuleEnv.ExpectDiagrams,
+    /// Whether checking records what the module's derived methods need. The
+    /// canonicalized module carries it, so the parse task's cache probe keys
+    /// on it.
+    derived_needs_recording: ModuleEnv.DerivedNeedsRecording,
     /// True only for the module the compiler was pointed at. A
     /// canonicalization input, so the parse task's cache probe keys on it.
     /// See `Can.ModuleInitContext.is_entry_module`.
@@ -161,6 +165,8 @@ pub const CanonicalizeTask = struct {
     validation: can.Can.Validation,
     /// Which top-level `expect`s record their intermediate values.
     expect_diagrams: ModuleEnv.ExpectDiagrams,
+    /// Whether checking records what the module's derived methods need.
+    derived_needs_recording: ModuleEnv.DerivedNeedsRecording,
     /// True only for the module the compiler was pointed at. Gates the
     /// `default_app` classification, and with it the synthetic `echo!` hosted
     /// lambda, so a module inside a package cannot reach the host by defining
