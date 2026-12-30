@@ -14060,6 +14060,16 @@ a value whose producer another arm's reads could force to copy, and the join
 stays as lowered. Where it can, as when inlining a helper that builds
 `Ok($list.append(x))` on one path and returns another call's result on the
 next, the join stays for the computed edge and the literal edges go around it.
+When exactly one edge is left that no constructor decides, the union join has
+nothing left to merge, so its match moves onto that edge. When several are left
+and at least one carries a computed union, each gets a match of its own, which
+reads its union and jumps to arms they all share. A tag a constant is known to
+name goes straight to its arm. The statement that switches on a call's result is then
+the call's own, which is what lets the call hand its arguments back per outcome
+("Outcome-Conditioned Argument Restitution"), and what one arm reads is dead
+across that call on the other arms. The arms are not copied, only the switch,
+one per edge. A split needs each edge to reach the join by a jump of its own, and
+each arm to use only the payload of its variant, never the union itself.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union
@@ -21545,9 +21555,12 @@ variable on its error row, instantiated fresh at every call, so a caller may
 use the result at a wider union. The checker bounds that variable
 (`DescriptorFlags.bounded_row_ext`): the body can never add a tag to the row,
 only an instantiation can. The checked module records the bound on the
-variable (`CheckedTypeVariable.bounded_row_ext`), and it is the one
-condition under which a scheme variable is SEALED: a flex tag-row tail
-that is bounded, whose row default is the empty row, and whose constraints
+variable (`CheckedTypeVariable.bounded_row_ext`). A function without an
+annotation leaves a row variable in its scheme only when its body never settled
+the row, so its body adds no tag to the row either: `parse = |s| other(s)` has
+the open error row of `other`'s result. These are the conditions under which a
+scheme variable is SEALED: a flex tag-row tail, opened by an annotation or by
+inference, whose row default is the empty row, and whose constraints
 closing the row discharges (`variableSealsToRowDefault`), and that nothing
 the worker exchanges with code outside it involves. The CheckedModule
 records each procedure template's sealed slots when it is built
@@ -21595,7 +21608,7 @@ both of its own for the same reason, so `List.get : List(a), U64 -> Try(a,
 same variable. `Held(e) := [Held(List(e))]` and `Tree(e) := [Leaf(e),
 Node(Tree(e))]` reach nothing.
 
-So a bounded variable keeps its descriptor when it occurs anywhere outside
+So a row variable keeps its descriptor when it occurs anywhere outside
 the result's conversion reach: in an argument, including a callback
 parameter's row that polarity also opens, or under a record, list, box,
 function, or unreached named-type argument in the result
@@ -21634,7 +21647,7 @@ argument. Rule 3 serves instantiation: a caller may instantiate a quantified
 row in a named type's argument at a wider row, and that is the widening a
 sealed worker's callers convert.
 
-A bounded variable also keeps its descriptor when a
+A row variable also keeps its descriptor when a
 callable the worker receives from its caller could involve it, since such a
 callable carries the caller's instantiation: a `where` requirement whose
 interface mentions the variable (the dictionary's methods), or any
@@ -21831,6 +21844,18 @@ takes part by the plan's entries for those two tags. Either
 conversion is elided when the two
 types are one or commit one layout, since a reached row's source tags are a
 subset of its destination's and equal variant counts mean equal tag sets.
+
+A worker hides which outcome a call returned from the code that called it, and a
+direct call can hand its arguments back only where its caller decides that
+outcome ("Outcome-Conditioned Argument Restitution"). So the result of a direct
+call is converted by the same switch placed right after the call instead of by a
+call to the worker (`Builder.convertRows`), and `push(s, x)?` in a function with a
+wider error row sees `push`'s own discriminant. A match on a direct call goes
+further and does not convert the result at all where its branches only test tags of
+the matched row or nothing: it switches on the value at the callee's own result
+type, and a payload a branch reads is converted to the type the branch reads it at
+(`Builder.matchCallDirectly`, `match.zig`). A branch that binds the whole value, or
+a scrutinee whose value goes to a destination, is given the converted value.
 
 A generated codec family (design.md "Dictionaries") seals in the same way.
 A family's value shape is closed, and its generated code constructs only the
@@ -30539,6 +30564,37 @@ scalarization. Rewrites invalidate this per-round inventory before the next
 collection. Neither propagation nor root lookup repeatedly walks the same long
 chain.
 
+### Record Helpers
+
+A call hides where the parts of its result came from. After `x = mk(s.a, s.b)`
+the caller cannot tell that `x.a` is the list `s.a`. Passing `x` to a procedure
+that can fail, and using `s` when it does, would then need a second reference to
+the list, and the procedure's update would copy it.
+
+After direct lowering's rewrites settle and before the bodies are compacted, one
+whole-program pass (`inline_builders.zig`) substitutes each *builder* at the
+direct calls of it, in every mode. A builder is a straight line of statements
+that ends in a return and is made only of reads of its parameters, literals,
+empty lists, at most one low-level operation, calls of other builders on values it
+was given, and records and tags each used exactly once, inside the next one built
+or as the result. Its result must be able to hold refcounted data, since nothing
+else is at stake. The bodies of the builders it calls take the place of those
+calls first. What such a call returns is a built value too, so each call makes a
+part of the result of its own, and a builder's work is bounded by its result. A
+call may not take another call's result: in a chain of helpers that each apply the
+one before twice, `f(f(x))`, the code would double with every helper while the
+result stayed the same size. A second use
+of a built value, a branch, or a second operation makes a procedure no builder.
+So do a hosted, erased or static-initializer role, a descriptor-backed result,
+and a local whose layout only a descriptor knows.
+
+A call is substituted only where its caller may depend on the callee's body: both
+are in one emission unit, the argument and result layouts match exactly, and a
+caller without a code key calls a callee without one ("Procedure Signatures And
+Edits"). A caller that has a code key is compiled again whenever a body it calls
+changes, so editing a helper still recompiles exactly the procedures that hold
+its body.
+
 ### Unread Join-Parameter Pruning
 
 Monotype lowering carries every `var` an `if` or `match` reassigns out of the
@@ -30586,6 +30642,14 @@ have an effect, fail, or diverge ends the chain and stays. The same
 non-operand reads that keep a parameter keep a definition. A written value
 that is itself a join parameter becomes a candidate for the next round, so the
 pass repeats to a fixed point. Only procedures with join parameters change.
+
+A parameter that is read, but always holds the value its join was entered with,
+is not needed either. When one jump enters the join from outside, and every other
+write of the parameter stores the parameter itself, the entering value is bound to
+the parameter's name in front of the join and the parameter leaves it. A list the
+loop only looks at is then one value inside the loop and after it, so an update
+after the loop is its last use. A parameter another join shares, or one also
+written between the entry and a jump back, stays.
 
 ### Unread Procedure-Parameter Pruning
 
@@ -30635,6 +30699,68 @@ each call's argument at its position, and every pure definition whose target
 is not live is deleted by routing its incoming edges to its successor: among
 them the definitions that only fed a removed argument and those that read a
 removed parameter.
+
+### Alias Forwarding
+
+ARC decides ownership per local. Lowering binds a local for each variable and
+for each read of one, so `w = s` followed by `step(w)` and a later use of `s`
+names one value twice, and ARC would have to find that out again before it could
+let `step` hand the value back. One whole-program pass (`forward_aliases.zig`)
+therefore gives each refcounted value one name. It runs in every mode, after
+procedure-parameter pruning and scoped value numbering.
+
+An alias is forwarded to its source when each has one definition, or the source
+is a parameter nothing writes: every read of the alias follows the source's
+definition, and nothing gives either another value in between. Join parameters
+have a write on every edge into their join, and these rules cover them:
+
+- An alias of a join parameter is a snapshot. It is forwarded only when no read
+  of it follows a write of the parameter.
+- A parameter whose every write but one stores the value it already holds merges
+  nothing. It leaves its join, and the one other write becomes its definition,
+  or an alias of the value that write moves in. A write stores the value the
+  parameter holds when it moves the parameter itself, a name of it, or a record
+  rebuilt from all of its own fields. A procedure parameter that a loop hands
+  back to itself unchanged is likewise the procedure's parameter throughout.
+- A parameter that two edges give different values stays.
+
+A record built of every field of one other record, in order, as `{ a: s.a, b:
+s.b }` is of `s`, is an alias of that record while the record holds the same
+value at the build as at each of the field reads. A write of the record or of
+what it was read out of between a read and the build keeps the build. A pure
+definition nothing reads is then deleted, and its own operands are followed in
+turn, as in "Unread Join-Parameter Pruning".
+
+#### Reads At Their Uses
+
+A field read is either a look at the field or takes the field out of its record,
+and what it takes comes back only at the switch on the result of the one call it
+was taken for ("Outcome-Conditioned Argument Restitution"). One read that serves
+two calls can do neither for both. So the end of the pass (`own_reads.zig`) lets
+each use of such a value read it itself. It applies to a field of a record, and to a
+record built of such fields, when a call takes the value and one of these holds:
+
+- The call can fail, the record is used after it, and something else uses the
+  value too.
+- The call can fail, and the read stands in front of a branch some of whose paths
+  never reach it. No call would give the field back on those paths, so the read
+  could only be a look, and the call would share the list. The record must be used
+  again, or be a parameter the procedure can hand back.
+- Nothing uses the field after the call, but something between the read and the
+  call does. Only a read right before the call is then the field's last use, and
+  can take it.
+
+A use reads the field again only where the record cannot have changed since the
+first read: every statement on every path between them only reads the record's
+fields or does not touch it. Otherwise the shared read stays.
+
+A value can also go by one name inside the call's argument and by another after
+the call. In `v = s.inner`, `match step({ inner: v, n }) { ... }`, one arm may
+use `v` and the other `s.inner`. Where the argument is a record built for the
+call and one of its fields is used again after it, that value gets a single name:
+a second read of the same field of the same unchanged record takes the name of the
+first, and a read of the field out of the argument record becomes the value that
+was stored there, through as many nested records as were built for the call.
 
 ### Unread Stores
 
@@ -30690,6 +30816,97 @@ exports read their recorded slots only from their own bodies and their
 callees', so a caller's stores depend on the callee and never the other way
 around, except that what a procedure returns is followed only where every
 caller is known.
+
+A value whose layout only a descriptor knows flows through the dynamic operations
+that build, read, copy and convert it as the concrete forms do, so a
+generic helper's reads decide its callers' stores too. A store into a tag's
+payload is followed into the slots of the payload that some reader of the variant
+uses. A callee that can update only one list of a payload leaves the others as
+read, and their stores stay.
+
+The solved uses distinguish what a callee may *change*, an ownership slot some
+path of it consumes, from what it only stores or reads. The rest of the pass,
+which prepares calls whose callee can fail for ARC, needs that distinction. A
+published body-less procedure's read slots all count as changed. These steps run
+in the order below, before and after the stores themselves are rewritten.
+
+#### Decided Returns
+
+`step = |s, x| push(s.items, x)` returns what `push` returns. When `push` leaves
+its list whole it can hand it back, and `step` could then hand all of `s` back.
+On the other outcomes `step` must release the rest of `s`, and nothing in it runs
+after the call to tell the outcomes apart. So where a returned direct call can
+change part of a parameter of its caller (`decided_returns.zig`), the caller
+switches on the result's discriminant and returns the same result from each arm,
+which gives ARC a place for each. That covers an argument that is a field of a
+parameter, an argument that is a whole parameter beside another parameter the
+callee is not given, and an argument record that holds some of a parameter's
+parts. A call given every refcounted parameter whole needs no switch, because
+its callee's outcomes are its own.
+
+A call within a recursive group replaces its caller's frame, and an erased call
+the callee leaves pending is made by its caller. A switch after either would keep
+the frame, and the stack would grow with the recursion, so neither is decided.
+
+#### Early Part Reads
+
+`match push(s.pair, x) { Ok(a) => { ..s.pair, a }, Err(_) => s.pair }` gives
+`push` a record, reads its other fields once `push` succeeds, and uses it whole
+when `push` fails. The outcome that consumed the record cannot hand it back, so
+those later reads would keep the whole record, and the updated list with it,
+shared during the call. `early_part_reads.zig` moves such reads in front of the
+call. ARC then retains the parts read there, moves the record in, and gets it
+back on the failing arm.
+
+A read moves only when all of these hold:
+
+- Some other arm needs the record, or the procedure can hand its own caller the
+  parameter the record is, lies in, or is built of.
+- The callee never changes the part. A part the callee only stores in its result
+  costs one retain either way. A part it can change moves only where every arm that
+  does not need the record reads that part, since a retain is then unavoidable.
+  Where some arm reads neither, the read stays, and the callee can still update the
+  part in place on that arm's outcome.
+- The place read holds one value from in front of the call to the read. Nothing
+  writes the record, its container, or the read's target in between.
+
+Where a path that does not pass the call joins the way to a read, as when two
+calls' results lead to one arm, that path makes the read itself just before it
+joins. When the record was stored inside a record or tag built for the call, the
+reads go in front of the statement that stored it. When a longer-lived record
+is needed after the call and the argument was read out of it before a branch, the
+call reads its argument itself, so each branch takes the part and gets it back on
+its own. A dynamic record's parts are read into locals of the caller's frame.
+
+#### Outcome Rereads
+
+`match step({ a, b }) { Ok(r) => ..., Err(_) => use(a, b) }` builds a record only
+to pass it, and uses the values it was built from again when `step` fails. The
+later use keeps both lists shared while `step` runs. `outcome_rereads.zig` makes
+building the record the values' last use: each arm that uses such a value again
+first reads it back out of the record. The callee hands the record back whole on
+an outcome that leaves it untouched, so the read there is an ordinary field read
+of a live record. The same is done for a value inside a tag built for the call,
+which is read back out of the tag's payload.
+
+Only values in slots the callee can change are at stake. Once an arm needs one of
+them back, it reads every value it uses back out of the record, so that the arm
+names the record's parts one way. An arm on which every use of the value is
+reached from that arm alone reads it back into a local of its own, which then has
+one definition and whose fields ARC can take. Otherwise the arm defines the
+original local again, with the value it already has.
+
+A value can be used again through what it was read out of, as in
+`match step({ a: s.a, b: s.b }) { Ok(r) => ..., Err(_) => s }`. Each use of `s`
+on the arm is then given a record built at that use from the parts read back and
+from what `s` still holds, and each read of `s.a` reads the argument record. A
+container is rebuilt only where no other arm needs it whole around the call,
+where nothing wrote it since the part was read, and where every use of it on the arm
+can be found.
+
+Rereads run last. A step that moves or rewrites statements records the
+procedures it changed, and the pass finds their definitions again before it uses
+them.
 
 ### List.prefetched
 
@@ -31805,22 +32022,27 @@ A field read that yields no refcounted data, out of a concrete struct, is the
 same kind of read: it copies bytes of the struct's saved representation. It
 records no allocation demand and does not extend the liveness of the struct's
 units, nor of the place the struct borrows from. A field read out of a concrete
-struct yielding a closed list whose every use reads only its saved list
-descriptor representation (including through pure representation aliases) is
+struct yielding a closed list, or a struct stored inline, whose every use reads
+only its saved representation (a list's descriptor, a struct's inline bytes,
+including through pure representation aliases and further such reads) is
 likewise a representation-only read: it records no field read or allocation
 demand, copies only the struct's saved inline bytes, and cannot later be
-retained or read through its buffer. A pure alias of a concrete struct whose
+retained or read through a buffer. A struct read this way is a view with every
+refcounted slot absent, and ARC writes that residual shell on its definition and
+on each copy of it. So `r.inner.count` after a call that consumed `r` reads a
+number the caller still has, and does not keep `r`'s lists. A pure alias of a concrete struct whose
 every use is such a read is a representation alias, exactly as a list
 descriptor alias is, and it carries its source's residual shell. So
 `props = state.props` followed by a call consuming `state` and a later read of
 `props.wide` hands `state` to the call without a retain, and the callee updates
-its lists in place. A read of any other refcounted field, or of a list field
-with any allocation-dependent use, still needs the unit live. A dynamic
+its lists in place. A read of a tag union, a string, a box or a dynamic value, or
+of a list or struct field with any use that reaches refcounted data, still needs
+the unit live. A dynamic
 product's field reads stay ordinary reads, because releasing the product reads
 its descriptor local.
 
 The certifier independently permits metadata reads, descriptor copies, and
-representation-only closed-list field reads out of concrete structs from bound
+representation-only list and struct field reads out of concrete structs from bound
 representations after their units move or die. For a still-live untaken field it
 preserves the field's original allocation identity; once the struct's unit or
 that field's stored unit has left, the list field binding holds only an unbacked
@@ -31985,6 +32207,11 @@ generates constraints per statement:
   demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
   lender that is already owned and never reach a parameter signature.
+  A part of a record that is read before a call and used after it is demanded
+  when the call takes the record, can hand it back, and the record is not
+  otherwise used on the outcomes that do not (`demandKeptParts`). Borrowed, the
+  part would keep the whole record in the caller, and with it every other part
+  shared with the callee. Demanded, it retains itself alone.
   A borrowed call result that lends a part of its argument is demanded where
   lending would keep the argument's other parts shared (`demandLentParts`).
   `kept = get_ys(s)` lends one list of the record `s`, but the caller sees only
@@ -33046,15 +33273,17 @@ demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
 
 A borrowed position of a procedure that can hand it back is owned by the base
-signature when the components the body consumes out of it hold every unit of it,
-even though they do so only on some returning paths. `push`, whose `Ok({ items:
-queue.items.append(x), used })` consumes the record's only list and whose
-`Err(Full)` leaves the record alone, owns `queue`. On a consuming path the
-borrowed base would retain each component where the owned body takes it, so the
-two conventions cost a caller that keeps its argument the same retains. On an
-untouched path the owned body hands the parameter back (Outcome-Conditioned
-Argument Restitution), so `push(q, x) ?? q` moves `q` in and gets it back
-instead of retaining it, and the update happens in place. Restitution names only
+signature when the body consumes some component of it, even though it does so only
+on some returning paths. `push`, whose `Ok({ items: queue.items.append(x), used
+})` consumes a list of the record and whose `Err(Full)` leaves the record alone,
+owns `queue`. On a consuming path the borrowed base would retain the component
+where the owned body takes it, so an update would always copy. On an untouched
+path the owned body hands the parameter back (Outcome-Conditioned Argument
+Restitution), so `push(q, x) ?? q` moves `q` in and gets it back instead of
+retaining it, and the update happens in place. A component the body consumes
+nowhere costs the caller nothing on that path either: the caller reads what it
+still needs of the record before the call ("Early Part Reads"), and the body
+releases the rest. Restitution names only
 owned positions, so the borrowed base would never offer it. The rule is part of
 the borrow solve, not of dismantling: owning the parameter is a demand on it
 like any other, so the callers' arguments, and the merged borrows they pass, are
@@ -33073,9 +33302,7 @@ base, and its owned variant takes the fields. The rows come from the solver that
 later commits them, and a parameter it once finds untouched on no outcome stays
 so, since demands only add consumptions. Components are counted through nested
 products and through the payload of a tag union, whose variant's components hold
-the union's one unit when they hold every unit of that payload. A parameter with
-a component nothing consumes keeps its solved mode, because owning it would take
-a unit from a caller that uses that component itself (Borrowed Read Slots).
+the union's one unit when they hold every unit of that payload.
 
 A borrowed position the procedure returns whole, under any name, is owned by
 the base signature when some caller consumes the result, or when another
@@ -33269,10 +33496,9 @@ position is not demanded: it stays a borrow of whatever it was read out of, and
 the call takes from there only the units the procedure reads
 (`Solution.ownsConsumedParts`, Borrowed Read Slots). The caller keeps the units
 of the rest, and retains the parts it reads again, where it passes the argument
-("Field Takes From Dying Aggregates"). When the parts the procedure consumes
-hold every unit of the record and some outcome leaves the record untouched, the
-argument is demanded whole instead, since the procedure then hands it back whole
-(`demandHandedBackParams`). The policy is explicit input to ARC and does not
+("Field Takes From Dying Aggregates"). When some outcome leaves the record
+untouched, the argument is demanded whole instead, since the procedure then hands
+it back whole (`demandHandedBackParams`). The policy is explicit input to ARC and does not
 depend on cache hits, source locations or code keys.
 
 ### Procedure Signatures And Edits
@@ -33395,8 +33621,8 @@ capability retains every outcome row, including zero masks on consuming paths.
 The initial closed capability is deliberately exact and total. It applies only
 to a direct Roc procedure whose result is a multi-variant RC-bearing tag union or
 descriptor-backed result storage, whose every normal return is reached with one
-statically known tag-constructor discriminant for the current binding of the
-returned local, and whose ownership-neutral
+statically known discriminant for the current binding of the returned local ("What
+Says Which Outcome It Is" below), and whose ownership-neutral
 control-flow graph can account mechanically for every ownership-moving
 statement on every path. The solver propagates one bit per represented owned
 entry parameter. A consuming call position, ownership-transferring low-level argument,
@@ -33423,6 +33649,9 @@ When every outcome's paths move a component, no outcome hands the container
 back: a caller that uses it again retains it, and any other caller gives the
 callee the only unit of each component, so a list taken out of the container is
 updated in place.
+Consuming a value again on a path that already spent its unit is no second
+transfer: the later consumption retains a unit of its own, and the entry unit
+stays spent.
 Same-value bindings preserve this transfer identity: a pure alias, a list
 reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
 view, whose owned unit retains through the match source, so moving the capture
@@ -33439,8 +33668,7 @@ owns every argument record it passes, as a direct call whose every position
 is owned does: the erased ABI gives the callee no borrowed argument. An entry
 parameter named in either place, directly or through its same-value bindings,
 is spent on that path whether emission moves its unit into the callee or the
-call borrows it until a later release, and one consumed again on the path is
-rejected as any second consumption is. Thus
+call borrows it until a later release. Thus
 `List.update`, whose success path calls its function argument by an erased
 call under `.boxy`, solves the same rows as its specialized instances:
 success spends the list and the function, and the out-of-range failure
@@ -33455,9 +33683,10 @@ module statement id.
 
 The analysis is a polynomial product of independent finite resource states, not
 an enumeration of parameter subsets. For each represented entry parameter
-`p`, it solves the two-point ownership row `present_p < spent_p` over
-`(statement, known-result-discriminant)`: a consumption changes `present_p` to
-`spent_p`, a second consumption rejects the capability, and control-flow joins
+`p`, it solves an ownership row over `(statement, known-result-discriminant)`
+whose states are `present_p`, `components_spent_p` (a value read out of it moved),
+`carried_p` (a record built here holds its unit, "Records Made Of Parameters"
+below) and `spent_p`. A consumption moves the row forward, and control-flow joins
 meet the row independently for `p`. Outcome masks are assembled only after all
 parameter rows converge. The result-discriminant witness is one shared finite
 control state; it is never multiplied by a full parameter subset. Complexity is
@@ -33474,14 +33703,27 @@ however many locals the procedure returns. A `ret`, or a jump to one, has a
 witness only when the witness names the local it returns. A descriptor-backed
 result has one storage local, so every `ret` of such a procedure names it.
 
-Every write to the witnessed local first kills the current witness; only an
-`assign_tag` or a `dyn.tag` with an immediate discriminant to a returned local
-establishes a replacement. A fixed tag row has the same
-label-ordered discriminants at every instantiation, even if a payload needs a
-descriptor. Lowering emits those indices directly; when the row itself is
-open, a table-supplied index proves no outcome. Thus an
-alias, `set_local`, call result, store, or other rebind between tag construction
-and return rejects the capability rather than reusing stale tag information.
+#### What Says Which Outcome It Is
+
+Every write to the witnessed local first kills the current witness. These
+statements, writing a returned local, establish a replacement:
+
+- An `assign_tag`, or a `dyn.tag` with an immediate discriminant. A fixed tag row
+  has the same label-ordered discriminants at every instantiation, even if a
+  payload needs a descriptor. Lowering emits those indices directly; when the row
+  itself is open, a table-supplied index proves no outcome.
+- A read of a constant stored in static data. A stored tag union names its root
+  discriminant (`LIR.StaticDataLiteral.facts`), recorded when the value's image is
+  written, so whether `Err(Full)` is built in place or read from static data makes
+  no difference.
+- A pure alias or `set_local` of a value the witness names. When the statement
+  cloner copies a procedure body for a caller, the copied result keeps the tag it
+  was built with.
+- The result of a direct call, on the arms of the switch on its discriminant
+  that stand for exactly one outcome.
+
+Any other rebind between the construction and the return rejects the capability
+rather than reusing stale tag information.
 The initial join rule carries a known witness only across a jump whose body is
 the exact `ret` of the witnessed local; any other join-carried witness is
 unsupported. The capability is rejected as a whole, rather than weakened or
@@ -33494,6 +33736,83 @@ ordinary unconditional owned convention. This is a closed ARC capability boundar
 for the staged feature, not a fallback that later stages may compensate for.
 Expanding the boundary requires declaring the additional transfer equation
 here first and pinning both its accepted and rejected cases with tests.
+
+#### Chains Of Procedures
+
+A procedure that passes its parameter to another that can fail gets it back on
+the callee's failing outcomes, and can hand it on. The solver therefore visits
+callees before their callers and reads the rows a callee already has. A direct
+call spends an argument as before. What follows the call decides what comes back:
+
+- When the call's result feeds a switch on its discriminant, the arm for an
+  outcome whose row carries the argument puts it back into the state it had before
+  the call: `present`, or `carried` when the argument was a record built here. An
+  arm several outcomes reach puts back what all of them carry.
+- When the call's result is returned as it is, the callee's outcomes are the
+  procedure's own. Each outcome hands back what the callee's row for it carries,
+  and whatever else the procedure still holds must be the same on every outcome,
+  since nothing runs after the call to release it on only some. A parameter only
+  some outcomes would keep is released before the call and handed back on none.
+  ARC emits the call against the callee's outcome variant when the procedure
+  itself is emitted with its rows (`Solution.forwardsOutcome`), and against the
+  unconditional variant otherwise.
+
+Procedures that call each other solve to a fixed point from no rows, and only
+gain them. A procedure whose callee gained rows, or hands back less than it was
+given, is solved again. The rules about which caller may use a callee's rows
+(code keys, emission units, pinned signatures) apply here as they do at any call,
+because the caller's rows then depend on the callee's body. A call that replaces
+its caller's frame returns to the caller's caller, so the rows of its group are
+solved together.
+
+#### Records Made Of Parameters
+
+A procedure often gathers parameters into a record or tag for a callee, and gets
+that record back when the callee fails: `step = |a, b, x| push({ a, b }, x)`. The
+record holds the parameters' own units. Storing a parameter, a part of one, or a
+record already made of one, in a record built here moves `present` to `carried`,
+naming the record. `param_records.zig` answers which ownership slots of the
+record hold which slots of which parameter, for the solver and, separately, for
+the certifier. At a return, a `carried` parameter whose record is untouched is
+handed back.
+
+The record may hold more than parameters. Where its ownership slots can be told
+apart (a product of at most 64), a return hands back the parameter's slots and
+releases the others, and a parameter whose units lie partly in the record and
+partly still in the parameter is handed back from both places
+(`Solution.restitution_records`). Where they cannot, as in a tag union, whose
+payload lies behind one slot, the record is handed back only when it holds every
+unit of one or more parameters and no other. Parameters that share one slot are
+handed back together or not at all. A constant, an empty list, a tag with nothing
+counted in it, and a record of these hold no unit, so they stand in no
+parameter's way.
+
+A record holds a parameter's unit once. When a parameter is stored in two places,
+or stored and also passed on, one of them is a retained unit and the parameter is
+spent. A name defined twice is none the solver follows, except that reading a
+part of a record back into the name it was stored under ("Outcome Rereads") gives
+that name no new value.
+
+The callee must hand a parameter back whole. A helper with one outcome that
+updates one list of its record and another outcome that updates another leaves
+the record whole on neither, so its caller keeps a unit of what it still needs,
+and the update copies.
+
+#### What Still Copies
+
+An update copies a list exactly when the program can still ask for the list's old
+contents, or when the ownership of a value crosses a boundary with a fixed
+convention. These cases follow from that and are not gaps in the rules above:
+
+- The old contents are needed after a later failure: the first of two updates in
+  `b = xs.append(1); if check(b) Ok(b) else Err(xs)`.
+- A value is chosen among several before the call and all of them are used after
+  it.
+- A retry passes the lists it was given in each other's places, so each
+  parameter's unit lies in another parameter on the next round.
+- A helper calls a method through a dictionary. That is an erased call, which owns
+  its arguments and has no outcome rows. An unannotated helper whose method calls
+  no type decides is compiled this way when the build does not specialize it.
 
 A caller uses restitution only when its instantiated result carries RC state
 (so the certifier can track the call receipt) and the result-control relation is explicit in
@@ -33619,10 +33938,13 @@ Evaluating a call argument binds an owned pure same-value alias of the
 caller's local, so the argument and the local are distinct names for one
 ownership place. When the local stays live after the alias, the alias bind
 would ordinarily retain. It instead moves the local's unit into the alias when
-the alias is an argument of a checked direct call reached with only
-same-container aliases, non-RC field reads, and statements that do not mention
-the local in between, and that call's outcome switch restores the local's unit
-on every arm where the local is read again. The
+the alias is an argument of a checked direct call, or is stored in a record that
+is one, and the call's outcome switch restores the local's unit on every arm
+where the local is read again. Between the bind and the call there may be
+same-container aliases, borrowed field and discriminant reads whose last use comes
+before the call, statements that do not mention the local, and branches, joins and
+loops, as long as every path that goes on to read the local passes a call that
+restores it and no path takes the unit twice. The
 alias bind registers the local as the resource the refinement restores for that position, exactly
 as an ownership-complete field read registers its root, so the call's outcome
 admission sees the root receipt and selects the outcome convention. A moved
@@ -33646,10 +33968,16 @@ failure path may still use the unchanged aggregate, without manufacturing a
 second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
-requires the field-read binding's only operand read to be that direct call,
-the read to stand for no reread (Field Takes From Dying Aggregates), and the
-binding to have exactly one definition, because a binding that another path
-defines can reach the call holding a value that is not the field's.
+requires that direct call to be the only operand read of the field-read binding,
+or of a chain of names each of which only defines the next, that takes the value.
+Every other read of those names must be a look: one that neither takes nor
+retains the value, such as a field read, a discriminant read, a length, or a
+borrowed argument. A look after the call may read only the value's own bytes (a
+list's length, a number in a struct), or stand on an arm that restored the field,
+since the callee may have released the allocation. The read must stand for no
+reread (Field Takes From Dying Aggregates), and the binding must have exactly one
+definition, because a binding that another path defines can reach the call
+holding a value that is not the field's.
 While solving a container, a receipt ends the field's observations at the
 edges that restore it, so a read before the call can be the field's last. That
 holds only if the receipt's own read takes the field. When it does not, for
@@ -33683,9 +34011,10 @@ that receipt whenever revisiting the call changes whether the exact argument
 unit transfers; registrations are not an append-only side table. A switch edge
 applies only the converged active receipts, so an earlier optimistic visit
 cannot restore a unit that the final call schedule retained. Every other edge
-leaves the active place absent. Any additional
-field-read-binding use, ambiguous call position, unsupported result
-continuation, or non-owned callee position rejects this field-place capability
+leaves the active place absent. A second consuming use of the field-read binding,
+a look the call can run ahead of that reaches the allocation, an ambiguous call
+position, an unsupported result continuation, or a non-owned callee position
+rejects this field-place capability
 and keeps the unconditional schedule. Emission never rescans the call
 continuation to reconstruct the field or refinement.
 
@@ -33705,7 +34034,12 @@ each direct call it treats an owned argument as spent until the explicit result
 switch, restores it only on arms whose complete signature outcome set carries
 the bit, and rejects any intervening or non-restored use. It also verifies that
 every signature row has a reachable matching return and that every normal
-return is covered. Signature claims and caller refinement must both certify;
+return is covered. A parameter whose unit a record holds at the return is
+accepted when the record still has its own unit, nothing took the parameter's
+slots out of it, and no other unit of the parameter is left outside it. The
+certifier finds those records itself. A returned call that hands back a
+parameter is certified against the callee's rows, one outcome at a time.
+Signature claims and caller refinement must both certify;
 there is no trusted emission-side side table and no incomplete certification
 path.
 
@@ -33996,7 +34330,7 @@ and solves again; the consuming operands only grow, so this terminates, and a
 non-recursive component solves once.
 Admission of those mandatory owned variants uses the same definition-sensitive
 ownership-place query as complete payload transfers: scalar shell reads,
-representation-only list field reads, and uses after an explicit rebind do not
+representation-only field reads, and uses after an explicit rebind do not
 retain the argument's old stored units.
 A terminal crash or failed expectation observes only its explicit message
 operand; it does not implicitly use every live ownership place. A string
@@ -34945,7 +35279,7 @@ it holds:
   what its own uses do, so a helper that reads `s.lists.ys` reads one slot,
   however many records the list is nested in;
 - any other field read reads the slots of that field, except that a
-  representation-only list field read copies only the saved descriptor and reads
+  representation-only field read copies only the saved inline bytes and reads
   none. A field that can sit in a recursion box is read whole at the read, which
   goes through the box;
 - passing a followed product to a direct call reads that position's read slots,
@@ -35657,6 +35991,11 @@ of a range onto itself, an append of no items), so a flag established after
 one may describe a unique seamless slice or a list with no allocation. The
 entry measurement, `list_owned_unique`, is stricter: it answers one only for
 a uniquely owned non-slice allocation. A flag of zero states nothing.
+A chain is promoted only when some operation that changes its list has a result
+that comes back around to the loop's parameter. Where none does, every pass sees
+the list the loop was entered with, and each change happens at most once, on the
+way out. Metadata would save such a loop nothing, and transferring the entering
+list's unit would copy a list the exits still read under its outside name.
 A loop-parameter write that brings an outside list into the chain also prevents
 slack-based loop versioning: its new allocation may have less spare capacity
 than the loop head measured, even when that write measures fresh metadata.

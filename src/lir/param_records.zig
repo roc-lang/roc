@@ -79,7 +79,8 @@ const Name = struct {
         none,
         fields: LIR.LocalSpan,
         payload: struct { local: LocalId, variant_index: u32 },
-        /// It is a constant or an empty list, which holds no unit.
+        /// It is a constant, an empty list, or a tag with nothing counted in
+        /// it, which holds no unit.
         unowned,
     } = .none,
     /// The record built here that the name's value is, by the name it was
@@ -141,7 +142,15 @@ pub fn collect(
             const name = try self.nameOf(build.target);
             name.parts = .{ .fields = build.fields };
         },
-        .assign_tag => |tag| if (tag.payload) |payload| if (isCounted(counted, payload) and isCounted(counted, tag.target)) {
+        .assign_tag => |tag| if (isCounted(counted, tag.target)) {
+            const payload = tag.payload orelse {
+                (try self.nameOf(tag.target)).parts = .unowned;
+                continue;
+            };
+            if (!isCounted(counted, payload)) {
+                (try self.nameOf(tag.target)).parts = .unowned;
+                continue;
+            }
             builds_record = true;
             try self.bindings.append(self.allocator, stmt_id);
             const name = try self.nameOf(tag.target);
@@ -268,7 +277,8 @@ fn settle(
         },
         .payload => |payload| switch (self.valueOf(payload.local, gives_up)) {
             .waiting => return false,
-            .other, .unowned => holds_others = true,
+            .other => holds_others = true,
+            .unowned => {},
             // The tag has one slot for whatever it holds, so what is not all
             // of a parameter's has no slot of its own.
             .known => |value| if (value.made_of != 0) {
@@ -293,7 +303,8 @@ fn settle(
             switch (op.kind) {
                 .local => switch (self.valueOf(op.source, gives_up)) {
                     .waiting => return false,
-                    .other, .unowned => holds_others = true,
+                    .other => holds_others = true,
+                    .unowned => {},
                     .known => |value| {
                         holds_others = value.holds_others;
                         try parts.appendSlice(self.allocator, self.partsOfName(&value));
@@ -301,7 +312,8 @@ fn settle(
                 },
                 .field => switch (self.valueOf(op.source, gives_up)) {
                     .waiting => return false,
-                    .other, .unowned => holds_others = true,
+                    .other => holds_others = true,
+                    .unowned => {},
                     .known => |value| {
                         const product = ProductFields.of(store, layouts, op.source);
                         const range = if (product) |shape| fieldRange(store, layouts, shape, op.index, target) else null;
@@ -320,7 +332,8 @@ fn settle(
                 .tag_payload, .tag_payload_struct => if (self.partRead(store, op, target)) |stored| {
                     switch (self.valueOf(stored, gives_up)) {
                         .waiting => return false,
-                        .other, .unowned => holds_others = true,
+                        .other => holds_others = true,
+                        .unowned => {},
                         .known => |value| {
                             holds_others = value.holds_others;
                             try parts.appendSlice(self.allocator, self.partsOfName(&value));
@@ -358,7 +371,8 @@ fn valueOf(self: *const ParamRecords, local: LocalId, gives_up: bool) Value {
     if (name.definitions != 1) return .other;
     if (name.parts == .unowned) return .unowned;
     if (!name.is_settled) return if (gives_up) .other else .waiting;
-    return if (name.part_count == 0) .other else .{ .known = name };
+    if (name.part_count != 0) return .{ .known = name };
+    return if (name.holds_others) .other else .unowned;
 }
 
 /// The parameters `parts` hold every unit of, when that is so of each one they

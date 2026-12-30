@@ -9,10 +9,12 @@
 //! the two apart, so this pass has it switch on the result and return it from
 //! each arm, which gives ARC a place for each.
 //!
-//! The switch is added only where the callee can update a part of a parameter
-//! of the caller in place, which is what makes getting the part back worth
-//! having. A call that takes parameters or records built of them whole needs no
-//! switch: its callee's outcomes are the caller's.
+//! The switch is added where the callee can update a part of what the caller was
+//! given in place, and the caller has more than that part to hand back or
+//! release: the call takes a field of a parameter, a record that holds some of
+//! a parameter's parts, or a whole parameter beside which the caller has
+//! another. A call that takes every parameter whole needs no switch: its
+//! callee's outcomes are the caller's.
 //!
 //! A call in a recursive group replaces its caller's frame, and so does an
 //! erased call the callee may leave for its caller to make (`tail_drive.zig`).

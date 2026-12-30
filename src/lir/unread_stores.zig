@@ -743,7 +743,7 @@ const Pass = struct {
         defer calls.deinit(self.allocator);
         for (self.returned_calls.items) |site| {
             const proc: LIR.LirProcSpecId = @fromBackingInt(site.proc);
-            if (BodyClone.editableProcBody(self.store, proc) == null or !self.changesSomeOfParams(proc, site.stmt)) continue;
+            if (BodyClone.editableProcBody(self.store, proc) == null or !try self.changesSomeOfParams(proc, site.stmt)) continue;
             try calls.append(self.allocator, .{ .proc = proc, .stmt = site.stmt });
         }
         try decided_returns.run(self.allocator, self.store, self.layouts, calls.items);
@@ -751,7 +751,7 @@ const Pass = struct {
 
     /// Whether the callee of `call` may change a part of a parameter of `proc`,
     /// which holds the call, or a whole one while `proc` keeps another.
-    fn changesSomeOfParams(self: *const Pass, proc: LIR.LirProcSpecId, call: CFStmtId) bool {
+    fn changesSomeOfParams(self: *Pass, proc: LIR.LirProcSpecId, call: CFStmtId) Allocator.Error!bool {
         const assign = &self.store.getCFStmtImmediate(call).assign_call;
         const callee = self.store.getProcSpecImmediate(assign.proc);
         const callee_params = self.store.getLocalSpan(callee.args);
@@ -763,7 +763,7 @@ const Pass = struct {
             if (self.index[@backingInt(arg)] == no_entry) continue;
             if (self.paramUse(callee, position).changed == 0) continue;
             for (0..params.len) |index| {
-                switch (self.shareOf(arg, GuardedList.at(params, index))) {
+                switch (try self.shareOf(arg, GuardedList.at(params, index), self.readBy(proc, call, position))) {
                     .nothing => {},
                     .part => return true,
                     .whole => changes_param = true,
@@ -781,7 +781,7 @@ const Pass = struct {
             if (item.use.taken == 0 and !item.is_stored) continue;
             for (0..args.len) |position| {
                 const is_taken = position >= callee_params.len or self.paramUse(callee, position).taken != 0;
-                if (is_taken and self.shareOf(GuardedList.at(args, position), param) != .nothing) break;
+                if (is_taken and try self.shareOf(GuardedList.at(args, position), param, Use.everything) != .nothing) break;
             } else return true;
         }
         return false;
@@ -795,19 +795,43 @@ const Pass = struct {
         return if (param == no_entry) .whole(all) else self.entries.items[param].use;
     }
 
-    /// How much of `param` the value of `local` is, or was built of.
-    fn shareOf(self: *const Pass, local: LocalId, param: LocalId) enum { nothing, part, whole } {
+    /// The slots of `call`'s argument at `position` whose value the callee
+    /// reads, where the argument is a record built here.
+    fn readBy(self: *Pass, proc: LIR.LirProcSpecId, call: CFStmtId, position: usize) u64 {
+        const arg = GuardedList.at(self.store.getLocalSpan(self.store.getCFStmtImmediate(call).assign_call.args), position);
+        if (self.index[@backingInt(arg)] == no_entry) return Use.everything;
+        const build = self.definition((self.originOf(arg) orelse return Use.everything).value) orelse return Use.everything;
+        if (build.* != .assign_struct) return Use.everything;
+        return self.takenBy(.{ .proc = @backingInt(proc), .stmt = call, .arg = arg, .position = @intCast(position) }).read;
+    }
+
+    /// How much of `param` the value of `local` holds, as itself or in what it
+    /// was built of. Of a record built here only the slots in `read` count: the
+    /// others will hold nothing.
+    fn shareOf(self: *Pass, local: LocalId, param: LocalId, read: u64) Allocator.Error!enum { nothing, part, whole } {
         const origin = self.originOf(local) orelse return .nothing;
         if (origin.value == param) {
             if (self.defs[@backingInt(param)] != no_def) return .nothing;
-            return if (origin.is_part) .part else .whole;
+            if (origin.is_part) return .part;
+            if (read == Use.everything or self.localKind(param) != .product) return .whole;
+            const counted = try arc_read_slots.refcountedSlots(self.allocator, self.store, self.layouts, param);
+            return if (counted & ~read == 0) .whole else .part;
         }
         const build = self.definition(origin.value) orelse return .nothing;
-        if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.shareOf(payload, param) else .nothing;
+        if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.shareOf(payload, param, Use.everything) else .nothing;
         if (build.* != .assign_struct) return .nothing;
+        const product = if (self.localKind(origin.value) == .product) ProductFields.of(self.store, self.layouts, origin.value) else null;
         const fields = self.store.getLocalSpan(build.assign_struct.fields);
         for (0..fields.len) |index| {
-            const share = self.shareOf(GuardedList.at(fields, index), param);
+            const field = GuardedList.at(fields, index);
+            const within = if (product) |shape| within: {
+                const slots = self.heldSlots(field) orelse 1;
+                const shown = (read >> @intCast(shape.slotBase(@intCast(index)))) & slots;
+                // Nothing the callee reads lies in this field.
+                if (shown == 0) continue;
+                break :within if (shown == slots) Use.everything else shown;
+            } else Use.everything;
+            const share = try self.shareOf(field, param, within);
             if (share != .nothing) return share;
         }
         return .nothing;
@@ -981,7 +1005,7 @@ const Pass = struct {
         const all = self.slotsOf(self.index[@backingInt(call.arg)]);
         const slots = self.slotsGiven(assign, call.position) orelse return .whole(all);
         const used = self.paramUse(self.store.getProcSpecImmediate(assign.proc), call.position);
-        return .{ .taken = slots.read(self.store, used.taken).? & all, .changed = slots.read(self.store, used.changed).? & all, .changed_inside = used.changed_inside };
+        return .{ .read = slots.read(self.store, used.read).? & all, .taken = slots.read(self.store, used.taken).? & all, .changed = slots.read(self.store, used.changed).? & all, .changed_inside = used.changed_inside };
     }
 
     /// The uses of `count` slots of `target` from `first`.

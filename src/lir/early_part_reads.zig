@@ -24,8 +24,8 @@
 //! outcome needs the longer-lived record after then makes that read itself, so
 //! that each branch takes the part, and gets it back, on its own.
 //!
-//! The record may also be given to the call inside another built for it, as in
-//! `push({ pair: s.pair, limit }, x)`. The statement that stores it there is the
+//! The record may also be given to the call inside another record or a tag built
+//! for it, as in `push({ pair: s.pair, limit }, x)`. The statement that stores it there is the
 //! one that takes it, so its other parts are read in front of that.
 //!
 //! A read moves only where the place it reads holds one value from there to

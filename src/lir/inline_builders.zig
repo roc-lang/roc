@@ -9,11 +9,15 @@
 //! step reads as such.
 //!
 //! A builder is a straight line of statements ending in a return, made of
-//! reads of its parameters, literals, at most one operation, and records and
-//! tags each used exactly once, inside the next one built or as the result.
-//! Its work is therefore bounded by the values its call would pass and
-//! return, whatever builders it calls in turn, so substituting it never makes
-//! a chain of helpers grow faster than their results do.
+//! reads of its parameters, literals, at most one operation, calls of other
+//! builders on what it was given, and records and tags each used exactly once,
+//! inside the next one built or as the result. What a call returns is such a
+//! record, so each call makes a part of the result of its own. A builder's work
+//! is therefore bounded by its result, whatever builders it calls in turn, and
+//! substituting it never makes a chain of helpers grow faster than their
+//! results do. Passing one builder's result to another would: a chain of
+//! helpers each calling the one before twice in a row, as `f(f(x))` does,
+//! doubles with every helper while its result stays the same.
 
 const std = @import("std");
 const base = @import("base");
@@ -189,7 +193,7 @@ const Pass = struct {
                         .builder => {},
                     }
                     if (!self.fits(call.proc, call.target, call.args)) return .other;
-                    if (!try self.placeAll(call.args)) return .other;
+                    if (!self.areGiven(call.args)) return .other;
                     if (!try self.define(call.target, .built)) return .other;
                     try self.calls.append(self.allocator, stmt_id);
                     next = call.next;

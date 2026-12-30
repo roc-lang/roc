@@ -21,6 +21,11 @@
 //! no call gives it back on those paths. So a value read in front of a branch
 //! and given to a call behind it is read right before the call as well, where
 //! the record it lies in is used again or can be handed back to the caller.
+//!
+//! A value stored in a record that is built for such a call can go by one name in
+//! front of the call and by another behind it, as `v` and `s.inner` do after
+//! `v = s.inner`. It is given one name first, whether the second one reads the
+//! same field again or reads the value back out of the record built for the call.
 
 const std = @import("std");
 const collections = @import("collections");

@@ -6182,6 +6182,25 @@ fn countLocalDecrefs(
     return count;
 }
 
+/// The decrefs of `target` in the loop `loop_join` that another round can
+/// follow.
+fn countRepeatedDecrefs(
+    store: *lir.LirStore,
+    loop_join: @FieldType(LIR.CFStmt, "join"),
+    target: LIR.LocalId,
+) TestError!usize {
+    var walk = try lir.BodyClone.ReachableStmts.init(store, loop_join.body);
+    defer walk.deinit();
+
+    var count: usize = 0;
+    while (try walk.next()) |stmt_id| {
+        const stmt = store.getCFStmt(stmt_id);
+        if (stmt != .decref or stmt.decref.value != target) continue;
+        if (try containsJumpTo(store, stmt_id, loop_join.id)) count += 1;
+    }
+    return count;
+}
+
 // A loop-carried join param is only freshly owned inside the loop body when
 // every arrival to the join hands it a new unit. A record whose fields are
 // carried through a loop leaves the fields the back edge never rebinds holding
@@ -6233,11 +6252,12 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
             // The loop never reads `state.b`, so join-parameter pruning keeps
             // it out of the loop's params and it is released before entry.
             // Slack versioning adds a self-looping unchecked copy with the
-            // same params. In both versions no loop param is released in the
-            // body: `state.a` is loop-invariant and `acc` moves into the append.
+            // same params. In both versions no round releases a loop param:
+            // `state.a` is loop-invariant and `acc` moves into the append. The
+            // last round releases `acc`, whose length is all `main` reads.
             for (0..GuardedList.borrowLen(loop_params)) |index| {
                 const param = GuardedList.at(loop_params, index);
-                try std.testing.expectEqual(@as(usize, 0), try countLocalDecrefs(store, loop_join.body, param));
+                try std.testing.expectEqual(@as(usize, 0), try countRepeatedDecrefs(store, loop_join, param));
             }
         }
         try std.testing.expectEqual(@as(usize, if (promote_loop_appends) 2 else 1), loop_count);
@@ -6503,6 +6523,8 @@ fn expectStaticListIterAppendLoopAvoidsListAppendAllocation(
     try expectReachableProcShapeFieldNoGreater(allocator, &iter_optimized.lowered, &list_optimized.lowered, "list_reserve_for_append_count");
     try expectReachableProcShapeFieldNoGreater(allocator, &iter_optimized.lowered, &list_optimized.lowered, "list_append_unsafe_count");
     try expectReachableProcShapeFieldNoGreater(allocator, &iter_optimized.lowered, &list_optimized.lowered, "box_box_count");
+    // The two calls of the step that feed the loop each switch on their own
+    // result, and share the arms.
     try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "switch_count", iter_switch_count);
 }
 
@@ -7543,6 +7565,13 @@ fn localLoopStateIsSplitToTwoLeaves(shape: ProcShape) bool {
     return shape.self_call_count == 0 and
         shape.join_count >= 1 and
         shape.max_join_param_count == 2 and
+        shape.jump_count >= 2;
+}
+
+fn loopCarriesOnlyCounter(shape: ProcShape) bool {
+    return shape.self_call_count == 0 and
+        shape.join_count >= 1 and
+        shape.max_join_param_count == 1 and
         shape.jump_count >= 2;
 }
 
@@ -8734,7 +8763,7 @@ test "static record list iter append loop avoids direct-list append allocation" 
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 9);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 10);
 }
 
 test "static primitive list iter append loop avoids direct-list append allocation" {
@@ -8777,7 +8806,7 @@ test "static primitive list iter append loop avoids direct-list append allocatio
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 9);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 10);
 }
 
 /// One fused pipeline for an iterator operation on one public iterator type.
@@ -9184,7 +9213,7 @@ test "spec constr splits loop record state with opaque callable field" {
     try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithUnreadCallableIsScalarized));
 }
 
-test "spec constr splits loop record state with direct callable captures" {
+test "a loop carries no callable its record state hands on unchanged" {
     const allocator = std.testing.allocator;
     const source =
         \\State : { n : I64, f : I64 -> I64 }
@@ -9212,12 +9241,13 @@ test "spec constr splits loop record state with direct callable captures" {
     var unoptimized = try lowerModule(allocator, source, .none);
     defer unoptimized.deinit(allocator);
 
-    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
-
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsGeneric));
-    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsScalarizedUnspecialized));
+    // Every round hands on the same callable, so the loop carries only the
+    // counter.
+    for ([_]*const lir.CheckedPipeline.LoweredProgram{ &optimized.lowered, &unoptimized.lowered }) |lowered| {
+        try std.testing.expect(try reachableProcShape(allocator, lowered, loopCarriesOnlyCounter));
+        try std.testing.expect(!try reachableProcShape(allocator, lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
+        try std.testing.expect(!try reachableProcShape(allocator, lowered, whileRecordStateWithCallableCapturesIsSpecialized));
+    }
 }
 
 test "spec constr splits loop record state with returned callable captures" {
@@ -9232,7 +9262,7 @@ test "spec constr splits loop record state with returned callable captures" {
         \\    var $state = { n: start, f: make_affine(scale, offset) }
         \\
         \\    while $state.n != 0 {
-        \\        $state = { n: $state.n - 1, f: $state.f }
+        \\        $state = { n: $state.n - 1, f: make_affine($state.n, offset + $state.n) }
         \\    }
         \\
         \\    f = $state.f
@@ -9270,7 +9300,7 @@ test "spec constr splits loop record state with annotated returned callable capt
         \\    var $state = { n: start, f: make_affine(scale, offset) }
         \\
         \\    while $state.n != 0 {
-        \\        $state = { n: $state.n - 1, f: $state.f }
+        \\        $state = { n: $state.n - 1, f: make_affine($state.n, offset + $state.n) }
         \\    }
         \\
         \\    f = $state.f
@@ -10157,7 +10187,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
 
 fn bareListIterCollectLoopIsScalar(shape: ProcShape) bool {
     return shape.join_count >= 1 and
-        shape.max_join_param_count >= 4 and
+        shape.max_join_param_count == 3 and
         shape.list_get_unsafe_count >= 1 and
         shape.list_append_unsafe_count >= 1 and
         shape.erased_call_count == 0 and
@@ -10174,8 +10204,8 @@ test "bare list iter collect carries scalar list state in the loop" {
     defer optimized.deinit(allocator);
 
     // The consumer loop carries the list-iter state as scalar loop variables
-    // (length payload, list, index) plus the output list, and indexes the
-    // list directly per element. No reachable proc dispatches through the
+    // (length payload and index) plus the output list, and indexes the input
+    // list, the same one every round, directly per element. No reachable proc dispatches through the
     // erased step callable and no per-element call remains.
     try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, bareListIterCollectLoopIsScalar));
     try std.testing.expect(!try reachableIterCollectShape(allocator, &optimized.lowered, .generic));
@@ -11121,7 +11151,7 @@ test "issue 12625: a construction forwarding a closed parameter widens like its 
 test "issue 11626: a closed-row callee gets one specialization per widened caller row" {
     const allocator = std.testing.allocator;
     const source =
-        \\respond = |text| Ok(text)
+        \\respond = |text| if text == "none" Ok("nothing") else Ok(text)
         \\text_page = |text| if text == "" Err(NotFound("owned error payload longer than an inline string")) else respond("text")
         \\number_page = |text| if text == "" Err(NotFound(7.U64)) else respond("number")
         \\same_page = |text| if text == "" Err(NotFound(8.U64)) else respond("same")
@@ -12378,7 +12408,7 @@ test "field takes: a view taken whole gives up a field after its last whole use"
 // A field read twice: the first read's binding reaches `consume` after the
 // second read did. The first read is no take, so it borrows the record's
 // stored field at that later call, and the second read may not take it.
-test "field takes: a borrowed read used after a second read of its field blocks that read's take" {
+test "field takes: the last use of a field takes it whichever of its names is used" {
     const allocator = std.testing.allocator;
     const source = dying_view_record_source ++
         \\pair : Str -> { a : Tree, b : Str }
@@ -12402,7 +12432,9 @@ test "field takes: a borrowed read used after a second read of its field blocks 
 
     const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
     try std.testing.expectEqual(@as(usize, 2), counts.tag_union_reads);
-    try std.testing.expectEqual(@as(usize, 0), counts.tag_union_takes);
+    // `t` and the second `r.a` name one value. The first call borrows it, and
+    // the second, its last use, takes it out of `r`.
+    try std.testing.expectEqual(@as(usize, 1), counts.tag_union_takes);
 }
 
 /// A record whose first two fields are tag unions wrapping two lists each,

@@ -38213,7 +38213,7 @@ pub const CheckedModuleArtifact = struct {
     /// cannot observe (e.g. a semantic change to how a field is interpreted).
     /// Version 119 stores each type's identity-variable fact
     /// (`SealedVarFacts.identity_variables`, `CheckedTypeRoot.identity`).
-    const serialized_layout_version: u32 = 119;
+    const serialized_layout_version: u32 = 120;
 
     /// Comptime fingerprint of `Serialized`'s layout. It is appended to the baked
     /// builtin artifact blob and checked on load in Debug builds
@@ -45978,23 +45978,26 @@ test "root eligibility follows only stored nominal arguments through recursive d
     try std.testing.expect(try traversal.visit(parse_spec));
 }
 
-test "sealed slot batching preserves bounded eligibility and duplicate slot order" {
+test "sealed slot batching preserves row eligibility and duplicate slot order" {
     var f = SealedSlotsFixture{};
     defer f.deinit();
     const unit = try f.add(.empty_record);
     const a = try f.variable();
     const b = try f.variable();
     const rigid = try f.add(.{ .rigid = .{ .row_tail = .bounded, .row_default = .empty_tag_union } });
-    const unbounded = try f.add(.{ .flex = .{ .row_default = .empty_tag_union } });
+    const inferred = try f.add(.{ .flex = .{ .row_default = .empty_tag_union } });
     const record_row = try f.add(.{ .flex = .{ .row_tail = .bounded, .row_default = .empty_record } });
     const numeric = try f.add(.{ .flex = .{ .row_tail = .bounded, .row_default = .empty_tag_union, .numeric_default_phase = .mono_specialization } });
     const callable = try f.function(&.{unit}, unit);
     const constraints = [_]CheckedStaticDispatchConstraint{.{ .fn_name = try f.names.internMethodName("apply"), .fn_ty = callable, .origin = .method_call }};
     const constrained = try f.add(.{ .flex = .{ .row_tail = .bounded, .row_default = .empty_tag_union, .constraints = try SealedSlotsFixture.allocator.dupe(CheckedStaticDispatchConstraint, &constraints) } });
     const discharged = try f.add(.{ .flex = .{ .row_tail = .bounded, .row_default = .empty_tag_union, .row_default_discharges_constraints = true, .constraints = try SealedSlotsFixture.allocator.dupe(CheckedStaticDispatchConstraint, &constraints) } });
-    const variables = [_]CheckedTypeId{ b, a, b, rigid, unbounded, record_row, numeric, constrained, discharged };
-    try f.expectSlots(&variables, callable, &.{}, &.{ 0, 1, 2, 8 });
-    try f.expectSlots(&variables, try f.function(&.{a}, unit), &.{}, &.{ 0, 2, 8 });
+    const variables = [_]CheckedTypeId{ b, a, b, rigid, inferred, record_row, numeric, constrained, discharged };
+    try f.expectSlots(&variables, callable, &.{}, &.{ 0, 1, 2, 4, 8 });
+    try f.expectSlots(&variables, try f.function(&.{a}, unit), &.{}, &.{ 0, 2, 4, 8 });
+    // A row the definition's own type leaves open seals as one an annotation
+    // opened does, and stays where the worker is given it.
+    try f.expectSlots(&variables, try f.function(&.{inferred}, unit), &.{}, &.{ 0, 1, 2, 8 });
     try f.expectSlots(&variables, unit, &.{}, &.{});
 }
 
