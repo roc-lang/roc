@@ -304,6 +304,8 @@ test "recorded effects follow every kind of change to a random graph" {
         for (0..200) |_| {
             const mark = if (random.uintLessThan(u8, 4) == 0) store.beginProbe() else null;
             for (0..1 + random.uintLessThan(usize, 3)) |_| {
+                const unifier_entry = store.enterUnifier();
+                defer store.leaveUnifier(unifier_entry);
                 const target = vars[random.uintLessThan(usize, vars.len)];
                 const deps = [_]types.Var{ vars[random.uintLessThan(usize, vars.len)], vars[random.uintLessThan(usize, vars.len)] };
                 const content = switch (random.uintLessThan(u8, 12)) {
