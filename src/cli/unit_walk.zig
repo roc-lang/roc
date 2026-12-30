@@ -305,6 +305,11 @@ pub fn AtomWalk(comptime Kind: type) type {
         pub fn init(self: *Self) Allocator.Error!void {
             self.states = try self.gpa.alloc(?State, self.images.len);
             @memset(self.states, null);
+            // The images' shares bound the placed ones, so the table never
+            // grows during the walk.
+            var share_total: u32 = 0;
+            for (self.images) |image| share_total += @intCast(Kind.shareCount(image));
+            try self.placed_shares.ensureTotalCapacity(self.gpa, share_total);
         }
 
         pub fn deinit(self: *Self) void {
@@ -336,7 +341,7 @@ pub fn AtomWalk(comptime Kind: type) type {
             if (state.atoms[atom]) return;
             if (Kind.share(self.images[image], atom)) |shared| if (self.shares_code or !Kind.isCode(self.images[image], atom)) {
                 if (state.copies[shared.index] != null) return;
-                const placed = try self.placed_shares.getOrPut(self.gpa, shared.key);
+                const placed = self.placed_shares.getOrPutAssumeCapacity(shared.key);
                 if (!placed.found_existing) placed.value_ptr.* = .{ .image = image, .atom = atom };
                 state.copies[shared.index] = placed.value_ptr.*;
                 if (placed.found_existing) return;
