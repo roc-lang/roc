@@ -76,6 +76,8 @@ pub const ModuleInitContext = struct {
     validation: Validation = .checking,
     /// Which top-level `expect`s record their intermediate values.
     expect_diagrams: ModuleEnv.ExpectDiagrams = .effectful,
+    /// Whether checking records what this module's derived methods need.
+    derived_needs_recording: ModuleEnv.DerivedNeedsRecording = .unrecorded,
     /// Whether this file is the build's entry module: the file the compiler was
     /// pointed at, rather than a module discovered inside some package.
     ///
@@ -1073,7 +1075,10 @@ fn initInternal(
 ) std.mem.Allocator.Error!Self {
     // Use env.gpa for all allocations since internal methods use self.env.gpa
     const gpa = env.gpa;
-    if (maybe_context) |context| env.expect_diagrams = context.expect_diagrams;
+    if (maybe_context) |context| {
+        env.expect_diagrams = context.expect_diagrams;
+        env.derived_needs_recording = context.derived_needs_recording;
+    }
 
     // Create the canonicalizer with scopes
     var result = Self{

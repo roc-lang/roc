@@ -6064,7 +6064,9 @@ declaration is transparent with the same parameters and lists every tag the
 old one listed with the same payload (`PackageApi.keepsNonExhaustiveTags`):
 it may add tags, and it may drop its `..`, since by the invariant above no
 accepted consumer depends on the exact tags, and with the `..` gone a
-consumer's default branches only become redundant, which warns. Adding a
+consumer's default branches only become redundant, which warns. What an added
+tag makes the type's derived methods need is a change to those methods
+("Derived Methods In Package APIs"). Adding a
 `..` is major, since every consumer's match without a default branch stops
 being accepted, and so is every other change. Docs render the backing with
 its `..`.
@@ -6083,6 +6085,91 @@ diagnostic), `src/bump/test/diff_test.zig`, the snapshots
 `test/snapshots/docs_non_exhaustive_nominal.md`, and the CLI specs on
 `test/cli/NonExhaustiveNominalCompileTime.roc`,
 `test/cli/NonExhaustiveNominalRuntime.roc`, and `test/bump/*exhaustive*`.
+
+## Derived Methods In Package APIs
+
+A method declared `encoder_for : _` has no written type, yet a use of it is
+accepted only when the types the caller chose have the methods the derived
+code calls. `roc bump` therefore records what a derived method needs, not
+only that it exists. This is the one way an opaque type's backing reaches its
+package's API: the needs are recorded, and the backing is not.
+
+The checker publishes the needs with the module (Derived Method Needs), and
+`roc bump` only reads and describes them, so it holds no derivation rule of
+its own. They come out as follows.
+
+- `is_eq` and `to_hash` need the same method of every parameter, whether or
+  not the backing stores one, and of every part of the backing.
+- `encoder_for` and `parser_for` need the same method of each parameter the
+  backing stores, `is_eq` and `to_hash` of one that a parsed `Set` or `Dict`
+  is keyed by, and of the format each method the codec protocol calls for the
+  backing's shapes (`encode_list` for a `List`). The format is a type the
+  caller chooses too, and formats that omit methods are allowed, so a backing
+  that gains a shape no earlier one had needs something new of callers.
+- A nominal type in the backing contributes what its own method needs: its
+  backing's needs when the method is derived, and what the signature's
+  `where` clauses require when it is written out. A declared signature can
+  also fix a parameter or the format to one type, which is itself a need.
+- `map` and `map!` record the payload types, since which payload they map
+  follows from all of them at each use's arguments.
+- A backing that no caller can satisfy, such as one holding a function under
+  `is_eq`, makes the method unavailable.
+
+A derived method is a dispatch and never a value, so needing less breaks no
+caller. Needing the same is no change, needing strictly less is minor, and
+any new need is major, as is becoming unavailable. For `map`, any difference
+in the payload types is major. A method that was unavailable had no callers,
+so whatever it becomes is at most minor. Replacing a derived method with a
+written one, or the reverse, is major. The rules are pinned in
+`src/bump/test/diff_test.zig` and the CLI specs on `test/bump/*derived*`.
+
+### Derived Method Needs
+
+A derived method is checked at each use, against the types that use supplies,
+so no use says what the declaration itself needs. The checker therefore
+derives each compiler-derived method of a top-level type once more, when the
+module is settled, at the type's own parameters
+(`Check.recordDerivedMethodNeeds`), and records what that derivation required
+in `ModuleEnv.derived_method_needs`.
+
+Only `roc bump` reads the needs, so a module records them only when the command
+asks (`ModuleEnv.derived_needs_recording`), and `roc bump` asks for the modules
+of the package it compares (`BuildEnv.record_derived_needs`). The choice is
+part of the module's canonicalized and checked cache keys, so a module checked
+both ways has two entries. Every other command records nothing and does none
+of this work.
+
+The derivation is the one a use runs, in the same functions. What differs is
+that the variables a caller chooses are open (`DerivedNeedsRun`): the type's
+parameters and, for a codec, its encoding, state and error. Where an ordinary
+derivation waits for an undecided variable or rejects it, this one requires
+the method of it (`openDerivationNeeds`), as the derivation at every use will:
+
+- a part of the type that is an open variable, or a row that ends in one,
+  gets the method as a requirement on that variable;
+- a method of an open format is recorded by name, since the codec protocol
+  gives its type;
+- a dict key that is an open variable is recorded as one, since the key's
+  type decides which of the format's key methods are called;
+- a method written with a signature is instantiated and related as always, so
+  its `where` clauses land on the open variables, or determine them.
+
+A relation can determine an open variable, or make two of them one, after the
+derivation has already met it as open. The derivation then runs again with the
+variables that are still open, until a round changes none of them. Each round
+determines or joins at least one variable, so there are at most as many rounds
+as variables, and one round is the ordinary case.
+
+The derivation runs in an instantiating probe that is always discarded
+(Probes), so it changes nothing about the module. A relation that fails in it
+reports nothing and rejects nothing: it means no caller can satisfy the
+derivation, and the method is recorded as unavailable.
+
+An entry holds one type, a function whose arguments are the parameters and
+then the types its needs name, so one root keeps everything the entry says
+through sealing and publication. Variables in it carry no constraints, because
+the needs state each one. A parameter the derivation determined appears as the
+type it became.
 
 ## Module Completion Boundary
 
@@ -15094,7 +15181,9 @@ when it begins (`ProbeMark`) is the lengths of the lists the unifier can
 grow: variables, record fields, tags, interpolation parts and metadata
 (which a nominal backing the unifier opens, or a deferred requirement
 callable it links, can copy), numeral facts, static dispatch constraints,
-folded dispatch relations and pattern-only tag copies. The baselines are
+folded dispatch relations, pattern-only tag copies, and the nominal
+declarations a scheme imported inside the probe registers, with their
+unlisted tag tails. The baselines are
 the slot and descriptor counts, and the log needs no length, since it is
 empty whenever a probe begins. While the probe is open the type store's
 free list is set aside, so every class created is appended, and the
@@ -15117,10 +15206,10 @@ it has one. A site whose probe holds one relation, or that relates first
 and then reads, probes again; a site whose probe holds several relations
 treats the probe as failed.
 
-Five sites instantiate schemes inside their probe (an inspect override's
+Six sites instantiate schemes inside their probe (an inspect override's
 instance, a flexible constraint's default method, a rejected call's fresh
 function type, an interpolation part's method, the constructor an owned tag
-lifts into). Such a probe (`InstantiatingProbe`) also holds the lengths of
+lifts into, and the derivation that finds what a derived method needs). Such a probe (`InstantiatingProbe`) also holds the lengths of
 the checker lists instantiation grows (`InstantiationMark`: scheme uses,
 dispatchers, open literals and the like) and truncates them when
 discarded, and sets the probe flags (`probe_depth`, `commit_probe_active`)
@@ -15834,8 +15923,19 @@ a distinct variable identity. Raw `types.Alias` records
 `source_arg_count`: source arguments precede the hidden suffix. The reserved
 name cannot be written by a user; binding and substitution use variable
 identity, so equal generated names in different declarations never capture
-one another. Every hidden parameter is reachable from the alias backing graph,
-including source argument storage in a nested phantom alias.
+one another. Every hidden parameter of a valid alias is reachable from its
+backing graph, including source argument storage in a nested phantom alias.
+
+An invalid alias has no such guarantee: checking discards the part of a body it
+rejects (a type application with the wrong number of arguments, say), along
+with any marker standing in it, and an alias can pass a marker to a formal whose
+only occurrence was discarded. Invalid declarations are poisoned only once every
+type declaration has been generated, so another declaration can reference one
+before that. Such a reference closes the invalid declaration's markers
+(`Check.declarationMarkerBehavior`), which needs no occurrence, and records the
+referencing declaration as invalid at once, so references to it follow the same
+rule. The rest of the invalid declaration's structure is copied as usual, so the
+referencing declaration's own errors are still reported.
 
 Declaration construction gives every extensionless tag union in the alias
 body a hidden marker: whether the row opens depends on where the alias is
@@ -16118,7 +16218,8 @@ solved graph. First-visited occurrence order cannot choose a shared binder's
 meaning. Alias argument storage is not a second backing occurrence; an
 explicitly unused source formal retains its actual solely as source bookkeeping,
 with inherited polarity and no adapter reach. Every reserved rigid in a hidden
-suffix must be reached by this analysis. Nominal actual positions come from the
+suffix must be reached by this analysis; it never runs on a declaration known to
+be invalid, whose markers close without it. Nominal actual positions come from the
 same CIR declaration equations, filed only within the checker instance;
 this never traverses or opens nominal literal backing rows during instantiation.
 An actual substituted for an invariant nominal formal is visited at both
@@ -18354,6 +18455,9 @@ Relating a signature to a use, and substituting a use's bindings into a type,
 visit only the parts from which a variable, a kind variable or a closed row
 node is reachable: the type store records of each interned type whether one is
 (`Store.isBindingFree`), and a type without any is its own instantiation.
+Relating the type of a method taken by its name also visits such a part where
+the other side is a different type, since the two may be apart there (Type
+Descriptors).
 Every descriptor the body takes of a type containing such a node reads that
 input, so the position of a field or tag (`field_index`, `tag_index`) comes
 from the whole value's closed type through its nominal wrapper, and `dyn_eq`,
@@ -20780,6 +20884,11 @@ site to any family below must classify it here.
 
 Other solved-graph mutations:
 
+- `findDerivedMethodNeeds`—mechanism: Derived Method Needs (above). It strips
+  the constraints of variables in the scratch type store that holds one
+  probe's copied types, never in the module's own store, whose every write
+  inside the probe is discarded with it.
+
 - `relateInferredResultPositions` and `holdResultHolesAtRank`—policy: Row
   Subsumption, "Deferred result relations". A result relation waiting for an
   enclosing scope whose position is a `_` hole, and no position the annotation
@@ -22155,6 +22264,23 @@ a requirement on one of a body's own variables that its scopes hold no
 dictionary for, where the body composes such a nominal's descriptor over that
 variable without the override's `where` clause in scope.
 
+A method named `is_eq` or `to_hash` is still an ordinary method: it may have
+any type (`Box2(a) -> Bool`, or `W((x, y)), W((x, y)) -> Bool` on a
+`W((U64, U64, U64))`). Checking accepts a comparison or a hash only where the
+method has the operation's interface, so a method whose type is *apart* from
+that interface at the nominal's arguments is never called through the
+descriptor. Two types are apart when at some position they are functions of
+different arity, tuples of different length, or different nominal types: no
+instantiation makes them equal. The override of such a method is the
+`checked_error` crash dictionary, exactly as the override of a rejected method
+is, and so is a requirement whose dispatcher's method is apart from the
+requirement's callable. Whether a method applies can depend on the nominal's
+arguments, so lowering decides it where it instantiates the override
+(`Program.instantiateTarget`); a declaration alone cannot. `to_inspect` needs
+no such decision, since checking records which declarations are inspect
+overrides (Inspect Overrides) and inspection renders the default form of a
+type without one.
+
 A type declared in a function body may name the body's type variables in its
 backing. Its occurrences are instantiated at those variables' types as well as
 at its own arguments: the converted nominal carries the body's variables its
@@ -22186,7 +22312,10 @@ values through descriptors, never on descriptors. An override capturing such a
 descriptor is likewise distinct static data for one method: two override scopes
 merged into one descriptor agree on a nominal type when each of its methods
 enters the same procedure, and the merged scope keeps the first scope's
-callables.
+callables. They also agree where one scope holds the crash dictionary of a
+method apart from its interface: a body that composed the nominal over its own
+variables may not have been able to tell that the arguments an instantiation
+gives them set the two apart, and nothing calls the method at those arguments.
 
 #### Descriptor Demand
 
@@ -22628,10 +22757,11 @@ as checking selects targets: the method the dispatcher's owner registers,
 with that method's own requirements resolved the same way; a structural
 derivation where the owner registers none; a crashing dictionary where no
 value of the dispatcher can exist; and for a scope variable, a structural
-method over its descriptor for a method descriptors carry, or else its
-scope's dictionary, adapted from the interface its scope's requirement names
-to the requirement's callable (Sealed Result Rows). A target's scheme
-variables its callable leaves open are fixed by relating each resolved
+method over its descriptor for a method descriptors carry, required at the
+interface they carry it at (below), or else its scope's dictionary, adapted
+from the interface its scope's requirement names to the requirement's
+callable (Sealed Result Rows). A target's scheme variables its callable
+leaves open are fixed by relating each resolved
 requirement's method back to the requirement's callable. A nominal override
 is instantiated at its method's interface:
 `is_eq` at `T, T -> Bool`, `to_hash` at `T, Hasher -> Hasher` with the
@@ -31935,7 +32065,8 @@ generates constraints per statement:
   solved through its borrowed-result variant (`list_sublist`, which
   `List.drop_last` and its relatives become) checks its list only as the
   consuming form, so its list is a checked consume exactly when its result is
-  demanded; the masks are solved again after every round of demands. A procedure's
+  demanded; the masks are solved again before every round that weighs these
+  borrows. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
   argument position of a direct callee; an external procedure's mask is the
@@ -32171,7 +32302,14 @@ owned in turn, so the solver settles these demands to a fixpoint before it
 decides which returns borrow. Each round is one worklist over the bindings a
 consumed value borrows through, and a consumed parameter adds the arguments of
 the calls that may select its owned variant, so a chain of forwarding
-procedures costs one visit per binding, not one round per call. A join
+procedures costs one visit per binding, not one round per call. A demanded
+dead-lender aggregate anchors itself, which can leave a loop's join parameter
+with an anchor bound inside its own join and so make the parameter owned. A
+component borrow demanded across a uniqueness-checked consume leaves its
+lender's place, which can lead to further dead-lender demands. All of these,
+and the demand of each join parameter they leave owned, settle in the same
+fixpoint, so every value written into an owned join parameter supplies a unit
+and none still borrows from the parameter's previous value. A join
 parameter's demand flows only through the values that jumps write into it: each
 written value supplies the unit, as an owned join parameter's incoming values
 always have. A parameter the join binds directly, by an operation such as a
@@ -37502,6 +37640,9 @@ the spec is checked, the plugin's stamp is verified against the checked
 root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against
 under either strategy (`InstalledGlueSpec`).
+
+However it runs, a spec's `dbg` and failed `expect` output is written to stderr
+once the call ends, before its crash message if it crashed (`runGenerator`).
 
 However it would run, a spec with error diagnostics is refused once they are
 rendered (`checkGlueSpec`, `UnitImageGlueGenerator.prepare`): `roc glue` runs
