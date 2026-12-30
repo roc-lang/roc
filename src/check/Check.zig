@@ -1659,9 +1659,9 @@ derived_backings: std.AutoHashMapUnmanaged(DerivedBackingKey, DerivedBacking) = 
 /// Storage for `DerivedBacking.component_formals_start`: one entry for each
 /// formal of a declaration.
 derived_component_formals: std.ArrayListUnmanaged(bool) = .empty,
-/// The applications of such declarations whose components one comparison or
-/// hash derived, in derivation order, and the last one of each
-/// `DerivedApplication.Key`.
+/// The applications of declarations whose backing dispatches components
+/// (`DerivedBacking.dispatches`) that one comparison or hash derived, in
+/// derivation order, and the last one of each `DerivedApplication.Key`.
 derived_applications: std.ArrayListUnmanaged(DerivedApplication) = .empty,
 last_derived_application: std.AutoHashMapUnmanaged(DerivedApplication.Key, u32) = .empty,
 /// The closed applications whose every component comparison or hash is known
