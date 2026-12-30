@@ -32600,6 +32600,17 @@ generates constraints per statement:
   demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
   lender that is already owned and never reach a parameter signature.
+  A component borrow is demanded by the dead-lender rule as well when a unit is
+  taken out of it: an owned binding reads its value out of the component, or
+  out of a borrow through it that is not itself a component of another
+  allocation (a record item of a list whose fields a consumer takes). Left
+  borrowed, the component would hold its owned lender past the lender's own
+  last use only to have the unit retained out of it there. Owned, it is
+  retained where it is read out of the lender, the lender is released at once,
+  and the unit moves out of the component. A component whose reads take no
+  unit stays borrowed, because owning it would add a retain and a release that
+  reading it does not need. The demand stops at the component, so it changes
+  no signature and settles with the demands above.
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
   mapping is static low-level-op data, and only ARC may select from it.
@@ -32816,7 +32827,8 @@ the calls that may select its owned variant, so a chain of forwarding
 procedures costs one visit per binding, not one round per call. A demanded
 dead-lender aggregate anchors itself, which can leave a loop's join parameter
 with an anchor bound inside its own join and so make the parameter owned. A
-component borrow demanded across a uniqueness-checked consume leaves its
+component borrow demanded across a uniqueness-checked consume, or for the
+units taken out of it past its lender's last use, leaves its
 lender's place, which can lead to further dead-lender demands. All of these,
 and the demand of each join parameter they leave owned, settle in the same
 fixpoint, so every value written into an owned join parameter supplies a unit

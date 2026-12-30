@@ -1238,6 +1238,8 @@ const Solver = struct {
     /// procedure it was lifted from, so the dead-lender transfer can ask
     /// what its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
+    /// Every operation whose result is a component borrow.
+    component_lends: std.ArrayList(LenderBorrow),
     /// Every reachable operation that builds a single-unit aggregate from its
     /// operand or writes a value into a join parameter: the definitions
     /// through which a merged borrow takes a unit when it is demanded.
@@ -1351,6 +1353,7 @@ pub fn solveWithOptions(
         .param_uses = .empty,
         .binding_facts = .empty,
         .lender_borrows = .empty,
+        .component_lends = .empty,
         .merged_defs = .empty,
         .checked_consumes = .empty,
         .component_borrow = .{},
@@ -1387,6 +1390,7 @@ pub fn solveWithOptions(
         solver.param_uses.deinit(allocator);
         solver.binding_facts.deinit(allocator);
         solver.lender_borrows.deinit(allocator);
+        solver.component_lends.deinit(allocator);
         solver.merged_defs.deinit(allocator);
         solver.checked_consumes.deinit(allocator);
         solver.component_borrow.deinit(allocator);
@@ -1575,7 +1579,9 @@ pub fn solveWithOptions(
             changed.clearRetainingCapacity();
             try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
             while (changed.items.len == 0) {
-                if (!try demandDeadLenderBorrows(&solver, &binding_updates, &binding, &lender_inputs)) {
+                if (!try demandDeadLenderBorrows(&solver, &binding_updates, &binding, &lender_inputs) and
+                    !try demandDeadLenderComponents(&solver, &binding_updates, &binding))
+                {
                     // A demanded slice result makes its slice consume the
                     // list, so any demand can add checked parameters.
                     try solveCheckedParams(&solver);
@@ -5059,6 +5065,71 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
     return true;
 }
 
+/// A component borrow (an item of a list, the payload of a box) keeps its
+/// owned lender live until the last read of the component. When a unit is
+/// taken out of the component (`componentsGivingUnits`) and the lender's
+/// place is not read after some read of it, the borrow stretches the lender
+/// past its own last use, only for the unit to be retained out of it there.
+/// Each such borrow is demanded: the component is retained where it is read
+/// out of the lender, the lender is released at its own last use, and the
+/// unit moves out of the component without a retain. A component nothing
+/// takes a unit from stays borrowed, since reading it needs no count. The
+/// demand stops at the component, whose unit nobody takes from the lender.
+/// Runs one round and returns whether it demanded any borrow.
+fn demandDeadLenderComponents(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
+    if (solver.component_lends.items.len == 0) return false;
+    const allocator = solver.allocator;
+    var giving = try componentsGivingUnits(solver, binding);
+    defer giving.deinit(allocator);
+    if (giving.count() == 0) return false;
+    var demanded = std.ArrayList(u32).empty;
+    defer demanded.deinit(allocator);
+    var places = try BorrowPlaces.init(solver, binding);
+    defer places.deinit(allocator);
+    for (solver.component_lends.items) |lend| {
+        const target = solver.domain.indexOf(lend.flow.target) orelse continue;
+        if (!giving.isSet(target)) continue;
+        const lender = binding.leader[target];
+        if (binding.borrowed.isSet(lender)) continue;
+        if (binding.extrasOf(target).len != 0) continue;
+        if (!ownsOnceDemanded(solver, target)) continue;
+        if (!try places.borrowOutlivesLender(lend, lender, target)) continue;
+        solver.demand[target] = true;
+        try demanded.append(allocator, target);
+    }
+    if (demanded.items.len == 0) return false;
+    try updateBindings(solver, updates, binding, demanded.items);
+    return true;
+}
+
+/// The borrowed component borrows a unit is taken out of: an owned binding
+/// reads its value out of the component, or out of a borrow through it that
+/// is not itself a component of another allocation.
+fn componentsGivingUnits(solver: *const Solver, binding: *const BindingResult) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
+    const local_count = binding.leader.len;
+    var giving = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, local_count);
+    errdefer giving.deinit(solver.allocator);
+    var visited = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, local_count);
+    defer visited.deinit(solver.allocator);
+    for (0..local_count) |index| {
+        if (!solver.demand[index] or binding.borrowed.isSet(index) or solver.component_borrow.isSet(index)) continue;
+        var cursor: u32 = @intCast(index);
+        while (true) {
+            cursor = switch (solver.defs[cursor]) {
+                .borrow_capable => |source| source,
+                .none, .multi, .fresh, .immortal, .borrow_many => break,
+            };
+            if (visited.isSet(cursor) or !binding.borrowed.isSet(cursor)) break;
+            visited.set(cursor);
+            if (solver.component_borrow.isSet(cursor)) {
+                giving.set(cursor);
+                break;
+            }
+        }
+    }
+    return giving;
+}
+
 /// Demands each join parameter that owns its value although nothing demands
 /// it, appending it to `demanded`. An owned parameter takes a unit from every
 /// value written into it, so each of those values must be demanded too: one
@@ -5862,7 +5933,11 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 const source: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(borrow_source.?)));
                 try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = assign.target, .source = source } });
                 if (rc_effect.result_shares_args == 0) {
-                    if (solver.domain.indexOf(assign.target)) |target| solver.component_borrow.set(target);
+                    if (solver.domain.indexOf(assign.target)) |target| {
+                        solver.component_borrow.set(target);
+                        const flow: OwnershipFlow = .{ .target = assign.target, .source = source };
+                        try solver.component_lends.append(allocator, .{ .flow = flow, .stmt = current, .proc = proc_index });
+                    }
                 }
             } else {
                 try solver.binding_facts.append(allocator, .{ .fresh = assign.target });

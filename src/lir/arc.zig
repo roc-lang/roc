@@ -19018,6 +19018,100 @@ test "RC item borrow stays borrowed when its list is read after the checked cons
     try f.expectRc(fixture.elem, 0, 0, 0);
 }
 
+/// `x = list[0]; expect x; first = x.0; second = x.1`, returning both fields
+/// or reading them, and optionally reading the list at the end.
+const LateFieldTakeFixture = struct {
+    list: LIR.LocalId,
+    elem: LIR.LocalId,
+    first: LIR.LocalId,
+    second: LIR.LocalId,
+
+    fn build(f: *ArcTest, take_fields: bool, read_list_after: bool) Allocator.Error!struct { LateFieldTakeFixture, LIR.LirProcSpecId } {
+        const list_layout = try f.layouts.insertList(f.pair_list);
+        const left = try f.local(f.list_i64);
+        const right = try f.local(f.list_i64);
+        const pair = try f.local(f.pair_list);
+        const list = try f.local(list_layout);
+        const index = try f.local(.i64);
+        const elem = try f.local(f.pair_list);
+        const checkpoint = try f.local(.i64);
+        const first = try f.local(f.list_i64);
+        const second = try f.local(f.list_i64);
+        const len = try f.local(.i64);
+        const result = try f.local(f.pair_list);
+        const ret = try f.ret(if (take_fields) result else checkpoint);
+        const after = if (read_list_after) try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = len,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.span(&.{list}),
+            .next = ret,
+        } }, .test_fixture) else ret;
+        const use_fields = if (take_fields)
+            try f.assignStruct(result, &.{ first, second }, after)
+        else
+            try f.readFirstElement(first, try f.readFirstElement(second, after));
+        const read_second = try f.assignRefField(second, elem, 1, use_fields);
+        const read_first = try f.assignRefField(first, elem, 0, read_second);
+        const check = try f.expectStmt(checkpoint, read_first);
+        const checkpoint_assign = try f.assignI64(checkpoint, 1, check);
+        const get = try f.assignListGet(elem, list, index, checkpoint_assign);
+        const index_assign = try f.assignI64(index, 0, get);
+        const list_assign = try f.assignList(list, &.{pair}, index_assign);
+        const pair_assign = try f.assignStruct(pair, &.{ left, right }, list_assign);
+        const right_assign = try f.assignList(right, &.{}, pair_assign);
+        const body = try f.assignList(left, &.{}, right_assign);
+        const proc = try f.addProc(&.{}, body, if (take_fields) f.pair_list else .i64);
+        return .{ .{ .list = list, .elem = elem, .first = first, .second = second }, proc };
+    }
+};
+
+test "RC item whose fields are taken after its list's last use releases the list there" {
+    // Owning the item retains it where it is read out of the list, the
+    // list's release follows at once, and both fields move out of the item.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try LateFieldTakeFixture.build(&f, true, false);
+    try f.run();
+    try f.expectRc(fixture.list, 0, 1, 0);
+    try f.expectRc(fixture.elem, 1, 0, 0);
+    try f.expectRc(fixture.first, 0, 0, 0);
+    try f.expectRc(fixture.second, 0, 0, 0);
+    // The list's release runs before the statement between the item's read
+    // and the field takes.
+    var released = false;
+    var cursor = f.procBody();
+    while (true) {
+        const stmt = f.store.getCFStmtImmediate(cursor);
+        if (stmt.* == .expect) break;
+        if (stmt.* == .decref and stmt.decref.value == fixture.list) released = true;
+        cursor = body_clone.linearNextOrNull(stmt.*).?;
+    }
+    try testing.expect(released);
+}
+
+test "RC item whose fields are taken before its list's last use stays borrowed" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try LateFieldTakeFixture.build(&f, true, true);
+    try f.run();
+    try f.expectRc(fixture.list, 0, 1, 0);
+    try f.expectRc(fixture.elem, 0, 0, 0);
+    try f.expectRc(fixture.first, 1, 0, 0);
+    try f.expectRc(fixture.second, 1, 0, 0);
+}
+
+test "RC item whose fields are only read after its list's last use stays borrowed" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try LateFieldTakeFixture.build(&f, false, false);
+    try f.run();
+    try f.expectRc(fixture.list, 0, 1, 0);
+    try f.expectRc(fixture.elem, 0, 0, 0);
+    try f.expectRc(fixture.first, 0, 0, 0);
+    try f.expectRc(fixture.second, 0, 0, 0);
+}
+
 test "RC item borrow read after an owned slice of its list retains the item" {
     // A slice runs as its borrowing variant unless its result is owned; the
     // returned slice is, so it consumes the list at its uniqueness check,
