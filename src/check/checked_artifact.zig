@@ -3765,11 +3765,10 @@ pub const CheckedTypeRoot = struct {
 pub const CheckedRootIdentity = enum(u8) {
     /// The root, or a root it reaches, is still reserved.
     unsettled,
-    /// The root reaches no flex or rigid variable and no uncommitted tag tail.
+    /// The root reaches no flex or rigid variable and no row a use may lift.
     free,
-    /// The root reaches no flex or rigid variable, but a tag union whose
-    /// uncommitted tail a scheme quantifies, which a use may lift into a
-    /// nominal type (design.md "Uncommitted Tag Tails").
+    /// The root reaches no flex or rigid variable, but a row a use may lift
+    /// into a nominal type (`CheckedTypeStoreView.mayLift`).
     liftable,
     /// The root reaches a flex or rigid variable.
     reaches,
@@ -4940,6 +4939,33 @@ pub const CheckedTypeStoreView = struct {
         return self.sealedView().uncommittedTagTail(type_ids.asVar(id));
     }
 
+    /// Whether a use may lift the type `id` itself into a nominal type: an
+    /// anonymous row the checker closed without committing it (design.md
+    /// "Uncommitted Tag Tails"). An uncommitted record tail is an identity
+    /// variable, so a row ending in one is not told apart here.
+    pub fn mayLift(self: *const CheckedTypeStoreView, id: CheckedTypeId) bool {
+        if (!type_ids.isSynthesized(id)) return self.sealedView().mayLift(type_ids.asVar(id));
+        // A synthesized row lifts for the sealed row or tail it extends.
+        var ext = switch (self.payload(id)) {
+            .record => |record| record.ext,
+            .tag_union => |tag_union| tag_union.ext,
+            .pending, .flex, .rigid, .field_kind, .err, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union => return false,
+        };
+        while (true) {
+            const row: ?CheckedTypeId = switch (self.payload(ext)) {
+                .record => |record| record.ext,
+                .tag_union => |tag_union| tag_union.ext,
+                .empty_record, .empty_tag_union => null,
+                .pending, .flex, .rigid, .field_kind, .err, .alias, .tuple, .nominal, .function => return false,
+            };
+            if (!type_ids.isSynthesized(ext)) {
+                const var_ = type_ids.asVar(ext);
+                return if (row == null) self.sealedView().tailMayLift(var_) else self.sealedView().mayLift(var_);
+            }
+            ext = row orelse return false;
+        }
+    }
+
     /// Materialize the public read-form payload for `id`. Slice fields alias the
     /// view's pools or the module's sealed solver store; no allocation.
     pub fn payload(self: *const CheckedTypeStoreView, id: CheckedTypeId) CheckedTypePayload {
@@ -5062,8 +5088,8 @@ pub const CheckedTypeStoreView = struct {
     }
 
     /// Whether `root` is one type at every use: it reaches no flex or rigid
-    /// variable, and no tag union a use may lift into a nominal type
-    /// (design.md "Uncommitted Tag Tails"). Two occurrences of such a type
+    /// variable, and no row a use may lift into a nominal type (`mayLift`).
+    /// Two occurrences of such a type
     /// are interchangeable. A root that reaches one still reserved is not
     /// known to be.
     pub fn rootIsFixed(self: *const CheckedTypeStoreView, root: CheckedTypeId) bool {
@@ -5111,11 +5137,11 @@ pub const CheckedTypeStoreView = struct {
 
     /// Whether `left` and `right` are one checked type of this view at every
     /// use: the same id, or two types with one key that reach no identity
-    /// variable and, wherever either holds a tag union a use may lift, hold
-    /// one uncommitted tail there. A key with variables identifies a type only
+    /// variable and, wherever either holds a row a use may lift, hold one row
+    /// there. A key with variables identifies a type only
     /// together with where its variables come from, so such types are one type
-    /// only by id, and a key does not say which tail a union ends in, although
-    /// a use may lift two equal unions into two nominal types.
+    /// only by id, and a key does not say which row it reads, although a use
+    /// may lift two equal rows into two nominal types.
     pub fn sameType(self: *const CheckedTypeStoreView, left: CheckedTypeId, right: CheckedTypeId) Allocator.Error!bool {
         if (left == right) return true;
         if (!try self.equalTypes(left, right)) return false;
@@ -5444,7 +5470,7 @@ const CheckedAliasEquality = enum { named, transparent };
 fn sourceTypeIdentity(sealed: sealed_type_view.SealedTypeView, id: CheckedTypeId) CheckedRootIdentity {
     const var_ = type_ids.asVar(id);
     if (sealed.hasIdentityVariables(var_)) return .reaches;
-    return if (sealed.reachesUncommittedTagTail(var_)) .liftable else .free;
+    return if (sealed.reachesLiftableRow(var_)) .liftable else .free;
 }
 
 fn checkedTypeEqualityRoot(
@@ -5525,7 +5551,7 @@ const CheckedTypeEqlMode = enum { exact, occurrence, alpha };
 /// Compare one pair's own structure, queueing its child pairs in order.
 /// `.alpha` relates flex/rigid identities through `scratch`'s bijection;
 /// `.exact` treats distinct variable ids as distinct, and `.occurrence` also
-/// treats distinct uncommitted tag tails as distinct.
+/// treats distinct rows a use may lift as distinct.
 fn checkedTypePairEqlStep(
     comptime mode: CheckedTypeEqlMode,
     comptime aliases: CheckedAliasEquality,
@@ -5566,11 +5592,10 @@ fn checkedTypePairEqlStep(
     }
     if (try scratch.assumed.insert(.{ .left = left, .right = right })) return true;
     if (mode != .alpha and std.meta.activeTag(left_payload) != std.meta.activeTag(right_payload)) return false;
+    if (mode == .occurrence and (view.mayLift(left) or view.mayLift(right))) return false;
 
     switch (left_payload) {
-        .pending, .field_kind, .err, .empty_record => return true,
-        .empty_tag_union => return mode != .occurrence or
-            !(view.uncommittedTagTail(left) or view.uncommittedTagTail(right)),
+        .pending, .field_kind, .err, .empty_record, .empty_tag_union => return true,
         // Distinct published variable ids are distinct checker identities;
         // equality-by-id returned above handles repeated references to one.
         .flex, .rigid => switch (mode) {
@@ -6563,9 +6588,15 @@ pub const CheckedTypeStore = struct {
         else if (fold.waits and fold.reached != .reaches)
             .unsettled
         else
-            fold.reached;
+            fold.reached.max(self.ownIdentity(root));
         self.roots.items()[index].identity = identity;
         if (identity == .unsettled) self.unsettled_roots.appendAssumeCapacity(@intCast(index));
+    }
+
+    /// What a filled synthesized `root` reaches by being itself: a row that
+    /// may lift for the tail it ends in.
+    fn ownIdentity(self: *const CheckedTypeStore, root: CheckedTypeId) CheckedRootIdentity {
+        return if (self.view().mayLift(root)) .liftable else .free;
     }
 
     /// Folds the settled facts of a filled root's children.
@@ -6609,8 +6640,9 @@ pub const CheckedTypeStore = struct {
         defer pending.deinit(allocator);
         for (waiting, 0..) |index, position| {
             edges.parent = @intCast(position);
-            edges.reached = .free;
-            _ = try checkedTypeIdentityChildren(&edges, self.payload(type_ids.fromSynthesized(index)));
+            const root = type_ids.fromSynthesized(index);
+            edges.reached = self.ownIdentity(root);
+            _ = try checkedTypeIdentityChildren(&edges, self.payload(root));
             if (edges.reached != .free) {
                 reached[position] = edges.reached;
                 try pending.append(allocator, @intCast(position));
@@ -24515,9 +24547,8 @@ const EnclosingDispatchIdentity = struct {
 /// exactly one instantiation, which the closed path seals it to, and does
 /// not: its row default, or the empty tag union when it carries none, for a
 /// type variable, and `required` for an undetermined field kind's variable.
-/// An uncommitted tag tail an enclosing scheme quantifies is an input as well:
-/// each use of the scheme can lift the union that ends in it into a nominal
-/// type (design.md "Uncommitted Tag Tails").
+/// A row a use may lift is an input as well: each use of an enclosing scheme
+/// can lift it into a nominal type (design.md "Uncommitted Tag Tails").
 /// `rootContainsIdentityVariables` keeps
 /// answering the digest-identity question (is any variable reachable at
 /// all); this answers the specialization question.
@@ -24543,13 +24574,14 @@ fn callableIdentityIsSpecializationIndependent(
         switch (payload) {
             .pending => checkedArtifactInvariant("direct dispatch classification reached a pending checked type", .{}),
             .field_kind, .err, .empty_record => {},
-            .empty_tag_union => if (view.uncommittedTagTail(root)) return false,
+            .empty_tag_union => if (view.mayLift(root)) return false,
             .flex, .rigid => if (!payload.variableSealsWithoutSpecialization() or try enclosing.quantifies(root)) return false,
             .alias => |alias| {
                 try pending.appendSlice(allocator, alias.args);
                 try pending.append(allocator, alias.backing);
             },
             .record => |record| {
+                if (view.mayLift(root)) return false;
                 for (0..record.fields.len()) |field_index| {
                     const field = record.fields.get(field_index);
                     try pending.append(allocator, field.ty);
@@ -24568,6 +24600,7 @@ fn callableIdentityIsSpecializationIndependent(
                 try pending.append(allocator, function.ret);
             },
             .tag_union => |tag_union| {
+                if (view.mayLift(root)) return false;
                 for (0..tag_union.tags.len()) |tag_index| {
                     const tag = tag_union.tags.get(tag_index);
                     try pending.appendSlice(allocator, tag.args);
