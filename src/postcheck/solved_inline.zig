@@ -63,6 +63,9 @@ pub const Plan = struct {
     returns: []const bool = &.{},
     /// The calls a known value crosses, by where each is lowered.
     contexts: *const SolvedCrossing.Contexts = &.{},
+    /// Whether calls are inlined by the whole program's uses
+    /// (`Mode.wrappers`).
+    whole_program: bool = false,
 
     /// Whether `fn_id`'s inline body holds a `return`.
     pub fn bodyReturns(self: Plan, fn_id: SpecFnId) bool {
@@ -152,6 +155,7 @@ pub const OwnedPlan = struct {
     kinds: []InlineKind,
     returns: []bool,
     contexts: SolvedCrossing.Contexts,
+    whole_program: bool = false,
 
     pub fn empty(allocator: std.mem.Allocator) OwnedPlan {
         return .{ .allocator = allocator, .inline_bodies = .{}, .kinds = &.{}, .returns = &.{}, .contexts = .{} };
@@ -166,7 +170,7 @@ pub const OwnedPlan = struct {
     }
 
     pub fn view(self: *const OwnedPlan) Plan {
-        return .{ .inline_bodies = self.inline_bodies.view(), .kinds = self.kinds, .returns = self.returns, .contexts = &self.contexts };
+        return .{ .inline_bodies = self.inline_bodies.view(), .kinds = self.kinds, .returns = self.returns, .contexts = &self.contexts, .whole_program = self.whole_program };
     }
 };
 
@@ -188,6 +192,8 @@ pub fn analyze(
         .wrappers => try InlineAnalyzer.run(allocator, procedure_usage, solved, .program),
     };
     errdefer plan.deinit();
+    if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v[0] == '0') return plan;
+    plan.whole_program = true;
     plan.contexts = try SolvedCrossing.run(allocator, solved, plan.kinds, procedure_usage, calls);
     return plan;
 }

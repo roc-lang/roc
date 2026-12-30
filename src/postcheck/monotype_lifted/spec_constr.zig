@@ -12345,8 +12345,8 @@ const Cloner = struct {
         if (!self.inline_direct_requires_productivity) return .required;
         const index = self.crossingIndex();
         const experiment = @import("base").dev_diagnostics.get(.crossing_experiment);
-        const free = experiment != null and experiment.?[0] != '0' and try self.crossingSession().signatureIsCallableFree(callee);
-        if (!(free and experiment.?[0] == '2') and index.isWrapper(callee)) return .required;
+        const free = (experiment == null or experiment.?[0] != '0') and try self.crossingSession().signatureIsCallableFree(callee);
+        if (!(free and experiment != null and experiment.?[0] == '2') and index.isWrapper(callee)) return .required;
         // A callable worker's recursion stays in the worker: a residual call
         // that builds the worker's source would put the source beside the
         // worker in one lambda set, while the inlined construction
@@ -12422,7 +12422,8 @@ const Cloner = struct {
         for (frames, self.inline_stack.items[boundary..]) |*frame, active| frame.* = .{ .fn_id = active.fn_id, .call_expr = active.call_expr };
 
         const root_fn = self.crossing_root_fn;
-        const scope: InlineCrossing.Scope = if (@import("base").dev_diagnostics.get(.crossing_experiment) != null and @import("base").dev_diagnostics.get(.crossing_experiment).?[0] != '0' and try session.signatureIsCallableFree(callee)) .callable else .every;
+        const main_policy = if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| v[0] == '0' else false;
+        const scope: InlineCrossing.Scope = if (!main_policy and try session.signatureIsCallableFree(callee)) .callable else .every;
         var result_seed: ResultSeed = .{ .cloner = self, .callee = callee, .call = call };
         if (try session.resultCrosses(result_seed.oracle(), scope, root_fn, frames, expr_id)) return .inline_required;
 

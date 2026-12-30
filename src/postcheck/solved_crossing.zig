@@ -328,6 +328,7 @@ const Explorer = struct {
         if (inlines_always) return self.pushBody(fn_id, .some(call_expr), .some(body), false, copied);
         if (try self.valueCrosses(call_expr, call, callee, fn_id, body)) {
             self.growth -= try self.sizeOf(callee, body);
+            if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v.len > 1) std.debug.print("CROSS depth={d} in={d} call={d} callee={d} size={d}\n", .{ self.bodies.items.len, @backingInt(self.sourceOf(self.bodies.items[self.bodies.items.len - 1].fn_id)), @backingInt(call_expr), @backingInt(callee), try self.sizeOf(callee, body) });
             try self.contexts.crossed.put(self.allocator, fn_id, body);
             return self.pushBody(fn_id, .some(call_expr), .some(body), true, true);
         }

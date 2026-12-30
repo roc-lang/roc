@@ -8001,8 +8001,9 @@ const Lowerer = struct {
         // Scalars, enums and small strings retain their immediate representation
         // (design.md "Compile-Time Evaluation"), so optimizers see the same
         // constants and CTFE/dev consumers emit the same code. Aggregates,
-        // including empty or subsequently mutated ones, read finished data.
-        if (in_initializer or immediate) switch (candidate.value) {
+        // including empty or subsequently mutated ones, read finished data,
+        // except a tag that inlining can bring to the `match` it selects.
+        if (in_initializer or immediate or self.buildsConstantTag(layout_idx)) switch (candidate.value) {
             .runtime => |runtime| return .{ .tail = exprTask(where, target, runtime, ty, next) },
             .stored => {},
         };
@@ -8014,6 +8015,16 @@ const Lowerer = struct {
             } },
             .next = next,
         } }, where.source()) };
+    }
+
+    /// Whether a constant of layout `layout_idx` is built in place, so that a
+    /// `match` that inlining brings it to folds: the plan inlines calls by the
+    /// whole program's uses, and the constant is a tag union holding nothing
+    /// refcounted, so building it allocates nothing.
+    fn buildsConstantTag(self: *const Lowerer, layout_idx: layout.Idx) bool {
+        if (!self.inline_plan.whole_program) return false;
+        const constant = self.result.layouts.getLayout(layout_idx);
+        return constant.tag == .tag_union and !self.result.layouts.layoutContainsRefcounted(constant);
     }
 
     fn typedBoundaryStep(
