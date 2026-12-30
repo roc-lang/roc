@@ -2092,7 +2092,7 @@ test "tag case fusion inventories scale with producers and not unrelated store s
     try testing.expectEqual(small.variant_lookups + 2 * (128 - 2), repeated.variant_lookups);
 }
 
-test "tag case fusion does not recover opaque producers after descendant cloning" {
+test "tag case fusion fuses producers that descendant cloning renamed" {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
@@ -2127,15 +2127,15 @@ test "tag case fusion does not recover opaque producers after descendant cloning
     defer first.deinit(testing.allocator);
     try testing.expectEqual(inner, first.join_stmt);
     const stats = try runWithStats(&store, &layouts);
-    try testing.expectEqual(@as(usize, 1), stats.fusions);
-    try testing.expectEqual(outer_id, store.getCFStmtImmediate(outer).join.id);
-    // Renamed constructors now initialize the outer parameter through explicit
-    // transfers. Those are deliberately not recovered as literal producers.
+    // Each renamed constructor builds its tag in a local that is then moved
+    // into the outer parameter, which is still a literal edge.
+    try testing.expectEqual(@as(usize, 2), stats.fusions);
     var walk = try body_clone.ReachableStmts.init(&store, outer);
     defer walk.deinit();
     while (try walk.next()) |stmt_id| {
         const stmt = store.getCFStmt(stmt_id);
-        if (stmt == .assign_tag) try testing.expect(stmt.assign_tag.target != outer_param);
+        try testing.expect(stmt != .assign_tag);
+        if (stmt == .join) try testing.expect(stmt.join.id != outer_id);
     }
 }
 

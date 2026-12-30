@@ -3804,8 +3804,7 @@ test "escaping single-call block helper is not inlined" {
     , "helper", false);
 }
 
-test "single-use block helper with return is inlined" {
-    // An inlined `return` delivers the call's result to the code after it.
+test "single-use block helper with return is not inlined" {
     try expectInlinePlanDecision(
         \\helper : U64 -> U64
         \\helper = |x| {
@@ -3817,7 +3816,7 @@ test "single-use block helper with return is inlined" {
         \\
         \\main : U64
         \\main = helper(41)
-    , "helper", true);
+    , "helper", false);
 }
 
 test "single-use block helper with nested self-call is not inlined" {
@@ -18213,36 +18212,6 @@ test "optimized shape: a Try returned to a match at several calls is never built
         \\    $acc
         \\}
     , .{ .tags = 0, .structs = 0, .calls = 2 });
-}
-
-test "optimized shape: a helper that uses ? and has one call builds no Try" {
-    // Each `?` leaves a `return` in the helper's body, which its inlined copy
-    // delivers to the arm of the caller's `match` that its value selects.
-    try expectShapeWithin(
-        \\half : U64 -> Try(U64, [Odd(U64)])
-        \\half = |n| if n % 2 == 0 Ok(n // 2) else Err(Odd(n))
-        \\
-        \\quarter : U64 -> Try(U64, [Odd(U64)])
-        \\quarter = |n| {
-        \\    h = half(n)?
-        \\    q = half(h)?
-        \\    Ok(q.plus_wrap(h))
-        \\}
-        \\
-        \\main : U64 -> U64
-        \\main = |n| {
-        \\    var $acc = 0
-        \\    var $i = 0
-        \\    while $i < n {
-        \\        $acc = match quarter($i) {
-        \\            Ok(v) => $acc.plus_wrap(v)
-        \\            Err(Odd(k)) => $acc.bitwise_xor(k)
-        \\        }
-        \\        $i = $i + 1
-        \\    }
-        \\    $acc
-        \\}
-    , .{ .tags = 0, .structs = 0, .calls = 0 });
 }
 
 test "optimized shape: a list updated through Try-returning helpers is never shared" {

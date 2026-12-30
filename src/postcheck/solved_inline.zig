@@ -56,8 +56,9 @@ const InlineBodies = collections.OptionalIndexColumn(Lifted.ExprId);
 pub const Plan = struct {
     inline_bodies: InlineBodies.View = .{},
     kinds: []const InlineKind = &.{},
-    /// Per spec function, whether its body holds a `return`. An inlined
-    /// `return` delivers the call's result; it never leaves the caller.
+    /// Per spec function, whether its inline body holds a `return`. An
+    /// inlined `return` delivers the call's result; it never leaves the
+    /// caller.
     returns: []const bool = &.{},
     /// The calls a known value crosses, by where each is lowered.
     contexts: *const SolvedCrossing.Contexts = &.{},
@@ -65,7 +66,7 @@ pub const Plan = struct {
     /// (`Mode.wrappers`).
     whole_program: bool = false,
 
-    /// Whether `fn_id`'s body holds a `return`.
+    /// Whether `fn_id`'s inline body holds a `return`.
     pub fn bodyReturns(self: Plan, fn_id: SpecFnId) bool {
         if (self.returns.len == 0) return false;
         const index = @backingInt(fn_id);
@@ -341,7 +342,9 @@ const InlineAnalyzer = struct {
         // wrapper body holds no `return`.
         const returns = try allocator.alloc(bool, if (procedure_usage.len == 0) 0 else decisions.len);
         errdefer allocator.free(returns);
-        for (returns, 0..) |*body_returns, index| body_returns.* = procedure_usage[index].contains_return;
+        for (returns, 0..) |*body_returns, index| {
+            body_returns.* = decisions[index] == .inline_body and procedure_usage[index].contains_return;
+        }
         for (decisions, kinds, 0..) |decision, *body_kind, index| {
             switch (decision) {
                 .inline_body => |candidate| inline_bodies.set(index, candidate.body),
@@ -529,10 +532,9 @@ const InlineAnalyzer = struct {
     }
 
     const BodyShape = enum {
-        /// Every break and continue is owned by a loop inside the body. A
-        /// `return` delivers the call's result (`Plan.bodyReturns`).
+        /// No escaping return, break, or continue.
         closed,
-        /// A break or continue leaves the body.
+        /// The body can transfer control out of itself.
         open,
     };
 
@@ -552,9 +554,11 @@ const InlineAnalyzer = struct {
             children.clearRetainingCapacity();
             switch (item.child) {
                 .stmt => |stmt_id| switch (self.solved.lifted.getStmt(stmt_id)) {
-                    .let_, .expr, .expect, .dbg, .uninitialized, .return_, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
+                    .return_ => return .open,
+                    .let_, .expr, .expect, .dbg, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
                 },
                 .expr => |expr_id| switch (self.solved.lifted.getExpr(expr_id).data) {
+                    .return_ => return .open,
                     .break_, .continue_ => if (depth == 0) return .open else try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
                     .loop_ => |loop| {
                         const initial_values = self.solved.lifted.exprSpan(loop.initial_values);
@@ -613,7 +617,6 @@ const InlineAnalyzer = struct {
                     .block,
                     .join_point,
                     .jump,
-                    .return_,
                     .if_initialized_payload,
                     .try_sequence,
                     .try_record_sequence,
