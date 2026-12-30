@@ -732,7 +732,7 @@ pub const Evaluation = struct {
             .desc => return,
             .callable, .table, .node, .zero, .int => invariant("a type table's descriptor word is not a descriptor"),
         };
-        for (self.program.static_descs.scopeEntries(scope)) |entry| try mergeEntry(self.allocator, &self.program.static_descs, entries, entry);
+        for (self.program.static_descs.scopeEntries(scope)) |entry| try mergeEntry(self.allocator, self.program, entries, entry);
     }
 
     /// The variables of the worker's scope that `ty` and the nominal types
@@ -757,8 +757,9 @@ pub const Evaluation = struct {
         errdefer result.deinit(self.allocator);
         var found: lower.Program.TypeVariables = .{};
         defer found.deinit(self.allocator);
-        try self.program.appendTypeVariables(self.allocator, ty, representation, &found);
-        for (scoped) |override| try self.program.appendTypeVariables(self.allocator, override.nominal, representation, &found);
+        const mentions: lower.Program.Mentions = if (representation) .representation else .variables;
+        try self.program.appendTypeVariables(self.allocator, ty, mentions, &found);
+        for (scoped) |override| try self.program.appendTypeVariables(self.allocator, override.nominal, mentions, &found);
         std.mem.swap(std.ArrayList(u32), &result.variables, &found.list);
         std.mem.sortUnstable(u32, result.variables.items, {}, std.sort.asc(u32));
         try result.words.ensureTotalCapacity(self.allocator, result.variables.items.len);
@@ -787,7 +788,7 @@ pub const Evaluation = struct {
         for (scoped) |override| {
             var methods: [3]?StaticDescs.CaptureWord = .{ null, null, null };
             for (&methods, override.methods) |*method, maybe| method.* = if (maybe) |operand| self.operandWord(operand) else null;
-            try mergeEntry(self.allocator, &program.static_descs, &entries, .{ .nominal = if (substitute_inputs) try program.substituteRepresentationIn(self.allocator, override.nominal, bindings) else override.nominal, .methods = methods });
+            try mergeEntry(self.allocator, program, &entries, .{ .nominal = if (substitute_inputs) try program.substituteRepresentationIn(self.allocator, override.nominal, bindings) else override.nominal, .methods = methods });
         }
         const scope = try program.static_descs.restrictScope(try program.static_descs.internScope(entries.items), closed);
         if (scope == .none) return .{ .desc = closed };
@@ -967,14 +968,17 @@ pub const Evaluation = struct {
 /// leaves out. Two scopes can build one override as distinct static
 /// callables, as they can describe one type by distinct descriptors
 /// (design.md "Names Blocks"), so overrides agree when each method
-/// enters the same procedure, and the method already there is kept.
-fn mergeEntry(allocator: Allocator, static_descs: *const StaticDescs, entries: *std.ArrayList(StaticDescs.ScopedMethods), entry: StaticDescs.ScopedMethods) Allocator.Error!void {
+/// enters the same procedure, and the method already there is kept. They
+/// also agree where one is a crash dictionary: nothing calls that method at
+/// this type, and a body that composed the type over its own variables may
+/// not have been able to tell (design.md "Type Descriptors").
+fn mergeEntry(allocator: Allocator, program: *const lower.Program, entries: *std.ArrayList(StaticDescs.ScopedMethods), entry: StaticDescs.ScopedMethods) Allocator.Error!void {
     for (entries.items) |*existing| {
         if (existing.nominal != entry.nominal) continue;
         for (&existing.methods, entry.methods) |*known, given| {
             const word_ = given orelse continue;
             if (known.*) |known_word| {
-                if (std.debug.runtime_safety and !overridesAgree(static_descs, known_word, word_)) invariant("two override scopes give one nominal type different overrides");
+                if (std.debug.runtime_safety and !overridesAgree(program, known_word, word_)) invariant("two override scopes give one nominal type different overrides");
             } else {
                 known.* = word_;
             }
@@ -984,11 +988,17 @@ fn mergeEntry(allocator: Allocator, static_descs: *const StaticDescs, entries: *
     try entries.append(allocator, entry);
 }
 
-fn overridesAgree(static_descs: *const StaticDescs, a: StaticDescs.CaptureWord, b: StaticDescs.CaptureWord) bool {
+fn overridesAgree(program: *const lower.Program, a: StaticDescs.CaptureWord, b: StaticDescs.CaptureWord) bool {
     if (StaticDescs.captureWordsEqual(a, b)) return true;
     return switch (a) {
         .callable => |a_node| switch (b) {
-            .callable => |b_node| static_descs.callableProc(a_node) == static_descs.callableProc(b_node),
+            .callable => |b_node| blk: {
+                const a_proc = program.static_descs.callableProc(a_node);
+                const b_proc = program.static_descs.callableProc(b_node);
+                if (a_proc == b_proc) break :blk true;
+                const crash = program.workers.items[@backingInt(program.worker_ids.get(.{ .crash_dictionary = .checked_error }) orelse break :blk false)].proc;
+                break :blk a_proc == crash or b_proc == crash;
+            },
             .desc, .scoped_desc, .table, .node, .zero, .int => false,
         },
         .desc, .scoped_desc, .table, .node, .zero, .int => false,
