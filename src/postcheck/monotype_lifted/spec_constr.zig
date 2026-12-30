@@ -12402,7 +12402,7 @@ const Cloner = struct {
         for (frames, self.inline_stack.items[boundary..]) |*frame, active| frame.* = .{ .fn_id = active.fn_id, .call_expr = active.call_expr };
 
         const root_fn = self.crossing_root_fn;
-        const scope: InlineCrossing.Scope = if (try session.signatureIsCallableFree(callee)) .callable else .every;
+        const scope: InlineCrossing.Scope = if (try session.signatureIsCallableFree(callee)) .spec_constr else .every;
         var result_seed: ResultSeed = .{ .cloner = self, .callee = callee, .call = call };
         if (try session.resultCrosses(result_seed.oracle(), scope, root_fn, frames, expr_id)) return .inline_required;
 

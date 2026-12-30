@@ -68,11 +68,15 @@ pub const known_parts: Consumers = .full;
 pub const Scope = enum {
     /// Every consumer.
     every,
-    /// Only a `match` on the path to a callable: one whose own result can hold
-    /// a function, so that selecting its arm decides which callable reaches
-    /// the code around it, or one whose selected arm builds a part that
-    /// meets such a `match`.
-    callable,
+    /// Only the consumers SpecConstr itself goes on to act on:
+    ///
+    /// - a `match` on the path to a callable: one whose own result can hold a
+    ///   function, so that selecting its arm decides which callable reaches
+    ///   the code around it;
+    /// - a loop's entry, whose known state SpecConstr carries in parts, giving
+    ///   the calls the loop makes known arguments to specialize on;
+    /// - a `match` whose selected arm builds a part that meets one of these.
+    spec_constr,
 };
 
 /// One step from a value into a part of it. Field and tag labels are
@@ -1920,10 +1924,16 @@ const Walk = struct {
             .every => if (try self.known(config.path, .initOne(kind))) {
                 self.hit = true;
             },
-            .callable => {
-                if (kind != .match) return;
+            .spec_constr => {
+                switch (kind) {
+                    .match, .loop => if (!try self.known(config.path, .initOne(kind))) return,
+                    .call, .project => return,
+                }
+                if (kind == .loop) {
+                    self.hit = true;
+                    return;
+                }
                 const match = selects.get() orelse return;
-                if (!try self.known(config.path, .initOne(kind))) return;
                 if (try self.session.typeHoldsCallable(self.session.program.getExpr(match).ty)) {
                     self.hit = true;
                     return;
@@ -2365,6 +2375,15 @@ const TestProgram = struct {
     }
 
     /// `match scrutinee { pat => body, _ => unit }`.
+    /// A loop that starts from `initial` and ends at once.
+    fn loopFrom(self: *TestProgram, initial: Ast.ExprId) Allocator.Error!Ast.ExprId {
+        return self.expr(.{ .loop_ = .{
+            .params = try self.program.addTypedLocalSpan(&.{.{ .local = try self.local(), .ty = self.ty }}),
+            .initial_values = try self.program.addExprSpan(&.{initial}),
+            .body = try self.expr(.{ .break_ = try self.unit() }),
+        } });
+    }
+
     fn matchOne(self: *TestProgram, scrutinee: Ast.ExprId, pat: Ast.PatId, body: Ast.ExprId) Allocator.Error!Ast.ExprId {
         const fallback = try self.unit();
         return self.expr(.{ .match_ = .{
@@ -2735,7 +2754,7 @@ test "an argument the callee returns meets the caller's match" {
     try std.testing.expect(try session.argumentCrosses(seed.oracle(), .every, caller, &.{}, call, identity, .{ .kind = .arg, .index = 0 }));
 }
 
-test "only a match on the path to a callable counts in the callable scope" {
+test "a match on the path to a callable and a loop entry count in the SpecConstr scope" {
     const gpa = std.testing.allocator;
     var t = try TestProgram.init(gpa);
     defer t.deinit();
@@ -2772,6 +2791,16 @@ test "only a match on the path to a callable counts in the callable scope" {
         try t.matchOne(try t.ref(w), try t.tagPat("A", &.{}), try t.tag("B", &.{})),
     }));
 
+    // enters(x) = loop s = x { break {} }
+    const u = try t.local();
+    const enters = try t.function(&.{u}, &.{}, try t.loopFrom(try t.ref(u)));
+
+    // leads(x) = loop s = match x { A => B, _ => {} } { break {} }
+    const v = try t.local();
+    const leads = try t.function(&.{v}, &.{}, try t.loopFrom(
+        try t.matchOne(try t.ref(v), try t.tagPat("A", &.{}), try t.tag("B", &.{})),
+    ));
+
     const bodies = try t.bodies(gpa);
     defer gpa.free(bodies);
     const index = try Index.build(gpa, &t.program, bodies);
@@ -2779,13 +2808,15 @@ test "only a match on the path to a callable counts in the callable scope" {
     var session = try Session.init(gpa, index, &t.program);
     defer session.deinit();
     const slot: Slot = .{ .kind = .arg, .index = 0 };
-    for ([_]Ast.FnId{ plain, selects, through, stops }) |callee| {
+    for ([_]Ast.FnId{ plain, selects, through, stops, enters, leads }) |callee| {
         try std.testing.expect(try session.calleeConsumes(seed.oracle(), .every, callee, slot));
     }
-    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .callable, plain, slot));
-    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .callable, selects, slot));
-    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .callable, through, slot));
-    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .callable, stops, slot));
+    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .spec_constr, plain, slot));
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .spec_constr, selects, slot));
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .spec_constr, through, slot));
+    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .spec_constr, stops, slot));
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .spec_constr, enters, slot));
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .spec_constr, leads, slot));
 }
 
 test "a type holds a callable wherever a function lies in it, through recursion" {

@@ -14412,15 +14412,23 @@ inline plan. The callee's signature divides them:
   erased callable, or a named type whose backing is not visible, anywhere in
   the type) is decided here, by every consumer below
   (`InlineCrossing.Scope.every`).
-- A callable-free callee is decided here only when its known part chooses a
-  callable (`InlineCrossing.Scope.callable`). The part counts where it reaches
-  a `match` whose own value can hold a function, and where it reaches a
-  `match` whose selected arm builds a part that goes on to one: a range's
-  direction tag holds no function, but it selects an arm inside the iterator's
-  step, and until that arm is known the loop cannot keep the step's closure.
-  The walk follows the selected arm's value under a path that begins with a
-  `selected` step naming the `match`, and asks the arms, not the seed, what
-  they build.
+- A callable-free callee is decided here only when its known part meets a
+  consumer SpecConstr itself goes on to act on
+  (`InlineCrossing.Scope.spec_constr`). There are three:
+  - A `match` whose own value can hold a function, since the arm it selects
+    chooses a callable.
+  - A loop's entry. SpecConstr carries a loop's known state in parts, and the
+    calls the loop makes then have known arguments to specialize on, so the
+    call that builds the state must be seen through before the loop is cloned:
+    a fold that starts from `Dict.empty()` carries the dictionary's fields, and
+    each step updates its entries in place rather than through a record that
+    still holds them.
+  - A `match` whose selected arm builds a part that meets either of those: a
+    range's direction tag holds no function, but it selects an arm inside the
+    iterator's step, and until that arm is known the loop cannot keep the
+    step's closure. The walk follows the selected arm's value under a path that
+    begins with a `selected` step naming the `match`, and asks the arms, not
+    the seed, what they build.
 
 Wrappers are inlined here whatever their signature. A wrapper's body does less
 work than its call, so substituting it early only shortens what later clones

@@ -208,9 +208,14 @@ check! = |w, input| {
 			lookup!("absent", of(other), Err(KeyNotFound))
 		}
 	}
-	# The Dict stays alive until here, so no lookup above releases it.
 	if dict.len() != expected_len {
 		crash "${name} Dict changed size during lookups"
+	}
+	# This lookup reads the Dict's storage, so the Dict stays alive until here
+	# and no lookup above releases it. Reading its length would not do: a
+	# length needs no storage.
+	if lookup_verdict(expected_a, dict.get(a)) != Found {
+		crash "${name} Dict changed during lookups"
 	}
 }
 
