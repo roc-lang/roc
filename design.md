@@ -22675,19 +22675,20 @@ keyed by its worker and its input words, when a word naming it is evaluated,
 and filled once its worker's needs list exists: lowering alternates between
 lowering queued workers and filling reserved tables until neither has work.
 Evaluating a descriptor recipe substitutes, for each variable its type
-mentions, the type that variable's descriptor describes, in the override scope
-of those descriptors and its own overrides. An `inherited` word is read from
-the creator's table, and from that table's creator's in turn until a table
-holds it; a table whose worker's scope is its creator's scope unchanged is
-passed over in one step, so the read costs one step per scope that adds
-inputs. Evaluation is at compile time: a body never follows the chain at
-runtime, since every word it reads is a word of its own table. Recipes that
-lead back to one another (a dictionary whose requirements capture it, a
-descriptor whose override captures that descriptor) are evaluated together,
-their callables reserved before any is filled. Such a group is interned by its
-content, so the same group is the same static data wherever it is evaluated
-and the tables keyed by its words are shared; since polymorphic recursion is
-rejected, a program has finitely many tables.
+mentions, the type that variable's descriptor describes, in the override
+scope of those descriptors and its own overrides. An `inherited` word is read
+from the creator's table, and from that table's creator's in turn until a
+table holds it; a table whose worker's scope is its creator's scope unchanged
+is passed over in one step, so the read costs one step per scope that adds
+inputs, not one per lambda. Evaluation is at compile time: a body never
+follows the chain at runtime, since every word it reads is a word of its own
+table. Recipes that lead back to one another (a dictionary whose
+requirements capture it, a descriptor whose override captures that
+descriptor) are evaluated together, their callables reserved before any is
+filled. Such a group is interned by its content, so the same group is the
+same static data wherever it is evaluated and the tables keyed by its words
+are shared; since polymorphic recursion is rejected, a program has finitely
+many tables.
 
 An imported worker's tables are filled in the importing unit, from the needs
 list the worker's object exports (`ExportRecord.table_needs`), in which types
