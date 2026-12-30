@@ -159,7 +159,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         gpa.free(eh_records);
     }
     var eh_frame_size: u64 = host_records.len;
-    var app_fdes: u64 = 0;
+    var app_fdes: usize = 0;
     for (order.items) |index| {
         eh_records[index] = try eh_frame_link.ImageRecords.plan(gpa, images.items[index].view, walk.states[index].?.atoms);
         places[index].eh_frame = room.addr + eh_frame_size;
@@ -462,7 +462,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     // The unwind tables.
     const room_out = mapped[@intCast(text_end.tables)..][0..@intCast(text_end.tables_size)];
     @memcpy(room_out[0..host_records.len], host_records);
-    const placed_fdes = try gpa.alloc(eh_frame_link.PlacedFde, @intCast(app_fdes));
+    const placed_fdes = try gpa.alloc(eh_frame_link.PlacedFde, app_fdes);
     defer gpa.free(placed_fdes);
     var fde_at: usize = 0;
     for (order.items) |index| {

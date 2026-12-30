@@ -261,9 +261,9 @@ fn readNlists(gpa: Allocator, bytes: []const u8, symtab: macho.symtab_command) S
 
 fn strtabName(bytes: []const u8, symtab: macho.symtab_command, n_strx: u32) ?[]const u8 {
     if (n_strx == 0) return null;
-    const start = @as(u64, symtab.stroff) + n_strx;
+    const start = std.math.cast(usize, @as(u64, symtab.stroff) + n_strx) orelse return null;
     if (start >= bytes.len) return null;
-    const end = std.mem.findScalarPos(u8, bytes, @intCast(start), 0) orelse return null;
+    const end = std.mem.findScalarPos(u8, bytes, start, 0) orelse return null;
     if (end > @as(u64, symtab.stroff) + symtab.strsize) return null;
     return bytes[start..end];
 }

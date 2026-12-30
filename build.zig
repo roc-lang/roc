@@ -2547,7 +2547,7 @@ pub fn build(b: *std.Build) void {
     const build_test_archive_step = b.step("build-test-archive", "Build the Roc static archive consumer and the archive checks");
     const run_test_archive_step = b.step("run-test-archive", "Build a Roc static archive, link a consumer against it, and run it");
     const run_check_machine_code_shim_archive_step = b.step("run-check-machine-code-shim-archive", "Check that the machine-code and interpreter shims keep compiler-private support local");
-    const run_check_32_bit_hosts_step = b.step("run-check-32-bit-hosts", "Type-check every Zig module and its tests for the 32-bit x86 and arm Linux hosts");
+    const run_check_32_bit_hosts_step = b.step("run-check-32-bit-hosts", "Type-check roc, the snapshot tool and every Zig module's tests for the 32-bit x86 and arm Linux hosts");
     const build_coverage_tools_step = b.step("build-coverage-tools", "Build parser coverage tools");
     const run_coverage_parser_step = b.step("run-coverage-parser", "Run parser tests with kcov code coverage");
     const run_minici_step = b.step("minici", "Run a subset of CI build and test steps");
@@ -4989,9 +4989,14 @@ pub fn build(b: *std.Build) void {
     build_test_zig_step.dependOn(&guarded_list_violation_exe.step);
     run_test_zig_step.dependOn(run_guarded_list_violations_step);
 
+    // The `roc` and snapshot executables have source files of their own, which
+    // no module's tests reach.
     var linux_32_bit_hosts: [linux_32_bit_host_queries.len]ResolvedTarget = undefined;
     for (linux_32_bit_host_queries, &linux_32_bit_hosts) |query, *host| {
         host.* = withSha256Floor(b, b.resolveTargetQuery(query), optimize);
+        for ([_]*Step.Compile{ roc_exe, snapshot_exe }) |exe| {
+            run_check_32_bit_hosts_step.dependOn(&addAnalysisForTarget(b, exe, host.*).step);
+        }
     }
     for (module_tests_result.tests) |module_test| {
         // Standalone module tests have fresh roots, so display-version imports
@@ -5071,10 +5076,8 @@ pub fn build(b: *std.Build) void {
 
         const test_exe_name = module_test.test_step.name;
 
-        // Nothing reads these test binaries, so Zig analyzes them without
-        // generating code or linking.
         for (linux_32_bit_hosts) |host| {
-            const host_check = addTestForTarget(b, module_test.test_step, host);
+            const host_check = addAnalysisForTarget(b, module_test.test_step, host);
             unit_test_runner.configure(host_check);
             run_check_32_bit_hosts_step.dependOn(&host_check.step);
         }
@@ -6951,24 +6954,26 @@ const linux_32_bit_host_queries = [_]std.Target.Query{
     .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
 };
 
-/// The module test `test_step`, with the same root source and imports, compiled
-/// for `target`. It carries none of the objects and libraries `test_step`
-/// links, so it can be analyzed but not linked.
-fn addTestForTarget(b: *std.Build, test_step: *Step.Compile, target: ResolvedTarget) *Step.Compile {
-    const source = test_step.root_module;
-    const copy = b.addTest(.{
-        .name = b.fmt("{s}_{s}", .{ test_step.name, @tagName(target.result.cpu.arch) }),
-        .root_module = b.createModule(.{
-            .root_source_file = source.root_source_file,
-            .target = target,
-            .optimize = source.optimize,
-            .link_libc = true,
-        }),
+/// `compile`'s executable or test, with the same root source and imports, for
+/// `target`. Nothing may ask for its binary: Zig then analyzes it without
+/// generating code or linking, so it carries none of the objects and libraries
+/// `compile` links.
+fn addAnalysisForTarget(b: *std.Build, compile: *Step.Compile, target: ResolvedTarget) *Step.Compile {
+    const source = compile.root_module;
+    const name = b.fmt("{s}_{s}", .{ compile.name, @tagName(target.result.cpu.arch) });
+    const root_module = b.createModule(.{
+        .root_source_file = source.root_source_file,
+        .target = target,
+        .optimize = source.optimize,
+        .link_libc = true,
     });
-    for (source.import_table.keys(), source.import_table.values()) |name, module| {
-        copy.root_module.addImport(name, module);
+    for (source.import_table.keys(), source.import_table.values()) |import_name, module| {
+        root_module.addImport(import_name, module);
     }
-    return copy;
+    return if (compile.kind == .@"test")
+        b.addTest(.{ .name = name, .root_module = root_module })
+    else
+        b.addExecutable(.{ .name = name, .root_module = root_module });
 }
 
 const MainExeResult = struct {
