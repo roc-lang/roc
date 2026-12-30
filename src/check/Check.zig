@@ -66493,9 +66493,17 @@ inline fn processDeferredDispatchEntryRelations(
     // A requirement a row variable holds is about the record or tag union
     // that row ends (design.md "Methods On Open Rows"): now that the row has
     // content, it is decided against that value.
-    if (self.holdsOpenRowValueRelations(deferred_constraint.constraints)) {
-        try self.redispatchOpenRowValueRelations(env, deferred_constraint);
-        return .next;
+    switch (self.openRowValueRelations(deferred_constraint.constraints)) {
+        .none => {},
+        .all => {
+            try self.redispatchOpenRowValueRelations(env, deferred_constraint);
+            return .next;
+        },
+        // The others are about what the row variable itself became.
+        .some => {
+            try self.queueRelationsSeparately(env, deferred_constraint);
+            return .next;
+        },
     }
     // A record or tag union whose row ends in a row variable an annotation
     // names carries exactly the requirements that variable's `where` clause
@@ -66503,7 +66511,16 @@ inline fn processDeferredDispatchEntryRelations(
     // type variable.
     var annotated_row_value: ?Var = null;
     const annotated_row = self.annotatedOpenRowOf(deferred_constraint.var_);
-    if (annotated_row) |rigid_row| {
+    const compares_rest = annotated_row != null and self.relationsCompareAnnotatedRest(deferred_constraint);
+    if (annotated_row != null and !compares_rest and deferred_constraint.constraints.len() > 1 and
+        self.anyRelationComparesAnnotatedRest(deferred_constraint))
+    {
+        // The clause answers some of these relations and the others are
+        // derived.
+        try self.queueRelationsSeparately(env, deferred_constraint);
+        return .next;
+    }
+    if (annotated_row) |rigid_row| if (!compares_rest) {
         if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_) or
             self.annotatedRowStatesRelations(rigid_row, deferred_constraint.constraints, deferred_constraint.var_))
         {
@@ -66511,7 +66528,7 @@ inline fn processDeferredDispatchEntryRelations(
             deferred_constraint.var_ = rigid_row;
             deferred_constraint.region = self.queuedReceiverRegion(rigid_row);
         }
-    }
+    };
     // An alias names the type its backing chain ends in: a nominal type's
     // declaration owns the methods, and a structural backing derives them.
     const dispatcher_resolved = self.types.resolveThroughAliases(deferred_constraint.var_);
@@ -66936,7 +66953,7 @@ inline fn processDeferredDispatchEntryRelations(
             // row variable holds the requirement until then (design.md
             // "Methods On Open Rows").
             if (self.suppliedRowOf(dispatcher_resolved.var_)) |row| {
-                if (self.relationsCallMethodsOn(deferred_constraint.constraints, dispatcher_resolved.var_)) {
+                if (!compares_rest and self.relationsCallMethodsOn(deferred_constraint.constraints, dispatcher_resolved.var_)) {
                     try self.holdOnOpenRow(env, deferred_constraint, row);
                     break :dispatch_resolution;
                 }
@@ -68348,7 +68365,7 @@ fn deriveComponentsWithin(
                 // The boolean walk already rejected these; nothing to delegate.
                 .fn_pure, .fn_effectful, .fn_unbound => {},
                 .empty_record, .empty_tag_union => {},
-                .record, .tag_union => if (self.suppliedRowOf(resolved.var_) != null) {
+                .record, .tag_union => if (self.suppliedRowOf(resolved.var_) != null and !self.annotatedRowStatesRestOf(resolved.var_, relation)) {
                     // A record or tag union whose row ends in a row variable
                     // is answered as a whole by the value each call supplies
                     // (design.md "Methods On Open Rows").
@@ -68389,7 +68406,10 @@ fn deriveComponentsWithin(
                         // The rest of a row the derivation leaves open is
                         // compared like the fields or tags before it.
                         .flex => if (self.openDerivationNeeds(ext) != null) try pending.append(self.gpa, ext),
-                        .rigid, .err, .field_presence => {},
+                        // The annotation states the method of the fields or
+                        // tags its row variable stands for.
+                        .rigid => try pending.append(self.gpa, ext),
+                        .err, .field_presence => {},
                     }
                 },
                 .tuple => |tuple| {
@@ -69190,14 +69210,31 @@ fn derivedCodecShapeSupport(self: *Self, direction: DerivedCodecDirection, shape
     };
 }
 
-/// Whether a deferred relation's constraints are requirements a row
-/// variable holds for the record or tag union that row ends (design.md
-/// "Methods On Open Rows"). A row variable holds no other kind.
-fn holdsOpenRowValueRelations(self: *Self, range: StaticDispatchConstraint.SafeList.Range) bool {
+/// How many of a deferred entry's relations are requirements a row variable
+/// holds for the record or tag union that row ends (design.md "Methods On
+/// Open Rows"). A row variable that is also a type of its own, as the
+/// argument of a declaration whose backing's row ends in it, holds
+/// requirements about itself besides.
+fn openRowValueRelations(self: *Self, range: StaticDispatchConstraint.SafeList.Range) enum { none, some, all } {
     const constraints = self.types.sliceStaticDispatchConstraints(range);
-    if (constraints.len == 0 or constraints[0].receiver != .open_row_value) return false;
-    for (constraints) |constraint| std.debug.assert(constraint.receiver == .open_row_value);
-    return true;
+    var held: usize = 0;
+    for (constraints) |constraint| {
+        if (constraint.receiver == .open_row_value) held += 1;
+    }
+    if (held == 0) return .none;
+    return if (held == constraints.len) .all else .some;
+}
+
+/// Queue each relation of `entry` as an entry of its own, for relations that
+/// are decided in different ways.
+fn queueRelationsSeparately(self: *Self, env: *Env, entry: DeferredConstraintCheck) Allocator.Error!void {
+    std.debug.assert(entry.constraints.len() > 1);
+    var constraints = self.types.static_dispatch_constraints.iterRange(entry.constraints);
+    while (constraints.next()) |constraint| {
+        var single = entry;
+        single.constraints = try self.types.appendStaticDispatchConstraints(&.{constraint});
+        _ = try env.deferred_static_dispatch_constraints.append(self.gpa, single);
+    }
 }
 
 /// The record or tag union a requirement a row variable holds is about;
@@ -69633,6 +69670,48 @@ fn annotatedRowRequirementFor(self: *Self, range: StaticDispatchConstraint.SafeL
         if (self.types.classHasRoot(stated_value, value_root)) return stated.fn_var;
     }
     return null;
+}
+
+/// Whether `value`, a record or tag union, ends in a row variable whose
+/// `where` clause states `relation`'s method of the fields or tags the
+/// variable stands for: the annotation writes no record or tag union ending
+/// in it, so no caller supplies `value`, which is the plain type of its own
+/// fields or tags and those (design.md "Methods On Open Rows").
+fn annotatedRowStatesRestOf(self: *Self, value: Var, relation: EqHashDerivation) bool {
+    const row = self.annotatedOpenRowOf(value) orelse return false;
+    const method_name = switch (relation) {
+        .equality => self.cir.idents.is_eq,
+        .hash => self.cir.idents.to_hash,
+    };
+    for (self.types.sliceStaticDispatchConstraints(self.types.resolveVar(row).desc.content.rigid.constraints)) |stated| {
+        if (stated.receiver == .holder and stated.fn_name.eql(method_name)) return true;
+    }
+    return false;
+}
+
+/// Whether `constraint` compares or hashes `value` by its parts, the rest of
+/// its row by the clause that states the method of it.
+fn relationComparesAnnotatedRest(self: *Self, constraint: StaticDispatchConstraint, value: Var) bool {
+    const kind = self.derivedMethodKind(constraint.fn_name) orelse return false;
+    return self.annotatedRowStatesRestOf(value, switch (kind) {
+        .equality => .equality,
+        .hash => .hash,
+        .map, .map_effectful, .parser, .encoder => return false,
+    });
+}
+
+fn relationsCompareAnnotatedRest(self: *Self, entry: DeferredConstraintCheck) bool {
+    for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+        if (!self.relationComparesAnnotatedRest(constraint, entry.var_)) return false;
+    }
+    return entry.constraints.len() != 0;
+}
+
+fn anyRelationComparesAnnotatedRest(self: *Self, entry: DeferredConstraintCheck) bool {
+    for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+        if (self.relationComparesAnnotatedRest(constraint, entry.var_)) return true;
+    }
+    return false;
 }
 
 /// The name an annotation wrote for a row variable, or null for an

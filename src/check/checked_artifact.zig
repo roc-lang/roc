@@ -18050,10 +18050,13 @@ const EvidencePass = struct {
             const param = params[k];
             if (try self.names.internMethodIdent(idents, param.constraint.fn_name) != method) continue;
             // A row variable holds one requirement per record or tag union
-            // ending in it; the relation's own value names which.
+            // ending in it; the relation's own value names which. One about
+            // the fields or tags the variable stands for answers only a
+            // relation on the variable itself (design.md "Methods On Open
+            // Rows").
             if (param.constraint.openRowValue()) |stated| {
                 if (constraint_fn_var != null and !self.types.sameVariable(stated, called_value)) continue;
-            }
+            } else if (!self.types.sameVariable(dispatcher_root, called_value)) continue;
             if (same_method_fallback == null) same_method_fallback = @intCast(k);
             if (constraint_fn_root) |fn_root| {
                 if (!self.types.callableHasRoot(param.constraint.fn_var, fn_root)) {

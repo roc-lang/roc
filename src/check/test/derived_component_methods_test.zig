@@ -752,7 +752,7 @@ test "a derived method of recursive types requires what their arguments become" 
         \\    to_hash : _
         \\}
         \\
-        \\Over(c, d) := [End(c), Over(Over(d, c))].{
+        \\Over(c, d) := [End(c), Other(d)].{
         \\    is_eq : _
         \\    to_hash : _
         \\}
@@ -761,7 +761,7 @@ test "a derived method of recursive types requires what their arguments become" 
     ;
     const marker = ".{\n    is_eq : _\n    to_hash : _\n}\n";
     // `Pong` stores its first argument, which `Ping` passes it, and neither
-    // stores the second. `Over` stores each of its arguments in turn.
+    // stores the second. `Over` stores both of its arguments.
     for ([_]struct { []const u8, []const []const u8 }{
         .{ "Outer(a) := [Some(Ping(Str, a))]", &.{} },
         .{ "Outer(a) := [Some(Ping(a, Str))]", &.{"Type Does Not Support Equality"} },

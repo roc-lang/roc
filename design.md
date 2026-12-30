@@ -18588,6 +18588,23 @@ record or tag union as a component (a `List` of them, a field, a payload) asks
 that component for its own requirement in the same way, so a closed record
 holding an open one compares that component by what each call supplies.
 
+A declaration can write a row that ends in its own parameter (`Outer(others)
+:= { names : List(Str), tag : [Known, ..others] }`), so a function can take an
+`Outer(others)` while its annotation writes no record or tag union ending in
+`others`. No caller supplies such a row's value: it is the plain type of the
+fields or tags the declaration writes and those `others` stands for, and a
+`where` clause on `others` is about the latter. Comparing or hashing it
+therefore compares or hashes its written parts and requires the method of
+`others` itself, which the clause answers
+(`Check.annotatedRowStatesRestOf`), wherever the row turns up: in a component
+of the derivation, or in what a component's own method requires (`List`'s
+`is_eq` of its item). A row variable can hold requirements of both kinds, one
+about the value its row ends and one about the fields or tags it stands for,
+as when a function compares a `[Known, ..others]` and a `Bare(others)` with
+`Bare(others) := [Known, ..others]`. Each is decided, published and answered
+as its own requirement, and evidence for one never answers the other. Pinned
+by `test/cli/methods_on_open_rows/DeclaredRows.roc`.
+
 A record or tag union with no row variable is a plain record or tag union for
 method purposes: a literal a function builds, a record pattern without `..`,
 a tag union an exhaustive match or a closed tag pattern closes, and a row an

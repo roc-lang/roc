@@ -61,7 +61,7 @@ test "a derived is_eq needs is_eq of a parameter its type stores" {
         \\    }
         \\}
     ,
-        \\Test.Tagged.is_eq 1 method.is_eq method.is_eq: item, item, (item, item -> Bool), item, (item, item -> Bool) -> {}
+        \\Test.Tagged.is_eq 1 method.is_eq: item, item, (item, item -> Bool) -> {}
         \\
     );
 }

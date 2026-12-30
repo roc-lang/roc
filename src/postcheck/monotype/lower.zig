@@ -61423,6 +61423,11 @@ const BodyContext = struct {
                 schema.view.names.lookupMethodName(method_names.methodNameText(method)) orelse continue;
             for (schema.params, 0..) |param, k| {
                 if (param.method != frame_method) continue;
+                // A row variable's requirement about the record or tag union
+                // its row ends answers for that value, never for the fields
+                // or tags the variable stands for (design.md "Methods On Open
+                // Rows").
+                if (param.source == .open_row_value) continue;
                 const receiver_slot = param.slot.get() orelse continue;
                 const slot = switch (current.subst[receiver_slot]) {
                     .node => |slot_node| slot_node,
