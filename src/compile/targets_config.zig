@@ -65,14 +65,11 @@ pub const WasmTargetConfig = struct {
     /// parsing; linked wasm targets reject it before compilation. An explicit
     /// empty slice exports no functions.
     exports: ?[]const []const u8 = null,
-    /// The embedder's stack-overflow diagnosis and recovery ABI.
-    export_stack: bool = true,
     import_memory: WasmImportMemory = .no,
     minimum_memory: ?u64 = null,
     maximum_memory: ?u64 = null,
     initial_stack_size: ?u64 = null,
     global_base: ?u32 = null,
-    export_stack_ident: ?[]const u8 = null,
     import_memory_ident: ?[]const u8 = null,
     minimum_memory_ident: ?[]const u8 = null,
     maximum_memory_ident: ?[]const u8 = null,
@@ -86,31 +83,11 @@ pub const WasmTargetConfig = struct {
         return self.global_base != null or self.global_base_ident != null;
     }
 
-    pub fn stackExportNames(cpu: roc_target.CpuLevel) []const []const u8 {
-        const symbols = builtins.shim_symbols;
-        return switch (cpu) {
-            .v1 => &.{ "__stack_low", "__stack_high", symbols.roc_wasm_stack_pointer, symbols.roc_wasm_set_stack_pointer },
-            .default => &.{ "__stack_pointer", "__stack_low", "__stack_high" },
-        };
-    }
-
-    fn explicitlyExportsStack(self: WasmTargetConfig, target: RocTarget) bool {
-        for (self.exports orelse return false) |name| {
-            // On MVP the pointer itself is not even a legal export.
-            if (std.mem.eql(u8, name, "__stack_pointer")) return true;
-            for (stackExportNames(target.cpuLevel())) |stack_name| {
-                if (std.mem.eql(u8, name, stack_name)) return true;
-            }
-        }
-        return false;
-    }
-
     fn deinit(self: WasmTargetConfig, allocator: Allocator) void {
         if (self.exports) |exports| {
             for (exports) |name| allocator.free(name);
             allocator.free(exports);
         }
-        if (self.export_stack_ident) |ident| allocator.free(ident);
         if (self.import_memory_ident) |ident| allocator.free(ident);
         if (self.minimum_memory_ident) |ident| allocator.free(ident);
         if (self.maximum_memory_ident) |ident| allocator.free(ident);
@@ -119,20 +96,12 @@ pub const WasmTargetConfig = struct {
     }
 };
 
-fn exportStackFromTag(name: []const u8) ?bool {
-    if (std.mem.eql(u8, name, "Yes")) return true;
-    if (std.mem.eql(u8, name, "No")) return false;
-    return null;
-}
-
 /// Reason an identifier-backed target config field could not be resolved.
 pub const TargetConfigResolveReason = enum {
     missing_top_level_value,
     not_constant,
     unevaluated_constant,
     unimplemented_declaration,
-    expected_export_stack,
-    stack_export_conflict,
     expected_import_memory,
     expected_unsigned_integer,
     integer_out_of_range,
@@ -146,8 +115,6 @@ pub const TargetConfigResolveReason = enum {
             .not_constant => "names a function, but target configuration requires a constant",
             .unevaluated_constant => "does not have a stored compile-time constant value",
             .unimplemented_declaration => "has a type annotation but no implementation",
-            .expected_export_stack => "must resolve to Yes or No",
-            .stack_export_conflict => "resolves to No while `exports` explicitly requests stack recovery symbols",
             .expected_import_memory => "must resolve to Zeroed, Uninitialized, or No",
             .expected_unsigned_integer => "must resolve to a non-negative whole number",
             .integer_out_of_range => "resolves to a number outside the supported range",
@@ -299,7 +266,6 @@ pub const TargetConfigField = enum {
     isolated_inputs,
     output,
     exports,
-    export_stack,
     import_memory,
     minimum_memory,
     maximum_memory,
@@ -312,7 +278,6 @@ pub const TargetConfigField = enum {
             .{ "isolated_inputs", .isolated_inputs },
             .{ "output", .output },
             .{ "exports", .exports },
-            .{ "export_stack", .export_stack },
             .{ "import_memory", .import_memory },
             .{ "minimum_memory", .minimum_memory },
             .{ "initial_memory", .minimum_memory },
@@ -333,7 +298,7 @@ pub const TargetConfigField = enum {
     pub fn wasmOnly(self: TargetConfigField) bool {
         return switch (self) {
             .inputs, .isolated_inputs, .output => false,
-            .exports, .export_stack, .import_memory, .minimum_memory, .maximum_memory, .initial_stack_size, .global_base => true,
+            .exports, .import_memory, .minimum_memory, .maximum_memory, .initial_stack_size, .global_base => true,
         };
     }
 };
@@ -347,8 +312,6 @@ pub const TargetEntryProblem = enum {
     expected_input_files,
     expected_output_kind,
     expected_export_names,
-    expected_export_stack,
-    stack_export_conflict,
     expected_import_memory,
     expected_unsigned_integer,
     integer_out_of_range,
@@ -385,8 +348,6 @@ pub const InvalidTargetEntryDiagnostic = struct {
             .expected_input_files => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` must be a list of input files.", .{ target_name, self.field_name }),
             .expected_output_kind => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` must be `Exe`, `Archive`, or `Shared`.", .{ target_name, self.field_name }),
             .expected_export_names => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` must be a list of function names written as strings.", .{ target_name, self.field_name }),
-            .expected_export_stack => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` must be `Yes`, `No`, or the name of a top-level constant.", .{ target_name, self.field_name }),
-            .stack_export_conflict => try std.fmt.allocPrint(allocator, "The {s} target sets `export_stack: No` but explicitly requests stack recovery symbols in `exports`.", .{target_name}),
             .expected_import_memory => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` must be `Zeroed`, `Uninitialized`, `No`, or the name of a top-level constant.", .{ target_name, self.field_name }),
             .expected_unsigned_integer => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` must be a non-negative whole number or the name of a top-level constant.", .{ target_name, self.field_name }),
             .integer_out_of_range => try std.fmt.allocPrint(allocator, "The {s} target's `{s}` is outside the supported range.", .{ target_name, self.field_name }),
@@ -400,7 +361,7 @@ pub const InvalidTargetEntryDiagnostic = struct {
         errdefer report.deinit();
         switch (self.problem) {
             .unknown_field => try report.document.addReflowingTextWithBackticks(
-                "A target's fields are `inputs`, `isolated_inputs`, and `output`, and on WebAssembly targets also `exports`, `export_stack`, `import_memory`, `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.",
+                "A target's fields are `inputs`, `isolated_inputs`, and `output`, and on WebAssembly targets also `exports`, `import_memory`, `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.",
             ),
             .unknown_input => try report.document.addReflowingTextWithBackticks(
                 "Each input is a file path string, `app` for the compiled application, or `win_gui`.",
@@ -410,8 +371,6 @@ pub const InvalidTargetEntryDiagnostic = struct {
             .expected_input_files,
             .expected_output_kind,
             .expected_export_names,
-            .expected_export_stack,
-            .stack_export_conflict,
             .expected_import_memory,
             .expected_unsigned_integer,
             .integer_out_of_range,
@@ -923,7 +882,6 @@ pub const TargetsConfig = struct {
         var isolated_items: ?[]const LinkItem = null;
         errdefer if (isolated_items) |items| freeLinkItems(allocator, items);
         var seen: std.EnumSet(TargetConfigField) = .empty;
-        var export_stack_region: base.Region = undefined;
 
         for (entries) |entry_idx| {
             const entry = store.getTargetConfigEntry(entry_idx);
@@ -981,15 +939,6 @@ pub const TargetsConfig = struct {
                     wasm.exports = try parseWasmExports(allocator, store, ast, value.list) orelse
                         return reject(diagnostic, .expected_export_names, target, name, name_region);
                 },
-                .export_stack => {
-                    export_stack_region = name_region;
-                    switch (value) {
-                        .tag_literal => |tag| wasm.export_stack = exportStackFromTag(ast.resolve(tag)) orelse
-                            return reject(diagnostic, .expected_export_stack, target, name, name_region),
-                        .ident => |ident| try storeIdent(allocator, ast, ident, &wasm.export_stack_ident),
-                        .int_literal, .string_literal, .list, .files, .malformed => return reject(diagnostic, .expected_export_stack, target, name, name_region),
-                    }
-                },
                 .import_memory => switch (value) {
                     .tag_literal => |tag| wasm.import_memory = WasmImportMemory.fromTagName(ast.resolve(tag)) orelse
                         return reject(diagnostic, .expected_import_memory, target, name, name_region),
@@ -1003,10 +952,6 @@ pub const TargetsConfig = struct {
             }
         }
 
-        if (!wasm.export_stack and wasm.explicitlyExportsStack(target)) {
-            diagnostic.* = .{ .entry = .{ .problem = .stack_export_conflict, .target = target, .field_name = "export_stack", .region = export_stack_region } };
-            return error.InvalidTargetConfig;
-        }
         var has_wasm_config = false;
         var fields = seen.iterator();
         while (fields.next()) |field| has_wasm_config = has_wasm_config or field.wasmOnly();
@@ -1281,40 +1226,36 @@ fn resolveWasmCheckedConstants(
     wasm: *WasmTargetConfig,
     diagnostic: *TargetConfigResolveDiagnostic,
 ) error{TargetConfigInvalid}!void {
-    if (wasm.export_stack_ident) |ident| {
-        const tag = try resolveWasmTag(checked_module, target, output, "export_stack", ident, .expected_export_stack, diagnostic);
-        wasm.export_stack = exportStackFromTag(tag) orelse return error.TargetConfigInvalid;
-        if (!wasm.export_stack and wasm.explicitlyExportsStack(target)) {
-            diagnostic.reason = .stack_export_conflict;
-            return error.TargetConfigInvalid;
-        }
-        allocator.free(ident);
-        wasm.export_stack_ident = null;
-    }
-    if (wasm.import_memory_ident) |ident| {
-        const tag = try resolveWasmTag(checked_module, target, output, "import_memory", ident, .expected_import_memory, diagnostic);
-        wasm.import_memory = WasmImportMemory.fromTagName(tag) orelse return error.TargetConfigInvalid;
-        allocator.free(ident);
-        wasm.import_memory_ident = null;
-    }
+    try resolveWasmImportMemoryField(allocator, checked_module, target, output, "import_memory", &wasm.import_memory, &wasm.import_memory_ident, diagnostic);
     try resolveWasmUnsignedField(u64, allocator, checked_module, target, output, "minimum_memory", .memory_size, &wasm.minimum_memory, &wasm.minimum_memory_ident, diagnostic);
     try resolveWasmUnsignedField(u64, allocator, checked_module, target, output, "maximum_memory", .memory_size, &wasm.maximum_memory, &wasm.maximum_memory_ident, diagnostic);
     try resolveWasmUnsignedField(u64, allocator, checked_module, target, output, "initial_stack_size", .stack_size, &wasm.initial_stack_size, &wasm.initial_stack_size_ident, diagnostic);
     try resolveWasmUnsignedField(u32, allocator, checked_module, target, output, "global_base", .positive, &wasm.global_base, &wasm.global_base_ident, diagnostic);
 }
 
-fn resolveWasmTag(
+fn resolveWasmImportMemoryField(
+    allocator: Allocator,
     checked_module: *const checked.CheckedModuleArtifact,
     target: RocTarget,
     output: OutputKind,
     field_name: []const u8,
-    ident: []const u8,
-    expected: TargetConfigResolveReason,
+    out: *WasmImportMemory,
+    ident_slot: *?[]const u8,
     diagnostic: *TargetConfigResolveDiagnostic,
-) error{TargetConfigInvalid}![]const u8 {
-    diagnostic.* = .{ .target = target, .output = output, .field_name = field_name, .ident_name = ident, .reason = expected };
-    const node = topLevelConstNode(checked_module, ident, &diagnostic.reason) orelse return error.TargetConfigInvalid;
-    return constWasmTag(checked_module, node) orelse error.TargetConfigInvalid;
+) error{TargetConfigInvalid}!void {
+    const ident = ident_slot.* orelse return;
+    var reason: TargetConfigResolveReason = .missing_top_level_value;
+    const node = topLevelConstNode(checked_module, ident, &reason) orelse {
+        diagnostic.* = .{ .target = target, .output = output, .field_name = field_name, .ident_name = ident, .reason = reason };
+        return error.TargetConfigInvalid;
+    };
+    const value = constWasmImportMemory(checked_module, node) orelse {
+        diagnostic.* = .{ .target = target, .output = output, .field_name = field_name, .ident_name = ident, .reason = .expected_import_memory };
+        return error.TargetConfigInvalid;
+    };
+    out.* = value;
+    allocator.free(ident);
+    ident_slot.* = null;
 }
 
 /// Resolves an unsigned wasm config field named by `ident_slot` to a value
@@ -1405,18 +1346,18 @@ fn unevaluated(reason: *TargetConfigResolveReason) ?checked.ConstNodeId {
     return null;
 }
 
-fn constWasmTag(checked_module: *const checked.CheckedModuleArtifact, node: checked.ConstNodeId) ?[]const u8 {
+fn constWasmImportMemory(checked_module: *const checked.CheckedModuleArtifact, node: checked.ConstNodeId) ?WasmImportMemory {
     if (checked_module.const_store.imageOf(node)) |image| {
         const literal = checked_module.const_store.imageLiteral(image) orelse return null;
         return switch (literal) {
-            .tag => |name| checked_module.canonical_names.tagLabelText(name),
+            .tag => |name| WasmImportMemory.fromTagName(checked_module.canonical_names.tagLabelText(name)),
             .scalar, .str => null,
         };
     }
     const value = checked_module.const_store.get(node);
-    if (value == .nominal) return constWasmTag(checked_module, value.nominal.backing);
+    if (value == .nominal) return constWasmImportMemory(checked_module, value.nominal.backing);
     if (value != .tag or value.tag.payloads.len != 0) return null;
-    return value.tag.tag_name;
+    return WasmImportMemory.fromTagName(value.tag.tag_name);
 }
 
 fn constUnsigned(
@@ -1603,7 +1544,6 @@ test "fromAST captures punned wasm identifier config" {
         \\            inputs: ["libhost.a", app],
         \\            output: Shared,
         \\            exports: [],
-        \\            export_stack,
         \\            import_memory,
         \\            minimum_memory,
         \\            maximum_memory,
@@ -1612,7 +1552,6 @@ test "fromAST captures punned wasm identifier config" {
         \\        },
         \\    }
         \\
-        \\export_stack = No
         \\import_memory = Zeroed
         \\minimum_memory = 65536
         \\maximum_memory = 65536
@@ -1642,7 +1581,6 @@ test "fromAST captures punned wasm identifier config" {
     try testing.expectEqual(@as(usize, 1), config.targets.len);
     try testing.expectEqual(OutputKind.shared, config.targets[0].output);
     const wasm = config.targets[0].wasm orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("export_stack", wasm.export_stack_ident.?);
     try testing.expectEqualStrings("import_memory", wasm.import_memory_ident.?);
     try testing.expectEqualStrings("minimum_memory", wasm.minimum_memory_ident.?);
     try testing.expectEqualStrings("maximum_memory", wasm.maximum_memory_ident.?);
@@ -2031,29 +1969,6 @@ test "fromAST rejects an export that is not a string" {
         \\        wasm32: { inputs: ["host.wasm", app], exports: ["start", 7] },
         \\
     , .expected_export_names, .wasm32, "exports");
-}
-
-test "fromAST rejects invalid and conflicting export_stack settings" {
-    try expectInvalidTargetEntry(
-        \\        x64linux: { inputs: [app], export_stack: No },
-        \\
-    , .wasm_only_field, .x64linux, "export_stack");
-    try expectInvalidTargetEntry(
-        \\        wasm32: { inputs: [app], exports: [], export_stack: Zeroed },
-        \\
-    , .expected_export_stack, .wasm32, "export_stack");
-    try expectInvalidTargetEntry(
-        \\        wasm32v1: { inputs: [app], exports: [], export_stack: 0 },
-        \\
-    , .expected_export_stack, .wasm32v1, "export_stack");
-    try expectInvalidTargetEntry(
-        \\        wasm32: { inputs: [app], export_stack: No, exports: ["__stack_low"] },
-        \\
-    , .stack_export_conflict, .wasm32, "export_stack");
-    try expectInvalidTargetEntry(
-        \\        wasm32v1: { inputs: [app], exports: ["roc_wasm_set_stack_pointer"], export_stack: No },
-        \\
-    , .stack_export_conflict, .wasm32v1, "export_stack");
 }
 
 test "fromAST rejects an unknown import_memory tag" {

@@ -4,7 +4,7 @@
 //! pointer after the trap, and resets it before calling in again. Later wasm
 //! exports the `__stack_pointer` global itself, but WebAssembly 1.0 cannot
 //! export a mutable global, so a wasm32v1 module exports accessor functions
-//! instead. `export_stack: No` omits the accessors, not overflow protection.
+//! instead.
 //!
 //! When a platform reserves low memory, a failed stack-bound check calls
 //! `roc_wasm_stack_overflow`, which leaves the stack pointer below

@@ -552,7 +552,7 @@ targets: {
   or `C:\foo.lib`), or a path with a `..` in it, gives an "Invalid Target Path" error. Otherwise,
   a platform you downloaded could make `roc build` link in any file on your computer.
 - WebAssembly targets that get linked must list the functions the final module exports to the
-  outside world, using `exports`. (`exports: []` exports no platform functions.)
+  outside world, using `exports`. (`exports: []` exports none.)
 - WebAssembly targets can also set how the module's memory is laid out: `import_memory`,
   `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.
   The two memory sizes are in bytes and have to be a multiple of 65536 (that's the size of a
@@ -600,27 +600,14 @@ Where the stack goes depends on it:
   grow without limit (in functions that can recurse, and wherever the host calls in), and traps
   instead of overwriting anything.
 
-Either way, a stack overflow stops the program before it writes anything outside the stack. By
-default a module exports `__stack_pointer`, `__stack_low`, and `__stack_high`, so after a trap the host can
+Either way, a stack overflow stops the program before it writes anything outside the stack. Every
+module exports `__stack_pointer`, `__stack_low`, and `__stack_high`, so after a trap the host can
 tell whether the stack overflowed: if `__stack_pointer` is outside the range from `__stack_low`
 plus 128 to `__stack_high`, it did. (WebAssembly 1.0 can't export a mutable value like
 `__stack_pointer`, so a `wasm32v1` module exports `roc_wasm_stack_pointer` and
 `roc_wasm_set_stack_pointer` functions to read and reset it instead.) A host that keeps running
 after the overflow resets `__stack_pointer` to `__stack_high` before it calls into the module
 again.
-
-If your host discards the module after any trap and doesn't need to know whether the stack
-overflowed, you can leave out these exports for a smaller module. Set `export_stack: No` on
-that target. The default is `Yes`, and you can also give the name of a top-level constant
-whose value is `Yes` or `No`.
-
-```roc
-wasm32v1: { inputs: ["host.wasm", app], output: Shared, exports: ["run"], export_stack: No },
-```
-
-This leaves out both stack bounds and the stack pointer (on `wasm32v1`, both functions that
-access it). It doesn't change where the stack goes or how an overflow traps. You can't also
-list those names in `exports` when you opt out.
 
 The `output` field says what kind of file the target produces:
 

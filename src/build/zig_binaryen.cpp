@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <cstdlib>
-#include <memory>
 #include <mutex>
 
 extern "C" {
@@ -20,7 +19,6 @@ typedef struct RocBinaryenOptimizeConfig {
     uint8_t strip_producers;
     uint8_t strip_target_features;
     uint8_t optimize_stack_ir;
-    uint8_t converge;
     uint8_t webassembly_1_0;
     uint8_t validate;
 } RocBinaryenOptimizeConfig;
@@ -123,7 +121,15 @@ extern "C" int RocBinaryenOptimizeWasm(
         return RocBinaryenStatusReadFailed;
     }
 
-    // Strip once, so each candidate is measured as it will be shipped.
+    if (config.passes == nullptr) {
+        BinaryenModuleOptimize(module);
+    } else {
+        // The C API takes a mutable array pointer but only reads the pass names.
+        BinaryenModuleRunPasses(module,
+                               const_cast<const char**>(config.passes),
+                               config.pass_count);
+    }
+
     const char* strip_passes[4];
     BinaryenIndex strip_count = 0;
     if (config.strip_debug != 0 && config.debug_info == 0) {
@@ -140,43 +146,24 @@ extern "C" int RocBinaryenOptimizeWasm(
         BinaryenModuleRunPasses(module, strip_passes, strip_count);
     }
 
-    std::unique_ptr<void, decltype(&free)> best(nullptr, free);
-    size_t best_size = 0;
-    do {
-        if (config.passes == nullptr) {
-            BinaryenModuleOptimize(module);
-        } else {
-            // The C API takes a mutable array pointer but only reads the pass names.
-            BinaryenModuleRunPasses(module,
-                                   const_cast<const char**>(config.passes),
-                                   config.pass_count);
-        }
+    if (config.validate != 0 && !BinaryenModuleValidate(module)) {
+        BinaryenModuleDispose(module);
+        return RocBinaryenStatusValidateFailed;
+    }
 
-        if (config.validate != 0 && !BinaryenModuleValidate(module)) {
-            BinaryenModuleDispose(module);
-            return RocBinaryenStatusValidateFailed;
-        }
-
-        auto result = BinaryenModuleAllocateAndWrite(module, nullptr);
-        free(result.sourceMap);
-        if (result.binary == nullptr) {
-            BinaryenModuleDispose(module);
-            return RocBinaryenStatusWriteFailed;
-        }
-
-        // Like wasm-opt --converge, keep optimizing the same module while
-        // the encoding shrinks. Keep the previous bytes if a round grows it.
-        if (best && result.binaryBytes >= best_size) {
-            free(result.binary);
-            break;
-        }
-        best.reset(result.binary);
-        best_size = result.binaryBytes;
-    } while (config.converge != 0);
+    BinaryenModuleAllocateAndWriteResult result =
+        BinaryenModuleAllocateAndWrite(module, nullptr);
     BinaryenModuleDispose(module);
 
-    output->ptr = static_cast<uint8_t*>(best.release());
-    output->len = best_size;
+    if (result.sourceMap != nullptr) {
+        free(result.sourceMap);
+    }
+    if (result.binary == nullptr && result.binaryBytes != 0) {
+        return RocBinaryenStatusWriteFailed;
+    }
+
+    output->ptr = static_cast<uint8_t*>(result.binary);
+    output->len = result.binaryBytes;
     return RocBinaryenStatusOk;
 }
 
