@@ -151,9 +151,7 @@ fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     @disableInstrumentation();
     linuxRelocate(argc, argv);
     runtimeInit();
-    // The kernel arguments are always needed for relocation. Only convert
-    // them to an owned Roc value when the checked entry can observe it.
-    const args = if (!default_platform_options.pass_process_args) RocList.empty() else roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
+    const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
         writeAll(stderr_fd, "Unable to allocate command-line arguments\n");
         exitFailure();
     };

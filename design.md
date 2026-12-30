@@ -38364,15 +38364,11 @@ memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
 writable directory. Commands that link an executable write the sources into the
 scratch directory that already holds their link inputs.
 
-The Linux size build can pass an empty list through the same Echo ABI when
-`main!` cannot observe the argument. The checked requirement identifies the
-app procedure; a wildcard or a simple binder with no resolved references in
-the module (including nested closures) proves the argument unused. Matching
-the list can observe its shape, and a computed callable can observe its
-argument, so both receive the process list. Relocation always gets the
-original kernel stack. The ELF default host is an object, not an archive:
-the linked program's references keep its hosted functions alive, without
-rooting calls that disappeared during optimization.
+The ELF default host is an object, not an archive. The linked program's
+references keep its hosted functions alive, without rooting calls that
+disappeared during optimization. Size and speed links share the same
+startup and compiler-rt objects so the CLI need not carry a second set
+for every Linux target.
 
 ## Isolated Effects
 

@@ -18,55 +18,6 @@ const check = @import("check");
 const Allocator = std.mem.Allocator;
 const Report = @import("reporting").Report;
 
-/// Echo's only requirement is `main!`. A direct lambda whose argument binds
-/// nothing, or whose binder has no resolved uses (including in nested
-/// closures), accepts the empty list in place of the process arguments.
-/// A computed callable receives the full ABI, as does a pattern match:
-/// matching the list itself can observe it without referencing a binder.
-pub fn ignoresProcessArgs(platform: *const check.CheckedArtifact.Module, app: *const check.CheckedArtifact.Module) bool {
-    const requirements = platform.platform_required_bindings.bindings.items();
-    if (platform.platform_required_bindings.checked_error_requires.items().len != 0) return false;
-    std.debug.assert(requirements.len == 1);
-    const required = switch (requirements[0].value_use) {
-        .procedure_value => |value| value.procedure.binding.platform_required,
-        .const_value => return false,
-    };
-    std.debug.assert(required.artifact.eql(app.key.digest()));
-    const binding = app.top_level_procedure_bindings.get(required.procedure_binding);
-    const template = switch (binding.body) {
-        .direct_template => |direct| direct.template.checked,
-        .callable_eval_template, .checked_error => return false,
-    };
-    const root = switch (app.checked_procedure_templates.get(template.template).body) {
-        .checked_body => |expr| expr,
-        .unimplemented => return false,
-        .entry_wrapper, .intrinsic_wrapper => unreachable, // Echo requires a direct app procedure here, not a value entry wrapper or a builtin intrinsic
-    };
-    const bodies = app.bodies();
-    const args = switch (bodies.exprData(root)) {
-        .lambda => |lambda| lambda.args,
-        .closure => |closure| bodies.exprDataOf(closure.lambda, .lambda).args,
-        .hosted_lambda, .runtime_error, .anno_only, .ellipsis => return false,
-        .numeral, .str, .str_segment, .bytes_literal, .list, .empty_list, .tuple, .record, .empty_record, .tag, .nominal, .zero_argument_tag => return false,
-        .lookup_local, .lookup_external, .lookup_required, .field_access, .tuple_access => return false,
-        .match_, .if_, .block, .crash, .dbg, .expect_err, .expect, .break_, .return_, .for_ => return false,
-        .call, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .run_low_level => return false,
-    };
-    std.debug.assert(args.len == 1);
-    const param = args[0];
-    switch (bodies.patternDataKind(param)) {
-        .underscore => return true,
-        .assign => {
-            var refs = app.resolved_value_refs.iterator();
-            while (refs.next()) |record| {
-                if (record.ref == .local_param and record.ref.local_param.binder == param) return false;
-            }
-            return true;
-        },
-        .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .numeral_literal, .str_literal, .str_interpolation, .runtime_error => return false,
-    }
-}
-
 /// The shorthand the staged app uses for the Echo platform. A platform-less
 /// app header may already use this name for a package of its own, in which
 /// case `stage` picks the next free `pf2`, `pf3`, ... instead.

@@ -834,12 +834,10 @@ test "Linux executable builds use static PIE with platform-owned and default sta
                 try testing.expect(std.mem.find(u8, bytes, ".symtab\x00") == null);
                 try testing.expect(std.mem.find(u8, bytes, ".note.gnu.build-id\x00") != null);
                 try testing.expect(std.mem.find(u8, bytes, ".eh_frame_hdr\x00") != null);
-                if (default_platform) {
-                    try testing.expect(std.mem.find(u8, bytes, "Unable to allocate command-line arguments") == null);
-                    // One page of headers, three of code, then the packed data
-                    // and section table. The speed runtime alone exceeds this
-                    // code budget, even without argv conversion (#14484).
-                    if (builtin.cpu.arch == .x86_64) try testing.expect(bytes.len < 5 * 4096);
+                if (default_platform and builtin.cpu.arch == .x86_64) {
+                    // One page of headers and four of code leave one page
+                    // for both writable segments and the section table (#14484).
+                    try testing.expect(bytes.len < 6 * 4096);
                 }
             }
             var has_pie_flag = false;
