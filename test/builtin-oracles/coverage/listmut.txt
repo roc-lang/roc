@@ -36,4 +36,7 @@ List.sublist listAliasing,listSortAliasing
 List.subscript listMutPoint
 List.swap listMutPoint
 List.update listMutPoint
+List.update! listMutPoint
+List.update_try listMutPoint
+List.update_try! listMutPoint
 List.with_capacity listMutGrow

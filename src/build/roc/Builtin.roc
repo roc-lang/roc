@@ -4868,6 +4868,86 @@ Builtin :: [].{
 			}
 		}
 
+		## Like [List.update], but the function is effectful. It does not run if the
+		## index is out of bounds.
+		## ```roc
+		## rows.update!(0, |row| Row.reload!(row))
+		## ```
+		update! : List(a), U64, (a => a) => Try(List(a), [OutOfBounds])
+		update! = |list, index, func!| {
+			if index < List.len(list) {
+				prepared_list = list_map_prepare_reuse(list)
+				match list_owned_unique(prepared_list) {
+					1 => {
+						item = list_move_out_unsafe(prepared_list, index)
+						Ok(list_move_in_unsafe(prepared_list, index, func!(item)))
+					}
+					_ => Ok(list_set_unsafe(prepared_list, index, func!(list_get_unsafe(prepared_list, index))))
+				}
+			} else {
+				Err(OutOfBounds)
+			}
+		}
+
+		## Like [List.update], but the function can fail. If it returns `Err`, that
+		## `Err` is returned instead of an updated list. The function does not run if
+		## the index is out of bounds.
+		## ```roc
+		## expect [[1.I64, 2], [3, 4]].update_try(1, |row| row.set(0, 9)) == Ok([[1, 2], [9, 4]])
+		##
+		## expect [[1.I64, 2], [3, 4]].update_try(1, |row| row.set(5, 9)) == Err(OutOfBounds)
+		##
+		## expect [1.I64, 2].update_try(0, |_| Err(Rejected)) == Err(Rejected)
+		## ```
+		update_try : List(a), U64, (a -> Try(a, [OutOfBounds, ..err])) -> Try(List(a), [OutOfBounds, ..err])
+		update_try = |list, index, func| {
+			if index < List.len(list) {
+				prepared_list = list_map_prepare_reuse(list)
+				match list_owned_unique(prepared_list) {
+					1 => match func(list_move_out_unsafe(prepared_list, index)) {
+						Ok(item) => Ok(list_move_in_unsafe(prepared_list, index, item))
+						Err(err) => {
+							_ = list_remove_vacated_unsafe(prepared_list, index)
+							Err(err)
+						}
+					}
+					_ => {
+						item = func(list_get_unsafe(prepared_list, index))?
+						Ok(list_set_unsafe(prepared_list, index, item))
+					}
+				}
+			} else {
+				Err(OutOfBounds)
+			}
+		}
+
+		## Like [List.update_try], but the function is effectful. It does not run if
+		## the index is out of bounds.
+		## ```roc
+		## users.update_try!(0, |user| SQL.refresh!(user))
+		## ```
+		update_try! : List(a), U64, (a => Try(a, [OutOfBounds, ..err])) => Try(List(a), [OutOfBounds, ..err])
+		update_try! = |list, index, func!| {
+			if index < List.len(list) {
+				prepared_list = list_map_prepare_reuse(list)
+				match list_owned_unique(prepared_list) {
+					1 => match func!(list_move_out_unsafe(prepared_list, index)) {
+						Ok(item) => Ok(list_move_in_unsafe(prepared_list, index, item))
+						Err(err) => {
+							_ = list_remove_vacated_unsafe(prepared_list, index)
+							Err(err)
+						}
+					}
+					_ => {
+						item = func!(list_get_unsafe(prepared_list, index))?
+						Ok(list_set_unsafe(prepared_list, index, item))
+					}
+				}
+			} else {
+				Err(OutOfBounds)
+			}
+		}
+
 		## Exchanges the items at the two given indices.
 		## ```roc
 		## expect [10, 20, 30, 40].swap(0, 3) == Ok([40, 20, 30, 10])
@@ -28946,6 +29026,21 @@ list_move_in_unsafe : List(item), U64, item -> List(item)
 # for a unique seamless slice, so the compiler never proves one for a list
 # that can reach this.
 list_set_len_unsafe : List(item), U64 -> List(item)
+
+# Closes the slot at `index`, whose item was moved out, by moving the last item
+# into it and cutting the length, so that every slot below the length holds an
+# item and the list can be released. The list must be one `list_set_len_unsafe`
+# accepts, with `index` below its length. Does not preserve the items' order.
+list_remove_vacated_unsafe : List(item), U64 -> List(item)
+list_remove_vacated_unsafe = |list, index| {
+	last_index = List.len(list) - 1
+	filled = if index == last_index {
+		list
+	} else {
+		list_move_in_unsafe(list, index, list_move_out_unsafe(list, last_index))
+	}
+	list_set_len_unsafe(filled, last_index)
+}
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list is
 # uniquely owned, not a seamless slice, and has an allocation, so its buffer

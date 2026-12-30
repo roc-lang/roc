@@ -6,9 +6,11 @@ import pf.Star
 import ListMut
 import OraclePolicy
 
-## Point writes and reads: `List.set`, `replace`, `update` and `swap`, which
-## write in place when the list is unique, and `get`, `subscript`,
-## `get_wrap`, `first` and `last`, which never allocate. Each step
+## Point writes and reads: `List.set`, `replace`, `swap`, `update`, `update!`,
+## `update_try` and `update_try!`, which write in place when the list is
+## unique, and `get`, `subscript`, `get_wrap`, `first` and `last`, which never
+## allocate. An updater that refuses leaves no list behind, so everything the
+## input alone owned must be released exactly once. Each step
 ## materializes the model in one storage shape, measures only the operation,
 ## and checks the result against a reference built from `sublist` and
 ## `concat`, any retained reference against its snapshot, and the
@@ -17,6 +19,9 @@ Op : [
 	Set(ListMut.Pos, U64),
 	Replace(ListMut.Pos, U64),
 	Update(ListMut.Pos, U64),
+	UpdateEffect(ListMut.Pos, U64),
+	UpdateTry(ListMut.Pos, U64, Fate),
+	UpdateTryEffect(ListMut.Pos, U64, Fate),
 	Swap(ListMut.Pos, ListMut.Pos),
 	SwapThenSet(ListMut.Pos, ListMut.Pos, ListMut.Pos, U64),
 	Get(ListMut.Pos),
@@ -26,13 +31,16 @@ Op : [
 	Last,
 ]
 
+## Whether a fallible updater returns the new element or an error.
+Fate : [Accept, Refuse]
+
 Step : { shape : ListMut.Shape, op : Op }
 
 Case : { values : List(U64), steps : List(Step) }
 
 op_gen : Fuzz.Generator(Op)
 op_gen = |state0| {
-	{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 9)
+	{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 14)
 	{ value: pos, state: state2 } = ListMut.pos_gen(state1)
 	{ value: other, state: state3 } = ListMut.pos_gen(state2)
 	{ value: v, state: state4 } = state3.u64_in_inclusive_range(100, 199)
@@ -47,6 +55,11 @@ op_gen = |state0| {
 		6 => GetWrap(pos)
 		7 => First
 		8 => Last
+		9 => UpdateEffect(pos, v)
+		10 => UpdateTry(pos, v, Accept)
+		11 => UpdateTry(pos, v, Refuse)
+		12 => UpdateTryEffect(pos, v, Accept)
+		13 => UpdateTryEffect(pos, v, Refuse)
 		_ => SwapThenSet(pos, other, third, v)
 	}
 	{ value: op, state: state5 }
@@ -75,6 +88,59 @@ write_calls = |info| if (info.storage == Aliased) 1 else 0
 
 item_ok : a, U64, ListMut.Kind(a) -> Bool where [a.is_eq : a, a -> Bool]
 item_ok = |item, v, kind| item == (kind.make)(v)
+
+## What one update of the element at `index` was given and returned.
+Updated(a) : {
+	label : Str,
+	index : U64,
+	v : U64,
+	fate : Fate,
+	value : Try(List(a), [OutOfBounds, Refused(U64)]),
+	measured : Star.Stats,
+}
+
+## Judge an update against the reference. A refusal consumes the input and
+## the new element and returns no list.
+judge_update! : Updated(a), List(U64), ListMut.Info, ListMut.Kind(a) => ListMut.Next(a) where [a.is_eq : a, a -> Bool]
+judge_update! = |{ label, index, v, fate, value, measured }, values, info, kind| {
+	# Boxy creates and consumes the capturing updater inside the
+	# measurement, in addition to the measurement closure.
+	callback = OraclePolicy.when_boxy(1.U64, 0)
+	stats = { ..measured, allocs: measured.allocs - callback, deallocs: measured.deallocs - callback }
+	in_bounds = index < values.len()
+	match value {
+		Ok(result) => {
+			if !in_bounds or fate == Refuse {
+				crash "${label} returned a list instead of an error"
+			}
+			expected = written(values, index, v)
+			released = (kind.weight)(ListMut.at_or_crash(values, index))
+			contract = { calls: write_calls(info), released, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
+			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), label, stats)
+			ListMut.check_content(result, expected, kind, label)
+			ListMut.footprint_mutants!(info, contract, stats)
+			Star.mark!("${label} ok")
+			{ values: expected, list: result }
+		}
+		Err(error) => {
+			expected = if !in_bounds {
+				OutOfBounds
+			} else if fate == Refuse {
+				Refused(v)
+			} else {
+				crash "${label} failed inside the list"
+			}
+			if error != expected {
+				crash "${label} returned the wrong error"
+			}
+			contract = ListMut.rejected(values, kind, (kind.weight)(v))
+			ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "${label} error", stats)
+			ListMut.footprint_mutants!(info, contract, stats)
+			Star.mark!(if (in_bounds) "${label} refused" else "${label} out of bounds")
+			{ values, list: ListMut.build(values, kind, 0) }
+		}
+	}
+}
 
 step! : Step, List(U64), List(a), ListMut.Kind(a) => ListMut.Next(a) where [a.is_eq : a, a -> Bool]
 step! = |{ shape, op }, values, carried, kind| {
@@ -178,6 +244,57 @@ step! = |{ shape, op }, values, carried, kind| {
 				Star.mark!("update out of bounds")
 				{ values, list: ListMut.build(values, kind, 0) }
 			}
+		}
+		UpdateEffect(pos, v) => {
+			i = ListMut.resolve(pos, n)
+			fresh = (kind.make)(v)
+			witness = (kind.make)(if (i < n) ListMut.at_or_crash(values, i) else v)
+			transform! = |item| {
+				Star.mark!("update! ran")
+				if (i < n and item == witness) fresh else crash "update! applied its function to the wrong element"
+			}
+			{ value, stats: measured } = Star.measure!("update!", || list.update!(i, transform!))
+			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update! witness")
+			widened = match value {
+				Ok(result) => Ok(result)
+				Err(OutOfBounds) => Err(OutOfBounds)
+			}
+			judge_update!({ label: "update!", index: i, v, fate: Accept, value: widened, measured }, values, info, kind)
+		}
+		UpdateTry(pos, v, fate) => {
+			i = ListMut.resolve(pos, n)
+			fresh = (kind.make)(v)
+			witness = (kind.make)(if (i < n) ListMut.at_or_crash(values, i) else v)
+			refuse = fate == Refuse
+			transform = |item| if i >= n or item != witness {
+				crash "update_try applied its function to the wrong element"
+			} else if refuse {
+				Err(Refused(v))
+			} else {
+				Ok(fresh)
+			}
+			{ value, stats: measured } = Star.measure!("update_try", || list.update_try(i, transform))
+			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update_try witness")
+			judge_update!({ label: "update_try", index: i, v, fate, value, measured }, values, info, kind)
+		}
+		UpdateTryEffect(pos, v, fate) => {
+			i = ListMut.resolve(pos, n)
+			fresh = (kind.make)(v)
+			witness = (kind.make)(if (i < n) ListMut.at_or_crash(values, i) else v)
+			refuse = fate == Refuse
+			transform! = |item| {
+				Star.mark!("update_try! ran")
+				if i >= n or item != witness {
+					crash "update_try! applied its function to the wrong element"
+				} else if refuse {
+					Err(Refused(v))
+				} else {
+					Ok(fresh)
+				}
+			}
+			{ value, stats: measured } = Star.measure!("update_try!", || list.update_try!(i, transform!))
+			ListMut.check_content([witness], [if (i < n) ListMut.at_or_crash(values, i) else v], kind, "update_try! witness")
+			judge_update!({ label: "update_try!", index: i, v, fate, value, measured }, values, info, kind)
 		}
 		Swap(p, q) => {
 			i = ListMut.resolve(p, n)
@@ -381,6 +498,13 @@ cases = [
 	{ name: "past the end", case: { values: [1, 2, 3, 4, 5, 6, 7, 8], steps: across(Replace(Past(0), 161)).concat(across(Update(Huge(0), 162))) } },
 	{ name: "swap ends", case: { values: [10, 11, 12, 13, 14], steps: across(Swap(Front(0), Back(0))).concat(across(Swap(Back(0), Past(1)))) } },
 	{ name: "update every shape", case: { values: [3, 4, 5, 6, 7, 8], steps: across(Update(Front(2), 170)) } },
+	{ name: "update! every shape", case: { values: [3, 4, 5, 6, 7, 8], steps: across(UpdateEffect(Front(2), 171)).concat(across(UpdateEffect(Past(0), 172))) } },
+	{ name: "update_try every shape", case: { values: [3, 4, 5, 6, 7, 8], steps: across(UpdateTry(Front(2), 173, Accept)).concat(across(UpdateTry(Past(0), 174, Refuse))) } },
+	{ name: "update_try! every shape", case: { values: [3, 4, 5, 6, 7, 8], steps: across(UpdateTryEffect(Front(2), 175, Accept)).concat(across(UpdateTryEffect(Past(0), 176, Refuse))) } },
+	{ name: "refuse single", case: { values: [5], steps: across(UpdateTry(Front(0), 177, Refuse)).concat(across(UpdateTryEffect(Front(0), 178, Refuse))) } },
+	{ name: "refuse first", case: { values: [2, 5, 8, 11], steps: across(UpdateTry(Front(0), 179, Refuse)).concat(across(UpdateTryEffect(Front(0), 180, Refuse))) } },
+	{ name: "refuse middle", case: { values: [2, 5, 8, 11], steps: across(UpdateTry(Front(1), 181, Refuse)).concat(across(UpdateTryEffect(Back(1), 182, Refuse))) } },
+	{ name: "refuse last", case: { values: [2, 5, 8, 11], steps: across(UpdateTry(Back(0), 183, Refuse)).concat(across(UpdateTryEffect(Back(0), 184, Refuse))) } },
 	{ name: "wrap", case: { values: [20, 21, 22], steps: [GetWrap(Huge(0)), GetWrap(Huge(1)), GetWrap(Huge(2)), GetWrap(Past(4)), GetWrap(Back(0))].map(|op| { shape: Shared, op }) } },
 	{ name: "carried slice chain", case: { values: [30, 31, 32, 33, 34, 35], steps: [{ shape: Slice(4), op: Set(Front(1), 180) }, { shape: Carried, op: Swap(Front(0), Back(0)) }, { shape: Carried, op: Update(Back(1), 181) }, { shape: Carried, op: Replace(Front(0), 182) }, { shape: Carried, op: Last }, { shape: Carried, op: Set(Front(2), 183) }] } },
 	{ name: "swap same index", case: { values: [40, 41, 42, 43], steps: across(Swap(Front(1), Front(1))) } },
@@ -401,6 +525,9 @@ property = Fuzz.target_with!({
 		"set",
 		"replace",
 		"update",
+		"update!",
+		"update_try",
+		"update_try!",
 		"swap",
 		"get",
 		"subscript",
@@ -413,6 +540,16 @@ property = Fuzz.target_with!({
 		"replace out of bounds",
 		"update ok",
 		"update out of bounds",
+		"update! ok",
+		"update! ran",
+		"update! out of bounds",
+		"update_try ok",
+		"update_try refused",
+		"update_try out of bounds",
+		"update_try! ok",
+		"update_try! ran",
+		"update_try! refused",
+		"update_try! out of bounds",
 		"swap ok",
 		"swap same index",
 		"swap out of bounds",
@@ -469,9 +606,19 @@ update_all = |list| {
 	$out
 }
 
+update_try_all : List(U64) -> List(U64)
+update_try_all = |list| {
+	var $out = list
+	for i in (0.U64).until(list.len()) {
+		$out = $out.update_try(i, |x| if (x > 1000000) Err(TooBig) else Ok(x + 1)) ?? crash "in bounds"
+	}
+	$out
+}
+
 target = Star.suite([
 	property,
 	Bench.in_place({ name: "set every index", cases: sizes, setup: sample, update: set_all, max_growth: Linear }),
 	Bench.in_place({ name: "swap ends inward", cases: sizes, setup: sample, update: swap_all, max_growth: Linear }),
 	Bench.in_place({ name: "update every index", cases: sizes, setup: sample, update: update_all, max_growth: Linear }),
+	Bench.in_place({ name: "update_try every index", cases: sizes, setup: sample, update: update_try_all, max_growth: Linear }),
 ])
