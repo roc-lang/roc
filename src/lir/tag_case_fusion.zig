@@ -39,6 +39,14 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(BuildSite) == 20);
 }
 
+/// One variant whose arm the rewrite gives its own join.
+const Variant = struct {
+    variant_index: u32,
+    discriminant: u32,
+    /// Whether the variant's join receives the payload.
+    has_payload: bool,
+};
+
 fn variantKey(variant_index: u32, discriminant: u32) u64 {
     return (@as(u64, variant_index) << 32) | discriminant;
 }
@@ -46,7 +54,7 @@ fn variantKey(variant_index: u32, discriminant: u32) u64 {
 /// First-producer order is retained even though identity lookup is indexed.
 const Variants = struct {
     indices: std.AutoHashMap(u64, usize),
-    builds: std.ArrayList(BuildSite) = .empty,
+    items: std.ArrayList(Variant) = .empty,
     targets: std.ArrayList(LIR.CFStmtId) = .empty,
 
     fn init(allocator: Allocator) Variants {
@@ -54,20 +62,26 @@ const Variants = struct {
     }
 
     fn deinit(self: *Variants) void {
-        self.builds.deinit(self.indices.allocator);
+        self.items.deinit(self.indices.allocator);
         self.targets.deinit(self.indices.allocator);
         self.indices.deinit();
     }
 
-    fn add(self: *Variants, build: BuildSite, stats: *WorkStats) ResourceError!bool {
+    fn add(self: *Variants, variant: Variant, stats: *WorkStats) ResourceError!bool {
         stats.variant_lookups += 1;
-        const entry = try self.indices.getOrPut(variantKey(build.variant_index, build.discriminant));
-        if (entry.found_existing) {
-            return (self.builds.items[entry.value_ptr.*].payload == .none) == (build.payload == .none);
-        }
-        entry.value_ptr.* = self.builds.items.len;
-        try self.builds.append(self.indices.allocator, build);
+        const entry = try self.indices.getOrPut(variantKey(variant.variant_index, variant.discriminant));
+        if (entry.found_existing) return self.items.items[entry.value_ptr.*].has_payload == variant.has_payload;
+        entry.value_ptr.* = self.items.items.len;
+        try self.items.append(self.indices.allocator, variant);
         return true;
+    }
+
+    /// The variant `discriminant` names, if it has a join of its own.
+    fn named(self: *const Variants, discriminant: u64) ?usize {
+        for (self.items.items, 0..) |variant, index| {
+            if (variant.discriminant == discriminant) return index;
+        }
+        return null;
     }
 
     fn resolveTargets(self: *Variants, store: *LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), stats: *WorkStats) ResourceError!void {
@@ -80,9 +94,9 @@ const Variants = struct {
             const entry = try targets.getOrPut(branch.value);
             if (!entry.found_existing) entry.value_ptr.* = branch.body;
         }
-        for (self.builds.items) |build| {
+        for (self.items.items) |variant| {
             stats.variant_lookups += 1;
-            try self.targets.append(self.indices.allocator, targets.get(build.discriminant) orelse switch_stmt.default_branch);
+            try self.targets.append(self.indices.allocator, targets.get(variant.discriminant) orelse switch_stmt.default_branch);
         }
     }
 };
@@ -113,13 +127,184 @@ const Candidate = struct {
     complete: bool,
     /// The only edge the union join would be kept for.
     sole_edge: ?SoleEdge,
+    /// How the edges no constructor decides match the union themselves, where
+    /// more than one enters the join.
+    split: ?Split,
 
     fn deinit(self: *Candidate, allocator: Allocator) void {
+        if (self.split) |*split| split.deinit(allocator);
         self.builds.deinit(allocator);
         self.variants.deinit();
         self.branch_facts.deinit();
         self.union_locals.deinit(allocator);
         self.wrappers.deinit(allocator);
+    }
+};
+
+/// Several edges into the union join that carry unions no constructor on them
+/// decides, at least one of them computed. Each edge matches its union itself
+/// and jumps to arms all of them share, so whoever reads the call that
+/// produced a union sees which statement decides its result, and what one arm
+/// reads is dead across that call on the other arms.
+const Split = struct {
+    edges: std.ArrayList(Edge) = .empty,
+    /// Where each branch of the match leads, in branch order.
+    branches: std.ArrayList(Route) = .empty,
+    default: Route = .union_join,
+
+    const Edge = struct {
+        /// The statement that gives the parameter its value.
+        producer: LIR.CFStmtId,
+        jump: LIR.CFStmtId,
+        /// The tag of an edge that carries a constant.
+        discriminant: ?u32,
+    };
+
+    const Route = union(enum) {
+        /// The arm reads one variant's payload: the index of that variant.
+        variant: usize,
+        /// The arm reads nothing of the union.
+        shared: LIR.CFStmtId,
+        /// The arm reads the union as a whole, so the union join stays for it.
+        union_join,
+    };
+
+    fn deinit(self: *Split, allocator: Allocator) void {
+        self.edges.deinit(allocator);
+        self.branches.deinit(allocator);
+    }
+
+    fn keepsUnionJoin(self: *const Split) bool {
+        if (self.default == .union_join) return true;
+        for (self.branches.items) |route| {
+            if (route == .union_join) return true;
+        }
+        return false;
+    }
+
+    fn routesAny(self: *const Split) bool {
+        if (self.default != .union_join) return true;
+        for (self.branches.items) |route| {
+            if (route != .union_join) return true;
+        }
+        return false;
+    }
+
+    /// Where an edge carrying the tag `discriminant` leads.
+    fn routeOf(self: *const Split, store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) Route {
+        const branches = store.getCFSwitchBranches(switch_stmt.branches);
+        for (self.branches.items, 0..) |route, index| {
+            if (GuardedList.at(branches, index).value == discriminant) return route;
+        }
+        return self.default;
+    }
+
+    /// Find the statement that gives the parameter its value on every edge in
+    /// `jumps` that no constructor decides. Null when an edge shares its jump
+    /// with another path, or gives the parameter its value anywhere else.
+    fn findEdges(
+        self: *Split,
+        store: *LirStore,
+        predecessors: *const collections.DenseMap(LIR.CFStmtId, u32),
+        remainder: LIR.CFStmtId,
+        jumps: []const LIR.CFStmtId,
+        builds: []const BuildSite,
+        constants: []const ConstantEdge,
+        param: LIR.LocalId,
+        analysis: *body_clone.AnalysisScratch,
+        allocator: Allocator,
+    ) ResourceError!bool {
+        var open = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+        defer open.deinit();
+        for (jumps) |jump| try open.put(jump, {});
+        for (builds) |build| _ = open.remove(build.edge_jump);
+        const wanted = open.count();
+        var walk = try body_clone.ReachableStmts.initWithScratch(store, remainder, analysis);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            var stmt = store.getCFStmt(stmt_id);
+            const next = body_clone.linearNextPtr(&stmt) orelse continue;
+            if (!open.contains(next.*)) continue;
+            if ((predecessors.get(next.*) orelse 0) != 1) return false;
+            if (body_clone.definedTarget(stmt) != param) return false;
+            const discriminant = for (constants) |constant| {
+                if (constant.jump == next.*) break constant.discriminant;
+            } else null;
+            try self.edges.append(allocator, .{ .producer = stmt_id, .jump = next.*, .discriminant = discriminant });
+        }
+        return self.edges.items.len == wanted;
+    }
+
+    /// Decide where every branch of the match leads, adding each variant an
+    /// arm reads the payload of to `variants`.
+    fn routeBranches(
+        self: *Split,
+        store: *LirStore,
+        layouts: *const layout_mod.Store,
+        switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"),
+        matched_value: LIR.LocalId,
+        union_locals: []const LIR.LocalId,
+        variants: *Variants,
+        cache: *RegionCache,
+        stats: *WorkStats,
+        allocator: Allocator,
+    ) ResourceError!void {
+        const branch_count = store.getCFSwitchBranches(switch_stmt.branches).len;
+        const variant_count = layouts.getTagUnionInfo(layouts.getLayout(store.getLocal(matched_value).layout_idx)).variants.len;
+        // A literal edge that leads to the default arm names the one variant
+        // that arm is for when every other variant has a branch.
+        const default_is_one = branch_count + 1 == variant_count;
+        const default_variant: ?usize = if (default_is_one) for (variants.targets.items, 0..) |target, index| {
+            if (target == switch_stmt.default_branch) break index;
+        } else null else null;
+        for (0..branch_count) |index| {
+            const branch = GuardedList.at(store.getCFSwitchBranches(switch_stmt.branches), index);
+            const route: Route = if (variants.named(branch.value)) |variant|
+                .{ .variant = variant }
+            else
+                try routeArm(store, layouts, branch.body, branch.value, true, matched_value, union_locals, variants, cache, stats);
+            try self.branches.append(allocator, route);
+        }
+        self.default = if (default_variant) |variant|
+            .{ .variant = variant }
+        else
+            try routeArm(store, layouts, switch_stmt.default_branch, null, default_is_one, matched_value, union_locals, variants, cache, stats);
+    }
+
+    fn routeArm(
+        store: *LirStore,
+        layouts: *const layout_mod.Store,
+        arm: LIR.CFStmtId,
+        value: ?u64,
+        one_variant: bool,
+        matched_value: LIR.LocalId,
+        union_locals: []const LIR.LocalId,
+        variants: *Variants,
+        cache: *RegionCache,
+        stats: *WorkStats,
+    ) ResourceError!Route {
+        const facts = try cache.get(store, arm, stats);
+        const unread = for (union_locals) |local| {
+            if (facts.reads.get(local) != 0) break false;
+        } else true;
+        if (unread) return .{ .shared = arm };
+        if (!one_variant) return .union_join;
+        const variant: Variant = for (facts.projections.items) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_ref) continue;
+            const op = stmt.assign_ref.op;
+            if (op.kind != .tag_payload and op.kind != .tag_payload_struct) continue;
+            if (op.source != matched_value) continue;
+            break .{ .variant_index = op.variant_index, .discriminant = op.tag_discriminant, .has_payload = true };
+        } else return .union_join;
+        if (value) |named| {
+            if (named != variant.discriminant) return .union_join;
+        }
+        if (!try branchUsesOnlyPayload(store, layouts, matched_value, matched_value, variant, arm, cache, stats)) return .union_join;
+        const index = variants.items.items.len;
+        if (!try variants.add(variant, stats) or variants.items.items.len == index) return .union_join;
+        try variants.targets.append(variants.indices.allocator, arm);
+        return .{ .variant = index };
     }
 };
 
@@ -461,6 +646,11 @@ fn runProcWithStats(
             if (!candidate.shared_wrappers) {
                 for (candidate.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
                 for (candidate.builds.items) |build| try changes.append(allocator, .{ .stmt = build.stmt, .old = store.getCFStmt(build.stmt) });
+                if (candidate.split) |split| {
+                    for (split.edges.items) |edge| {
+                        for ([_]LIR.CFStmtId{ edge.producer, edge.jump }) |stmt| try changes.append(allocator, .{ .stmt = stmt, .old = store.getCFStmt(stmt) });
+                    }
+                }
                 if (candidate.sole_edge) |edge| {
                     for ([_]LIR.CFStmtId{ edge.producer, edge.jump }) |stmt| try changes.append(allocator, .{ .stmt = stmt, .old = store.getCFStmt(stmt) });
                 }
@@ -906,7 +1096,7 @@ const Discovery = struct {
             const param_layout = layouts.getLayout(store.getLocal(param).layout_idx);
             if (param_layout.tag != .tag_union) continue;
             const counted = layouts.layoutContainsRefcounted(param_layout);
-            if (!tag_targets.contains(param) and !(counted and self.entries.get(join.id) == 1)) continue;
+            if (!tag_targets.contains(param) and !(counted and self.entries.contains(join.id))) continue;
 
             var wrappers = std.ArrayList(LIR.CFStmtId).empty;
             var keep_wrappers = false;
@@ -994,7 +1184,8 @@ const Discovery = struct {
             // must not decide whether the literal edges beside it fuse: such
             // an edge keeps the union join, still matching, and every literal
             // edge is redirected around it.
-            var constant_edges: usize = 0;
+            var constants = std.ArrayList(ConstantEdge).empty;
+            defer constants.deinit(allocator);
             var jumps = std.ArrayList(LIR.CFStmtId).empty;
             defer jumps.deinit(allocator);
             predecessors.clearRetainingCapacity();
@@ -1009,8 +1200,8 @@ const Discovery = struct {
                 for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
                 const stmt = store.getCFStmtImmediate(stmt_id);
                 if (stmt.* == .jump and stmt.jump.target == join.id) try jumps.append(allocator, stmt_id);
-                if (constantEdge(store, stmt.*, param, join.id)) {
-                    constant_edges += 1;
+                if (constantEdge(store, stmt.*, param, join.id)) |constant| {
+                    try constants.append(allocator, constant);
                     continue;
                 }
                 if (stmt.* != .assign_tag) continue;
@@ -1025,7 +1216,12 @@ const Discovery = struct {
                     .payload = .of(assign.payload),
                 };
                 try builds.append(allocator, build);
-                if (!try variants.add(build, stats)) consistent_payloads = false;
+                const variant: Variant = .{
+                    .variant_index = build.variant_index,
+                    .discriminant = build.discriminant,
+                    .has_payload = build.payload != .none,
+                };
+                if (!try variants.add(variant, stats)) consistent_payloads = false;
                 // Every producer's payload must be checked, including duplicates
                 // of a variant whose consumer only needs to be analyzed once.
                 const payload_layout = variantPayloadLayout(store, layouts, param, build.variant_index);
@@ -1041,8 +1237,8 @@ const Discovery = struct {
             // from staying live across their producers. That matters where the
             // union can hold refcounted data; an `and` or `or` of comparisons
             // keeps its join as lowered.
-            const computed_edges = builds.items.len + constant_edges != jumps.items.len;
-            if ((builds.items.len == 0 and jumps.items.len != 1) or (computed_edges and !counted)) {
+            const computed_edges = builds.items.len + constants.items.len != jumps.items.len;
+            if (jumps.items.len == 0 or (builds.items.len == 0 and !computed_edges and jumps.items.len != 1) or (computed_edges and !counted)) {
                 builds.deinit(allocator);
                 union_locals.deinit(allocator);
                 continue;
@@ -1082,12 +1278,24 @@ const Discovery = struct {
                 union_locals.deinit(allocator);
                 continue;
             };
-            const complete = known_edges_cover and !shared_edge and !computed_edges and constant_edges == 0;
+            const complete = known_edges_cover and !shared_edge and !computed_edges and constants.items.len == 0;
             const sole_edge = if (!complete and !shared_edge and jumps.items.len == builds.items.len + 1)
                 try SoleEdge.find(store, predecessors, join.remainder, jumps.items, builds.items, param, analysis)
             else
                 null;
-            if (builds.items.len == 0 and sole_edge == null) {
+            var split: ?Split = null;
+            var keep_split = false;
+            defer if (split) |*owned| if (!keep_split) owned.deinit(allocator);
+            if (computed_edges and !shared_edge and sole_edge == null and match_node.* == .assign_ref) {
+                split = .{};
+                const found = try split.?.findEdges(store, predecessors, join.remainder, jumps.items, builds.items, constants.items, param, analysis, allocator);
+                if (found) try split.?.routeBranches(store, layouts, switch_node.switch_stmt, matched_value, union_locals.items, &variants, &branch_facts, stats, allocator);
+                if (!found or !split.?.routesAny()) {
+                    split.?.deinit(allocator);
+                    split = null;
+                }
+            }
+            if (builds.items.len == 0 and sole_edge == null and split == null) {
                 builds.deinit(allocator);
                 union_locals.deinit(allocator);
                 continue;
@@ -1097,6 +1305,7 @@ const Discovery = struct {
             keep_wrappers = true;
             keep_variants = true;
             keep_branch_facts = true;
+            keep_split = true;
             return .{
                 .proc = proc,
                 .join_stmt = join_stmt,
@@ -1111,6 +1320,7 @@ const Discovery = struct {
                 .match_start = match_start,
                 .complete = complete,
                 .sole_edge = sole_edge,
+                .split = split,
             };
         }
         return null;
@@ -1251,16 +1461,28 @@ fn cloneSharedConsumer(
 /// data into `param` and jumps to `join_id`: the read writes `param`
 /// itself, or a local the edge then moves into `param`, as a read of a
 /// stored constant does.
-fn constantEdge(store: *const LirStore, stmt: LIR.CFStmt, param: LIR.LocalId, join_id: LIR.JoinPointId) bool {
-    if (stmt != .assign_literal or stmt.assign_literal.value != .static_data) return false;
+fn constantEdge(store: *const LirStore, stmt: LIR.CFStmt, param: LIR.LocalId, join_id: LIR.JoinPointId) ?ConstantEdge {
+    if (stmt != .assign_literal or stmt.assign_literal.value != .static_data) return null;
     const read = stmt.assign_literal;
-    if (read.target == param) return producerEdgeJump(store, read.next, param, null, join_id) != null;
+    const discriminant = store.literalExtra(read.value).discriminant;
+    if (read.target == param) {
+        const jump = producerEdgeJump(store, read.next, param, null, join_id) orelse return null;
+        return .{ .jump = jump, .discriminant = discriminant };
+    }
     const move = store.getCFStmtImmediate(read.next).*;
-    if (move != .set_local) return false;
+    if (move != .set_local) return null;
     const set = move.set_local;
-    if (set.target != param or set.value != read.target or set.mode != .initialize_join_param) return false;
-    return producerEdgeJump(store, set.next, param, read.target, join_id) != null;
+    if (set.target != param or set.value != read.target or set.mode != .initialize_join_param) return null;
+    const jump = producerEdgeJump(store, set.next, param, read.target, join_id) orelse return null;
+    return .{ .jump = jump, .discriminant = discriminant };
 }
+
+/// An edge that carries a constant read from static data, and the constant's
+/// tag where its producer recorded it.
+const ConstantEdge = struct {
+    jump: LIR.CFStmtId,
+    discriminant: ?u32,
+};
 
 /// Follow a producer edge from the statement after its constructor to the
 /// jump into the join. Lowering releases values the arm has finished with
@@ -1607,41 +1829,41 @@ fn branchesUseOnlyPayloads(
     cache: *RegionCache,
     stats: *WorkStats,
 ) ResourceError!bool {
-    for (variants.builds.items, variants.targets.items) |build, branch| {
-        const payload_layout = variantPayloadLayout(store, layouts, layout_param, build.variant_index) orelse return false;
-        if (build.payload.get()) |payload| {
-            if (store.getLocal(payload).layout_idx != payload_layout) return false;
-        }
-        const facts = try cache.get(store, branch, stats);
-
-        var allowed: u32 = 0;
-        for (facts.projections.items) |stmt_id| {
-            const stmt = store.getCFStmtImmediate(stmt_id);
-            if (stmt.* != .assign_ref) continue;
-            const op = stmt.assign_ref.op;
-            if (op.kind == .tag_payload_struct) {
-                const payload = op;
-                if (payload.source == matched_value and
-                    payload.variant_index == build.variant_index and
-                    payload.tag_discriminant == build.discriminant)
-                {
-                    allowed += 1;
-                }
-            } else if (op.kind == .tag_payload) {
-                const payload = op;
-                if (payload.source == matched_value and
-                    payload.variant_index == build.variant_index and
-                    payload.tag_discriminant == build.discriminant)
-                {
-                    if (layouts.getLayout(payload_layout).tag != .struct_ and payload.index != 0) return false;
-                    allowed += 1;
-                }
-            }
-        }
-        if (build.payload == .none and allowed != 0) return false;
-        if (facts.reads.get(matched_value) != allowed + facts.releases.get(matched_value)) return false;
+    for (variants.items.items, variants.targets.items) |variant, branch| {
+        if (!try branchUsesOnlyPayload(store, layouts, matched_value, layout_param, variant, branch, cache, stats)) return false;
     }
     return true;
+}
+
+/// Whether the arm `branch` reads nothing of the matched union but the payload
+/// of `variant`.
+fn branchUsesOnlyPayload(
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    matched_value: LIR.LocalId,
+    layout_param: LIR.LocalId,
+    variant: Variant,
+    branch: LIR.CFStmtId,
+    cache: *RegionCache,
+    stats: *WorkStats,
+) ResourceError!bool {
+    const payload_layout = variantPayloadLayout(store, layouts, layout_param, variant.variant_index) orelse return false;
+    const facts = try cache.get(store, branch, stats);
+
+    var allowed: u32 = 0;
+    for (facts.projections.items) |stmt_id| {
+        const stmt = store.getCFStmtImmediate(stmt_id);
+        if (stmt.* != .assign_ref) continue;
+        const op = stmt.assign_ref.op;
+        if (op.kind != .tag_payload and op.kind != .tag_payload_struct) continue;
+        if (op.source != matched_value or
+            op.variant_index != variant.variant_index or
+            op.tag_discriminant != variant.discriminant) continue;
+        if (op.kind == .tag_payload and layouts.getLayout(payload_layout).tag != .struct_ and op.index != 0) return false;
+        allowed += 1;
+    }
+    if (!variant.has_payload and allowed != 0) return false;
+    return facts.reads.get(matched_value) == allowed + facts.releases.get(matched_value);
 }
 
 fn variantPayloadLayout(
@@ -1688,9 +1910,9 @@ fn applyCandidate(
         errdefer plan.deinit();
         try plans.put(branch, plan);
     }
-    for (candidate.variants.builds.items, candidate.variants.targets.items) |build, branch| {
-        const payload_layout = variantPayloadLayout(store, layouts, candidate.param, build.variant_index) orelse unreachable; // branchesUseOnlyPayloads accepted this candidate only after resolving every variant's payload layout
-        const payload_param = if (build.payload != .none) try store.addLocal(.{ .layout_idx = payload_layout }) else null;
+    for (candidate.variants.items.items, candidate.variants.targets.items) |variant, branch| {
+        const payload_layout = variantPayloadLayout(store, layouts, candidate.param, variant.variant_index) orelse unreachable; // branchesUseOnlyPayloads accepted this candidate only after resolving every variant's payload layout
+        const payload_param = if (variant.has_payload) try store.addLocal(.{ .layout_idx = payload_layout }) else null;
         if (payload_param) |payload| try new_locals.append(payload);
         const join_id = join_params.freshJoinPoint();
         const params = if (payload_param) |payload| try store.addLocalSpan(&.{payload}) else LIR.LocalSpan.empty();
@@ -1707,7 +1929,7 @@ fn applyCandidate(
         const plan = plans.getPtr(branch).?;
         var cloner = try body_clone.BodyCloner(BranchRewriter).initWithFreshDeclaredJoinsInScratch(store, .{
             .param = candidate.matched_value,
-            .variant_index = build.variant_index,
+            .variant_index = variant.variant_index,
             .payload = payload_param orelse candidate.param,
             .payload_layout = payload_layout,
             .layouts = layouts,
@@ -1764,11 +1986,18 @@ fn applyCandidate(
         }
         try store.replaceCFStmt(edge.jump, store.getCFStmt(candidate.match_start), store.stmtOrigin(candidate.match_start));
     }
-    var replacement = if (candidate.complete or candidate.sole_edge != null)
+    var shared_arms = std.ArrayList(SharedArm).empty;
+    defer shared_arms.deinit(allocator);
+    if (candidate.split) |*split| {
+        try splitEdges(store, layouts, join_params, candidate, split, dests.items, &shared_arms, new_locals, allocator);
+    }
+    const drops_union_join = candidate.complete or candidate.sole_edge != null or
+        (if (candidate.split) |*split| !split.keepsUnionJoin() else false);
+    var replacement = if (drops_union_join)
         join.remainder
     else blk: {
         var kept = join;
-        kept.body = candidate.match_start;
+        kept.body = if (candidate.split) |*split| try unionJoinMatch(store, candidate, split, allocator) else candidate.match_start;
         break :blk try store.addCFStmt(.{ .join = kept }, store.stmtOrigin(candidate.join_stmt));
     };
     var index = dests.items.len;
@@ -1778,6 +2007,10 @@ fn applyCandidate(
         store.getCFStmtPtr(dest.join_stmt).join.remainder = replacement;
         replacement = dest.join_stmt;
     }
+    for (shared_arms.items) |arm| {
+        store.getCFStmtPtr(arm.join_stmt).join.remainder = replacement;
+        replacement = arm.join_stmt;
+    }
     if (candidate.wrappers.items.len == 0) {
         try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(replacement), store.stmtOrigin(replacement));
     } else {
@@ -1785,6 +2018,246 @@ fn applyCandidate(
         store.getCFStmtPtr(innermost).join.remainder = replacement;
         try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(candidate.wrappers.items[0]), store.stmtOrigin(candidate.wrappers.items[0]));
     }
+}
+
+/// The join of an arm that reads nothing of the union.
+const SharedArm = struct {
+    arm: LIR.CFStmtId,
+    join_id: LIR.JoinPointId,
+    join_stmt: LIR.CFStmtId,
+};
+
+const Match = struct {
+    /// The discriminant read, after any aliases of the parameter.
+    read: LIR.CFStmtId,
+    switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"),
+};
+
+/// The discriminant read and the switch of a match that reads one.
+fn matchOf(store: *const LirStore, match_start: LIR.CFStmtId) Match {
+    var read = match_start;
+    while (store.getCFStmtImmediate(read).assign_ref.op.kind == .local) read = store.getCFStmtImmediate(read).assign_ref.next;
+    return .{ .read = read, .switch_stmt = store.getCFStmt(store.getCFStmtImmediate(read).assign_ref.next).switch_stmt };
+}
+
+/// Give every edge of `split` its own match, which jumps to the arms' joins.
+fn splitEdges(
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    join_params: *body_clone.JoinParamIndex,
+    candidate: *const Candidate,
+    split: *const Split,
+    dests: []const VariantDest,
+    shared_arms: *std.ArrayList(SharedArm),
+    new_locals: *NewLocals,
+    allocator: Allocator,
+) ResourceError!void {
+    const match = matchOf(store, candidate.match_start);
+    const switch_stmt = match.switch_stmt;
+    const read_origin = fusionOrigin(store.stmtOrigin(match.read));
+    const switch_origin = fusionOrigin(store.stmtOrigin(store.getCFStmtImmediate(match.read).assign_ref.next));
+    const disc_layout = store.getLocal(store.getCFStmtImmediate(match.read).assign_ref.target).layout_idx;
+
+    for (0..split.branches.items.len + 1) |index| {
+        const route = if (index < split.branches.items.len) split.branches.items[index] else split.default;
+        if (route != .shared) continue;
+        const known = for (shared_arms.items) |shared| {
+            if (shared.arm == route.shared) break true;
+        } else false;
+        if (known) continue;
+        const join_id = join_params.freshJoinPoint();
+        const join_stmt = try store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = LIR.LocalSpan.empty(),
+            .body = route.shared,
+            .remainder = route.shared,
+        } }, fusionOrigin(store.stmtOrigin(candidate.join_stmt)));
+        try join_params.record(store, store.getCFStmtImmediate(join_stmt).join);
+        try shared_arms.append(allocator, .{ .arm = route.shared, .join_id = join_id, .join_stmt = join_stmt });
+    }
+
+    var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+    defer branches.deinit(allocator);
+    for (split.edges.items) |edge| {
+        const value = try store.addLocal(.{ .layout_idx = store.getLocal(candidate.param).layout_idx });
+        try new_locals.append(value);
+        const to: EdgeRouter = .{
+            .store = store,
+            .layouts = layouts,
+            .candidate = candidate,
+            .dests = dests,
+            .shared_arms = shared_arms.items,
+            .new_locals = new_locals,
+            .value = value,
+            .origin = switch_origin,
+        };
+        const block = if (edge.discriminant) |discriminant|
+            try to.block(split.routeOf(store, switch_stmt, discriminant))
+        else blk: {
+            branches.clearRetainingCapacity();
+            for (split.branches.items, 0..) |route, index| {
+                try branches.append(allocator, .{
+                    .value = GuardedList.at(store.getCFSwitchBranches(switch_stmt.branches), index).value,
+                    .body = try to.block(route),
+                });
+            }
+            const disc = try store.addLocal(.{ .layout_idx = disc_layout });
+            try new_locals.append(disc);
+            const decide = try store.addCFStmt(.{ .switch_stmt = .{
+                .cond = disc,
+                .default_branch = try to.block(split.default),
+                .branches = try store.addCFSwitchBranches(branches.items),
+                .default_is_cold = switch_stmt.default_is_cold,
+            } }, switch_origin);
+            break :blk try store.addCFStmt(.{ .assign_ref = .{
+                .target = disc,
+                .op = LIR.RefOp.discriminant(value),
+                .next = decide,
+            } }, read_origin);
+        };
+        try store.replaceCFStmt(edge.jump, store.getCFStmt(block), store.stmtOrigin(block));
+        try store.replaceCFStmt(edge.producer, retargeted(store.getCFStmt(edge.producer), value), store.stmtOrigin(edge.producer));
+    }
+}
+
+/// Builds the jumps from one edge's match to the arms.
+const EdgeRouter = struct {
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    candidate: *const Candidate,
+    dests: []const VariantDest,
+    shared_arms: []const SharedArm,
+    new_locals: *NewLocals,
+    /// The union this edge carries.
+    value: LIR.LocalId,
+    origin: LIR.StmtOrigin,
+
+    fn block(self: *const EdgeRouter, route: Split.Route) ResourceError!LIR.CFStmtId {
+        const store = self.store;
+        switch (route) {
+            .variant => |index| {
+                const dest = self.dests[index];
+                const jump = try store.addCFStmt(.{ .jump = .{ .target = dest.join_id } }, self.origin);
+                const payload_param = dest.payload_param.get() orelse return jump;
+                const variant = self.candidate.variants.items.items[index];
+                const payload_layout = store.getLocal(payload_param).layout_idx;
+                const payload = try store.addLocal(.{ .layout_idx = payload_layout });
+                try self.new_locals.append(payload);
+                const pass = try store.addCFStmt(.{ .set_local = .{
+                    .target = payload_param,
+                    .value = payload,
+                    .mode = .initialize_join_param,
+                    .next = jump,
+                } }, self.origin);
+                const variant_index: layout_mod.VariantIndex = @intCast(variant.variant_index);
+                const discriminant: layout_mod.VariantIndex = @intCast(variant.discriminant);
+                return try store.addCFStmt(.{ .assign_ref = .{
+                    .target = payload,
+                    .op = if (self.layouts.getLayout(payload_layout).tag == .struct_)
+                        LIR.RefOp.tagPayloadStruct(self.value, variant_index, discriminant)
+                    else
+                        LIR.RefOp.tagPayload(self.value, 0, variant_index, discriminant),
+                    .next = pass,
+                } }, self.origin);
+            },
+            .shared => |arm| {
+                const join_id = for (self.shared_arms) |shared| {
+                    if (shared.arm == arm) break shared.join_id;
+                } else unreachable; // splitEdges declares a join for every shared arm before it routes an edge
+                return try store.addCFStmt(.{ .jump = .{ .target = join_id } }, self.origin);
+            },
+            .union_join => {
+                const jump = try store.addCFStmt(.{ .jump = .{ .target = store.getCFStmtImmediate(self.candidate.join_stmt).join.id } }, self.origin);
+                return try store.addCFStmt(.{ .set_local = .{
+                    .target = self.candidate.param,
+                    .value = self.value,
+                    .mode = .initialize_join_param,
+                    .next = jump,
+                } }, self.origin);
+            },
+        }
+    }
+};
+
+/// The match the union join keeps after a split: the aliases of the parameter,
+/// then a choice among the arms the edges leave to the join.
+fn unionJoinMatch(store: *LirStore, candidate: *const Candidate, split: *const Split, allocator: Allocator) ResourceError!LIR.CFStmtId {
+    const match = matchOf(store, candidate.match_start);
+    const switch_id = store.getCFStmtImmediate(match.read).assign_ref.next;
+    var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+    defer branches.deinit(allocator);
+    for (split.branches.items, 0..) |route, index| {
+        if (route == .union_join) try branches.append(allocator, GuardedList.at(store.getCFSwitchBranches(match.switch_stmt.branches), index));
+    }
+    const default = if (split.default == .union_join) match.switch_stmt.default_branch else branches.pop().?.body;
+    var next = default;
+    if (branches.items.len != 0) {
+        const decide = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = match.switch_stmt.cond,
+            .branches = try store.addCFSwitchBranches(branches.items),
+            .default_branch = default,
+            .default_is_cold = split.default == .union_join and match.switch_stmt.default_is_cold,
+        } }, store.stmtOrigin(switch_id));
+        var read = store.getCFStmt(match.read);
+        read.assign_ref.next = decide;
+        next = try store.addCFStmt(read, store.stmtOrigin(match.read));
+    }
+    var aliases = std.ArrayList(LIR.CFStmtId).empty;
+    defer aliases.deinit(allocator);
+    var cursor = candidate.match_start;
+    while (cursor != match.read) : (cursor = store.getCFStmtImmediate(cursor).assign_ref.next) try aliases.append(allocator, cursor);
+    while (aliases.pop()) |alias_id| {
+        var alias = store.getCFStmt(alias_id);
+        alias.assign_ref.next = next;
+        next = try store.addCFStmt(alias, store.stmtOrigin(alias_id));
+    }
+    return next;
+}
+
+/// `producer` defining `target` instead. A write of the join's parameter
+/// becomes the new local's definition.
+fn retargeted(producer: LIR.CFStmt, target: LIR.LocalId) LIR.CFStmt {
+    var result = producer;
+    switch (result) {
+        .set_local => |write| return .{ .assign_ref = .{
+            .target = target,
+            .op = LIR.RefOp.local(write.value),
+            .next = write.next,
+        } },
+        inline .init_uninitialized,
+        .assign_ref,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .dyn,
+        => |*definition| definition.target = target,
+        .join,
+        .jump,
+        .store_struct,
+        .store_tag,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .ret,
+        .crash,
+        => unreachable, // Split.findEdges accepts only a producer that defines the parameter
+    }
+    return result;
 }
 
 /// A statement on a producer edge between the constructor and the edge's
@@ -2408,31 +2881,13 @@ fn testConditionalAliasRelease(extra_read: bool) TestError!void {
 }
 
 test "tag case fusion variant index preserves pair identity and checks repeated payload presence" {
-    var store = LirStore.init(std.testing.allocator);
-    defer store.deinit();
-    var layouts = try layout_mod.Store.init(std.testing.allocator, .u64);
-    defer layouts.deinit();
-    var graph: TestGraph = .{ .store = &store };
-    defer graph.deinit();
-    const payload = try graph.local(.u64);
-    const param = try graph.local(try layouts.putTagUnion(&.{ .u64, .zst, .zst }));
-    const jump = try store.addCFStmt(.{ .jump = .{ .target = graph.freshJoin() } }, .test_fixture);
-    const build = try store.addCFStmt(.{ .assign_tag = .{
-        .target = param,
-        .variant_index = 1,
-        .discriminant = 2,
-        .payload = null,
-        .next = jump,
-    } }, .test_fixture);
     var variants = Variants.init(std.testing.allocator);
     defer variants.deinit();
     var stats: WorkStats = .{};
-    const first: BuildSite = .{
-        .stmt = build,
-        .edge_jump = jump,
+    const first: Variant = .{
         .variant_index = 1,
         .discriminant = 2,
-        .payload = .none,
+        .has_payload = false,
     };
     try std.testing.expect(try variants.add(first, &stats));
     try std.testing.expect(try variants.add(first, &stats));
@@ -2443,9 +2898,9 @@ test "tag case fusion variant index preserves pair identity and checks repeated 
     different.discriminant = 1;
     try std.testing.expect(try variants.add(different, &stats));
     different = first;
-    different.payload = .some(payload);
+    different.has_payload = true;
     try std.testing.expect(!try variants.add(different, &stats));
-    try std.testing.expectEqual(@as(usize, 3), variants.builds.items.len);
+    try std.testing.expectEqual(@as(usize, 3), variants.items.items.len);
     try std.testing.expectEqual(@as(usize, 5), stats.variant_lookups);
 }
 
