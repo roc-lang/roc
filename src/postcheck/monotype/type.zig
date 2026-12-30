@@ -236,11 +236,13 @@ pub const StoredNode = union(enum(u8)) {
 
 /// Cached answers about one type: its containment walk (whether it contains a
 /// named type whose backing is generated-private representation evidence, at
-/// any structural depth), and which digest columns hold its digest.
+/// any structural depth), which digest columns hold its digest, and whether it
+/// is its content's interned representative.
 pub const TypeCache = packed struct(u8) {
     generated_private: Answer = .unknown,
     digests: DigestPresence = .{},
-    _: u2 = 0,
+    interned: bool = false,
+    _: u1 = 0,
 
     pub const Answer = enum(u2) { unknown, no, yes };
 
@@ -255,9 +257,9 @@ pub const TypeCache = packed struct(u8) {
         representation: bool = false,
     };
 
-    /// The same digest presence with every containment answer unknown.
+    /// The same type with every containment answer unknown.
     pub fn withoutContainment(self: TypeCache) TypeCache {
-        return .{ .digests = self.digests };
+        return .{ .digests = self.digests, .interned = self.interned };
     }
 
     pub fn get(self: TypeCache, comptime query: Store.ContainmentQuery) ?bool {
@@ -330,6 +332,12 @@ pub const Store = struct {
     /// A transaction seal reserves the entries it will index before it
     /// mutates anything.
     full_digest_interned: std.AutoHashMap(DigestBucketKey, TypeId),
+    /// The same representatives as `full_digest_interned`, by their own
+    /// content with children compared by id. A hit names the type without
+    /// digesting it. A miss decides nothing: a member of a recursive group
+    /// under construction has children that are not interned, and a type named
+    /// by its declaration site digests equally under different modules.
+    content_interned: ContentInterned,
     spans: StoreList(TypeId, "spans"),
     fields: StoreList(Field, "fields"),
     tags: StoreList(Tag, "tags"),
@@ -390,6 +398,7 @@ pub const Store = struct {
             .containment_visit_epochs = .{},
             .recursive_digests = recursive_digest.Settled.init(allocator, "roc.monotype.type.v2"),
             .full_digest_interned = std.AutoHashMap(DigestBucketKey, TypeId).init(allocator),
+            .content_interned = .empty,
             .spans = .empty,
             .fields = .empty,
             .tags = .empty,
@@ -493,6 +502,7 @@ pub const Store = struct {
         self.fields.deinit(self.allocator);
         self.spans.deinit(self.allocator);
         self.full_digest_interned.deinit();
+        self.content_interned.deinit(self.allocator);
         self.recursive_digests.deinit();
         self.containment_visit_epochs.deinit(self.allocator);
         self.containment_visited.deinit(self.allocator);
@@ -688,6 +698,23 @@ pub const Store = struct {
 
     pub fn finishRecursive(self: *Store, slot: RecursiveSlot, content: Content) void {
         self.fillReservedSlot(slot.ty, content);
+    }
+
+    /// Install `content` in `slot` and return its interned representative when
+    /// `content` names one, discarding the slot; otherwise the slot's type,
+    /// which the owner of the store's speculative suffix seals.
+    ///
+    /// Only a slot that is still the store's last type can name one: a type
+    /// added after it is a component that is not interned, and a
+    /// representative's components all are. No surviving type can refer to a
+    /// discarded slot, because nothing was filled while it was reserved.
+    pub fn finishRecursiveInterned(self: *Store, slot: RecursiveSlot, content: Content) TypeId {
+        self.fillReservedSlot(slot.ty, content);
+        if (@backingInt(slot.ty) + 1 != self.types.len()) return slot.ty;
+        const existing = self.internedContent(slot.ty) orelse return slot.ty;
+        self.rollback_floor = @min(self.rollback_floor orelse slot.mark.types_len, slot.mark.types_len);
+        self.truncateRows(slot.mark);
+        return existing;
     }
 
     /// Discard `slot` and everything added to the store after it.
@@ -1145,16 +1172,8 @@ pub const Store = struct {
         // so a rollback inside a construction invalidates every id.
         const floor = if (mark_.unfinished_type_count != 0) 0 else mark_.types_len;
         self.rollback_floor = @min(self.rollback_floor orelse floor, floor);
-        self.types.restoreLen(mark_.types_len);
-        self.named_nodes.restoreLen(mark_.named_nodes_len);
-        self.erased_digests.restoreLen(mark_.erased_digests_len);
-        self.type_digests.restoreLen(mark_.type_digests_len);
-        self.specialization_digests.restoreLen(@min(mark_.specialization_digests_len, self.specialization_digests.len()));
-        self.equality_digests.restoreLen(mark_.equality_digests_len);
-        self.representation_digests.restoreLen(mark_.representation_digests_len);
-        self.constructing.restoreLen(mark_.constructing_len);
+        self.truncateRows(mark_);
         self.unfinished_type_count = mark_.unfinished_type_count;
-        self.type_cache.restoreLen(mark_.type_cache_len);
         // A reserved slot that survives this restore may have been filled
         // after the mark with children that are now truncated and whose ids
         // can be reused, so clear every retained containment answer to force
@@ -1172,6 +1191,23 @@ pub const Store = struct {
         if (mark_.unfinished_type_count != 0) {
             for (self.type_cache.unsafeRawItemsMutForStore()) |*cache| cache.* = cache.withoutContainment();
         }
+    }
+
+    /// Drop every row added after `mark_`. No dropped type is interned: a
+    /// type is interned only by the commit that keeps it.
+    fn truncateRows(self: *Store, mark_: Mark) void {
+        if (std.debug.runtime_safety) {
+            for (self.type_cache.unsafeRawItemsForView()[mark_.type_cache_len..]) |cache| std.debug.assert(!cache.interned);
+        }
+        self.types.restoreLen(mark_.types_len);
+        self.named_nodes.restoreLen(mark_.named_nodes_len);
+        self.erased_digests.restoreLen(mark_.erased_digests_len);
+        self.type_digests.restoreLen(mark_.type_digests_len);
+        self.specialization_digests.restoreLen(@min(mark_.specialization_digests_len, self.specialization_digests.len()));
+        self.equality_digests.restoreLen(mark_.equality_digests_len);
+        self.representation_digests.restoreLen(mark_.representation_digests_len);
+        self.constructing.restoreLen(mark_.constructing_len);
+        self.type_cache.restoreLen(mark_.type_cache_len);
         self.containment_visit_epochs.shrinkRetainingCapacity(mark_.containment_visit_epochs_len);
         self.spans.restoreLen(mark_.spans_len);
         self.fields.restoreLen(mark_.fields_len);
@@ -1387,6 +1423,15 @@ pub const Store = struct {
         const mark_ = transaction.mark_;
         const suffix_len = self.types.len() - mark_.types_len;
         const root_index = @backingInt(root);
+        if (suffix_len == 0) {
+            // Every type the transaction built names an interned one.
+            if (root_index >= mark_.types_len or !self.isInterned(root)) {
+                Common.compilerBug("empty Monotype type transaction had no interned root");
+            }
+            const remap = try self.allocator.alloc(TypeId, 0);
+            transaction.abort(self);
+            return .{ .allocator = self.allocator, .root = root, .suffix_start = @intCast(mark_.types_len), .remap = remap };
+        }
         if (root_index < mark_.types_len or root_index >= self.types.len()) {
             Common.compilerBug("recursive transaction root is outside its suffix");
         }
@@ -1513,10 +1558,10 @@ pub const Store = struct {
             }
         }
 
-        // Preflight the durable index. Reserving a map slot for every
+        // Preflight the durable indexes. Reserving a slot in each for every
         // representative here -- while failing is still free -- is what lets
         // the indexing step below run without a fallible call.
-        try self.full_digest_interned.ensureUnusedCapacity(@intCast(representatives.items.len));
+        try self.reserveInterned(representatives.items.len);
 
         self.restore(mark_);
 
@@ -1551,6 +1596,7 @@ pub const Store = struct {
             const durable: TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(mark_.types_len + representative_index))));
             const digest = digests[@backingInt(original) - mark_.types_len];
             self.full_digest_interned.putAssumeCapacityNoClobber(DigestBucketKey.from(digest), durable);
+            self.indexInternedContent(durable);
         }
 
         self.active_transaction = null;
@@ -2467,16 +2513,154 @@ pub const Store = struct {
     /// index. Draft construction may append immutable-looking nodes whose
     /// children are not durable yet; final sealing uses this distinction to
     /// copy and intern them even when they contain no active graph snapshot.
-    pub fn isInterned(
-        self: *Store,
-        name_store: *const names.NameStore,
-        ty: TypeId,
-    ) std.mem.Allocator.Error!bool {
+    pub fn isInterned(self: *const Store, ty: TypeId) bool {
         self.requireConstructed(ty);
-        const digest = try self.computeDigest(name_store, ty, .full, null);
-        const existing = self.full_digest_interned.get(DigestBucketKey.from(digest)) orelse return false;
-        return existing == ty;
+        return self.type_cache.unsafeRawItemsForView()[@backingInt(ty)].interned;
     }
+
+    /// The representative with exactly `candidate`'s content, by child ids.
+    fn internedContent(self: *const Store, candidate: TypeId) ?TypeId {
+        return self.content_interned.getKeyContext(candidate, .{ .store = self });
+    }
+
+    /// Room in both intern indexes for `additional` more representatives.
+    fn reserveInterned(self: *Store, additional: usize) std.mem.Allocator.Error!void {
+        const count = std.math.cast(u32, additional) orelse return error.OutOfMemory;
+        try self.full_digest_interned.ensureUnusedCapacity(count);
+        try self.content_interned.ensureUnusedCapacityContext(self.allocator, count, .{ .store = self });
+    }
+
+    /// Index `ty`, which `full_digest_interned` now names, by its content.
+    fn indexInternedContent(self: *Store, ty: TypeId) void {
+        self.content_interned.putAssumeCapacityNoClobberContext(ty, {}, .{ .store = self });
+        const index = @backingInt(ty);
+        var cache = self.type_cache.get(index);
+        cache.interned = true;
+        self.type_cache.set(index, cache);
+    }
+
+    const ContentInterned = std.HashMapUnmanaged(TypeId, void, ContentContext, std.hash_map.default_max_load_percentage);
+
+    /// Hashes and compares nodes by their own content, with children by id.
+    /// Label, name and module ids are interned in the program's name store,
+    /// so equal ids are equal text.
+    const ContentContext = struct {
+        store: *const Store,
+
+        pub fn hash(self: ContentContext, ty: TypeId) u64 {
+            const store = self.store;
+            const content = store.get(ty);
+            var hasher: ContentHasher = .{};
+            hasher.word(@backingInt(std.meta.activeTag(content)));
+            switch (content) {
+                .primitive => |primitive| hasher.word(@backingInt(primitive)),
+                .named => |named| {
+                    hasher.pair(@backingInt(named.def.module), @backingInt(named.def.type_name));
+                    hasher.word(named.def.source_decl.get() orelse std.math.maxInt(u64));
+                    hasher.types(store.rawSpan(named.args));
+                    if (named.backing.get()) |backing| hasher.word(@backingInt(backing.ty));
+                },
+                .record => |fields| for (store.rawFields(fields)) |field| {
+                    hasher.pair(@backingInt(field.name), @backingInt(field.ty));
+                },
+                .tuple => |items| hasher.types(store.rawSpan(items)),
+                .tag_union => |tags| for (store.rawTags(tags)) |tag| {
+                    hasher.word(@backingInt(tag.name));
+                    hasher.types(store.rawSpan(tag.payloads));
+                },
+                .list, .box => |elem| hasher.word(@backingInt(elem)),
+                .func => |func| {
+                    hasher.types(store.rawSpan(func.args));
+                    hasher.word(@backingInt(func.ret));
+                },
+                .erased => |digest| hasher.word(std.mem.readInt(u64, digest.bytes[0..8], .little)),
+                .zst, .hole => {},
+            }
+            return hasher.state;
+        }
+
+        pub fn eql(self: ContentContext, lhs: TypeId, rhs: TypeId) bool {
+            const store = self.store;
+            const left = store.get(lhs);
+            const right = store.get(rhs);
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            return switch (left) {
+                .primitive => |primitive| primitive == right.primitive,
+                .named => |named| store.namedContentEql(named, right.named),
+                .record => |fields| rowsEql(Field, store.rawFields(fields), store.rawFields(right.record)),
+                .tuple => |items| std.mem.eql(TypeId, store.rawSpan(items), store.rawSpan(right.tuple)),
+                .tag_union => |tags| store.tagContentEql(tags, right.tag_union),
+                .list => |elem| elem == right.list,
+                .box => |elem| elem == right.box,
+                .func => |func| func.ret == right.func.ret and
+                    std.mem.eql(TypeId, store.rawSpan(func.args), store.rawSpan(right.func.args)),
+                .erased => |digest| std.mem.eql(u8, &digest.bytes, &right.erased.bytes),
+                .zst, .hole => true,
+            };
+        }
+    };
+
+    fn namedContentEql(self: *const Store, lhs: NamedContent, rhs: NamedContent) bool {
+        // Spans are compared by the rows they hold and every other field by
+        // value, so a field added to the payload is compared too.
+        var right = rhs;
+        right.args = lhs.args;
+        right.declared_order = lhs.declared_order;
+        return std.meta.eql(lhs, right) and
+            std.mem.eql(TypeId, self.rawSpan(lhs.args), self.rawSpan(rhs.args)) and
+            rowsEql(DeclaredField, self.rawDeclaredFields(lhs.declared_order), self.rawDeclaredFields(rhs.declared_order));
+    }
+
+    fn tagContentEql(self: *const Store, lhs: Span, rhs: Span) bool {
+        if (lhs.len != rhs.len) return false;
+        for (self.rawTags(lhs), self.rawTags(rhs)) |left, right| {
+            var same_payloads = right;
+            same_payloads.payloads = left.payloads;
+            if (!std.meta.eql(left, same_payloads)) return false;
+            if (!std.mem.eql(TypeId, self.rawSpan(left.payloads), self.rawSpan(right.payloads))) return false;
+        }
+        return true;
+    }
+
+    fn rowsEql(comptime Row: type, lhs: []const Row, rhs: []const Row) bool {
+        if (lhs.len != rhs.len) return false;
+        for (lhs, rhs) |left, right| if (!std.meta.eql(left, right)) return false;
+        return true;
+    }
+
+    fn rawSpan(self: *const Store, rows: Span) []const TypeId {
+        return self.spans.unsafeRawItemsForView()[rows.start..][0..rows.len];
+    }
+
+    fn rawFields(self: *const Store, rows: Span) []const Field {
+        return self.fields.unsafeRawItemsForView()[rows.start..][0..rows.len];
+    }
+
+    fn rawTags(self: *const Store, rows: Span) []const Tag {
+        return self.tags.unsafeRawItemsForView()[rows.start..][0..rows.len];
+    }
+
+    fn rawDeclaredFields(self: *const Store, rows: Span) []const DeclaredField {
+        return self.declared_fields.unsafeRawItemsForView()[rows.start..][0..rows.len];
+    }
+
+    const ContentHasher = struct {
+        state: u64 = 0x9e3779b97f4a7c15,
+
+        fn word(self: *ContentHasher, value: u64) void {
+            const product = @as(u128, self.state ^ value) * 0xd6e8feb86659fd93;
+            self.state = @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+        }
+
+        fn pair(self: *ContentHasher, high: u32, low: u32) void {
+            self.word(@as(u64, high) << 32 | low);
+        }
+
+        fn types(self: *ContentHasher, items: []const TypeId) void {
+            self.word(items.len);
+            for (items) |item| self.word(@backingInt(item));
+        }
+    };
 
     const DigestBucketKey = struct {
         bytes: [32]u8,
@@ -2831,10 +3015,15 @@ pub const Store = struct {
     fn internCandidate(self: *Store, name_store: *const names.NameStore, mark_: Mark, candidate: TypeId) std.mem.Allocator.Error!TypeId {
         errdefer self.restore(mark_);
         if (self.hasSpeculativeConstruction()) return candidate;
+        if (self.internedContent(candidate)) |existing| {
+            self.restore(mark_);
+            return existing;
+        }
 
         const digest = try self.computeCommitDigest(name_store, candidate, .full);
         const key = DigestBucketKey.from(digest);
-        const entry = try self.full_digest_interned.getOrPut(key);
+        try self.reserveInterned(1);
+        const entry = self.full_digest_interned.getOrPutAssumeCapacity(key);
         if (entry.found_existing) {
             const existing = entry.value_ptr.*;
             if (try self.bucketHit(name_store, key, existing, candidate, null)) {
@@ -2843,6 +3032,7 @@ pub const Store = struct {
             }
         }
         entry.value_ptr.* = candidate;
+        self.indexInternedContent(candidate);
         return candidate;
     }
 
@@ -4609,6 +4799,165 @@ test "monotype type store recursive transaction all-hit restores every suffix po
     try std.testing.expectEqual(first_result.root, hit_result.root);
     try std.testing.expectEqual(types_len, store.types.len());
     try std.testing.expectEqual(spans_len, store.spans.len());
+}
+
+/// Contents over the interned children `a` and `b` that each differ from the
+/// others in one field, so each is a type of its own.
+fn distinctContentsForTest(store: *Store, name_store: *names.NameStore, a: TypeId, b: TypeId) std.mem.Allocator.Error![40]Content {
+    const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0x11))));
+    const other_module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0x22))));
+    const type_name = try name_store.internTypeName("Named");
+    const x = try name_store.internRecordFieldLabel("x");
+    const y = try name_store.internRecordFieldLabel("y");
+    const one = try name_store.internTagLabel("One");
+    const two = try name_store.internTagLabel("Two");
+    const field: Field = .{ .name = x, .ty = a, .default = .none };
+    const field_default: FieldDefault = .{ .module = module, .expr_node = 1 };
+    const named: NamedContent = .{
+        .named_type = .{ .module = .{ .bytes = @splat(0x11) } },
+        .def = .{ .module = module, .type_name = type_name },
+        .kind = .nominal,
+        .args = try store.addSpan(&.{a}),
+    };
+    var variants: [40]Content = undefined;
+    var count: usize = 0;
+    const add = struct {
+        fn add(out: *[40]Content, len: *usize, content: Content) void {
+            out[len.*] = content;
+            len.* += 1;
+        }
+    }.add;
+    add(&variants, &count, .{ .primitive = .u16 });
+    add(&variants, &count, .{ .primitive = .u32 });
+    add(&variants, &count, .zst);
+    add(&variants, &count, .hole);
+    add(&variants, &count, .{ .erased = .{ .bytes = @splat(1) } });
+    add(&variants, &count, .{ .erased = .{ .bytes = @as([31]u8, @splat(1)) ++ [1]u8{2} } });
+    inline for (.{ a, b }) |elem| {
+        add(&variants, &count, .{ .list = elem });
+        add(&variants, &count, .{ .box = elem });
+    }
+    inline for (.{ &[_]TypeId{ a, a }, &[_]TypeId{ a, b }, &[_]TypeId{ a, b, b } }) |items| {
+        add(&variants, &count, .{ .tuple = try store.addSpan(items) });
+        add(&variants, &count, .{ .func = .{ .args = try store.addSpan(items), .ret = a } });
+    }
+    add(&variants, &count, .{ .func = .{ .args = try store.addSpan(&.{ a, a }), .ret = b } });
+    const field_rows = [_][]const Field{
+        &.{},
+        &.{field},
+        &.{.{ .name = y, .ty = a, .default = .none }},
+        &.{.{ .name = x, .ty = b, .default = .none }},
+        &.{.{ .name = x, .ty = a, .value_ty = .of(b), .default = .none }},
+        &.{.{ .name = x, .ty = a, .kind_state = .undetermined, .default = .none }},
+        &.{.{ .name = x, .ty = a, .default = .some(field_default) }},
+        &.{ field, .{ .name = y, .ty = a, .default = .none } },
+    };
+    for (field_rows) |row| add(&variants, &count, .{ .record = try store.addFields(row) });
+    const tag_rows = [_][]const Tag{
+        &.{},
+        &.{.{ .name = one, .checked_name = one, .payloads = .empty() }},
+        &.{.{ .name = one, .checked_name = two, .payloads = .empty() }},
+        &.{.{ .name = two, .checked_name = two, .payloads = .empty() }},
+        &.{.{ .name = one, .checked_name = one, .payloads = try store.addSpan(&.{a}) }},
+        &.{.{ .name = one, .checked_name = one, .payloads = try store.addSpan(&.{b}) }},
+    };
+    for (tag_rows) |row| add(&variants, &count, .{ .tag_union = try store.addTags(row) });
+    add(&variants, &count, .{ .named = named });
+    var changed = named;
+    changed.kind = .@"opaque";
+    add(&variants, &count, .{ .named = changed });
+    changed = named;
+    changed.def.module = other_module;
+    add(&variants, &count, .{ .named = changed });
+    changed = named;
+    changed.def.source_decl = .some(3);
+    add(&variants, &count, .{ .named = changed });
+    changed = named;
+    changed.args = try store.addSpan(&.{b});
+    add(&variants, &count, .{ .named = changed });
+    inline for (.{ BackingUse.inspectable, BackingUse.runtime_layout_only }) |use| {
+        changed = named;
+        changed.backing = .some(.{ .ty = a, .use = use });
+        add(&variants, &count, .{ .named = changed });
+    }
+    changed = named;
+    changed.backing = .some(.{ .ty = a, .use = .inspectable, .authority = .generated_private });
+    add(&variants, &count, .{ .named = changed });
+    changed = named;
+    changed.declared_order = try store.addDeclaredFields(&.{.{ .padding = a }});
+    add(&variants, &count, .{ .named = changed });
+    std.debug.assert(count == variants.len);
+    return variants;
+}
+
+test "monotype interned content is found without a digest and differs by every field" {
+    const gpa = std.testing.allocator;
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    var store = Store.init(gpa);
+    defer store.deinit();
+    const a = try store.internPrimitive(&name_store, .u8);
+    const b = try store.internPrimitive(&name_store, .str);
+
+    // One transaction holds every content; each is its own representative.
+    const transaction = store.beginTransaction();
+    const contents = try distinctContentsForTest(&store, &name_store, a, b);
+    var slots: [contents.len]TypeId = undefined;
+    for (&slots, contents) |*slot, content| {
+        slot.* = try transaction.reserve(&store);
+        transaction.fill(&store, slot.*, content);
+    }
+    var committed = try store.commitTransaction(&name_store, transaction, slots[0]);
+    defer committed.deinit();
+    for (slots, 0..) |slot, index| {
+        try std.testing.expect(store.isInterned(committed.remapType(slot)));
+        for (slots[0..index]) |earlier| try std.testing.expect(committed.remapType(slot) != committed.remapType(earlier));
+    }
+
+    // Building each again finds it by content: no digest runs, and the
+    // store keeps no row of the rebuilt copy.
+    var stats: Store.DigestStats = .{};
+    store.digest_stats = &stats;
+    const boundary = store.epochBoundary();
+    for (slots, 0..) |slot, index| {
+        const again = store.beginTransaction();
+        const rebuilt = try store.beginRecursive();
+        const content = (try distinctContentsForTest(&store, &name_store, a, b))[index];
+        const found = store.finishRecursiveInterned(rebuilt, content);
+        try std.testing.expectEqual(committed.remapType(slot), found);
+        var result = try store.commitTransaction(&name_store, again, found);
+        defer result.deinit();
+        try std.testing.expectEqual(found, result.root);
+        try std.testing.expectEqualDeep(boundary, store.epochBoundary());
+    }
+    try std.testing.expectEqual(@as(u64, 0), stats.root_requests);
+}
+
+test "monotype interned content is not reused for a slot with a component that is not interned" {
+    const gpa = std.testing.allocator;
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    var store = Store.init(gpa);
+    defer store.deinit();
+    const byte = try store.internPrimitive(&name_store, .u8);
+    const bytes = try store.internList(&name_store, byte);
+    const nested = try store.internBox(&name_store, bytes);
+
+    // The component is a new type, so the outer slot stays speculative and
+    // the commit indexes both; the untouched representative still answers.
+    const transaction = store.beginTransaction();
+    const outer = try store.beginRecursive();
+    const inner = try store.beginRecursive();
+    const inner_ty = store.finishRecursiveInterned(inner, .{ .box = byte });
+    try std.testing.expectEqual(inner.ty, inner_ty);
+    const known = try store.beginRecursive();
+    try std.testing.expectEqual(nested, store.finishRecursiveInterned(known, .{ .box = bytes }));
+    const outer_ty = store.finishRecursiveInterned(outer, .{ .tuple = try store.addSpan(&.{ inner_ty, nested }) });
+    try std.testing.expectEqual(outer.ty, outer_ty);
+    var result = try store.commitTransaction(&name_store, transaction, outer_ty);
+    defer result.deinit();
+    try std.testing.expectEqual(result.remapType(inner_ty), try store.internBox(&name_store, byte));
+    try std.testing.expectEqual(result.root, try store.internTuple(&name_store, &.{ result.remapType(inner_ty), nested }));
 }
 
 test "monotype type store recursive transaction partial hit rewrites references" {

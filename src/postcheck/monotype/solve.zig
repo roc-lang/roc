@@ -8902,7 +8902,7 @@ pub const GraphTypeFinals = struct {
     fn typeEntry(self: *GraphTypeFinals, ty: Type.TypeId) Allocator.Error!SealEntry {
         if (self.sealed_types.get(ty)) |existing| return .{ .done = existing };
         if (self.mode == .retained_type_view) {
-            if (try self.graph.types.isInterned(self.graph.name_store, ty)) return .{ .done = ty };
+            if (self.graph.types.isInterned(ty)) return .{ .done = ty };
             return self.storeTypeEntry(ty);
         }
         if (self.graph.active_snapshot_nodes.get(ty)) |raw_node| {
@@ -8913,7 +8913,7 @@ pub const GraphTypeFinals = struct {
             }
         }
         if (try self.typeHasActiveSnapshots(ty)) return self.storeTypeEntry(ty);
-        if (!try self.graph.types.isInterned(self.graph.name_store, ty)) return self.storeTypeEntry(ty);
+        if (!self.graph.types.isInterned(ty)) return self.storeTypeEntry(ty);
         return .{ .done = ty };
     }
 
@@ -9093,9 +9093,18 @@ pub const GraphTypeFinals = struct {
         }
         const slot = build.slot.?;
         const sealed_content = try self.finishSealBuild(build);
-        self.graph.types.finishRecursive(slot, sealed_content);
         build.slot = null;
-        return .{ .ret = slot.ty };
+        // Outside a transaction the build is a view whose own id names it.
+        if (self.active_transaction == null) {
+            self.graph.types.finishRecursive(slot, sealed_content);
+            return .{ .ret = slot.ty };
+        }
+        const sealed = self.graph.types.finishRecursiveInterned(slot, sealed_content);
+        if (sealed != slot.ty) switch (build.source) {
+            .node => |node| self.sealed.getPtr(node).?.* = sealed,
+            .ty => |ty| self.sealed_types.getPtr(ty).?.* = sealed,
+        };
+        return .{ .ret = sealed };
     }
 
     /// Take a build's lists from the pool, or start them empty.
@@ -10535,7 +10544,7 @@ test "retained provisional view preserves content across later graph refinement"
     var sealer = GraphTypeFinals.initRetainedTypeView(graph);
     defer sealer.deinit();
     const retained = try sealer.sealType(view);
-    try std.testing.expect(try type_store.isInterned(&name_store, retained));
+    try std.testing.expect(type_store.isInterned(retained));
     try std.testing.expect(try type_store.typeEql(&name_store, view, retained));
     const constraints = try InterfaceConstraints.capture(graph, graph.arena(), &.{record});
     const first = (try constraints.instantiate(graph))[0];
@@ -11129,14 +11138,14 @@ test "final sealing interns raw types without active snapshots" {
 
     const unit = try type_store.internZst(&name_store);
     const raw_list = try type_store.add(.{ .list = unit });
-    try std.testing.expect(!(try type_store.isInterned(&name_store, raw_list)));
+    try std.testing.expect(!type_store.isInterned(raw_list));
 
     try graph.freezeRelations();
     var finals = GraphTypeFinals.init(graph);
     defer finals.deinit();
     const sealed = try finals.sealType(raw_list);
 
-    try std.testing.expect(try type_store.isInterned(&name_store, sealed));
+    try std.testing.expect(type_store.isInterned(sealed));
     const types_len = type_store.view().types.len;
     try std.testing.expectEqual(sealed, try type_store.internList(&name_store, unit));
     try std.testing.expectEqual(types_len, type_store.view().types.len);

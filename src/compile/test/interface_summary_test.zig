@@ -362,3 +362,58 @@ test "interface summaries of an annotated local function recurring at another ty
     , &diagnostics);
     try std.testing.expect(diagnostics.specialization.interface_summary_hits > 0);
 }
+
+/// A generic `describe` that calls `callees` closed functions, requested at
+/// two instantiations.
+fn closedCalleesApp(comptime callees: usize) []const u8 {
+    comptime {
+        var src: []const u8 = "Reading : { count : U64, unit : Str }\n\n";
+        for (0..callees) |index| {
+            src = src ++ std.fmt.comptimePrint(
+                \\label{d} : Reading, U64 -> Str
+                \\label{d} = |reading, extra| "${{reading.unit}}${{(reading.count + extra).to_str()}}"
+                \\
+            , .{ index, index });
+        }
+        src = src ++ "describe = |value, reading| {\n    parts = [";
+        for (0..callees) |index| {
+            src = src ++ std.fmt.comptimePrint("label{d}(reading, {d}), ", .{ index, index });
+        }
+        src = src ++
+            \\]
+            \\    (value, Str.join_with(parts, ","))
+            \\}
+            \\main! = |args| {
+            \\    reading = { count: args.len(), unit: "u" }
+            \\    (_, first) = describe(1.U8, reading)
+            \\    (_, second) = describe("text", reading)
+            \\    echo!(first)
+            \\    echo!(second)
+            \\    Ok({})
+            \\}
+            \\
+        ;
+        return src;
+    }
+}
+
+fn closedCalleeDiagnostics(app_body: []const u8) harness.LowerToLirHarnessError!postcheck.Monotype.Lower.Diagnostics {
+    var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
+    try harness.expectLowersToLirWithOptions(app_body, .{
+        .monotype_only = true,
+        .monotype_diagnostics_out = &diagnostics,
+    });
+    return diagnostics;
+}
+
+test "interface relations never relate or expand a closed callee requested at its own type" {
+    const few = (try closedCalleeDiagnostics(comptime closedCalleesApp(1))).specialization;
+    const many = (try closedCalleeDiagnostics(comptime closedCalleesApp(9))).specialization;
+
+    // Every dependency on a closed function reaches its checked root alone.
+    try std.testing.expect(many.interface_closed_unrelated > few.interface_closed_unrelated);
+    try std.testing.expectEqual(few.interface_closed_relations, many.interface_closed_relations);
+    // So eight more of them expand nothing and replay nothing.
+    try std.testing.expectEqual(few.interface_summary_expansions, many.interface_summary_expansions);
+    try std.testing.expectEqual(few.interface_summary_hits, many.interface_summary_hits);
+}

@@ -32521,6 +32521,9 @@ const BodyContext = struct {
 
     const InterfacePendingDependency = struct {
         target: checked.ResolvedValueId,
+        /// The callee's checked function type at the call, which
+        /// `request_fn_node` instantiates.
+        source_fn_ty: checked.CheckedTypeId,
         request_fn_node: NodeId,
     };
 
@@ -32657,6 +32660,7 @@ const BodyContext = struct {
                     if (call.direct_target) |target| {
                         try frame.pending.append(self.allocator, .{
                             .target = target,
+                            .source_fn_ty = source_fn_ty,
                             .request_fn_node = fn_node,
                         });
                     }
@@ -32713,8 +32717,7 @@ const BodyContext = struct {
             const pending = frame.pending.items[frame.next_dependency];
             frame.next_dependency += 1;
             if (try self.beginDirectCalleeInterface(
-                pending.target,
-                pending.request_fn_node,
+                pending,
                 frame.replay_state,
             )) |expansion| return .{ .expansion = expansion };
         }
@@ -33237,17 +33240,18 @@ const BodyContext = struct {
         for (produced[1..], requested[1..]) |left, right| try relateRequestComponent(self.graph, left, right);
     }
 
-    /// Relate a direct callee's interface to its request: from a replayed or
-    /// cached summary, or by starting an expansion of the callee's checked
-    /// relations, returned for the caller to run as a frame.
+    /// Relate a direct callee's interface to its request: at once for a closed
+    /// interface; otherwise from a replayed or cached summary, or by starting
+    /// an expansion of the callee's checked relations, returned for the caller
+    /// to run as a frame.
     fn beginDirectCalleeInterface(
         self: *BodyContext,
-        target: checked.ResolvedValueId,
-        request_fn_node: NodeId,
+        dependency: InterfacePendingDependency,
         replay_state: *InterfaceReplayState,
     ) Allocator.Error!?*InterfaceExpansion {
         self.builder.count("interface_relation_requests");
-        const record = self.view.resolved_refs.get(target);
+        const request_fn_node = dependency.request_fn_node;
+        const record = self.view.resolved_refs.get(dependency.target);
         const procedure, const root_evidence = switch (record.ref) {
             .top_level_proc,
             .imported_proc,
@@ -33274,6 +33278,10 @@ const BodyContext = struct {
         const template_ref = self.builder.templateRefForProcedureUse(procedure);
         const callee_view = self.builder.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = callee_view.templates.get(template_ref.template);
+        if (try templateInterfaceIsClosed(callee_view, &template)) {
+            try self.relateClosedCalleeInterface(callee_view, template_ref, &template, dependency);
+            return null;
+        }
         const partial_edge = try self.evidenceForProcedureUseAtNode(procedure, record.expr, root_evidence, request_fn_node, .interface_summary_input);
         var edge = if (partial_edge.vector.len == template.evidence_params.len)
             partial_edge
@@ -33303,10 +33311,58 @@ const BodyContext = struct {
         );
     }
 
+    /// Relate a request to a closed interface (`templateInterfaceIsClosed`),
+    /// which is the callee's checked root and nothing else.
+    ///
+    /// A closed checked type whose representation is fixed has one
+    /// instantiation, so a call at the callee's own checked type already
+    /// requests exactly the root and relates nothing. Any other request
+    /// relates to a fresh instance of the root: a producer can still attach
+    /// representation evidence to one of them, or the call's checked type
+    /// names the root's differently.
+    fn relateClosedCalleeInterface(
+        self: *BodyContext,
+        callee_view: ModuleView,
+        template_ref: names.ProcTemplate,
+        template: *const checked.CheckedProcedureTemplate,
+        dependency: InterfacePendingDependency,
+    ) Allocator.Error!void {
+        const request_fn_node = dependency.request_fn_node;
+        const root_ty = template.checked_fn_root;
+        if (try self.checkedTypeIsClosed(dependency.source_fn_ty) and
+            std.meta.eql(try self.view.types.rootKey(dependency.source_fn_ty), try callee_view.types.rootKey(root_ty)) and
+            try self.closedCallRepresentationIsFixed(callee_view, root_ty))
+        {
+            self.builder.count("interface_closed_unrelated");
+            return;
+        }
+        self.builder.count("interface_closed_relations");
+        var callee_ctx: BodyContext = undefined;
+        try BodyContext.initInto(
+            &callee_ctx,
+            self.allocator,
+            self.builder,
+            callee_view,
+            template_ref,
+            self.graph,
+            self.draft,
+        );
+        defer callee_ctx.deinit();
+        callee_ctx.owner_context_fn_key = self.owner_context_fn_key;
+        callee_ctx.current_fn_key = self.current_fn_key;
+        const root_node = try callee_ctx.instNode(root_ty);
+        if (template.target == .hosted) {
+            try relateFunctionRequestInterface(self.graph, root_node, request_fn_node);
+        } else {
+            try relateConstructionFunctionRequestInterface(self.graph, root_node, request_fn_node);
+        }
+    }
+
     /// Relate `request_fn_node` and the substitution's cells to everything a
     /// specialization of `template` at `edge` implies about its interface:
-    /// its checked root, its evidence contracts, and, for an open interface,
-    /// its dispatch and callee relations. A completed expansion is summarized
+    /// its checked root, its evidence contracts, and its dispatch and callee
+    /// relations. The interface is open; `relateClosedCalleeInterface` relates
+    /// a closed one. A completed expansion is summarized
     /// by its request's identity, so an equal request replays the summary
     /// instead of expanding again. An expansion is returned for the caller to
     /// run as a frame.
@@ -33463,14 +33519,8 @@ const BodyContext = struct {
             try relateConstructionFunctionRequestInterface(self.graph, root_node, roots[0]);
         }
         try callee_ctx.relateMaterializedEvidenceConstraints(callee_ctx, callee_ctx.evidence.schema.?, edge.vector);
-        if (try templateInterfaceIsClosed(callee_view, &template)) {
-            // A closed interface is complete once the request is related to
-            // its checked root; its relation table never enters this graph.
-            self.builder.count("interface_closed_expansions");
-        } else {
-            try callee_ctx.instantiateTemplateDispatchRelations(template, null);
-            expansion.open_scope = .{ .template = template, .root_node = root_node };
-        }
+        try callee_ctx.instantiateTemplateDispatchRelations(template, null);
+        expansion.open_scope = .{ .template = template, .root_node = root_node };
         expansion.hole_classes = hole_classes;
         expansion.roots = roots;
         expanding = true;
@@ -41722,7 +41772,7 @@ const BodyContext = struct {
                             } });
                         },
                         .procedure => {
-                            const representation = try self.closedCallRepresentation(plan.callable_ty, true);
+                            const representation = try self.closedCallRepresentation(self.view, plan.callable_ty, true);
                             if (!representation.result_depends and !representation.arguments_depend.?) {
                                 frame.cursor = 4;
                                 return try requestLowerBoxed(self, .closed_procedure, ClosedProcedureTask{
@@ -58055,16 +58105,17 @@ const BodyContext = struct {
     /// instantiation graph, or another cache column to every Monotype node.
     fn closedCallRepresentation(
         self: *BodyContext,
+        view: ModuleView,
         checked_fn: checked.CheckedTypeId,
         comptime need_arguments: bool,
     ) Allocator.Error!ClosedCallRepresentation {
-        const key = checkedTypeAddress(self.view, try self.view.types.canonicalId(checked_fn));
+        const key = checkedTypeAddress(view, try view.types.canonicalId(checked_fn));
         const memo = &self.builder.closed_call_representations;
         const known = memo.get(key);
         if (known) |cached| {
             if (!need_arguments or cached.result_depends or cached.arguments_depend != null) return cached;
         }
-        const callable_ty = try self.lowerType(checked_fn);
+        const callable_ty = try self.lowerTypeFromView(view, checked_fn);
         const store = self.typeStore();
         const function = functionShape(store, callable_ty, "closed call representation query requires a callable");
         var result: ClosedCallRepresentation = known orelse .{
@@ -58082,6 +58133,13 @@ const BodyContext = struct {
         }
         try memo.put(self.builder.allocator, key, result);
         return result;
+    }
+
+    /// Whether no producer can attach representation evidence to any part of
+    /// a closed callable.
+    fn closedCallRepresentationIsFixed(self: *BodyContext, view: ModuleView, checked_fn: checked.CheckedTypeId) Allocator.Error!bool {
+        const representation = try self.closedCallRepresentation(view, checked_fn, true);
+        return !representation.result_depends and !representation.arguments_depend.?;
     }
 
     /// Return the sealed result type stored in a closed direct call's
@@ -58120,7 +58178,7 @@ const BodyContext = struct {
         );
         return switch (runtime_target) {
             .low_level => function.ret,
-            .procedure => if ((try self.closedCallRepresentation(plan.callable_ty, false)).result_depends)
+            .procedure => if ((try self.closedCallRepresentation(self.view, plan.callable_ty, false)).result_depends)
                 null
             else
                 function.ret,

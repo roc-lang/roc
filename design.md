@@ -25223,10 +25223,14 @@ whose scheme quantifies none (hidden requirement receivers included), and whose
 callers supply no evidence has a closed interface: its checked root is the
 complete answer to every request for it, and its relation table relates only
 cells private to its own body. Requesters relate the request to that root and
-stop. A dependency edge to a closed template keeps the exact-address memo below,
-but its expansion instantiates only the root, and a deferred request replays
-nothing. A caller's specialization work therefore never grows with the bodies
-of its closed callees, and transitive replay is bounded by the open templates
+stop: a deferred request replays nothing, and a dependency edge to a closed
+template enters neither the summary memo below nor an expansion. An edge whose
+call type is itself closed, carries the root's checked content key, and depends
+on no producer-chosen representation relates nothing at all, because both sides
+name one immutable type. Any other edge to a closed template relates a fresh
+instance of the root directly to the request. A caller's specialization work
+therefore never grows with the bodies of its closed callees, and transitive
+replay is bounded by the open templates
 it actually reaches. A request that lowers the callee body in the caller's own
 draft (a caller-owned lexical specialization) still replays them, because that replay is the body's own relation production.
 
@@ -26748,6 +26752,16 @@ same tag
 same child count and metadata
 same ordered child ids, field names, tag names, and payload positions
 ```
+
+A content index in front of the digest table finds a node by its own content
+with children compared by id. It holds only interned nodes, whose children are
+interned too, so a hit is exactly the interned type and computes no digest and
+appends no row; a transaction whose nodes are all found this way commits
+nothing. A miss decides nothing: a slot still under construction as part of a
+recursive group has no interned id for its children to name, and two named
+types can differ in content yet share a digest because the digest names a
+declaration by its site. A miss therefore proceeds to the digest table, and new
+nodes keep the ids that table's order gives them.
 
 The digest table is an acceleration structure only. Exact equality remains the
 authority for type identity. This gives generic higher-order code the desired

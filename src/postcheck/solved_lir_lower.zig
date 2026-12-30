@@ -2467,7 +2467,15 @@ const Lowerer = struct {
             try self.addAt(item, self.env);
         }
 
+        /// An item every body shares is queued only until its preparation
+        /// starts. Preparation never forgets one, so leaving a started item out
+        /// changes neither what is prepared nor the order it is prepared in.
         fn addAt(self: *WorkerPreparation, item: Item, env: Env) Common.LowerError!void {
+            switch (item) {
+                .ty => |ty| if (self.lowerer.prepared_worker_types.contains(ty)) return,
+                .proc => |proc| if (self.lowerer.prepared_worker_fns.contains(proc)) return,
+                .expr, .pattern, .statement, .local => {},
+            }
             try self.work.append(self.lowerer.allocator, .{ .item = item, .env = env });
         }
 

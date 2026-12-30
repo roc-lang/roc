@@ -71,7 +71,10 @@ pub const Counters = struct {
     interface_summary_expansions: u64 = 0,
     interface_relation_requests: u64 = 0,
     interface_replay_hits: u64 = 0,
-    interface_closed_expansions: u64 = 0,
+    /// Requests for a closed callee interface that already were its root.
+    interface_closed_unrelated: u64 = 0,
+    /// Requests for a closed callee interface related to a fresh root.
+    interface_closed_relations: u64 = 0,
     /// Checked dispatch relations replayed into a graph to shape an open
     /// template interface.
     template_dispatch_relation_replays: u64 = 0,
