@@ -156,6 +156,7 @@ const LowerModuleOptions = struct {
     tag_reachability: bool = false,
     promote_loop_appends: bool = true,
     prove_ranges: bool = false,
+    scoped_gvn: bool = false,
     list_in_place_map: bool = false,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     imports: []const helpers.ModuleSource = &.{},
@@ -221,6 +222,7 @@ fn lowerModuleWithOptions(
             .inline_expects = options.inline_expects,
             .promote_loop_appends = .{ .value = options.promote_loop_appends },
             .prove_ranges = options.prove_ranges,
+            .scoped_gvn = options.scoped_gvn,
             .list_in_place_map = options.list_in_place_map,
             .tag_reachability = options.tag_reachability,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
@@ -1096,6 +1098,17 @@ fn liftModuleAfterSpecConstr(
     allocator: Allocator,
     source: []const u8,
 ) TestError!LiftedSource {
+    var lifted = try liftModule(allocator, source);
+    errdefer lifted.deinit(allocator);
+    try postcheck.MonotypeLifted.SpecConstr.run(allocator, &lifted.lifted, .all_calls);
+    return lifted;
+}
+
+/// Lift a module without running SpecConstr on it.
+fn liftModule(
+    allocator: Allocator,
+    source: []const u8,
+) TestError!LiftedSource {
     var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     errdefer helpers.cleanupParseAndCanonical(allocator, resources);
 
@@ -1131,8 +1144,6 @@ fn liftModuleAfterSpecConstr(
     mono_owned = false;
     mono = undefined;
     errdefer lifted.deinit();
-
-    try postcheck.MonotypeLifted.SpecConstr.run(allocator, &lifted, .all_calls);
 
     return .{
         .resources = resources,
@@ -18035,4 +18046,117 @@ test "List.keep_if over a unique seamless slice keeps its list_owned_unique quer
     }
     try std.testing.expect(check_free >= 1);
     try std.testing.expectEqual(@as(usize, 0), checked);
+}
+
+/// The expressions that take a record, tuple or tag union value apart, counted
+/// over the bodies of a lifted program's functions.
+const LiftedValueReads = struct {
+    field_accesses: usize = 0,
+    tuple_accesses: usize = 0,
+    matches: usize = 0,
+
+    fn collect(allocator: Allocator, program: *const postcheck.MonotypeLifted.Ast.Program) Allocator.Error!LiftedValueReads {
+        const Ast = postcheck.MonotypeLifted.Ast;
+        const Counter = struct {
+            program: *const Ast.Program,
+            reads: *LiftedValueReads,
+
+            pub fn enterExpr(self: @This(), expr_id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
+                const data = self.program.getExpr(expr_id).data;
+                if (data == .field_access) self.reads.field_accesses += 1;
+                if (data == .tuple_access) self.reads.tuple_accesses += 1;
+                if (data == .match_) self.reads.matches += 1;
+                return .descend;
+            }
+
+            pub fn exitExpr(_: @This(), _: Ast.ExprId) Allocator.Error!void {}
+        };
+        var reads: LiftedValueReads = .{};
+        for (program.fnsView()) |fn_| {
+            switch (fn_.body) {
+                .roc => |body| try Ast.walkExprs(allocator, program, .{ .expr = body }, Counter{ .program = program, .reads = &reads }),
+                .hosted => {},
+            }
+        }
+        return reads;
+    }
+};
+
+/// SpecConstr leaves every read of a known value in `source` in place, and the
+/// LIR passes then remove both the reads and the values they take apart.
+fn expectKnownValueFoldedInLir(source: []const u8) TestError!void {
+    const allocator = std.testing.allocator;
+
+    var before = try liftModule(allocator, source);
+    defer before.deinit(allocator);
+    const source_reads = try LiftedValueReads.collect(allocator, &before.lifted);
+    try std.testing.expect(source_reads.field_accesses + source_reads.tuple_accesses + source_reads.matches > 0);
+
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .scoped_gvn = true,
+    });
+    defer optimized.deinit(allocator);
+    const shape = try collectProcShape(allocator, &optimized.lowered, try rootProc(&optimized.lowered));
+    try std.testing.expectEqual(@as(usize, 0), shape.struct_assign_count);
+    try std.testing.expectEqual(@as(usize, 0), shape.tag_assign_count);
+    try std.testing.expectEqual(@as(usize, 0), shape.switch_count);
+
+    var after = try liftModuleAfterSpecConstr(allocator, source);
+    defer after.deinit(allocator);
+    try std.testing.expectEqualDeep(source_reads, try LiftedValueReads.collect(allocator, &after.lifted));
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/13972: a value whose type
+// contains no callable is propagated by the LIR passes, not by SpecConstr.
+test "issue 13972 a known callable-free record is folded in LIR and not by SpecConstr" {
+    try expectKnownValueFoldedInLir(
+        \\main : I64, I64 -> I64
+        \\main = |x, y| {
+        \\    pair = { a: x, b: y }
+        \\    pair.b
+        \\}
+    );
+}
+
+test "issue 13972 a known callable-free tuple is folded in LIR and not by SpecConstr" {
+    try expectKnownValueFoldedInLir(
+        \\main : I64, I64 -> I64
+        \\main = |x, y| {
+        \\    pair = (x, y)
+        \\    pair.1
+        \\}
+    );
+}
+
+test "issue 13972 a known callable-free tag is folded in LIR and not by SpecConstr" {
+    try expectKnownValueFoldedInLir(
+        \\Step : [Done, More(I64)]
+        \\
+        \\main : I64, I64 -> I64
+        \\main = |x, y| {
+        \\    step : Step
+        \\    step = More(x)
+        \\    match step {
+        \\        Done => y
+        \\        More(n) => n
+        \\    }
+        \\}
+    );
+}
+
+test "issue 13972 a known callable-free nominal value is folded in LIR and not by SpecConstr" {
+    try expectKnownValueFoldedInLir(
+        \\Step := [Done, More(I64)]
+        \\
+        \\main : I64, I64 -> I64
+        \\main = |x, y| {
+        \\    step : Step
+        \\    step = More(x)
+        \\    match step {
+        \\        Done => y
+        \\        More(n) => n
+        \\    }
+        \\}
+    );
 }
