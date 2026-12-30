@@ -1910,6 +1910,10 @@ fn taggedStepWorkerIsGeneric(shape: ProcShape) bool {
         shape.tag_assign_count >= 1;
 }
 
+fn loopBuildsTag(shape: ProcShape) bool {
+    return shape.jump_count >= 1 and shape.tag_assign_count >= 1;
+}
+
 fn multiTupleWorkerIsFullySpecialized(shape: ProcShape) bool {
     return loopCarriesLeaves(shape, 5) and shape.struct_assign_count == 0;
 }
@@ -5097,6 +5101,46 @@ test "spec constr specializes tagged recursive state" {
 
     try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, taggedStepWorkerIsSpecialized));
     try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, taggedStepWorkerIsGeneric));
+}
+
+test "spec constr specializes on a constant every branch of a call's argument builds" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Input : { lines : List(I64), at : U64, head : Try(I64, [NoHead]) }
+        \\
+        \\advance : Input -> Input
+        \\advance = |input|
+        \\    match input.head {
+        \\        Ok(_) => { lines: input.lines, at: input.at, head: Err(NoHead) }
+        \\        Err(_) => { lines: input.lines, at: input.at + 1, head: Err(NoHead) }
+        \\    }
+        \\
+        \\walk : Input, I64 -> I64
+        \\walk = |input, total| {
+        \\    line = match input.head {
+        \\        Ok(first) => Ok(first)
+        \\        Err(_) => input.lines.get(input.at)
+        \\    }
+        \\    match line {
+        \\        Ok(n) => walk(advance(input), total + n)
+        \\        Err(_) => total
+        \\    }
+        \\}
+        \\
+        \\main : List(I64) -> I64
+        \\main = |lines| walk({ lines, at: 0, head: Ok(7) }, 0)
+    ;
+
+    var optimized = try lowerModule(allocator, source, .wrappers);
+    defer optimized.deinit(allocator);
+
+    var unoptimized = try lowerModule(allocator, source, .none);
+    defer unoptimized.deinit(allocator);
+
+    // After the first line, `head` is `Err(NoHead)` whichever arm of `advance`
+    // ran, so the loop neither builds nor carries it.
+    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, loopBuildsTag));
+    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, loopBuildsTag));
 }
 
 test "spec constr uses fully known entry shape for multiple tuple states" {

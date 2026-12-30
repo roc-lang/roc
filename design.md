@@ -14151,7 +14151,11 @@ worker takes a record's parts and `RangeProve` sees what the caller passes; the
 worker rebuilds the constructor at the head of its body, and LIR takes that one
 apart. And a match that can only be decided through such a constructor, or
 that yields a callable, reads the constructor that its scrutinee's local was
-bound to. Both read emitted expressions and compute nothing twice: every
+bound to. When a record or tuple comes from an `if`, a `match` or a block, and
+every path that yields one builds some component as the same tag of constants,
+its local counts as bound to a constructor with that constant in it and a read
+of the local for every other component; an argument with such a value is named
+before the call so that the call pattern has the constant. Both read emitted expressions and compute nothing twice: every
 component is a value that can be read again, or the constructor is not looked
 through.
 
