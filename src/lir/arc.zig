@@ -19157,6 +19157,227 @@ test "RC item borrow read after a call whose callee checks its list retains the 
     try f.expectRc(fixture.elem, 1, 1, 0);
 }
 
+/// Procedures reading an item out of a list parameter, and the order in which
+/// their emitted bodies retain, release, update and pass values.
+const EarlyReleaseFixture = struct {
+    f: ArcTest,
+    names: std.ArrayList(Name) = .empty,
+
+    const Name = struct { local: LIR.LocalId, text: []const u8 };
+
+    fn init() Allocator.Error!EarlyReleaseFixture {
+        return .{ .f = try ArcTest.init(testing.allocator) };
+    }
+
+    fn deinit(self: *EarlyReleaseFixture) void {
+        self.names.deinit(testing.allocator);
+        self.f.deinit();
+    }
+
+    fn named(self: *EarlyReleaseFixture, layout_idx: layout_mod.Idx, text: []const u8) Allocator.Error!LIR.LocalId {
+        const local = try self.f.local(layout_idx);
+        try self.names.append(testing.allocator, .{ .local = local, .text = text });
+        return local;
+    }
+
+    fn nameOf(self: *const EarlyReleaseFixture, local: LIR.LocalId) ?[]const u8 {
+        for (self.names.items) |name| if (name.local == local) return name.text;
+        return null;
+    }
+
+    /// `target = list_reserve(list, 1)`, an in-place update checked at
+    /// runtime.
+    fn update(self: *EarlyReleaseFixture, target: LIR.LocalId, list: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        const spare = try self.f.local(.i64);
+        const reserve = try self.f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = target,
+            .op = .list_reserve,
+            .rc_effect = try self.f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+            .args = try self.f.span(&.{ list, spare }),
+            .next = next,
+        } }, .test_fixture);
+        return try self.f.assignI64(spare, 1, reserve);
+    }
+
+    fn getItem(self: *EarlyReleaseFixture, item: LIR.LocalId, list: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        const index = try self.f.local(.i64);
+        return try self.f.assignI64(index, 0, try self.f.assignListGet(item, list, index, next));
+    }
+
+    fn call(self: *EarlyReleaseFixture, target: LIR.LocalId, callee: LIR.LirProcSpecId, args: []const LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        return try self.f.store.addCFStmt(.{ .assign_call = .{
+            .target = target,
+            .proc = callee,
+            .args = try self.f.span(args),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// Adds a procedure passing a fresh list to `callee` at its last use, and
+    /// emits the program from it. Returns the procedure its call reaches.
+    fn emitWithDyingArgument(self: *EarlyReleaseFixture, callee: LIR.LirProcSpecId, list_layout: layout_mod.Idx, ret_layout: layout_mod.Idx) (Allocator.Error || ResourceError)!LIR.LirProcSpecId {
+        const list = try self.f.local(list_layout);
+        const result = try self.f.local(ret_layout);
+        const passed = try self.call(result, callee, &.{list}, try self.f.ret(result));
+        const caller = try self.f.addProc(&.{}, try self.f.assignList(list, &.{}, passed), ret_layout);
+        _ = try insert(&self.f.store, &self.f.layouts, .{ .roots = &.{caller} });
+        return (try self.f.directCallTo(caller, result)).proc;
+    }
+
+    /// What the straight-line body of `proc` does with the named locals.
+    fn expectTrace(self: *const EarlyReleaseFixture, proc: LIR.LirProcSpecId, expected: []const u8) (Allocator.Error || error{TestExpectedEqual})!void {
+        var trace = std.ArrayList(u8).empty;
+        defer trace.deinit(testing.allocator);
+        var cursor = self.f.store.getProcSpecImmediate(proc).body.get().?;
+        while (true) {
+            const stmt = self.f.store.getCFStmt(cursor);
+            const verb: []const u8, const local: ?LIR.LocalId = switch (stmt) {
+                .incref => |rc| .{ "retain", rc.value },
+                .decref => |rc| .{ "release", rc.value },
+                .assign_low_level => |assign| if (assign.op == .list_reserve)
+                    .{ "update", GuardedList.at(self.f.store.getLocalSpan(assign.args), 0) }
+                else
+                    .{ "", null },
+                .assign_call => |assign| .{ "pass", GuardedList.at(self.f.store.getLocalSpan(assign.args), 0) },
+                else => .{ "", null },
+            };
+            if (local) |value| if (self.nameOf(value)) |text| {
+                if (trace.items.len != 0) try trace.appendSlice(testing.allocator, ", ");
+                try trace.appendSlice(testing.allocator, verb);
+                try trace.append(testing.allocator, ' ');
+                try trace.appendSlice(testing.allocator, text);
+            };
+            cursor = body_clone.linearNextOrNull(stmt) orelse break;
+        }
+        try testing.expectEqualStrings(expected, trace.items);
+    }
+};
+
+test "RC an owned list is released before an item read out of it is updated" {
+    // The list's unit of the item would keep the item shared at the update's
+    // uniqueness check. A caller whose list dies at the call reaches a
+    // variant that releases the list first; the borrowed base cannot.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const lists = try x.f.layouts.insertList(x.f.list_str);
+    const list = try x.named(lists, "list");
+    const item = try x.named(x.f.list_str, "item");
+    const grown = try x.f.local(x.f.list_str);
+    const body = try x.getItem(item, list, try x.update(grown, item, try x.f.ret(grown)));
+    const step = try x.f.addProc(&.{list}, body, x.f.list_str);
+    const reached = try x.emitWithDyingArgument(step, lists, x.f.list_str);
+    try testing.expect(reached != step);
+    try x.expectTrace(reached, "retain item, release list, update item");
+    try x.expectTrace(step, "retain item, update item");
+}
+
+test "RC a list read after an item of it is updated gets no owned variant" {
+    // The list is live after the update whoever owns it, so owning it would
+    // only move its release.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const lists = try x.f.layouts.insertList(x.f.list_str);
+    const list = try x.named(lists, "list");
+    const item = try x.named(x.f.list_str, "item");
+    const grown = try x.f.local(x.f.list_str);
+    const read_list = try x.f.expectStmt(list, try x.f.ret(grown));
+    const step = try x.f.addProc(&.{list}, try x.getItem(item, list, try x.update(grown, item, read_list)), x.f.list_str);
+    const reached = try x.emitWithDyingArgument(step, lists, x.f.list_str);
+    try testing.expectEqual(step, reached);
+    try x.expectTrace(step, "retain item, update item");
+}
+
+test "RC an item returned by a callee is updated after its list is released" {
+    // The callee's return holds a unit retained out of its argument, which
+    // its signature says, so the caller's list still has to go first.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const lists = try x.f.layouts.insertList(x.f.list_str);
+    const wrapped = try x.f.layouts.putStructFields(&.{.{ .index = 0, .layout = x.f.list_str }});
+    const from = try x.f.local(lists);
+    const first = try x.f.local(x.f.list_str);
+    const made = try x.f.local(wrapped);
+    const callee = try x.f.addProc(&.{from}, try x.getItem(first, from, try x.f.assignStruct(made, &.{first}, try x.f.ret(made))), wrapped);
+    x.f.store.getProcSpecPtr(callee).exported = true;
+
+    const list = try x.named(lists, "list");
+    const box = try x.f.local(wrapped);
+    const item = try x.named(x.f.list_str, "item");
+    const grown = try x.f.local(x.f.list_str);
+    const read = try x.f.assignRefField(item, box, 0, try x.update(grown, item, try x.f.ret(grown)));
+    const step = try x.f.addProc(&.{list}, try x.call(box, callee, &.{list}, read), x.f.list_str);
+    const reached = try x.emitWithDyingArgument(step, lists, x.f.list_str);
+    try testing.expectEqual(@as(u16, 1), x.f.store.getProcSpecImmediate(callee).rc_ret_shares_params);
+    try testing.expect(reached != step);
+    try x.expectTrace(reached, "pass list, release list, update item");
+}
+
+test "RC a record item passed to a helper that updates its field is retained and its list released first" {
+    // The helper takes the field out of a record it owns. The record is a
+    // borrow of the list's item, so the caller retains it, and releasing the
+    // list ahead of the call leaves the helper the only holder.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const pairs = try x.f.layouts.insertList(x.f.pair_list);
+    const pair = try x.named(x.f.pair_list, "pair");
+    const field = try x.named(x.f.list_i64, "field");
+    const grown = try x.f.local(x.f.list_i64);
+    const helper = try x.f.addProc(&.{pair}, try x.f.assignRefField(field, pair, 0, try x.update(grown, field, try x.f.ret(grown))), x.f.list_i64);
+
+    const list = try x.named(pairs, "list");
+    const item = try x.named(x.f.pair_list, "item");
+    const result = try x.f.local(x.f.list_i64);
+    const step = try x.f.addProc(&.{list}, try x.getItem(item, list, try x.call(result, helper, &.{item}, try x.f.ret(result))), x.f.list_i64);
+    const reached = try x.emitWithDyingArgument(step, pairs, x.f.list_i64);
+    try testing.expect(reached != step);
+    try x.expectTrace(reached, "retain item, release list, pass item");
+    try testing.expect((try x.f.directCallTo(reached, result)).proc != helper);
+    // The borrowed base keeps its list, so it lends the item.
+    try x.expectTrace(step, "pass item");
+}
+
+test "RC a record item keeps its other field across the update that releases its list" {
+    // The second field is read after the first is updated. Borrowed, that
+    // read would hold the list, and so the first field, across the check;
+    // the record is owned instead and hands out both fields.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const pairs = try x.f.layouts.insertList(x.f.pair_list);
+    const list = try x.named(pairs, "list");
+    const item = try x.named(x.f.pair_list, "item");
+    const first = try x.named(x.f.list_i64, "first");
+    const second = try x.named(x.f.list_i64, "second");
+    const grown = try x.f.local(x.f.list_i64);
+    const made = try x.f.local(x.f.pair_list);
+    const make = try x.f.assignRefField(second, item, 1, try x.f.assignStruct(made, &.{ grown, second }, try x.f.ret(made)));
+    const body = try x.getItem(item, list, try x.f.assignRefField(first, item, 0, try x.update(grown, first, make)));
+    const step = try x.f.addProc(&.{list}, body, x.f.pair_list);
+    const reached = try x.emitWithDyingArgument(step, pairs, x.f.pair_list);
+    try testing.expect(reached != step);
+    try x.expectTrace(reached, "retain item, release list, update first");
+}
+
+test "RC a record item's number read after an update does not hold its list" {
+    // The number is copied out of the record's own words, which outlive the
+    // list, so nothing is retained for it.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const counted = try x.f.layouts.putStructFields(&.{ .{ .index = 0, .layout = x.f.list_i64 }, .{ .index = 1, .layout = .i64 } });
+    const lists = try x.f.layouts.insertList(counted);
+    const list = try x.named(lists, "list");
+    const item = try x.named(counted, "item");
+    const field = try x.named(x.f.list_i64, "field");
+    const count = try x.f.local(.i64);
+    const grown = try x.f.local(x.f.list_i64);
+    const made = try x.f.local(counted);
+    const make = try x.f.assignRefField(count, item, 1, try x.f.assignStruct(made, &.{ grown, count }, try x.f.ret(made)));
+    const body = try x.getItem(item, list, try x.f.assignRefField(field, item, 0, try x.update(grown, field, make)));
+    const step = try x.f.addProc(&.{list}, body, counted);
+    const reached = try x.emitWithDyingArgument(step, lists, counted);
+    try testing.expect(reached != step);
+    try x.expectTrace(reached, "retain field, release list, update field");
+}
+
 test "ARC solution gives a local first bound as an alias and then rebound no alias source" {
     // `rebound` first names the parameter's value and is then bound to a
     // fresh list, so no single definition names its value: it is its own

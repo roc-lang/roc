@@ -32350,7 +32350,9 @@ generates constraints per statement:
   borrows. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
-  argument position of a direct callee; an external procedure's mask is the
+  argument position of a direct callee. A position the base signature owns for
+  a parameter benefit (Mode Specialization) joins it when the body updates a
+  value read out of the parameter (Early Releases); an external procedure's mask is the
   one its object solved (`rc_checked_params`, published in Boxy export
   records), so a call into another unit is weighed exactly as a call into
   this one. At a checked consume of an owned local, the lender's place is the
@@ -32366,7 +32368,15 @@ generates constraints per statement:
   release in place of the lender's, and the lender's unit reaches the check
   unshared, so the mutation happens in place instead of copying the whole
   allocation. When a pinning member is read after the consume, the check sees
-  a shared allocation whatever the borrows do, and nothing is demanded. A
+  a shared allocation whatever the borrows do, and nothing is demanded. The
+  same question is asked of the lender a checked operand was read out of: an
+  owned value one statement read out of a component borrow (a list field of a
+  record item) holds a unit retained out of the component, and the lender's own
+  unit of it keeps the count above 1 until the lender is released. When every
+  read of the lender's place at the consume or after it goes through a
+  detachable link, each of those links is demanded, so the lender's release no
+  longer waits for the read; a lender that is a borrowed parameter is then
+  released early as Early Releases describes. A
   demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
   lender that is already owned and never reach a parameter signature.
@@ -33373,8 +33383,9 @@ a worklist keyed by `(proc, demand vector)`:
 2. While emitting any proc, an `assign_call` site with an owned final argument
    upgrades a borrowed position exactly when ownership changes runtime work in
    the callee: it owns a borrowed return, seeds a reachable uniqueness check,
-   or activates an exact owned-only field take. A release-only relocation does
-   not create a variant.
+   activates an exact owned-only field take, or releases the parameter ahead of
+   an in-place update the parameter would force to copy (Early Releases). Any
+   other release-only relocation does not create a variant.
 3. The call site targets the `(callee, vector)` variant, creating it if new
    and re-emitting it from the callee's ownership-neutral body under the
    demanded vector. Inside the variant, demanded positions override the
@@ -33421,7 +33432,7 @@ append in place in every emission, not only under general mode
 specialization. The base keeps its borrowed lending signature.
 
 A worker callable from another module additionally commits owned parameter positions for which
-dismantle analysis proved an owned-only field-take benefit, including benefits
+dismantle analysis proved an owned-only field-take or early-release benefit, including benefits
 forwarded through its callees. This is a producer-selected boundary convention:
 the module emits it whether or not any importer exists, and records that
 exact signature with its object. An importing caller moves a dying argument
@@ -33996,6 +34007,61 @@ moves a dying closure's unit into the callee, and the callee's capture load
 is the consuming/borrowing `erased_capture_load` pair, so a closure called
 once and dropped hands its captures to the body unshared.
 
+### Early Releases
+
+A field take moves a stored unit out of a dying aggregate, but an item of a
+list or the payload of a box has no unit a read could take: a value read out of
+one holds a unit retained from it. While the container lives, its own unit
+keeps that value's count above 1, so an operand that checks the count at
+runtime copies. A borrowed parameter lives for the whole call, so
+`|s, x| match s.first() { Ok(items) => items.append(x), .. }` would copy
+`items` on every call, even for a caller whose `s` dies there.
+
+`arc_solve.EarlyReleases` finds the borrowed parameters an owned emission would
+release soon enough. From each checked consume (`checked_consumes`, and owned
+arguments at `checked_params` positions) it walks backward over the
+definitions of the consumed value to the values its unit may have been retained
+out of. An alias, a field, payload or item read leads to its source; an
+aggregate to its operands; a field read of a struct built in the same body to
+the value stored there; a low-level result to the arguments it borrows from or
+shares with, unless it is unique; and a call's result to the arguments its
+callee's signature names. For a borrowed return those are `ret_lenders`. For an
+owned return they are `RcSig.ret_shares_params`, the least fixpoint of the
+same walk from the callee's returned values. It is solved for exported
+procedures, which publish it (`rc_ret_shares_params`), and on demand for a
+callee whose result a walk reaches. An owned binding on the walk that is read
+after the consume holds a unit of its own across it and ends the walk, except
+that a read of another field leaves the field the walk came through free to be
+taken.
+
+A walk that reaches a borrowed parameter marks it updated. The parameter has
+the benefit when no member of its place is read by the consuming statement or
+after it. Reads that copy only a value's saved representation do not count,
+as in ARC's own liveness. The benefit seeds dismantle analysis's parameter
+benefits, so admission, forwarding and exported base signatures treat it as
+they treat a field take's.
+
+A call passing an argument to an updated position is a site too, since a callee
+owning that parameter updates the argument's contents. The walk repeats from
+such arguments, once per call argument, until no further parameter is updated.
+Only dismantle analysis knows whether the callee's owned variant gains
+anything, so these sites are recorded with their calls
+(`EarlyReleaseSites.calls`), and dismantle analysis passes the benefit from the
+callee's position to the caller's parameter as it does for a forward.
+
+The argument may itself be a borrow, such as a record item passed to a helper
+that updates one of its fields. It has no unit to move, so at an updated
+position with a parameter benefit, and at a position the callee's base
+signature owns, emission retains the argument and releases each lender that
+dies at the call ahead of it (`releaseLendersBeforeCall`). The callee then
+holds the only unit. A lender another operand reads stays live through the
+call, and so does the lender of a dynamic view, whose bytes are in the
+lender's storage.
+
+The walks follow facts the structural lift already recorded and visit no
+statement that is not a definition on the way. A procedure's use order is built
+only after a walk reaches one of its borrowed parameters.
+
 ### Field Takes From Dying Aggregates
 
 A payload read pays a retain whenever its result must be owned, because the
@@ -34223,8 +34289,8 @@ insert would copy. That demand needs the callee's benefits to be final before
 the caller's takes are solved, so takes are solved one call-graph component at
 a time, callees first, and each component outputs its parameter benefits
 (its parameter containers, projected containers rooted at its parameters,
-complete field and tag payload reads of its parameters, and forwarding to beneficial callee
-positions) before any caller is solved. A forward passes a benefit on only at
+complete field and tag payload reads of its parameters, early releases, and forwarding to
+beneficial callee positions) before any caller is solved. A forward passes a benefit on only at
 its argument's last use: the call must be the last use of the parameter's
 ownership place on every path, by the same place-use definition ARC's variant
 admission applies (`stmtPlaceUses`, shared by both), and no other operand of

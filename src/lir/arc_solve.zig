@@ -1001,6 +1001,20 @@ const DirectCallFact = struct {
     tail: bool,
 };
 
+/// A statement defining a local another statement defines too.
+const FurtherDef = struct {
+    local: u32,
+    stmt: u32,
+
+    fn lessThan(_: void, a: FurtherDef, b: FurtherDef) bool {
+        return if (a.local != b.local) a.local < b.local else a.stmt < b.stmt;
+    }
+
+    fn compareLocal(local: u32, def: FurtherDef) std.math.Order {
+        return std.math.order(local, def.local);
+    }
+};
+
 /// One structurally distinct direct-call statement. A neutral LIR body can
 /// back more than one proc spec, so caller-sensitive call-graph facts live in
 /// `DirectCallFact` while definition and occurrence facts are counted once
@@ -1293,6 +1307,9 @@ const Solver = struct {
     /// entry value is written. A parameter several joins bind lists the
     /// others in `extra_param_joins`.
     def_stmt: []OptionalU32 = &.{},
+    /// The statements beyond `def_stmt` defining each local several
+    /// statements define.
+    further_defs: std.ArrayList(FurtherDef) = .empty,
     extra_param_joins: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
     /// The innermost join whose body or remainder holds each statement on
     /// the first path that reaches it. A statement shared between paths
@@ -1426,6 +1443,7 @@ pub fn solveWithOptions(
         allocator.free(solver.join_def_offsets);
         solver.many_sources.deinit(allocator);
         allocator.free(solver.def_stmt);
+        solver.further_defs.deinit(allocator);
         var param_joins = solver.extra_param_joins.valueIterator();
         while (param_joins.next()) |joins| joins.deinit(allocator);
         solver.extra_param_joins.deinit(allocator);
@@ -5674,9 +5692,8 @@ const EarlyReleases = struct {
     representation: *const RepresentationAnalysis,
     walk: UnitWalk = .{},
     order: ProcOrder = .{},
-    /// The walk and use order of the procedure whose return is being solved.
+    /// The walk of the procedure whose return is being solved.
     return_walk: UnitWalk = .{},
-    return_order: ProcOrder = .{},
     /// Procedures whose `RcSig.ret_shares_params` is final.
     shares_solved: std.bit_set.DynamicBitSetUnmanaged = .{},
     /// Procedures the current return solve reached, in discovery order.
@@ -5765,7 +5782,6 @@ const EarlyReleases = struct {
         self.walk.deinit(allocator);
         self.order.deinit();
         self.return_walk.deinit(allocator);
-        self.return_order.deinit();
         self.shares_solved.deinit(allocator);
         self.returns.deinit(allocator);
         self.reads.deinit(allocator);
@@ -5788,6 +5804,7 @@ const EarlyReleases = struct {
             .representation = representation,
         };
         defer self.deinit();
+        std.mem.sortUnstable(FurtherDef, solver.further_defs.items, {}, FurtherDef.lessThan);
         self.shares_solved = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.sigs.len);
         // Another unit's callers read an exported procedure's mask from its
         // object.
@@ -5926,20 +5943,22 @@ const EarlyReleases = struct {
     /// unit of its own across it, so the check copies whatever that binding's
     /// sources do.
     fn appendCandidates(self: *EarlyReleases, site: Site, site_index: u32, candidates: *std.ArrayList(Candidate)) SolveError!void {
+        // Most values come out of no borrowed parameter, which needs no use
+        // order to find.
+        if (!try self.reachesParam(site)) return;
         const solver = self.solver;
+        const order = try self.order.of(solver, site.proc);
         self.walk.begin();
         try self.walk.push(solver.allocator, .{ .index = solver.domain.indexOf(site.local).? });
         while (self.walk.work.pop()) |step| {
-            const index = step.index;
-            if (paramIsBorrowed(solver, index)) {
-                if (solver.param_proc[index] != OptionalU32.some(site.proc)) continue;
-                try candidates.append(solver.allocator, .{ .param = index, .site = site_index });
+            if (paramIsBorrowed(solver, step.index)) {
+                if (solver.param_proc[step.index] != OptionalU32.some(site.proc)) continue;
+                try candidates.append(solver.allocator, .{ .param = step.index, .site = site_index });
                 continue;
             }
-            if (!self.hasSources(index)) continue;
-            if (!self.binding.borrowed.isSet(index)) {
-                const order = try self.order.of(solver, site.proc);
-                const local: LIR.LocalId = @fromBackingInt(solver.domain.localAt(index));
+            if (!self.hasSources(step.index)) continue;
+            if (!self.binding.borrowed.isSet(step.index)) {
+                const local: LIR.LocalId = @fromBackingInt(solver.domain.localAt(step.index));
                 // A read of another field leaves the one the walk came
                 // through free to move out of the binding.
                 const holds = if (try collectHoldingReads(solver, self.representation, order, local, step.field, &self.reads))
@@ -5948,8 +5967,24 @@ const EarlyReleases = struct {
                     try collectedReadAfter(order, local, self.reads.items, @backingInt(site.stmt));
                 if (holds) continue;
             }
-            try self.pushSources(&self.walk, index, site.proc, .consumed);
+            try self.pushSources(&self.walk, step.index, .consumed);
         }
+    }
+
+    /// Whether the value at `site` may have been read out of a borrowed
+    /// parameter, whatever is read after the site.
+    fn reachesParam(self: *EarlyReleases, site: Site) SolveError!bool {
+        const solver = self.solver;
+        self.walk.begin();
+        try self.walk.push(solver.allocator, .{ .index = solver.domain.indexOf(site.local).? });
+        while (self.walk.work.pop()) |step| {
+            if (paramIsBorrowed(solver, step.index)) {
+                if (solver.param_proc[step.index] == OptionalU32.some(site.proc)) return true;
+                continue;
+            }
+            if (self.hasSources(step.index)) try self.pushSources(&self.walk, step.index, .consumed);
+        }
+        return false;
     }
 
     /// Solves `RcSig.ret_shares_params` of `root` and of every procedure
@@ -5996,7 +6031,7 @@ const EarlyReleases = struct {
             if (solver.param_proc[index] == OptionalU32.some(proc)) {
                 shares |= arc_sig.paramBit(solver.param_position.get(index)) orelse 0;
             }
-            try self.pushSources(&self.return_walk, index, proc, .returned);
+            try self.pushSources(&self.return_walk, index, .returned);
         }
         return shares;
     }
@@ -6029,9 +6064,8 @@ const EarlyReleases = struct {
         };
     }
 
-    /// Pushes the values the unit of `index`, a binding of `proc`, may have
-    /// been retained out of.
-    fn pushSources(self: *EarlyReleases, walk: *UnitWalk, index: u32, proc: u32, following: Following) SolveError!void {
+    /// Pushes the values the unit of `index` may have been retained out of.
+    fn pushSources(self: *EarlyReleases, walk: *UnitWalk, index: u32, following: Following) SolveError!void {
         const solver = self.solver;
         if (solver.join_param.isSet(index)) {
             for (solver.join_defs.items[solver.join_def_offsets[index]..solver.join_def_offsets[index + 1]]) |def| {
@@ -6049,12 +6083,11 @@ const EarlyReleases = struct {
         switch (solver.defs[index]) {
             .none, .immortal => {},
             .multi => {
-                const order = try (switch (following) {
-                    .consumed => &self.order,
-                    .returned => &self.return_order,
-                }).of(solver, proc);
-                for (order.topology.defs_of.row(@fromBackingInt(solver.domain.localAt(index)))) |stmt| {
-                    try self.pushStatementSources(walk, @fromBackingInt(stmt), following);
+                const first = solver.def_stmt[index].get() orelse return;
+                try self.pushStatementSources(walk, @fromBackingInt(first), following);
+                const start, const end = std.sort.equalRange(FurtherDef, solver.further_defs.items, index, FurtherDef.compareLocal);
+                for (solver.further_defs.items[start..end]) |def| {
+                    try self.pushStatementSources(walk, @fromBackingInt(def.stmt), following);
                 }
             },
             .fresh, .borrow_many => {
@@ -6414,9 +6447,13 @@ fn liftAggregateBinding(solver: *Solver, proc_index: u32, current: LIR.CFStmtId,
 
 /// Records `local` as bound by `stmt` unless an earlier statement of the
 /// lift binds it.
-fn noteDefStmt(solver: *Solver, local: LIR.LocalId) void {
+fn noteDefStmt(solver: *Solver, local: LIR.LocalId) Allocator.Error!void {
     const index = solver.domain.indexOf(local) orelse return;
-    if (solver.def_stmt[index] == .none) solver.def_stmt[index] = .some(solver.current_def_stmt);
+    if (solver.def_stmt[index] == .none) {
+        solver.def_stmt[index] = .some(solver.current_def_stmt);
+    } else {
+        try solver.further_defs.append(solver.allocator, .{ .local = index, .stmt = solver.current_def_stmt });
+    }
 }
 
 /// Records `join` as binding its parameter `param`, in place of any
@@ -6437,7 +6474,7 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
     const store = solver.store;
     const allocator = solver.allocator;
     solver.current_def_stmt = @backingInt(current);
-    body_clone.forEachStmtDef(store, store.getCFStmtImmediate(current).*, solver, noteDefStmt);
+    try body_clone.tryForEachStmtDef(store, store.getCFStmtImmediate(current).*, solver, noteDefStmt);
     switch (store.getCFStmtImmediate(current).*) {
         .assign_ref => |assign| {
             switch (assign.op.kind) {
