@@ -14147,6 +14147,8 @@ const Cloner = struct {
         /// The `return`s of every active return scope, as the attempt found
         /// them.
         returns: []const std.ArrayList(DeliveredReturn),
+        /// Every active repeated body, with the shapes the attempt found.
+        repeats: []const InPlaceRepeat,
         /// Taken last, so everything above outlives the rewind.
         arena: collections.SingleThreadArena.Mark,
     };
@@ -14160,16 +14162,21 @@ const Cloner = struct {
         std.debug.assert(self.purpose != .loop_exit_selection);
         var join_count: usize = 0;
         for (self.let_case_builds.items) |build| join_count += build.joins.len;
-        const let_case_sites = try self.arena.allocator().alloc(LetCaseSitesMark, join_count);
+        const arena = self.arena.allocator();
+        const let_case_sites = try arena.alloc(LetCaseSitesMark, join_count);
         var next: usize = 0;
         for (self.let_case_builds.items) |build| {
             for (build.joins) |*join| {
-                let_case_sites[next] = .{ .join = join, .sites = join.sites };
+                let_case_sites[next] = .{ .join = join, .sites = .fromOwnedSlice(try arena.dupe(LetCaseJumpSite, join.sites.items)) };
                 next += 1;
             }
         }
-        const returns = try self.arena.allocator().alloc(std.ArrayList(DeliveredReturn), self.return_scopes.items.len);
-        for (returns, self.return_scopes.items) |*saved, scope| saved.* = scope.returns;
+        const returns = try arena.alloc(std.ArrayList(DeliveredReturn), self.return_scopes.items.len);
+        for (returns, self.return_scopes.items) |*saved, scope| {
+            saved.* = .fromOwnedSlice(try arena.dupe(DeliveredReturn, scope.returns.items));
+        }
+        const repeats = try arena.dupe(InPlaceRepeat, self.in_place_repeats.items);
+        for (repeats) |*repeat| repeat.pattern.values = try arena.dupe(Shape, repeat.pattern.values);
         return .{
             .analysis = self.pass.markAnalysis(),
             .callable_workers = self.pass.callable_workers.count(),
@@ -14179,6 +14186,7 @@ const Cloner = struct {
             .clone_templates = self.clone_templates.items.len,
             .let_case_sites = let_case_sites,
             .returns = returns,
+            .repeats = repeats,
             .arena = self.arena.mark(),
         };
     }
@@ -14189,7 +14197,8 @@ const Cloner = struct {
     /// across the rewind. The jump sites the attempt's discarded output
     /// added to enclosing let-of-case joins are dropped, so a join sees only
     /// the jumps of the output that survives, and so are the joins it added to
-    /// enclosing return scopes.
+    /// enclosing return scopes and what its self calls made of the enclosing
+    /// repeated bodies' shapes.
     ///
     /// A callable worker the attempt created stays: it is keyed by its
     /// template and ABIs alone, so the retry and every later clone reuse it,
@@ -14201,10 +14210,13 @@ const Cloner = struct {
         mark: LoopAttemptMark,
         shapes: []Shape,
     ) Allocator.Error!void {
-        // A site list's buffer from before the mark still holds its first
-        // `len` sites: sites are only ever appended.
         for (mark.let_case_sites) |entry| entry.join.sites = entry.sites;
         for (self.return_scopes.items, mark.returns) |scope, saved| scope.returns = saved;
+        for (self.in_place_repeats.items, mark.repeats) |*repeat, saved| {
+            @memcpy(repeat.pattern.values, saved.pattern.values);
+            repeat.pattern.any_demoted = saved.pattern.any_demoted;
+            repeat.calls_itself = saved.calls_itself;
+        }
 
         // Recorded values live in the arena and belong to the attempt's
         // discarded output.
