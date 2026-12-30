@@ -474,6 +474,7 @@ pub fn canonicalizeModuleWithSiblings(
     builtin_indices: can.CIR.BuiltinIndices,
     validation: Can.Validation,
     expect_diagrams: ModuleEnv.ExpectDiagrams,
+    derived_needs_recording: ModuleEnv.DerivedNeedsRecording,
     is_entry_module: bool,
     source_pin_version: ?[]const u8,
 ) Allocator.Error!void {
@@ -485,6 +486,7 @@ pub fn canonicalizeModuleWithSiblings(
         .compiler_version = source_pin_version,
         .validation = validation,
         .expect_diagrams = expect_diagrams,
+        .derived_needs_recording = derived_needs_recording,
         .is_entry_module = is_entry_module,
     });
     try czer.canonicalizeFile();
