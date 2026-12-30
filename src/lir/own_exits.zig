@@ -12,7 +12,10 @@
 //! error and returns it. In a procedure that passes on a value it built, each
 //! jump to a join whose body is a straight line of reads, literals, records and
 //! tags ending in a return takes a copy of that body, except one jump, which
-//! keeps the join. Every other procedure keeps its shared exits.
+//! keeps the join. Paths can also come together without a jump, where two
+//! branches or a branch and a join's body lead to one statement. What is left
+//! from there to the return, or to the jump to an exit, is copied for each of
+//! them but one in the same way. Every other procedure keeps its shared exits.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -36,6 +39,7 @@ pub fn run(allocator: Allocator, store: *LirStore) Allocator.Error!void {
         .built = .init(allocator),
         .exits = .init(allocator),
         .writes = .init(allocator),
+        .entries = .init(allocator),
         .own = .init(allocator),
         .clones = .init(allocator),
     };
@@ -61,6 +65,16 @@ const Pass = struct {
     writes: collections.DenseMap(CFStmtId, ?CFStmtId),
     /// The direct calls of the procedure.
     calls: std.ArrayList(CFStmtId) = .empty,
+    /// How many edges lead to each statement of the procedure, and then how many
+    /// of those to each shared way out have been settled.
+    entries: collections.DenseMap(CFStmtId, u32),
+    /// The statements of the procedure that more than one edge leads to.
+    shared: std.ArrayList(CFStmtId) = .empty,
+    /// The statements of the procedure that a shared way out follows.
+    before_shared: std.ArrayList(CFStmtId) = .empty,
+    /// What a statement being changed leads to, and what it is to lead to.
+    follows: std.ArrayList(CFStmtId) = .empty,
+    redirects: std.ArrayList(Redirect) = .empty,
     /// The locals the exit being copied defines, its parameters among them.
     own: collections.DenseMap(LocalId, void),
     clones: BodyClone.CloneScratch,
@@ -72,14 +86,24 @@ const Pass = struct {
     const Exit = struct {
         body: CFStmtId,
         params: LIR.LocalSpan,
+        /// Whether the body only returns. Each jump to it already says what it
+        /// hands back.
+        only_returns: bool,
         jumps: u32 = 0,
     };
+
+    const Redirect = struct { from: CFStmtId, to: CFStmtId, taken: bool = false };
 
     fn deinit(self: *Pass) void {
         self.built.deinit();
         self.exits.deinit();
         self.jumps.deinit(self.allocator);
         self.writes.deinit();
+        self.entries.deinit();
+        self.shared.deinit(self.allocator);
+        self.before_shared.deinit(self.allocator);
+        self.follows.deinit(self.allocator);
+        self.redirects.deinit(self.allocator);
         self.calls.deinit(self.allocator);
         self.own.deinit();
         self.clones.deinit();
@@ -88,6 +112,23 @@ const Pass = struct {
     }
 
     fn runProc(self: *Pass, proc_id: LIR.LirProcSpecId, body: CFStmtId, walks: *BodyClone.AnalysisScratch) Allocator.Error!void {
+        const store = self.store;
+        try self.collect(body, walks);
+        if (!self.passesBuiltValue()) return;
+        self.added.clearRetainingCapacity();
+        if (try self.splitSharedTails(body, walks)) try self.collect(body, walks);
+        for (self.jumps.items) |jump| {
+            const exit = self.exits.getPtr(store.getCFStmtImmediate(jump).jump.target) orelse continue;
+            exit.jumps += 1;
+            if (exit.jumps == 1 or exit.only_returns) continue;
+            try self.copyExit(jump, exit.*);
+        }
+        try BodyClone.addFrameLocals(self.allocator, store, proc_id, self.added.items);
+    }
+
+    /// Find what the procedure with the body `body` builds and calls, and its
+    /// exits with the jumps to them.
+    fn collect(self: *Pass, body: CFStmtId, walks: *BodyClone.AnalysisScratch) Allocator.Error!void {
         const store = self.store;
         self.built.clearRetainingCapacity();
         self.exits.clearRetainingCapacity();
@@ -106,7 +147,8 @@ const Pass = struct {
             },
             .jump => try self.jumps.append(self.allocator, stmt_id),
             .join => |join| if (join.extra == .none and self.isExit(join.body)) {
-                try self.exits.put(join.id, .{ .body = join.body, .params = join.params });
+                const only_returns = store.getCFStmtImmediate(join.body).* == .ret;
+                try self.exits.put(join.id, .{ .body = join.body, .params = join.params, .only_returns = only_returns });
             },
             .assign_ref,
             .init_uninitialized,
@@ -135,16 +177,76 @@ const Pass = struct {
             .crash,
             => {},
         };
-        if (self.exits.count() == 0 or self.jumps.items.len < 2 or !self.passesBuiltValue()) return;
+    }
 
-        self.added.clearRetainingCapacity();
-        for (self.jumps.items) |jump| {
-            const exit = self.exits.getPtr(store.getCFStmtImmediate(jump).jump.target) orelse continue;
-            exit.jumps += 1;
-            if (exit.jumps == 1) continue;
-            try self.copyExit(jump, exit.*);
+    /// Give each statement that leads to a shared way out a copy of its own,
+    /// except the first. Returns whether anything was copied.
+    fn splitSharedTails(self: *Pass, body: CFStmtId, walks: *BodyClone.AnalysisScratch) Allocator.Error!bool {
+        const store = self.store;
+        // A switch's continuation is where its branches come together, which
+        // they reach on their own.
+        const order: BodyClone.EdgeOrder = .{ .switch_edges = .arms_only };
+        self.entries.clearRetainingCapacity();
+        self.shared.clearRetainingCapacity();
+        {
+            var reachable = try BodyClone.ReachableStmts.initWithScratch(store, body, walks);
+            defer reachable.deinit();
+            while (try reachable.next()) |stmt_id| {
+                self.follows.clearRetainingCapacity();
+                try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, order);
+                for (self.follows.items) |follower| {
+                    const entry = try self.entries.getOrPut(follower);
+                    entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+                    if (entry.value_ptr.* == 2) try self.shared.append(self.allocator, follower);
+                }
+            }
         }
-        try BodyClone.addFrameLocals(self.allocator, store, proc_id, self.added.items);
+        self.entries.clearRetainingCapacity();
+        for (self.shared.items) |shared| {
+            if (self.isWayOut(shared)) try self.entries.put(shared, 0);
+        }
+        if (self.entries.count() == 0) return false;
+
+        self.before_shared.clearRetainingCapacity();
+        {
+            var reachable = try BodyClone.ReachableStmts.initWithScratch(store, body, walks);
+            defer reachable.deinit();
+            while (try reachable.next()) |stmt_id| {
+                self.follows.clearRetainingCapacity();
+                try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, order);
+                for (self.follows.items) |follower| {
+                    if (!self.entries.contains(follower)) continue;
+                    try self.before_shared.append(self.allocator, stmt_id);
+                    break;
+                }
+            }
+        }
+        for (self.before_shared.items) |stmt_id| {
+            self.follows.clearRetainingCapacity();
+            self.redirects.clearRetainingCapacity();
+            try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, order);
+            for (self.follows.items) |follower| {
+                const seen = self.entries.getPtr(follower) orelse continue;
+                seen.* += 1;
+                const to = if (seen.* == 1) follower else try self.copyTail(follower);
+                try self.redirects.append(self.allocator, .{ .from = follower, .to = to });
+            }
+            const stmt = store.getCFStmtPtr(stmt_id);
+            const continuation = if (stmt.* == .switch_stmt) stmt.switch_stmt.continuation else null;
+            if (stmt.* == .switch_stmt) stmt.switch_stmt.continuation = null;
+            BodyClone.redirectSuccessors(store, stmt_id, self, takeRedirect);
+            if (stmt.* == .switch_stmt) stmt.switch_stmt.continuation = continuation;
+        }
+        return true;
+    }
+
+    fn takeRedirect(self: *Pass, from: CFStmtId) CFStmtId {
+        for (self.redirects.items) |*redirect| {
+            if (redirect.taken or redirect.from != from) continue;
+            redirect.taken = true;
+            return redirect.to;
+        }
+        return from;
     }
 
     fn passesBuiltValue(self: *const Pass) bool {
@@ -160,8 +262,6 @@ const Pass = struct {
     /// Whether the code from `start` only makes a value and returns it.
     fn isExit(self: *const Pass, start: CFStmtId) bool {
         var next = start;
-        // A lone return already hands back at each jump to it.
-        if (self.store.getCFStmtImmediate(start).* == .ret) return false;
         while (true) switch (self.store.getCFStmtImmediate(next).*) {
             inline .assign_ref, .assign_literal, .assign_struct, .assign_tag => |assign| next = assign.next,
             .ret => return true,
@@ -193,6 +293,78 @@ const Pass = struct {
             .crash,
             => return false,
         };
+    }
+
+    /// Whether the code from `start` only makes values on the way to a return,
+    /// or to a jump to an exit that reads none of them under their own names.
+    fn isWayOut(self: *Pass, start: CFStmtId) bool {
+        const store = self.store;
+        var next = start;
+        const target = while (true) switch (store.getCFStmtImmediate(next).*) {
+            inline .assign_ref, .assign_literal, .assign_struct, .assign_tag => |assign| next = assign.next,
+            .set_local => |write| {
+                if (write.mode != .initialize_join_param) return false;
+                next = write.next;
+            },
+            .ret => return true,
+            .jump => |jump| break jump.target,
+            .init_uninitialized,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .store_struct,
+            .store_tag,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .crash,
+            => return false,
+        };
+        const exit = self.exits.get(target) orelse return false;
+        next = start;
+        while (BodyClone.linearNextOrNull(store.getCFStmtImmediate(next).*)) |after| : (next = after) {
+            const stmt = store.getCFStmtImmediate(next).*;
+            if (stmt == .set_local) continue;
+            const made = BodyClone.writtenLocal(stmt).?;
+            var reader = exit.body;
+            while (true) {
+                const read = store.getCFStmtImmediate(reader).*;
+                if (BodyClone.stmtReadsLocal(store, read, made)) return false;
+                reader = BodyClone.linearNextOrNull(read) orelse break;
+            }
+        }
+        return true;
+    }
+
+    /// Copy the code from `start`, a way out, with locals of its own.
+    fn copyTail(self: *Pass, start: CFStmtId) Allocator.Error!CFStmtId {
+        const store = self.store;
+        self.own.clearRetainingCapacity();
+        var next = start;
+        while (BodyClone.linearNextOrNull(store.getCFStmtImmediate(next).*)) |after| : (next = after) {
+            const stmt = store.getCFStmtImmediate(next).*;
+            // A write of a join parameter gives the join its value.
+            if (stmt != .set_local) try self.own.put(BodyClone.writtenLocal(stmt).?, {});
+        }
+        var cloner = try BodyClone.BodyCloner(OwnLocals).initInScratch(store, .{ .own = &self.own }, &self.clones);
+        defer cloner.deinit();
+        const copy = try cloner.cloneStmt(start);
+        try self.added.appendSlice(self.allocator, cloner.new_locals.items);
+        return copy;
     }
 
     /// Put a copy of `exit` in the place of `jump`. The writes of its

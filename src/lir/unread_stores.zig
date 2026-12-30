@@ -1068,7 +1068,10 @@ const Pass = struct {
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(call.proc).args);
         if (position >= params.len) return null;
         const param = GuardedList.at(params, position);
-        return if (arc_read_slots.sameSlots(self.store, arg, param) or self.localKind(param) == .dynamic) .same else null;
+        if (arc_read_slots.sameSlots(self.store, arg, param) or self.localKind(param) == .dynamic) return .same;
+        // A procedure many item types share takes its list by a layout of its
+        // own. The one slot of either is the list.
+        return if (self.localKind(arg) == .list and self.localKind(param) == .list) .same else null;
     }
 
     /// What the callee does with the slots of a call's argument.
