@@ -154,6 +154,7 @@ const LowerModuleOptions = struct {
     checked_module_state: lir.CheckedPipeline.CheckedModuleState = .complete,
     inline_expects: lir.CheckedPipeline.InlineExpectMode = .run,
     tag_reachability: bool = false,
+    scoped_gvn: bool = false,
     promote_loop_appends: bool = true,
     prove_ranges: bool = false,
     list_in_place_map: bool = false,
@@ -223,6 +224,7 @@ fn lowerModuleWithOptions(
             .prove_ranges = options.prove_ranges,
             .list_in_place_map = options.list_in_place_map,
             .tag_reachability = options.tag_reachability,
+            .scoped_gvn = options.scoped_gvn,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
         },
     );
@@ -9908,10 +9910,12 @@ test "iterdiff: tier-one map collect matches hand-written loop shape" {
     // Append promotion rewrites qualifying checked appends into slack
     // diamonds, and qualification legitimately differs between these two
     // lowerings; this test compares the fused loop skeletons themselves, so
-    // it runs with promotion off.
-    var iter_lowered = try lowerModuleWithOptions(allocator, iter_source, .wrappers, .{ .promote_loop_appends = false });
+    // it runs with promotion off. Scoped GVN runs, as in every optimized build:
+    // folding `Iter.next`'s known steps leaves the iterator's loop one exit, and
+    // GVN continues it after the loop without the join its exits met at.
+    var iter_lowered = try lowerModuleWithOptions(allocator, iter_source, .wrappers, .{ .promote_loop_appends = false, .scoped_gvn = true });
     defer iter_lowered.deinit(allocator);
-    var loop_lowered = try lowerModuleWithOptions(allocator, loop_source, .wrappers, .{ .promote_loop_appends = false });
+    var loop_lowered = try lowerModuleWithOptions(allocator, loop_source, .wrappers, .{ .promote_loop_appends = false, .scoped_gvn = true });
     defer loop_lowered.deinit(allocator);
 
     const iter = &iter_lowered.lowered;

@@ -10260,14 +10260,8 @@ const Lowerer = struct {
     /// result's only definition and the loop declares no join.
     fn continueFromOnlyExit(self: *Lowerer, write: LIR.CFStmtId, target: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!void {
         const value = self.result.store.getCFStmtImmediate(write).set_local.value;
-        // A result defined nowhere else is owned by whatever owns `value`.
-        const owner = self.erasedOwnerStatePtr(target);
-        if (owner.* == .root) owner.* = .{ .alias = value };
-        try self.result.store.replaceCFStmt(write, .{ .assign_ref = .{
-            .target = target,
-            .op = .local(value),
-            .next = next,
-        } }, self.result.store.stmtOrigin(write));
+        const alias = self.assignRef(target, .local(value), next);
+        try self.result.store.replaceCFStmt(write, alias, self.result.store.stmtOrigin(write));
     }
 
     /// Remove the loop's lowerer state. Idempotent.
@@ -11276,8 +11270,18 @@ const Lowerer = struct {
         self.erasedOwnerStatePtr(target).* = .ambiguous;
     }
 
-    /// Emit an `assign_ref`, recording its target's erased-owner provenance.
-    /// Every `assign_ref` this lowerer emits is built here.
+    /// An `assign_ref` statement, recording its target's erased-owner
+    /// provenance. Every `assign_ref` this lowerer emits is built here.
+    fn assignRef(self: *Lowerer, target: LIR.LocalId, op: LIR.RefOp, next: LIR.CFStmtId) LIR.CFStmt {
+        self.noteErasedOwnerDefinition(target, lir_core.ErasedOwnerEdge.transparentSource(&self.result.store, &self.result.layouts, op, target));
+        return .{ .assign_ref = .{
+            .target = target,
+            .op = op,
+            .next = next,
+        } };
+    }
+
+    /// Emit an `assign_ref` (see `assignRef`).
     fn addAssignRef(
         self: *Lowerer,
         origin: LIR.StmtOrigin,
@@ -11285,12 +11289,7 @@ const Lowerer = struct {
         op: LIR.RefOp,
         next: LIR.CFStmtId,
     ) Common.LowerError!LIR.CFStmtId {
-        self.noteErasedOwnerDefinition(target, lir_core.ErasedOwnerEdge.transparentSource(&self.result.store, &self.result.layouts, op, target));
-        return try self.result.store.addCFStmt(.{ .assign_ref = .{
-            .target = target,
-            .op = op,
-            .next = next,
-        } }, origin);
+        return try self.result.store.addCFStmt(self.assignRef(target, op, next), origin);
     }
 
     /// Whether the list's item layout fits `list_item_size_at_most`'s bound,
