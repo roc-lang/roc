@@ -851,7 +851,7 @@ pub const InterfaceConstraints = struct {
                 .mono => |source_ty| blk: {
                     const ty = try domain.mapScalar(Type.TypeId, source_ty);
                     break :blk if (owned_backings.bit_length != 0 and owned_backings.isSet(index))
-                        try graph.importOwned(ty)
+                        try graph.importOwnedBacking(ty)
                     else
                         try graph.importMonoIndependent(ty);
                 },
@@ -2338,6 +2338,12 @@ pub const InstGraph = struct {
     /// one class with (see `queueLeafScopeCellJoins`). They are joined once
     /// no unification is in progress.
     leaf_scope_cell_joins: std.ArrayList(LeafScopeCellJoin) = .empty,
+    /// Leaf-scope cells created but not yet related to the joined classes of
+    /// their scope (see `relateNewLeafScopeCells`).
+    new_leaf_scope_cells: std.ArrayList(NewLeafScopeCell) = .empty,
+    /// The leaf scope every ordinary instantiation context shares, made with
+    /// its first leaf (see `sharedLeafScope`).
+    shared_leaf_scope: ?LeafScopeId = null,
     draining_leaf_scope_cell_joins: bool = false,
     /// Scratch for a joined class's origins.
     leaf_origin_scratch: std.ArrayList(LeafOrigin) = .empty,
@@ -2591,6 +2597,8 @@ pub const InstGraph = struct {
         for (self.leaf_scope_joined_classes.items) |*classes| classes.deinit(self.allocator);
         self.leaf_scope_joined_classes.clearRetainingCapacity();
         self.leaf_scope_cell_joins.clearRetainingCapacity();
+        self.new_leaf_scope_cells.clearRetainingCapacity();
+        self.shared_leaf_scope = null;
         var alias_lists = self.leaf_alias_origins.valueIterator();
         while (alias_lists.next()) |list| self.list_pools.leaf_origins.give(self.allocator, list);
         self.leaf_alias_origins.clearRetainingCapacity();
@@ -2705,6 +2713,7 @@ pub const InstGraph = struct {
         for (self.leaf_scope_joined_classes.items) |*classes| classes.deinit(self.allocator);
         self.leaf_scope_joined_classes.deinit(self.allocator);
         self.leaf_scope_cell_joins.deinit(self.allocator);
+        self.new_leaf_scope_cells.deinit(self.allocator);
         self.leaf_origin_scratch.deinit(self.allocator);
         var alias_lists = self.leaf_alias_origins.valueIterator();
         while (alias_lists.next()) |list| list.deinit(self.allocator);
@@ -3740,10 +3749,19 @@ pub const InstGraph = struct {
         return node;
     }
 
-    /// A memo for closed checked types instantiated as leaves. Each
-    /// instantiation context that instantiates closed types this way owns
-    /// one, so equal closed types it instantiates share a node exactly as
-    /// its own checked-type memo would have shared them.
+    /// The leaf scope every instantiation context without one of its own
+    /// instantiates closed types in. A closed type denotes one Monotype in
+    /// every context, so all of a graph's occurrences are one cell.
+    pub fn sharedLeafScope(self: *InstGraph) Allocator.Error!LeafScopeId {
+        if (self.shared_leaf_scope) |scope| return scope;
+        const scope = try self.newLeafScope();
+        self.shared_leaf_scope = scope;
+        return scope;
+    }
+
+    /// A memo for closed checked types instantiated as leaves: equal closed
+    /// types instantiated in it share a node. A context that binds checked
+    /// roles to cells, or selects by class, owns one.
     pub fn newLeafScope(self: *InstGraph) Allocator.Error!LeafScopeId {
         const id: LeafScopeId = @fromBackingInt(@as(u32, @intCast(self.leaf_scopes.items.len)));
         try self.leaf_scopes.ensureUnusedCapacity(self.allocator, 1);
@@ -3764,10 +3782,25 @@ pub const InstGraph = struct {
     fn checkedLeafQueued(self: *InstGraph, scope: LeafScopeId, ty: Type.TypeId) Allocator.Error!NodeId {
         const memo = &self.leaf_scopes.items[@backingInt(scope)];
         if (memo.get(ty)) |existing| return self.find(existing);
-        const node = try self.newLeaf(.{ .ty = ty, .origin = .{ .checked = scope } });
-        try memo.put(ty, node);
-        try self.queueLeafScopeCellJoins(scope, .{ .ty = ty, .node = node });
+        const node = try self.newLeafScopeCell(scope, ty);
+        try self.relateNewLeafScopeCells();
         return node;
+    }
+
+    /// Create `scope`'s cell for `ty`, which it does not have yet, leaving
+    /// the joins it needs to `relateNewLeafScopeCells`.
+    fn newLeafScopeCell(self: *InstGraph, scope: LeafScopeId, ty: Type.TypeId) Allocator.Error!NodeId {
+        const node = try self.newLeaf(.{ .ty = ty, .origin = .{ .checked = scope } });
+        try self.new_leaf_scope_cells.ensureUnusedCapacity(self.allocator, 1);
+        try self.leaf_scopes.items[@backingInt(scope)].put(ty, node);
+        self.new_leaf_scope_cells.appendAssumeCapacity(.{ .scope = scope, .cell = .{ .ty = ty, .node = node } });
+        return node;
+    }
+
+    /// Queue the joins every new leaf-scope cell needs. Queuing them can
+    /// create the matching cells of other scopes, which are new in turn.
+    fn relateNewLeafScopeCells(self: *InstGraph) Allocator.Error!void {
+        while (self.new_leaf_scope_cells.pop()) |new| try self.queueLeafScopeCellJoins(new.scope, new.cell);
     }
 
     /// A leaf of closed type `ty` in `scope` that is not `scope`'s cell for
@@ -3783,6 +3816,7 @@ pub const InstGraph = struct {
     pub fn bindCheckedLeaf(self: *InstGraph, scope: LeafScopeId, ty: Type.TypeId, node: NodeId) Allocator.Error!void {
         try self.leaf_scopes.items[@backingInt(scope)].put(ty, node);
         try self.queueLeafScopeCellJoins(scope, .{ .ty = ty, .node = node });
+        try self.relateNewLeafScopeCells();
         try self.drainLeafScopeCellJoins();
     }
 
@@ -3850,7 +3884,7 @@ pub const InstGraph = struct {
     /// origin's memo cell of that type, exactly as relating eager
     /// instantiations would have made it, and joining them needs no read.
     fn queueLeafScopeCellJoins(self: *InstGraph, scope: LeafScopeId, cell: LeafScopeCell) Allocator.Error!void {
-        // Queuing joins creates no leaf-scope cells, so these lists stay put.
+        // Queuing joins registers no joined class, so these lists stay put.
         const classes = &self.leaf_scope_joined_classes.items[@backingInt(scope)];
         if (classes.by_held_type.getPtr(cell.ty)) |holders| {
             var index: usize = 0;
@@ -3944,6 +3978,7 @@ pub const InstGraph = struct {
             },
         };
         for (cells.items) |cell| try self.queueOriginMemoJoins(root, leaf, cell);
+        try self.relateNewLeafScopeCells();
     }
 
     /// The leaf of `root` when it is an unread class that joined leaves of
@@ -3966,7 +4001,7 @@ pub const InstGraph = struct {
 
     /// Whether joining `cell` with a joined class's origins could change
     /// anything: some origin has a memo cell of its type in another class,
-    /// or the import memo, which joins no cell it creates later, has none.
+    /// or has none.
     fn cellNeedsOriginJoins(self: *InstGraph, root: NodeId, leaf: InstLeaf, cell: LeafScopeCell) bool {
         const aliases = self.leaf_alias_origins.get(root).?.items;
         if (self.originMemoCellNeedsJoin(leaf.origin, cell)) return true;
@@ -3977,17 +4012,17 @@ pub const InstGraph = struct {
     fn originMemoCellNeedsJoin(self: *InstGraph, origin: LeafOrigin, cell: LeafScopeCell) bool {
         const memo_node = switch (origin) {
             .import => self.imported_type_nodes.get(cell.ty) orelse return true,
-            .checked => |scope| self.leaf_scopes.items[@backingInt(scope)].get(cell.ty) orelse return false,
+            .checked => |scope| self.leaf_scopes.items[@backingInt(scope)].get(cell.ty) orelse return true,
         };
         return !self.sameClass(memo_node, cell.node);
     }
 
     fn queueOriginMemoJoins(self: *InstGraph, root: NodeId, leaf: InstLeaf, cell: LeafScopeCell) Allocator.Error!void {
-        // Finding a memo cell creates no leaf-scope cell, so nothing else
+        // Relating a new memo cell waits until this returns, so nothing else
         // reaches the scratch list meanwhile.
         try self.appendLeafOrigins(&self.leaf_origin_scratch, root, leaf);
         for (self.leaf_origin_scratch.items) |origin| {
-            const memo_node = try self.originMemoNode(origin, cell.ty) orelse continue;
+            const memo_node = try self.originMemoNode(origin, cell.ty);
             if (self.sameClass(memo_node, cell.node)) continue;
             try self.leaf_scope_cell_joins.append(self.allocator, .{ .memo = memo_node, .cell = cell.node });
         }
@@ -4013,23 +4048,32 @@ pub const InstGraph = struct {
         node: NodeId,
     };
 
+    const NewLeafScopeCell = struct {
+        scope: LeafScopeId,
+        cell: LeafScopeCell,
+    };
+
     const LeafScopeCellJoin = struct {
         memo: NodeId,
         cell: NodeId,
     };
 
     /// The memo cell `origin` gives a component of type `ty` that is not a
-    /// nominal's own backing, when a join with it is due now. A leaf scope
-    /// without one yet joins it when it creates it, since every joined class
-    /// with the scope among its origins is registered with it; the import
-    /// memo has no such hook, so its cell is created now.
-    fn originMemoNode(self: *InstGraph, origin: LeafOrigin, ty: Type.TypeId) Allocator.Error!?NodeId {
+    /// nominal's own backing, for a join due now. An origin without one yet
+    /// gets it: a leaf scope can be an origin of several joined classes that
+    /// hold `ty`, and its cell is what makes the other origins' cells one
+    /// class. Left to whichever read first needed the cell, the join would
+    /// relate classes that both existed before that read.
+    fn originMemoNode(self: *InstGraph, origin: LeafOrigin, ty: Type.TypeId) Allocator.Error!NodeId {
         switch (origin) {
             .import => {
                 if (self.imported_type_nodes.get(ty)) |existing| return self.find(existing);
                 return try self.newMemoLeaf(ty);
             },
-            .checked => |scope| return if (self.leaf_scopes.items[@backingInt(scope)].get(ty)) |existing| self.find(existing) else null,
+            .checked => |scope| {
+                if (self.leaf_scopes.items[@backingInt(scope)].get(ty)) |existing| return self.find(existing);
+                return try self.newLeafScopeCell(scope, ty);
+            },
         }
     }
 
@@ -4068,7 +4112,7 @@ pub const InstGraph = struct {
     fn debugOriginMemoJoined(self: *InstGraph, origin: LeafOrigin, ty: Type.TypeId, node: NodeId) bool {
         const memo_node = switch (origin) {
             .import => self.imported_type_nodes.get(ty),
-            .checked => |other| self.leaf_scopes.items[@backingInt(other)].get(ty) orelse return true,
+            .checked => |other| self.leaf_scopes.items[@backingInt(other)].get(ty) orelse return false,
         } orelse return false;
         return self.sameClass(memo_node, node);
     }
@@ -8078,9 +8122,9 @@ pub const InstGraph = struct {
         return try self.newLeaf(.{ .ty = ty, .origin = .{ .import = .{ .independent_root = true } } });
     }
 
-    /// Import a finished Monotype as a cell its container owns, such as a
-    /// nominal's backing or a row's tail; see `ImportComponent`.
-    pub fn importOwned(self: *InstGraph, ty: Type.TypeId) Allocator.Error!NodeId {
+    /// Import the backing of a nominal occurrence as a cell that the nominal
+    /// owns; see `ImportComponent`.
+    fn importOwnedBacking(self: *InstGraph, ty: Type.TypeId) Allocator.Error!NodeId {
         self.requireRelationProduction();
         return try self.newLeaf(.{ .ty = ty, .origin = .{ .import = .{} } });
     }
@@ -11810,6 +11854,43 @@ test "reading a joined leaf keeps the root of each component class that existed 
     const read = try graph.content(first_list);
     try std.testing.expectEqual(item_root, graph.find(existing_item));
     try std.testing.expectEqual(item_root, graph.find(read.list));
+}
+
+test "issue 13183: a leaf scope joined to two others makes their cells of a held type one class" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+
+    const str_ty = try type_store.add(.{ .primitive = .str });
+    const held_ty = try type_store.add(.{ .list = str_ty });
+    const left_ty = try type_store.add(.{ .list = held_ty });
+    const right_ty = try type_store.add(.{ .box = held_ty });
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const left = try graph.newLeafScope();
+    const middle = try graph.newLeafScope();
+    const right = try graph.newLeafScope();
+    const left_held = try graph.checkedLeaf(left, held_ty);
+    const right_held = try graph.checkedLeaf(right, held_ty);
+    const left_list = try graph.checkedLeaf(left, left_ty);
+    const right_box = try graph.checkedLeaf(right, right_ty);
+    try graph.unify(left_list, try graph.checkedLeaf(middle, left_ty));
+    try graph.unify(right_box, try graph.checkedLeaf(middle, right_ty));
+
+    // The middle scope names one cell for the held type, whichever joined
+    // class reaches it, so both other cells are that cell's class before
+    // anything reads either joined class.
+    try std.testing.expect(graph.sameClass(left_held, right_held));
+    const held_root = graph.find(left_held);
+    const read_list = try graph.content(left_list);
+    const read_box = try graph.content(right_box);
+    try std.testing.expectEqual(held_root, graph.find(read_list.list));
+    try std.testing.expectEqual(held_root, graph.find(read_box.box));
 }
 
 test "opaque interface relation preserves distinct public and generated-private backing authority" {

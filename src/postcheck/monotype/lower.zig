@@ -24677,11 +24677,12 @@ const InstantiatingNodeMap = struct {
 /// body context.
 /// How an instantiation context instantiates a closed checked type.
 const ClosedTypeInstantiation = union(enum) {
-    /// The graph's import of the Monotype it denotes: one unread leaf for
-    /// every occurrence in the graph, whichever context instantiates it.
-    imports,
-    /// An unread leaf of that Monotype in this leaf scope, shared by every
-    /// closed type of that Monotype the context instantiates. A codec
+    /// An unread leaf of the Monotype it denotes in the leaf scope the
+    /// graph's contexts share: one cell for every occurrence in the graph,
+    /// whichever context instantiates it.
+    shared,
+    /// An unread leaf of that Monotype in a leaf scope of the context's own,
+    /// shared by every closed type of that Monotype it instantiates. A codec
     /// contract or structural-evidence context binds checked roles to
     /// boundary cells and selects by class, so its cells are its own until a
     /// relation joins them to another's.
@@ -24741,7 +24742,7 @@ const TypeInstantiationContext = struct {
     /// Nodes this scope instantiated as pure instances under its evidence
     /// (see `BodyContext.recordPureInstance`).
     pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
-    closed_types: ClosedTypeInstantiation = .imports,
+    closed_types: ClosedTypeInstantiation = .shared,
     /// The builder whose pool `node_map` returns to, when it is one.
     node_map_pool_owner: ?*Builder = null,
     /// The builder whose `inst_maps_pool` the non-forking maps return to.
@@ -31374,17 +31375,15 @@ const BodyContext = struct {
         if (!try self.checkedTypeIsClosed(checked_ty)) return null;
         if (self.checkedTypeIsSingleNode(checked_ty)) return null;
         const mono = switch (self.instantiation.closed_types) {
-            .imports, .leaves => try self.closedCheckedMono(checked_ty),
+            .shared, .leaves => try self.closedCheckedMono(checked_ty),
             .measuring => self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null,
         };
-        if (occurrence == .owned) return switch (self.instantiation.closed_types) {
-            .imports, .measuring => try self.graph.importOwned(mono),
-            .leaves => |scope| try self.graph.ownedCheckedLeaf(scope, mono),
+        const scope = switch (self.instantiation.closed_types) {
+            .shared, .measuring => try self.graph.sharedLeafScope(),
+            .leaves => |scope| scope,
         };
-        const node = switch (self.instantiation.closed_types) {
-            .imports, .measuring => try self.graph.importMono(mono),
-            .leaves => |scope| try self.graph.checkedLeaf(scope, mono),
-        };
+        if (occurrence == .owned) return try self.graph.ownedCheckedLeaf(scope, mono);
+        const node = try self.graph.checkedLeaf(scope, mono);
         try self.instantiation.node_map.put(checked_ty, .{ .node = node });
         // Every part of a closed type no representation evidence can attach
         // to is pure, read or not.
@@ -31587,7 +31586,7 @@ const BodyContext = struct {
             try self.recordPureInstance(task.scoped_ty, node);
         }
         switch (self.instantiation.closed_types) {
-            .imports, .leaves => {},
+            .shared, .leaves => {},
             .measuring => |builds| if (try self.checkedTypeIsClosed(task.scoped_ty)) {
                 try builds.append(self.builder.allocator, .{ .address = checkedTypeAddress(self.view, task.scoped_ty), .node = node });
             },
@@ -32073,7 +32072,7 @@ const BodyContext = struct {
     fn measureClosedDeclarationType(self: *BodyContext, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!void {
         switch (self.instantiation.closed_types) {
             .measuring => {},
-            .imports, .leaves => if (!try view.types.rootHasIdentityVariables(checked_ty)) {
+            .shared, .leaves => if (!try view.types.rootHasIdentityVariables(checked_ty)) {
                 _ = try self.closedCheckedMonoOf(view, checked_ty);
             },
         }
@@ -32094,7 +32093,7 @@ const BodyContext = struct {
             // set only once there is one.
             var inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
             switch (self.instantiation.closed_types) {
-                .imports, .leaves => {},
+                .shared, .leaves => {},
                 .measuring => |builds| inner.closed_types = .{ .measuring = builds },
             }
             task.outer = .{ .view = self.view, .instantiation = self.instantiation };
@@ -32219,7 +32218,7 @@ const BodyContext = struct {
         // A leaf read later reaches a closed component through its leaf
         // scope, so the scope names the same node for it.
         switch (self.instantiation.closed_types) {
-            .imports, .measuring => {},
+            .shared, .measuring => {},
             .leaves => |scope| if (try self.checkedTypeIsClosed(checked_ty)) {
                 try self.graph.bindCheckedLeaf(scope, try self.closedCheckedMono(checked_ty), node);
             },

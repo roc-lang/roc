@@ -25202,17 +25202,18 @@ measurement seals only finished nodes, and a nominal without arguments has one
 backing cell per graph, so a declaration's own closed types are measured
 before the graph holds the placeholder for the instance they belong to.
 
-The leaf is the graph's import of that Monotype, the same cell an import of a
-finished request or local type gives it, so equal closed types are one class in
-every context of a graph and relating them costs nothing. Sharing a cell
-across contexts asserts nothing new: a closed type has no variable an
-instance could decide differently, and its representation follows from the
-type alone. An owned occurrence is a leaf of its own, and its components are
-still the shared cells. A generated-codec contract or structural-evidence
-context instead gives closed types cells in a leaf scope of its own, because
-it binds checked roles to boundary cells and selects generated calls by
-class. A body thus pays for the parts of its closed types that it reads, not
-for their size.
+A graph has one leaf scope its instantiation contexts share, so equal closed
+types are one cell in all of them and relating two of them costs nothing.
+Sharing a cell across contexts asserts nothing new: a closed type has no
+variable an instance could decide differently, and its representation follows
+from the type alone. An owned occurrence is a leaf of its own, and its
+components are still the scope's cells. These leaves are not imports: an
+import is a finished snapshot that no representation selection may change,
+and a type that merely mentions a closed type is not one. A generated-codec
+contract or structural-evidence context has a leaf scope of its own instead,
+because it binds checked roles to boundary cells and selects generated calls
+by class. A body thus pays for the parts of its closed types that it reads,
+not for their size.
 
 Graph node identities remain append-only, including recursive placeholders and
 all per-node request evidence. As relations are produced, explicit evidence
@@ -25956,8 +25957,9 @@ origin's memo cell for the type, whatever the path to it. So whenever an
 unread joined class gains an origin, and whenever a leaf scope gains a cell,
 each leaf-scope cell of a type an unread joined class of its scope holds
 below the root is joined with each of that class's origins' memo cells for
-the type. A missing import memo cell is created for the join; a missing
-leaf-scope cell is joined when its scope creates it. That is the join an
+the type. An origin without that cell gets it for the join, since a leaf scope
+that is an origin of two joined classes makes the cells of their other origins
+one class through its own. That is the join an
 eager relation would have made, and it reads nothing, so class identity
 never depends on whether a class was read. A read joins only cells it creates
 into classes that existed before it, and each such join keeps the older
