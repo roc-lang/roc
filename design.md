@@ -25194,9 +25194,10 @@ A closed checked type denotes one Monotype wherever it occurs, so every
 context instantiates it as an unread leaf of that Monotype rather than node by
 node; a primitive or an empty row is one node either way and is built
 directly. The graph remembers, per lane, the Monotype each closed checked type
-denotes. One it does not know is measured: instantiated once, in a context of
-its own where every known closed type is a leaf and every other closed type is
-built and recorded, then sealed together with everything recorded. A
+denotes. One it does not know is measured: instantiated once, in a context
+with a leaf scope of its own where every known closed type is a leaf and every
+other closed type is built and recorded, then sealed together with everything
+recorded. A
 declaration from another module joins the measurement that reached it. A
 measurement seals only finished nodes, and a nominal without arguments has one
 backing cell per graph, so a declaration's own closed types are measured

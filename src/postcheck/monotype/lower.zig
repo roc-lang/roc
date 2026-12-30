@@ -24687,12 +24687,21 @@ const ClosedTypeInstantiation = union(enum) {
     /// boundary cells and selects by class, so its cells are its own until a
     /// relation joins them to another's.
     leaves: solve.LeafScopeId,
-    /// Learning the Monotypes closed types denote. A closed type whose
-    /// Monotype is already known is a leaf; any other builds its structure and
-    /// is recorded here with its node, in the order the builds finish. The
-    /// declaration of another module's nominal joins the measurement that
-    /// reaches it, since the nominal's backing can be the one being built.
-    measuring: *std.ArrayList(solve.ClosedTypeBuild),
+    /// Learning the Monotypes closed types denote.
+    measuring: ClosedTypeMeasurement,
+};
+
+/// One measurement of a closed checked type (see `BodyContext.closedCheckedMono`).
+/// The declaration of another module's nominal joins the measurement that
+/// reaches it, since the nominal's backing can be the one being built.
+const ClosedTypeMeasurement = struct {
+    /// Where closed types whose Monotype is already known are leaves. It is
+    /// the measurement's own, so no nominal instance it reaches with
+    /// arguments is one an enclosing instantiation is still building.
+    scope: solve.LeafScopeId,
+    /// Every closed type the measurement built, with its node, in the order
+    /// the builds finished.
+    builds: *std.ArrayList(solve.ClosedTypeBuild),
 };
 
 const TypeInstantiationContext = struct {
@@ -31379,8 +31388,9 @@ const BodyContext = struct {
             .measuring => self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null,
         };
         const scope = switch (self.instantiation.closed_types) {
-            .shared, .measuring => try self.graph.sharedLeafScope(),
+            .shared => try self.graph.sharedLeafScope(),
             .leaves => |scope| scope,
+            .measuring => |measurement| measurement.scope,
         };
         if (occurrence == .owned) return try self.graph.ownedCheckedLeaf(scope, mono);
         const node = try self.graph.checkedLeaf(scope, mono);
@@ -31423,7 +31433,7 @@ const BodyContext = struct {
             self.instantiation.deinit();
             self.instantiation = previous;
         }
-        self.instantiation.closed_types = .{ .measuring = builds };
+        self.instantiation.closed_types = .{ .measuring = .{ .scope = try self.graph.newLeafScope(), .builds = builds } };
         _ = try self.instNode(checked_ty);
         try self.graph.recordClosedCheckedMonos(builds.items);
         return self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse
@@ -31587,8 +31597,8 @@ const BodyContext = struct {
         }
         switch (self.instantiation.closed_types) {
             .shared, .leaves => {},
-            .measuring => |builds| if (try self.checkedTypeIsClosed(task.scoped_ty)) {
-                try builds.append(self.builder.allocator, .{ .address = checkedTypeAddress(self.view, task.scoped_ty), .node = node });
+            .measuring => |measurement| if (try self.checkedTypeIsClosed(task.scoped_ty)) {
+                try measurement.builds.append(self.builder.allocator, .{ .address = checkedTypeAddress(self.view, task.scoped_ty), .node = node });
             },
         }
         return .{ .ret = .{ .node = node } };
@@ -31957,7 +31967,7 @@ const BodyContext = struct {
             const declaration_id: u32 = @backingInt(task.lookup.declaration.id);
             task.padding_nodes = try self.graph.arena().alloc(NodeId, padding_tys.len);
             const pending = try self.graph.arena().alloc(u32, padding_tys.len);
-            for (padding_tys) |padding_ty| try self.measureClosedDeclarationType(task.lookup.view, padding_ty);
+            for (padding_tys) |padding_ty| _ = try self.measureClosedDeclarationType(task.lookup.view, padding_ty);
             var pending_count: usize = 0;
             for (task.padding_nodes, 0..) |*node, index| {
                 const padding_index: u32 = @intCast(index);
@@ -32052,8 +32062,13 @@ const BodyContext = struct {
             self.builder.count("nominal_backing_reuses");
             return .{ .ret = .{ .node = cached } };
         }
+        if (try self.measureClosedDeclarationType(source.view, source.declaration.backing)) {
+            if (self.graph.nominalBackingNode(source.view.key.bytes, declaration_id, task.args)) |built| {
+                self.builder.count("nominal_backing_reuses");
+                return .{ .ret = .{ .node = built } };
+            }
+        }
         self.builder.count("nominal_backing_instantiations");
-        try self.measureClosedDeclarationType(source.view, source.declaration.backing);
 
         task.placeholder = try self.graph.newNode(.{ .unresolved = InstVariable.placeholder() });
         try self.graph.putNominalBackingNode(source.view.key.bytes, declaration_id, task.args, task.placeholder);
@@ -32064,18 +32079,22 @@ const BodyContext = struct {
     }
 
     /// Learn the Monotype of a closed type a declaration names before the
-    /// graph holds a placeholder for the declaration's instance. Measuring the
-    /// type can reach that very instance when the nominal takes no arguments,
-    /// and a measurement seals only finished nodes. An open type the
-    /// declaration names needs nothing: an instance a measurement reaches has
-    /// argument cells of its own, so it never finds this one's placeholder.
-    fn measureClosedDeclarationType(self: *BodyContext, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!void {
+    /// graph holds a placeholder for the declaration's instance, returning
+    /// whether anything had to be measured. Measuring the type can reach that
+    /// very instance when the nominal takes no arguments: it would find the
+    /// placeholder, and a measurement seals only finished nodes; without one
+    /// it builds the instance itself. An open type the declaration names
+    /// needs nothing, since an instance a measurement reaches with arguments
+    /// has argument cells of the measurement's own.
+    fn measureClosedDeclarationType(self: *BodyContext, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
         switch (self.instantiation.closed_types) {
-            .measuring => {},
-            .shared, .leaves => if (!try view.types.rootHasIdentityVariables(checked_ty)) {
-                _ = try self.closedCheckedMonoOf(view, checked_ty);
-            },
+            .measuring => return false,
+            .shared, .leaves => {},
         }
+        if (try view.types.rootHasIdentityVariables(checked_ty)) return false;
+        if (self.graph.closedCheckedMono(checkedTypeAddress(view, try view.types.canonicalId(checked_ty))) != null) return false;
+        _ = try self.closedCheckedMonoOf(view, checked_ty);
+        return true;
     }
 
     /// Enter `view` (when it is not the current one) and push declaration
@@ -32094,7 +32113,7 @@ const BodyContext = struct {
             var inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
             switch (self.instantiation.closed_types) {
                 .shared, .leaves => {},
-                .measuring => |builds| inner.closed_types = .{ .measuring = builds },
+                .measuring => |measurement| inner.closed_types = .{ .measuring = measurement },
             }
             task.outer = .{ .view = self.view, .instantiation = self.instantiation };
             self.view = view;
