@@ -13489,11 +13489,8 @@ test "issue 13183: a closed type is captured as one settled leaf after a body re
     const graph = try InstGraph.create(allocator, &types, &name_store);
     defer graph.destroy();
     const field = try name_store.internRecordFieldLabel("field");
-    const str = try graph.newNode(.{ .primitive = .str });
-    const closed_ty = try graph.sealNode(try graph.newNode(.{ .record = .{
-        .fields = try graph.arena().dupe(InstField, &.{.{ .name = field, .ty = str, .kind = .required, .default = .none }}),
-        .ext = try graph.newNode(.empty_record),
-    } }));
+    const str_ty = try types.add(.{ .primitive = .str });
+    const closed_ty = try types.add(.{ .record = try types.addRecordFields(&name_store, &.{.{ .name = field, .ty = str_ty, .default = .none }}) });
 
     const closed = try graph.checkedLeaf(try graph.newLeafScope(), closed_ty);
     const unread = try InterfaceConstraints.capture(graph, graph.arena(), &.{closed});

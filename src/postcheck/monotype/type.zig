@@ -234,6 +234,17 @@ pub const StoredNode = union(enum(u8)) {
     hole,
 };
 
+/// What a type slot holds.
+pub const SlotState = enum(u8) {
+    /// Reserved, its content still to be filled.
+    constructing,
+    /// Filled content.
+    filled,
+    /// Filled content whose full digest is a recursive position's: the type is
+    /// a member of a recursive group, or a rolled-out copy of one.
+    recursive,
+};
+
 /// Cached answers about one type: its containment walk (whether it contains a
 /// named type whose backing is generated-private representation evidence, at
 /// any structural depth), and which digest columns hold its digest.
@@ -303,7 +314,8 @@ pub const Store = struct {
     /// Newly reserved recursive slots may be referenced while their content is
     /// being built, but they are not observable types until filled. Filled
     /// nodes are immutable, which makes their cached digests permanently valid.
-    constructing: StoreList(bool, "constructing"),
+    /// A slot becomes `.recursive` when its full digest is cached.
+    slot_states: StoreList(SlotState, "slot_states"),
     unfinished_type_count: usize,
     /// The sole owner allowed to truncate and rewrite the current speculative
     /// suffix. Epochs make a completed transaction's idempotent abort harmless
@@ -380,7 +392,7 @@ pub const Store = struct {
             .specialization_digests = .empty,
             .equality_digests = .empty,
             .representation_digests = .empty,
-            .constructing = .empty,
+            .slot_states = .empty,
             .unfinished_type_count = 0,
             .active_transaction = null,
             .transaction_epoch = 0,
@@ -405,7 +417,7 @@ pub const Store = struct {
         if (!self.frozen) Common.invariant("Monotype type cloning requires a frozen graph");
         var result = Store.init(allocator);
         errdefer result.deinit();
-        inline for (.{ "types", "named_nodes", "erased_digests", "type_digests", "specialization_digests", "equality_digests", "representation_digests", "constructing", "type_cache", "spans", "fields", "tags", "declared_fields" }) |field| {
+        inline for (.{ "types", "named_nodes", "erased_digests", "type_digests", "specialization_digests", "equality_digests", "representation_digests", "slot_states", "type_cache", "spans", "fields", "tags", "declared_fields" }) |field| {
             try @field(result, field).appendSlice(allocator, @field(self, field).unsafeRawItemsForView());
         }
         // Traversal history is local, but every cloned type still needs a slot
@@ -498,7 +510,7 @@ pub const Store = struct {
         self.containment_visited.deinit(self.allocator);
         self.containment_pending.deinit(self.allocator);
         self.type_cache.deinit(self.allocator);
-        self.constructing.deinit(self.allocator);
+        self.slot_states.deinit(self.allocator);
         self.equality_digests.deinit(self.allocator);
         self.representation_digests.deinit(self.allocator);
         self.specialization_digests.deinit(self.allocator);
@@ -645,9 +657,9 @@ pub const Store = struct {
         errdefer _ = self.equality_digests.pop();
         try self.representation_digests.append(self.allocator, absent_digest);
         errdefer _ = self.representation_digests.pop();
-        try self.reservePrefixList(&self.constructing, 1);
-        self.constructing.appendAssumeCapacity(false);
-        errdefer _ = self.constructing.pop();
+        try self.reservePrefixList(&self.slot_states, 1);
+        self.slot_states.appendAssumeCapacity(.filled);
+        errdefer _ = self.slot_states.pop();
         try self.type_cache.append(self.allocator, .unknown);
         errdefer _ = self.type_cache.pop();
         try self.containment_visit_epochs.ensureLen(self.allocator, self.types.len());
@@ -702,7 +714,7 @@ pub const Store = struct {
         try self.reservePrefixList(&self.named_nodes, self.unfinished_type_count + 1);
         try self.reservePrefixList(&self.erased_digests, self.unfinished_type_count + 1);
         const reserved = try self.add(.zst);
-        self.constructing.set(@backingInt(reserved), true);
+        self.slot_states.set(@backingInt(reserved), .constructing);
         self.unfinished_type_count += 1;
         return reserved;
     }
@@ -751,11 +763,11 @@ pub const Store = struct {
     fn fillReservedSlot(self: *Store, ty: TypeId, content: Content) void {
         self.assertMutable();
         const index = @backingInt(ty);
-        if (!self.constructing.unsafeRawItemsForView()[index]) {
+        if (self.slot_states.unsafeRawItemsForView()[index] != .constructing) {
             Common.invariant("filled a Monotype type slot that was not under construction");
         }
         self.types.set(index, self.encodeAssumeCapacity(content));
-        self.constructing.set(index, false);
+        self.slot_states.set(index, .filled);
         if (self.unfinished_type_count == 0) {
             Common.compilerBug("filled a Monotype slot without an unfinished construction");
         }
@@ -966,7 +978,7 @@ pub const Store = struct {
         type_digests: []const names.TypeDigest,
         named_nodes: []const NamedContent,
         erased_digests: []const names.TypeDigest,
-        constructing: []const bool,
+        slot_states: []const SlotState,
         spans: []const TypeId,
         fields: []const Field,
         tags: []const Tag,
@@ -977,7 +989,7 @@ pub const Store = struct {
             .type_digests = &.{},
             .named_nodes = &.{},
             .erased_digests = &.{},
-            .constructing = &.{},
+            .slot_states = &.{},
             .spans = &.{},
             .fields = &.{},
             .tags = &.{},
@@ -996,7 +1008,7 @@ pub const Store = struct {
     };
 
     /// Every durable row's reader-visible columns, one per `PrefixView` field.
-    pub const captured_columns = .{ "types", "type_digests", "named_nodes", "erased_digests", "constructing", "spans", "fields", "tags", "declared_fields" };
+    pub const captured_columns = .{ "types", "type_digests", "named_nodes", "erased_digests", "slot_states", "spans", "fields", "tags", "declared_fields" };
 
     /// Compute the full digest of every row from `first` on that has none.
     /// Interned rows already have theirs.
@@ -1019,7 +1031,7 @@ pub const Store = struct {
             .type_digests = self.type_digests.unsafeRawItemsForView(),
             .named_nodes = self.named_nodes.unsafeRawItemsForView(),
             .erased_digests = self.erased_digests.unsafeRawItemsForView(),
-            .constructing = self.constructing.unsafeRawItemsForView(),
+            .slot_states = self.slot_states.unsafeRawItemsForView(),
             .spans = self.spans.unsafeRawItemsForView(),
             .fields = self.fields.unsafeRawItemsForView(),
             .tags = self.tags.unsafeRawItemsForView(),
@@ -1123,7 +1135,7 @@ pub const Store = struct {
         specialization_digests_len: usize,
         equality_digests_len: usize,
         representation_digests_len: usize,
-        constructing_len: usize,
+        slot_states_len: usize,
         unfinished_type_count: usize,
         type_cache_len: usize,
         containment_visit_epochs_len: usize,
@@ -1142,7 +1154,7 @@ pub const Store = struct {
             .specialization_digests_len = self.specialization_digests.len(),
             .equality_digests_len = self.equality_digests.len(),
             .representation_digests_len = self.representation_digests.len(),
-            .constructing_len = self.constructing.len(),
+            .slot_states_len = self.slot_states.len(),
             .unfinished_type_count = self.unfinished_type_count,
             .type_cache_len = self.type_cache.len(),
             .containment_visit_epochs_len = self.containment_visit_epochs.len(),
@@ -1171,7 +1183,7 @@ pub const Store = struct {
         self.specialization_digests.restoreLen(@min(mark_.specialization_digests_len, self.specialization_digests.len()));
         self.equality_digests.restoreLen(mark_.equality_digests_len);
         self.representation_digests.restoreLen(mark_.representation_digests_len);
-        self.constructing.restoreLen(mark_.constructing_len);
+        self.slot_states.restoreLen(mark_.slot_states_len);
         self.unfinished_type_count = mark_.unfinished_type_count;
         self.type_cache.restoreLen(mark_.type_cache_len);
         // A reserved slot that survives this restore may have been filled
@@ -1407,8 +1419,8 @@ pub const Store = struct {
         if (root_index < mark_.types_len or root_index >= self.types.len()) {
             Common.compilerBug("recursive transaction root is outside its suffix");
         }
-        for (self.constructing.unsafeRawItemsForView()[mark_.constructing_len..]) |unfinished| {
-            if (unfinished) Common.compilerBug("recursive transaction contains an unfinished slot");
+        for (self.slot_states.unsafeRawItemsForView()[mark_.slot_states_len..]) |state| {
+            if (state == .constructing) Common.compilerBug("recursive transaction contains an unfinished slot");
         }
 
         // Every failure below abandons the whole transaction, so a caller that
@@ -1695,8 +1707,12 @@ pub const Store = struct {
         // A digest is a function of a type's structure and of its names as
         // text, never of store-local ids, so an imported copy has exactly the
         // digest its source already computed. Seeding the copies lets the
-        // commit intern them by lookup instead of hashing each one again.
+        // commit intern them by lookup instead of hashing each one again. A
+        // recursive type is digested here instead: that is what records its
+        // group in this store, which recognizes a rolled-out copy of a member
+        // only by the recorded group.
         for (closure.items, reserved) |source_ty, destination_ty| {
+            if (source.slot_states.unsafeRawItemsForView()[@backingInt(source_ty)] == .recursive) continue;
             inline for (.{ NamedDigestMode.full, NamedDigestMode.identity_only, NamedDigestMode.equality, NamedDigestMode.representation }) |mode| {
                 if (source.cachedDigest(source_ty, mode)) |digest| try self.setCachedDigest(destination_ty, mode, digest);
             }
@@ -1743,7 +1759,7 @@ pub const Store = struct {
             if (index >= self.source.types.len()) {
                 Common.compilerBug("Monotype import source id does not belong to the source store");
             }
-            if (self.source.constructing.unsafeRawItemsForView()[index]) {
+            if (self.source.slot_states.unsafeRawItemsForView()[index] == .constructing) {
                 Common.compilerBug("Monotype import reached an unfinished source type");
             }
             if (self.relocation.map.contains(ty)) return;
@@ -2766,7 +2782,7 @@ pub const Store = struct {
 
     fn requireConstructed(self: *const Store, ty: TypeId) void {
         const index = @backingInt(ty);
-        if (index >= self.constructing.len() or self.constructing.unsafeRawItemsForView()[index]) {
+        if (index >= self.slot_states.len() or self.slot_states.unsafeRawItemsForView()[index] == .constructing) {
             Common.invariant("Monotype digest requested for an unfinished type slot");
         }
     }
@@ -2822,7 +2838,10 @@ pub const Store = struct {
         }
         const index = @backingInt(ty);
         switch (mode) {
-            .full => self.type_digests.set(index, digest),
+            .full => {
+                self.type_digests.set(index, digest);
+                if (self.recursive_digests.isMember(digest.bytes)) self.slot_states.set(index, .recursive);
+            },
             .identity_only => {
                 if (self.specialization_digests.len() == 0) {
                     try self.specialization_digests.ensureUnusedCapacity(self.allocator, self.types.len());
@@ -4125,6 +4144,36 @@ test "monotype cross-store import preserves every acyclic content form" {
     try std.testing.expectEqual(relocation.remapType(&source, box), imported_func.ret);
 }
 
+test "issue 13183: a store recognizes a rolled-out copy of a recursive type it imported" {
+    var source_names = names.NameStore.init(std.testing.allocator);
+    defer source_names.deinit();
+    var destination_names = names.NameStore.init(std.testing.allocator);
+    defer destination_names.deinit();
+    var source = Store.init(std.testing.allocator);
+    defer source.deinit();
+    var destination = Store.init(std.testing.allocator);
+    defer destination.deinit();
+
+    const transaction = source.beginTransaction();
+    const list = try transaction.reserve(&source);
+    const pair = try transaction.reserve(&source);
+    transaction.fill(&source, list, .{ .list = pair });
+    transaction.fill(&source, pair, .{ .tuple = try source.addSpan(&.{ list, list }) });
+    var committed = try source.commitTransaction(&source_names, transaction, list);
+    defer committed.deinit();
+    const source_list = committed.root;
+    const source_pair = committed.remapType(pair);
+    // Rolling a member out once more is that member.
+    try std.testing.expectEqual(source_list, try source.internList(&source_names, source_pair));
+
+    var relocation = Store.TypeRelocation.init(std.testing.allocator, &source, &source_names, &destination, &destination_names);
+    defer relocation.deinit();
+    var imported = try destination.importTypes(&destination_names, &source, &source_names, &relocation, &.{ source_list, source_pair });
+    defer imported.deinit();
+    try std.testing.expectEqual(imported.roots[0], try destination.internList(&destination_names, imported.roots[1]));
+    try std.testing.expectEqual(imported.roots[1], try destination.internTuple(&destination_names, &.{ imported.roots[0], imported.roots[0] }));
+}
+
 test "monotype cross-store import reuses every member of a preexisting recursive group" {
     var source_names = names.NameStore.init(std.testing.allocator);
     defer source_names.deinit();
@@ -4273,7 +4322,7 @@ test "monotype cross-store import is atomic under allocation failure" {
             specialization_digests: usize,
             equality_digests: usize,
             representation_digests: usize,
-            constructing: usize,
+            slot_states: usize,
             type_cache: usize,
             containment_visit_epochs: usize,
             spans: usize,
@@ -4288,7 +4337,7 @@ test "monotype cross-store import is atomic under allocation failure" {
                     .specialization_digests = store.specialization_digests.len(),
                     .equality_digests = store.equality_digests.len(),
                     .representation_digests = store.representation_digests.len(),
-                    .constructing = store.constructing.len(),
+                    .slot_states = store.slot_states.len(),
                     .type_cache = store.type_cache.len(),
                     .containment_visit_epochs = store.containment_visit_epochs.len(),
                     .spans = store.spans.len(),

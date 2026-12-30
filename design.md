@@ -25068,8 +25068,14 @@ cumulative relocation into the program. A view carries the full digest of every
 row it holds: the lane computes any that are missing before the capture, and
 never writes a captured row's digest again. The other digest caches are not part
 of a view, since the lane keeps filling them. A captured worker input carries
-the program's full digests the same way, so neither side hashes a type the
-other already has. Ordinary bodies
+the program's full digests the same way, so neither side hashes an acyclic
+type the other already has. A view also marks each row whose digest is a
+recursive position's, and a store that imports such a row digests it again:
+digesting a recursive group is what records it in the store, and a rolled-out
+copy of a member is recognized only by that record (Recursive Type Digests).
+Had the store kept the borrowed digest alone, the copy would become a second
+type, or not, depending on which task's import first brought the group in.
+Ordinary bodies
 stream through a bounded executor session: the coordinator accepts completed
 shards strictly in request order and immediately makes discovered requests
 available to free lanes. Accepting a shard commits everything about it except

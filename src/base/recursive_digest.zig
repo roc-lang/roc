@@ -153,6 +153,11 @@ pub const Settled = struct {
         self.shape_digests.clearRetainingCapacity();
     }
 
+    /// Whether `digest` is a position of a settled recursive group.
+    pub fn isMember(self: *const Settled, digest: Identity) bool {
+        return self.member_of.contains(digest);
+    }
+
     /// Canonical digest of one acyclic node whose children are all already
     /// settled. Matches `Graph.resolve` for a single non-self-referential
     /// node with only `.settled` children.
