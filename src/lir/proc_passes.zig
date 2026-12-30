@@ -293,7 +293,7 @@ const TaskContext = struct {
                 joins.next_join_point = next_join.*;
                 // A copy whose state is decided no longer reads the
                 // parameters that carried it.
-                if (try KnownTagJump.runProcSplittingLoops(shard, self.proc, scratch_allocator, &joins, analysis.?)) {
+                if (try KnownTagJump.runProcSplittingLoops(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?)) {
                     _ = try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads);
                 }
                 next_join.* = joins.next_join_point;

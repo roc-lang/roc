@@ -31,6 +31,7 @@ const core = @import("lir_core");
 const base = @import("base");
 const body_clone = @import("body_clone.zig");
 const collections = @import("collections");
+const layout = @import("layout");
 const SplitLoops = @import("split_loops.zig");
 
 const LIR = core.LIR;
@@ -89,9 +90,9 @@ pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, 
 /// (`split_loops.zig`). Splitting reads the analysis threading's last round
 /// leaves, and threading then runs over the copies. Returns whether it split
 /// a loop.
-pub fn runProcSplittingLoops(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, scratch: *body_clone.AnalysisScratch) ResourceError!bool {
+pub fn runProcSplittingLoops(store: *LirStore, layouts: *const layout.Store, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, scratch: *body_clone.AnalysisScratch) ResourceError!bool {
     var stats: WorkStats = .{};
-    return runProcWithStats(store, proc, allocator, joins, scratch, &stats);
+    return runProcWithStats(store, proc, allocator, joins, .{ .layouts = layouts, .scratch = scratch }, &stats);
 }
 
 /// What a local bound exactly once is bound to, as far as folding a switch
@@ -195,7 +196,10 @@ const WorkStats = struct {
     rounds: usize = 0,
 };
 
-fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, splitting: ?*body_clone.AnalysisScratch, stats: *WorkStats) ResourceError!bool {
+/// What splitting loops needs beyond threading.
+const Splitting = struct { layouts: *const layout.Store, scratch: *body_clone.AnalysisScratch };
+
+fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, splitting: ?Splitting, stats: *WorkStats) ResourceError!bool {
     const body = body_clone.rewritableProcBody(store, proc) orelse return false;
     // A round analyzes the procedure in one walk and tries every jump in
     // turn, rewriting each edge it can thread. A rewrite keeps the analysis
@@ -231,8 +235,8 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
         // body as it stands, so folding reads it instead of walking again.
         // Copies are never split again, so the splitting rounds end.
         if (rewrote) continue;
-        if (splitting) |clone_scratch| {
-            if (analysis.jumps.items.len != 0 and try SplitLoops.splitRound(&analysis, proc, allocator, joins, clone_scratch, &progress)) {
+        if (splitting) |with| {
+            if (analysis.jumps.items.len != 0 and try SplitLoops.splitRound(&analysis, with.layouts, proc, allocator, joins, with.scratch, &progress)) {
                 split = true;
                 continue;
             }
@@ -1246,7 +1250,7 @@ fn addFlagLoop(
     true_flag: TrueFlag,
     header_test: HeaderTest,
     then: ?CFStmtId,
-) Allocator.Error!struct { body: CFStmtId, done_arm: CFStmtId, exit: LIR.JoinPointId, merge: LIR.JoinPointId, ret_layout: @import("layout").Idx } {
+) Allocator.Error!struct { body: CFStmtId, done_arm: CFStmtId, exit: LIR.JoinPointId, merge: LIR.JoinPointId, ret_layout: layout.Idx } {
     const header = joins.freshJoinPoint();
     const exit = joins.freshJoinPoint();
     const loop_body = joins.freshJoinPoint();
@@ -1255,7 +1259,7 @@ fn addFlagLoop(
     const shared = joins.freshJoinPoint();
 
     const local = struct {
-        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+        fn add(s: *LirStore, layout_idx: layout.Idx) Allocator.Error!LocalId {
             return try s.addLocal(.{ .layout_idx = layout_idx });
         }
     }.add;
@@ -1801,7 +1805,7 @@ const FlagLoopSwitch = struct {
         errdefer joins.deinit();
         var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
         defer branches.deinit(testing.allocator);
-        var ret_layout: @import("layout").Idx = .u64;
+        var ret_layout: layout.Idx = .u64;
         for (0..count) |index| {
             const loop = try addFlagLoop(&store, &joins, exit_reads, .tag, .discriminant, null);
             ret_layout = loop.ret_layout;
@@ -1880,7 +1884,7 @@ test "known tag jump threads a flag loop through a short-circuit header join" {
     defer joins.deinit();
 
     const addLocal = struct {
-        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+        fn add(s: *LirStore, layout_idx: layout.Idx) Allocator.Error!LocalId {
             return try s.addLocal(.{ .layout_idx = layout_idx });
         }
     }.add;
@@ -2051,7 +2055,7 @@ test "known tag jump rejects an unmatched set_local alongside a directly written
     defer joins.deinit();
 
     const addLocal = struct {
-        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+        fn add(s: *LirStore, layout_idx: layout.Idx) Allocator.Error!LocalId {
             return try s.addLocal(.{ .layout_idx = layout_idx });
         }
     }.add;
@@ -2120,7 +2124,7 @@ test "known tag jump lets a later direct assign_tag overwrite an earlier set_loc
     defer joins.deinit();
 
     const addLocal = struct {
-        fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
+        fn add(s: *LirStore, layout_idx: layout.Idx) Allocator.Error!LocalId {
             return try s.addLocal(.{ .layout_idx = layout_idx });
         }
     }.add;

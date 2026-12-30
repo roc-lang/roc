@@ -15,7 +15,10 @@
 //!
 //! The rewrite is exact and predicts nothing. A state is the discriminants
 //! the jumps write, or unknown where a jump writes a computed value; the copy
-//! for an unknown discriminant keeps the test. Copies are made only for the
+//! for an unknown discriminant keeps the test. A jump entering the loop with a
+//! computed tag makes the first pass's test itself, and goes to the copy for
+//! what it finds, when that is the first thing the pass decides and the
+//! loop's own jumps account for every tag it can find. Copies are made only for the
 //! states a jump reaches, found by following the procedure's own control flow
 //! from the loop's entries. LIR joins are lexically scoped, so states whose
 //! copies would jump to each other with no nesting that expresses it share
@@ -28,6 +31,7 @@ const core = @import("lir_core");
 const base = @import("base");
 const body_clone = @import("body_clone.zig");
 const collections = @import("collections");
+const layout = @import("layout");
 const KnownTagJump = @import("known_tag_jump.zig");
 
 const LIR = core.LIR;
@@ -84,6 +88,7 @@ pub const Progress = struct {
 /// its scopes indexed.
 pub fn splitRound(
     analysis: *const KnownTagJump.Analysis,
+    layouts: *const layout.Store,
     proc: LIR.LirProcSpecId,
     allocator: Allocator,
     joins: *body_clone.JoinParamIndex,
@@ -93,24 +98,32 @@ pub fn splitRound(
     if (!analysis.store.getProcSpecImmediate(proc).shapes.merged(analysis.store.shapes).loop) return false;
     var arena = collections.SingleThreadArena.init(allocator);
     defer arena.deinit();
-    var plan = try Plan.init(analysis, arena.allocator()) orelse return false;
+    var plan = try Plan.init(analysis, layouts, arena.allocator()) orelse return false;
     var changed = std.ArrayList(Scope).empty;
     // An enclosing loop comes before the loops in its body.
     for (try plan.loops()) |loop| {
         if (progress.copies.contains(loop.id)) continue;
         if (changed.items.len != 0 and changed.items[changed.items.len - 1].holds(loop.scope)) continue;
-        var region = try plan.placedRegion(loop, changed.items) orelse continue;
-        if (region.exit_reached_twice and !progress.shared_exits.contains(loop.id)) {
-            try progress.shared_exits.put(loop.id, {});
-            if (try shareExits(analysis.store, analysis.body, proc, loop.stmt, allocator, joins, scratch)) {
-                try changed.append(plan.arena, loop.scope);
+        var test_entries = true;
+        while (try plan.placedRegion(loop, changed.items, test_entries)) |placed| {
+            var region = placed;
+            if (region.exit_reached_twice and !progress.shared_exits.contains(loop.id)) {
+                try progress.shared_exits.put(loop.id, {});
+                if (try shareExits(analysis.store, analysis.body, proc, loop.stmt, allocator, joins, scratch)) {
+                    try changed.append(plan.arena, loop.scope);
+                    break;
+                }
+            }
+            if (!region.withinBudget()) {
+                if (!region.tests_entry) break;
+                test_entries = false;
                 continue;
             }
+            try region.rewrite(proc, joins);
+            for (region.copies.items) |copy| try progress.copies.put(copy.join_id, {});
+            try changed.append(plan.arena, loop.scope);
+            break;
         }
-        if (!region.withinBudget()) continue;
-        try region.rewrite(proc, joins);
-        for (region.copies.items) |copy| try progress.copies.put(copy.join_id, {});
-        try changed.append(plan.arena, loop.scope);
     }
     return changed.items.len != 0;
 }
@@ -167,7 +180,7 @@ const Edge = struct {
     /// The statement writing each parameter, in parameter order, or null for
     /// one that a jump back to a loop leaves as it is.
     writes: []const ?CFStmtId,
-    values: []const Written,
+    values: []Written,
 };
 
 /// The part of the procedure reached only through one statement, as an
@@ -200,6 +213,7 @@ const Test = struct { at: u32, param: LocalId };
 /// The jumps, parameters and tests of the procedure the analysis describes.
 const Plan = struct {
     analysis: *const KnownTagJump.Analysis,
+    layouts: *const layout.Store,
     store: *LirStore,
     arena: Allocator,
     param_of: collections.DenseMap(LocalId, ParamRef),
@@ -209,19 +223,26 @@ const Plan = struct {
     /// a join some jump to which does not have the shape a copy needs
     /// (`edgeAt`).
     edges: collections.DenseMap(JoinPointId, []const Edge),
+    /// The joins whose edges name every tag their writes agree on.
+    settled: collections.DenseMap(JoinPointId, void),
+    /// The answers `agreedTag` has given.
+    agreed: collections.DenseMap(LocalId, ?u32),
     /// The tests, in the dominator tree's order, so those one scope holds
     /// are consecutive.
     tests: []const Test,
 
     /// Null when no switch decides on a join parameter.
-    fn init(analysis: *const KnownTagJump.Analysis, arena: Allocator) ResourceError!?Plan {
+    fn init(analysis: *const KnownTagJump.Analysis, layouts: *const layout.Store, arena: Allocator) ResourceError!?Plan {
         var self: Plan = .{
             .analysis = analysis,
+            .layouts = layouts,
             .store = analysis.store,
             .arena = arena,
             .param_of = collections.DenseMap(LocalId, ParamRef).init(arena),
             .jumps_to = collections.DenseMap(JoinPointId, std.ArrayList(CFStmtId)).init(arena),
             .edges = collections.DenseMap(JoinPointId, []const Edge).init(arena),
+            .settled = collections.DenseMap(JoinPointId, void).init(arena),
+            .agreed = collections.DenseMap(LocalId, ?u32).init(arena),
             .tests = &.{},
         };
         for (analysis.jumps.items) |jump| {
@@ -339,19 +360,31 @@ const Plan = struct {
     /// When copies jump to each other in a way no nesting expresses, the
     /// parameters that tell those copies apart stop being part of the state,
     /// so the copies become one that keeps the tests on them, and the loop is
-    /// still split by the rest.
-    fn placedRegion(self: *Plan, loop: Loop, changed: []const Scope) ResourceError!?Region {
+    /// still split by the rest. With `test_entries`, a jump entering the loop
+    /// tests the tags it computes (`Region.arrive`) where that leaves copies
+    /// which can be placed.
+    fn placedRegion(self: *Plan, loop: Loop, changed: []const Scope, test_entries: bool) ResourceError!?Region {
         var state = try self.stateOf(loop) orelse return null;
+        var testing_entries = test_entries;
         while (true) {
             var region = try Region.init(self, loop, state) orelse return null;
             if (region.enteredFrom(changed)) return null;
-            switch (try region.explore()) {
-                .rejected => return null,
+            switch (try region.explore(testing_entries)) {
+                .rejected => {
+                    if (!region.tests_entry) return null;
+                    testing_entries = false;
+                    continue;
+                },
                 .accepted => {},
             }
             const tangled = try region.placeCopies() orelse {
                 return if (try region.assignHomes()) region else null;
             };
+            if (region.tests_entry) {
+                testing_entries = false;
+                continue;
+            }
+            testing_entries = test_entries;
             var kept = std.ArrayList(LocalId).empty;
             var loop_carries = false;
             for (state) |local| {
@@ -378,8 +411,58 @@ const Plan = struct {
     }
 
     /// The jumps to `id`, or none when some jump to it does not have the
-    /// shape a copy needs (`edgeAt`).
+    /// shape a copy needs (`edgeAt`). A parameter one of them passes on is the
+    /// tag that parameter always holds, when it always holds the same one.
     fn edgesOf(self: *Plan, id: JoinPointId) ResourceError![]const Edge {
+        const edges = try self.writtenEdges(id);
+        if ((try self.settled.getOrPut(id)).found_existing) return edges;
+        for (edges) |edge| for (edge.values) |*value| switch (value.*) {
+            .param => |param| if (try self.agreedTag(param.local)) |tag| {
+                const held = if (param.negated) negatedTag(tag) else tag;
+                value.* = if (held) |discriminant| .{ .known = discriminant } else .computed;
+            },
+            .known, .computed => {},
+        };
+        return edges;
+    }
+
+    /// The tag every jump writes into the join parameter `local`, directly or
+    /// by passing on parameters that all hold it, or null when they differ or
+    /// one of them is computed.
+    fn agreedTag(self: *Plan, local: LocalId) ResourceError!?u32 {
+        if (self.agreed.get(local)) |answer| return answer;
+        const answer = try self.findAgreedTag(local);
+        try self.agreed.put(local, answer);
+        return answer;
+    }
+
+    fn findAgreedTag(self: *Plan, local: LocalId) ResourceError!?u32 {
+        var sources = std.ArrayList(LocalId).empty;
+        var seen = collections.DenseMap(LocalId, void).init(self.arena);
+        try sources.append(self.arena, local);
+        try seen.put(local, {});
+        var agreed: ?u32 = null;
+        while (sources.pop()) |source| {
+            const param = self.param_of.get(source) orelse return null;
+            const edges = try self.writtenEdges(param.join);
+            if (edges.len == 0) return null;
+            for (edges) |edge| switch (edge.values[param.index]) {
+                .known => |tag| {
+                    if (agreed) |other| if (other != tag) return null;
+                    agreed = tag;
+                },
+                .param => |passed| {
+                    if (passed.negated) return null;
+                    if (!(try seen.getOrPut(passed.local)).found_existing) try sources.append(self.arena, passed.local);
+                },
+                .computed => return null,
+            };
+        }
+        return agreed;
+    }
+
+    /// The jumps to `id` with the values as each one's own writes give them.
+    fn writtenEdges(self: *Plan, id: JoinPointId) ResourceError![]const Edge {
         if (self.edges.get(id)) |existing| return existing;
         const edges = try self.collectEdges(id);
         try self.edges.put(id, edges);
@@ -497,10 +580,15 @@ const Plan = struct {
 
     fn negate(value: Written) Written {
         return switch (value) {
-            .known => |discriminant| if (discriminant > 1) .computed else .{ .known = 1 - discriminant },
+            .known => |discriminant| if (negatedTag(discriminant)) |negated| .{ .known = negated } else .computed,
             .param => |param| .{ .param = .{ .local = param.local, .negated = !param.negated } },
             .computed => .computed,
         };
+    }
+
+    /// The discriminant of `Bool.not` of a tag, or null when it is no Bool.
+    fn negatedTag(discriminant: u32) ?u32 {
+        return if (discriminant > 1) null else 1 - discriminant;
     }
 };
 
@@ -551,6 +639,22 @@ const Copy = struct {
     nested: []const u32 = &.{},
 };
 
+/// What the loop's own jumps write into one of its tags.
+const Named = struct {
+    /// The discriminants they name.
+    tags: std.ArrayList(u32) = .empty,
+    /// Whether one of them writes a tag it computes.
+    computed: bool = false,
+};
+
+/// Where a jump entering the loop goes.
+const Arrival = union(enum) {
+    copy: u32,
+    /// To the arrival for the discriminant this tag of the loop holds, each
+    /// in the same position as its discriminant. They cover every variant.
+    by_tag: struct { tag: u32, discriminants: []const u32, arrivals: []const u32 },
+};
+
 const Region = struct {
     plan: *Plan,
     loop: Loop,
@@ -568,7 +672,13 @@ const Region = struct {
     /// Jumps between copies, and from outside every copy of a declaration
     /// (null) into it.
     links: std.ArrayList(Link) = .empty,
-    entry_targets: collections.DenseMap(CFStmtId, u32),
+    /// Each arrival comes before the ones it leads to.
+    arrivals: std.ArrayList(Arrival) = .empty,
+    /// The arrivals of each jump entering the loop, the first one leading to
+    /// the rest.
+    entries: collections.DenseMap(CFStmtId, struct { first: u32, end: u32 }),
+    /// Whether some jump entering the loop tests a tag.
+    tests_entry: bool = false,
     /// Copies of the loop declared around its entries, outermost first.
     outermost: collections.DenseMap(u32, []const u32),
     added_stmts: usize = 0,
@@ -595,7 +705,7 @@ const Region = struct {
             .arena = arena,
             .unit_of = collections.DenseMap(JoinPointId, u32).init(arena),
             .tag_of = .init(arena),
-            .entry_targets = collections.DenseMap(CFStmtId, u32).init(arena),
+            .entries = .init(arena),
             .outermost = .init(arena),
             .homes = collections.DenseMap(LocalId, u32).init(arena),
             .edge_of = collections.DenseMap(CFStmtId, u32).init(arena),
@@ -656,14 +766,13 @@ const Region = struct {
 
     /// Find every copy the loop's entries reach, following each copy's
     /// control flow with the tests on its state decided.
-    fn explore(self: *Region) ResourceError!enum { accepted, rejected } {
+    fn explore(self: *Region, test_entries: bool) ResourceError!enum { accepted, rejected } {
         const root = self.unit_of.get(self.loop.id).?;
         try self.declarations.append(self.arena, .{ .unit = root, .container = null });
+        const named: []const Named = if (test_entries) try self.namedTags(root) else &.{};
         for (self.units.items[root].edges) |edge| {
             if (self.plan.analysis.encloses(self.plan.joinOf(self.units.items[root].id).body, edge.jump)) continue;
-            const to = try self.copyFor(0, root, edge, null);
-            try self.entry_targets.put(edge.jump, to);
-            try self.links.append(self.arena, .{ .declaration = 0, .from = null, .to = to });
+            if (!try self.arrive(root, edge, named)) return .rejected;
         }
         // Nothing enters the loop, so it has no states to split it by.
         if (self.copies.items.len == 0) return .rejected;
@@ -676,6 +785,161 @@ const Region = struct {
             if (self.added_stmts > max_added_stmts * 8) return .rejected;
         }
         return .accepted;
+    }
+
+    /// What the jumps in the loop's body write into each of the loop's tags,
+    /// directly or through the joins that carry the state.
+    fn namedTags(self: *Region, root: u32) ResourceError![]const Named {
+        const all = try self.arena.alloc([]Named, self.units.items.len);
+        for (all, self.units.items) |*named, unit| {
+            named.* = try self.arena.alloc(Named, unit.tags.items.len);
+            @memset(named.*, .{});
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (all, self.units.items) |named, unit| {
+                for (unit.edges) |edge| {
+                    if (!self.loop.body.holds(Scope.of(self.plan.analysis, edge.jump))) continue;
+                    for (named, unit.tags.items) |*into, param| {
+                        switch (edge.values[param]) {
+                            .known => |discriminant| if (try self.nameTag(into, discriminant)) {
+                                changed = true;
+                            },
+                            .param => |source| if (self.tag_of.get(source.local)) |tag| {
+                                const from = all[tag.unit][tag.index];
+                                if (from.computed and !into.computed) {
+                                    into.computed = true;
+                                    changed = true;
+                                }
+                                for (0..from.tags.items.len) |index| {
+                                    const discriminant = from.tags.items[index];
+                                    if (try self.nameTag(into, if (source.negated) Plan.negatedTag(discriminant) else discriminant)) changed = true;
+                                }
+                            } else if (!into.computed) {
+                                into.computed = true;
+                                changed = true;
+                            },
+                            .computed => if (!into.computed) {
+                                into.computed = true;
+                                changed = true;
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        return all[root];
+    }
+
+    /// Add `discriminant`, or a computed tag when it is null. Returns whether
+    /// `named` changed.
+    fn nameTag(self: *Region, named: *Named, discriminant: ?u32) ResourceError!bool {
+        const tag = discriminant orelse {
+            if (named.computed) return false;
+            named.computed = true;
+            return true;
+        };
+        if (std.mem.findScalar(u32, named.tags.items, tag) != null) return false;
+        try named.tags.append(self.arena, tag);
+        return true;
+    }
+
+    /// Send the jump `edge` into the loop to the copy for the state it writes.
+    /// Where that leaves a tag unknown that the pass it starts tests before
+    /// deciding anything else, the jump makes that test and goes to the copy
+    /// for what it finds, so the pass has nothing left to test and no more
+    /// tests run than before. It does so only when a copy of the loop follows
+    /// each outcome anyway (`outcomesOf`). Returns false when that takes more
+    /// copies than allowed.
+    fn arrive(self: *Region, root: u32, edge: Edge, named: []const Named) ResourceError!bool {
+        const Pending = struct { arrival: u32, state: []?u32 };
+        const tags = self.units.items[root].tags.items;
+        const written = try self.arena.alloc(?u32, tags.len);
+        for (tags, written) |param, *tag| tag.* = self.knownValue(edge.values[param], null);
+        const first: u32 = @intCast(self.arrivals.items.len);
+        var pending = std.ArrayList(Pending).empty;
+        try self.arrivals.append(self.arena, undefined); // set when its pending entry is taken below
+        try pending.append(self.arena, .{ .arrival = first, .state = written });
+        var next: usize = 0;
+        while (next < pending.items.len) : (next += 1) {
+            const arrival = pending.items[next];
+            if (named.len != 0) if (try self.firstTest(root, arrival.state)) |tag| {
+                if (try self.outcomesOf(GuardedList.at(self.store.getLocalSpan(self.plan.joinOf(self.loop.id).params), tags[tag]), named[tag])) |discriminants| {
+                    if (self.arrivals.items.len + discriminants.len > max_copies * 2) {
+                        self.tests_entry = true;
+                        return false;
+                    }
+                    const arrivals = try self.arena.alloc(u32, discriminants.len);
+                    for (arrivals, discriminants) |*outcome, discriminant| {
+                        outcome.* = @intCast(self.arrivals.items.len);
+                        try self.arrivals.append(self.arena, undefined); // set when its pending entry is taken above
+                        const state = try self.arena.dupe(?u32, arrival.state);
+                        state[tag] = discriminant;
+                        try pending.append(self.arena, .{ .arrival = outcome.*, .state = state });
+                    }
+                    self.arrivals.items[arrival.arrival] = .{ .by_tag = .{ .tag = tag, .discriminants = discriminants, .arrivals = arrivals } };
+                    self.tests_entry = true;
+                    continue;
+                }
+            };
+            const to = try self.copyOf(0, root, arrival.state);
+            self.arrivals.items[arrival.arrival] = .{ .copy = to };
+            try self.links.append(self.arena, .{ .declaration = 0, .from = null, .to = to });
+        }
+        try self.entries.put(edge.jump, .{ .first = first, .end = @intCast(self.arrivals.items.len) });
+        return true;
+    }
+
+    /// The loop's tag that a pass starting in `state`, which leaves that tag
+    /// unknown, tests before it decides anything else.
+    fn firstTest(self: *Region, root: u32, state: []const ?u32) ResourceError!?u32 {
+        var entered = std.ArrayList(JoinPointId).empty;
+        var current = self.plan.joinOf(self.loop.id).body;
+        while (true) {
+            const stmt = self.store.getCFStmtImmediate(current).*;
+            if (body_clone.linearNextOrNull(stmt)) |next| {
+                current = next;
+                continue;
+            }
+            if (stmt == .join) {
+                current = stmt.join.remainder;
+            } else if (stmt == .jump) {
+                const target = stmt.jump.target;
+                if (self.unit_of.contains(target) or !self.insideLoop(target)) return null;
+                if (std.mem.findScalar(JoinPointId, entered.items, target) != null) return null;
+                try entered.append(self.arena, target);
+                current = self.plan.joinOf(target).body;
+            } else if (stmt == .switch_stmt) {
+                const discriminant = switch (self.plan.trace(stmt.switch_stmt.cond)) {
+                    .computed => return null,
+                    .known => |discriminant| discriminant,
+                    .param => |param| blk: {
+                        const tag = self.tag_of.get(param.local) orelse return null;
+                        if (tag.unit != root) return null;
+                        const held = state[tag.index] orelse return tag.index;
+                        break :blk if (param.negated) Plan.negatedTag(held) orelse return null else held;
+                    },
+                };
+                current = KnownTagJump.selectedArmOf(self.store, stmt.switch_stmt, discriminant);
+            } else return null;
+        }
+    }
+
+    /// Every discriminant the tag parameter `param` can hold, when the loop's
+    /// own jumps name each, or name all but one and compute none, so that a
+    /// copy which leaves the tag unknown would run for that one alone.
+    fn outcomesOf(self: *Region, param: LocalId, named: Named) ResourceError!?[]const u32 {
+        const param_layout = self.plan.layouts.getLayout(self.store.getLocal(param).layout_idx);
+        if (param_layout.tag != .tag_union) return null;
+        const variants = self.plan.layouts.getTagUnionInfo(param_layout).variants.len;
+        if (variants < 2) return null;
+        const unnamed = variants - named.tags.items.len;
+        if (unnamed == 0) return named.tags.items;
+        if (unnamed != 1 or named.computed) return null;
+        const outcomes = try self.arena.alloc(u32, variants);
+        for (outcomes, 0..) |*outcome, discriminant| outcome.* = @intCast(discriminant);
+        return outcomes;
     }
 
     fn withinBudget(self: *const Region) bool {
@@ -813,6 +1077,11 @@ const Region = struct {
         const tags = self.units.items[unit].tags.items;
         const state = try self.arena.alloc(?u32, tags.len);
         for (tags, state) |param, *tag| tag.* = self.knownValue(edge.values[param], from);
+        return self.copyOf(declaration, unit, state);
+    }
+
+    /// The copy of `declaration`, which declares `unit`, for `state`.
+    fn copyOf(self: *Region, declaration: u32, unit: u32, state: []const ?u32) ResourceError!u32 {
         for (self.declarations.items[declaration].copies.items) |existing| {
             if (sameState(self.copies.items[existing].state, state)) return existing;
         }
@@ -851,8 +1120,7 @@ const Region = struct {
                     current = self.declarations.items[self.copies.items[current].declaration].container orelse return null;
                 }
                 const discriminant = self.copies.items[current].state[tag.index] orelse return null;
-                if (!param.negated) return discriminant;
-                return if (discriminant > 1) null else 1 - discriminant;
+                return if (param.negated) Plan.negatedTag(discriminant) else discriminant;
             },
         }
     }
@@ -1103,13 +1371,18 @@ const Region = struct {
         }
 
         for (self.units.items[self.declarations.items[0].unit].edges) |edge| {
-            const target = self.entry_targets.get(edge.jump) orelse continue;
-            const copy = &self.copies.items[target];
+            const entry = self.entries.get(edge.jump) orelse continue;
             // An entry to the loop writes every parameter (`edgeAt`).
-            for (edge.writes, 0..) |write, param| {
-                setTarget(self.store.getCFStmtPtr(write.?), GuardedList.at(self.store.getLocalSpan(copy.params), param));
+            switch (self.arrivals.items[entry.first]) {
+                .copy => |target| {
+                    const copy = &self.copies.items[target];
+                    for (edge.writes, 0..) |write, param| {
+                        setTarget(self.store.getCFStmtPtr(write.?), GuardedList.at(self.store.getLocalSpan(copy.params), param));
+                    }
+                    self.store.getCFStmtPtr(edge.jump).jump.target = copy.join_id;
+                },
+                .by_tag => try self.testEntry(edge, entry.first, entry.end, &new_locals),
             }
-            self.store.getCFStmtPtr(edge.jump).jump.target = copy.join_id;
         }
         self.declarations.items[0].stmt = self.loop.stmt;
         self.declarations.items[0].remainder = self.store.getCFStmtImmediate(self.loop.stmt).join.remainder;
@@ -1139,6 +1412,62 @@ const Region = struct {
             } }, origin);
         }
         try body_clone.addFrameLocals(self.store, proc, new_locals.items, self.arena);
+    }
+
+    /// Replace a jump entering the loop with the tests its arrivals, those
+    /// from `first` up to `end`, make on what it writes.
+    fn testEntry(self: *Region, edge: Edge, first: u32, end: u32, new_locals: *std.ArrayList(LocalId)) ResourceError!void {
+        const store = self.store;
+        const params = self.plan.joinOf(self.loop.id).params;
+        const tags = self.units.items[self.unit_of.get(self.loop.id).?].tags.items;
+        const values = try self.arena.alloc(LocalId, edge.writes.len);
+        for (values, edge.writes, 0..) |*value, write, param| {
+            value.* = try store.addLocal(store.getLocal(GuardedList.at(store.getLocalSpan(params), param)));
+            const stmt = store.getCFStmt(write.?);
+            if (stmt == .set_local) {
+                store.getCFStmtPtr(write.?).* = .{ .assign_ref = .{ .target = value.*, .op = .local(stmt.set_local.value), .next = stmt.set_local.next } };
+            } else setTarget(store.getCFStmtPtr(write.?), value.*);
+        }
+        try new_locals.appendSlice(self.arena, values);
+        var origin = store.stmtOrigin(edge.jump);
+        origin.kind = .split_loops;
+        const code = try self.arena.alloc(CFStmtId, end - first);
+        var index = end;
+        while (index > first) {
+            index -= 1;
+            code[index - first] = switch (self.arrivals.items[index]) {
+                .copy => |target| blk: {
+                    const copy = &self.copies.items[target];
+                    var done = try store.addCFStmt(.{ .jump = .{ .target = copy.join_id } }, origin);
+                    for (values, 0..) |value, param| {
+                        const into = GuardedList.at(store.getLocalSpan(copy.params), param);
+                        done = try store.addCFStmt(.{ .set_local = .{ .target = into, .value = value, .mode = .initialize_join_param, .next = done } }, origin);
+                    }
+                    break :blk done;
+                },
+                .by_tag => |by_tag| blk: {
+                    const tested = values[tags[by_tag.tag]];
+                    const last = by_tag.discriminants.len - 1;
+                    const branches = try self.arena.alloc(LIR.CFSwitchBranch, last);
+                    for (branches, by_tag.discriminants[0..last], by_tag.arrivals[0..last]) |*branch, discriminant, arrival| {
+                        branch.* = .{ .value = discriminant, .body = code[arrival - first] };
+                    }
+                    // A Bool is what a switch on it reads.
+                    const is_bool = store.getLocal(tested).layout_idx == .bool;
+                    const cond = if (is_bool) tested else try store.addLocal(.{ .layout_idx = .u32 });
+                    const test_stmt = try store.addCFStmt(.{ .switch_stmt = .{
+                        .cond = cond,
+                        .branches = try store.addCFSwitchBranches(branches),
+                        .default_branch = code[by_tag.arrivals[last] - first],
+                    } }, origin);
+                    if (is_bool) break :blk test_stmt;
+                    try new_locals.append(self.arena, cond);
+                    break :blk try store.addCFStmt(.{ .assign_ref = .{ .target = cond, .op = .discriminant(tested), .next = test_stmt } }, origin);
+                },
+            };
+        }
+        // Nothing else leads to the jump or to the statement standing for it.
+        try store.replaceCFStmt(edge.jump, store.getCFStmt(code[0]), origin);
     }
 
     /// Declare `copies`, outermost first, around `inner`.
@@ -1441,6 +1770,9 @@ const TestLoop = struct {
     arena: Allocator,
     pending: std.ArrayList(Hole) = .empty,
     stmts_left: usize,
+    /// The layout of the tags the joins pass on, and its variants.
+    tag_layout: layout.Idx,
+    variants: u16,
 
     const tag_count = 2;
     const Params = struct {
@@ -1463,8 +1795,8 @@ const TestLoop = struct {
     const Hole = struct { stmt: CFStmtId, env: Env, depth: usize };
 
     /// A program `random` picks.
-    fn build(store: *LirStore, joins: *body_clone.JoinParamIndex, random: std.Random, arena: Allocator) Allocator.Error!LIR.LirProcSpecId {
-        var self: TestLoop = .{ .store = store, .joins = joins, .random = random, .arena = arena, .stmts_left = 24 };
+    fn build(store: *LirStore, joins: *body_clone.JoinParamIndex, random: std.Random, arena: Allocator, tag_layout: layout.Idx, variants: u16) Allocator.Error!LIR.LirProcSpecId {
+        var self: TestLoop = .{ .store = store, .joins = joins, .random = random, .arena = arena, .stmts_left = 24, .tag_layout = tag_layout, .variants = variants };
         const count = try self.local(.u64);
         const sum = try self.local(.u64);
         const body = try self.hole();
@@ -1482,8 +1814,8 @@ const TestLoop = struct {
         return proc;
     }
 
-    fn local(self: *TestLoop, layout: @import("layout").Idx) Allocator.Error!LocalId {
-        return self.store.addLocal(.{ .layout_idx = layout });
+    fn local(self: *TestLoop, layout_idx: layout.Idx) Allocator.Error!LocalId {
+        return self.store.addLocal(.{ .layout_idx = layout_idx });
     }
 
     fn add(self: *TestLoop, stmt: LIR.CFStmt) Allocator.Error!CFStmtId {
@@ -1514,7 +1846,7 @@ const TestLoop = struct {
 
     fn joinAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
         var params: Params = .{ .id = self.joins.freshJoinPoint(), .tags = undefined, .count = try self.local(.u64), .sum = try self.local(.u64), .inside = false };
-        for (&params.tags) |*param| param.* = try self.local(.bool);
+        for (&params.tags) |*param| param.* = try self.local(self.tag_layout);
         const remainder = try self.hole();
         try self.pending.append(self.arena, .{ .stmt = remainder, .env = .{
             .joins = try std.mem.concat(self.arena, Params, &.{ at.env.joins, &.{params} }),
@@ -1566,7 +1898,7 @@ const TestLoop = struct {
 
     /// Bind a tag that switches pick, and go on with it to read.
     fn pickAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
-        const picked = try self.local(.bool);
+        const picked = try self.local(self.tag_layout);
         const inner = try self.hole();
         var env = at.env;
         env.tags = try std.mem.concat(self.arena, LocalId, &.{ at.env.tags, &.{picked} });
@@ -1591,7 +1923,7 @@ const TestLoop = struct {
 
     /// Bind `target` to some tag.
     fn tag(self: *TestLoop, target: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
-        return self.add(.{ .assign_tag = .{ .target = target, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, 3), .payload = null, .next = next } });
+        return self.add(.{ .assign_tag = .{ .target = target, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, self.variants), .payload = null, .next = next } });
     }
 
     /// Bind `target` to whether the countdown is at some number.
@@ -1620,14 +1952,14 @@ const TestLoop = struct {
         for (to.tags) |param| {
             switch (self.random.uintLessThan(u32, 10)) {
                 0, 1, 2, 3 => {
-                    const made = try self.local(.bool);
+                    const made = try self.local(self.tag_layout);
                     code = try self.tag(made, try self.write(param, made, code));
                 },
                 4, 5 => {
                     code = try self.tag(param, code);
                 },
                 6, 7 => {
-                    const read = try self.local(.bool);
+                    const read = try self.local(self.tag_layout);
                     code = try self.write(param, read, code);
                     code = if (at.env.tags.len == 0)
                         try self.compareAt(at.env, read, code)
@@ -1635,7 +1967,7 @@ const TestLoop = struct {
                         try self.add(.{ .assign_ref = .{ .target = read, .op = .local(at.env.tags[self.random.uintLessThan(usize, at.env.tags.len)]), .next = code } });
                 },
                 8 => {
-                    const computed = try self.local(.bool);
+                    const computed = try self.local(self.tag_layout);
                     code = try self.compareAt(at.env, computed, try self.write(param, computed, code));
                 },
                 else => if (!to.inside) {
@@ -1657,6 +1989,9 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
     var tests_after: usize = 0;
     var scratch = body_clone.AnalysisScratch.init(testing.allocator);
     defer scratch.deinit();
+    var layouts = try layout.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    const three_tags = try layouts.putTagUnion(&.{ .zst, .zst, .zst });
     for (0..3000) |seed| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -1666,14 +2001,17 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
         defer joins.deinit();
         _ = joins.freshJoinPoint(); // `TestLoop.hole`'s target
         var prng = std.Random.DefaultPrng.init(seed);
-        const proc = try TestLoop.build(&store, &joins, prng.random(), arena.allocator());
+        const proc = if (seed % 3 == 0)
+            try TestLoop.build(&store, &joins, prng.random(), arena.allocator(), .bool, 2)
+        else
+            try TestLoop.build(&store, &joins, prng.random(), arena.allocator(), three_tags, 3);
         const before = try TestRun.of(&store, proc);
         errdefer std.debug.print("seed {d}\n", .{seed});
         const tests_named_tag = if (seed % 2 == 0) try PruneJoinParams.runProc(&store, proc, testing.allocator, null) else true;
         const pruned = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, pruned.value);
         try testing.expect(pruned.tests <= before.tests);
-        const split = try KnownTagJump.runProcSplittingLoops(&store, proc, testing.allocator, &joins, &scratch);
+        const split = try KnownTagJump.runProcSplittingLoops(&store, &layouts, proc, testing.allocator, &joins, &scratch);
         const after = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, after.value);
         try testing.expect(after.tests <= pruned.tests);
@@ -1703,8 +2041,10 @@ fn splitsFlagLoop(work: usize) (TestRun.Error || error{TestExpectedEqual})!bool 
     defer joins.deinit();
     var scratch = body_clone.AnalysisScratch.init(testing.allocator);
     defer scratch.deinit();
+    var layouts = try layout.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
     var prng = std.Random.DefaultPrng.init(0);
-    var code: TestLoop = .{ .store = &store, .joins = &joins, .random = prng.random(), .arena = arena.allocator(), .stmts_left = 0 };
+    var code: TestLoop = .{ .store = &store, .joins = &joins, .random = prng.random(), .arena = arena.allocator(), .stmts_left = 0, .tag_layout = .bool, .variants = 2 };
 
     // loop(first, count): lower = count + -1; <work>; switch first {
     //     1 => { first := 0; count := lower; jump loop }
@@ -1741,7 +2081,7 @@ fn splitsFlagLoop(work: usize) (TestRun.Error || error{TestExpectedEqual})!bool 
     store.getProcSpecPtr(proc).shapes.loop = true;
 
     const before = try TestRun.of(&store, proc);
-    const split = try KnownTagJump.runProcSplittingLoops(&store, proc, testing.allocator, &joins, &scratch);
+    const split = try KnownTagJump.runProcSplittingLoops(&store, &layouts, proc, testing.allocator, &joins, &scratch);
     const after = try TestRun.of(&store, proc);
     try testing.expectEqual(before.value, after.value);
     try testing.expectEqual(split, after.tests < before.tests);
@@ -1751,4 +2091,103 @@ fn splitsFlagLoop(work: usize) (TestRun.Error || error{TestExpectedEqual})!bool 
 test "a loop is split while saving tests matters to the length of its pass" {
     try testing.expect(try splitsFlagLoop(20));
     try testing.expect(!try splitsFlagLoop(4 * max_added_stmts_per_copy));
+}
+
+/// How a loop's first state is written.
+const FirstState = enum {
+    /// A computed tag.
+    computed,
+    /// A parameter of a join each jump to which writes the same tag.
+    agreed,
+};
+
+/// The switches a two-state loop of nine passes and its finished state runs
+/// before and after splitting.
+fn twoStateTests(first_state: FirstState) TestRun.Error!struct { before: TestRun, after: TestRun } {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+    var scratch = body_clone.AnalysisScratch.init(testing.allocator);
+    defer scratch.deinit();
+    var layouts = try layout.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var prng = std.Random.DefaultPrng.init(0);
+    var code: TestLoop = .{ .store = &store, .joins = &joins, .random = prng.random(), .arena = arena.allocator(), .stmts_left = 0, .tag_layout = .bool, .variants = 2 };
+
+    // loop(running, count): switch running {
+    //     1 => { lower = count + -1; switch lower { 0 => { running := 0; jump loop } else => { running := 1; jump loop } } }
+    //     else => ret count
+    // }
+    const loop = joins.freshJoinPoint();
+    const running = try code.local(.bool);
+    const count = try code.local(.u64);
+    const lower = try code.local(.u64);
+    var backs: [2]CFStmtId = undefined;
+    for (&backs, 0..) |*back, discriminant| {
+        const next = try code.local(.bool);
+        const jump = try code.write(running, next, try code.write(count, lower, try code.add(.{ .jump = .{ .target = loop } })));
+        back.* = try code.add(.{ .assign_tag = .{ .target = next, .variant_index = @intCast(discriminant), .discriminant = @intCast(discriminant), .payload = null, .next = jump } });
+    }
+    const pass = try code.add(.{ .switch_stmt = .{ .cond = lower, .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = backs[0] }}), .default_branch = backs[1] } });
+    const minus_one = try code.local(.u64);
+    const lowered = try code.literal(minus_one, -1, try store.addLowLevelStmt(lower, .num_int_add_wrap, &.{ count, minus_one }, pass, .test_fixture));
+    const done = try code.add(.{ .ret = .{ .value = count } });
+    const body = try code.add(.{ .switch_stmt = .{ .cond = running, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = lowered }}), .default_branch = done } });
+
+    const start = try code.local(.u64);
+    const nine = try code.local(.u64);
+    const is_nine = try code.local(.bool);
+    const first = try code.local(.bool);
+    const enter = try code.write(running, first, try code.write(count, start, try code.add(.{ .jump = .{ .target = loop } })));
+    const entry = switch (first_state) {
+        .computed => try store.addLowLevelStmt(first, .num_is_eq, &.{ start, nine }, enter, .test_fixture),
+        .agreed => blk: {
+            const ready = joins.freshJoinPoint();
+            var arms: [2]CFStmtId = undefined;
+            for (&arms) |*arm| {
+                arm.* = try code.add(.{ .assign_tag = .{ .target = first, .variant_index = 1, .discriminant = 1, .payload = null, .next = try code.add(.{ .jump = .{ .target = ready } }) } });
+            }
+            const pick = try code.add(.{ .switch_stmt = .{ .cond = is_nine, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = arms[0] }}), .default_branch = arms[1] } });
+            break :blk try code.add(.{ .join = .{
+                .id = ready,
+                .params = try store.addLocalSpan(&.{first}),
+                .body = enter,
+                .remainder = try store.addLowLevelStmt(is_nine, .num_is_eq, &.{ start, nine }, pick, .test_fixture),
+            } });
+        },
+    };
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(try code.add(.{ .join = .{
+            .id = loop,
+            .params = try store.addLocalSpan(&.{ running, count }),
+            .body = body,
+            .remainder = try code.literal(start, 9, try code.literal(nine, 9, entry)),
+        } })),
+        .ret_layout = .u64,
+    }, .none);
+    store.getProcSpecPtr(proc).shapes.loop = true;
+
+    const before = try TestRun.of(&store, proc);
+    _ = try KnownTagJump.runProcSplittingLoops(&store, &layouts, proc, testing.allocator, &joins, &scratch);
+    return .{ .before = before, .after = try TestRun.of(&store, proc) };
+}
+
+test "a loop entered in a computed state tests that state once" {
+    const runs = try twoStateTests(.computed);
+    try testing.expectEqual(runs.before.value, runs.after.value);
+    try testing.expectEqual(19, runs.before.tests);
+    try testing.expectEqual(10, runs.after.tests);
+}
+
+test "a loop entered in a state every path before it agrees on never tests that state" {
+    const runs = try twoStateTests(.agreed);
+    try testing.expectEqual(runs.before.value, runs.after.value);
+    try testing.expectEqual(20, runs.before.tests);
+    try testing.expectEqual(10, runs.after.tests);
 }
