@@ -8397,6 +8397,26 @@ the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
 
+The same is true inside a recursive local function, which is a binding group of
+one. In
+
+```roc
+label = |n| {
+	is_big = |m| m > 1.U64 and label(m - 1) == "small"
+	if is_big(n) "big" else "small"
+}
+```
+
+declared in a function body, `is_big : U64 -> Bool` compares texts of the type
+each use of `label` chooses, and only `label`'s scheme states what that type
+must have. So a local function that refers to a function around it whose type
+was still being inferred is never promoted when that function's scheme has a
+requirement its own type does not carry, whether the requirement is attached to
+a type variable or is a relation the scheme states apart from its type, such as
+a structural codec's (`Check.markCandidatesNeedingEnclosingRequirements`). This
+is decided once every type is settled and every scheme is published, for a
+reference written as a name and for one a dispatch selects.
+
 A holder whose requirement is validation-only (Parked Codec Relations Validate
 A Private Instance) reads no evidence for it, so what its users take from it is
 validation-only too. A user can also reach the requirement through a member
@@ -8489,6 +8509,20 @@ is that of `show`'s own `{ v : a }`. The boundary records such references
 (`Check.scheme_supplied_references`), and an expression that evaluates one is
 never a compile-time root or a condition known at compile time
 (`finalizeContextualDispatches`).
+
+A function that refers only to itself needs no propagation, but its references
+take its own requirements the same way. In
+
+```roc
+show = |n| if n == 0.U64 7 else if Str.inspect(show(0)) == "7.0" 1 else 2
+```
+
+`show(0)` has the type each use of `show` chooses, so whether the condition
+holds is decided at each use. Every reference that shares the type of a
+function whose scheme has a requirement is therefore one that takes a
+requirement from the scheme around it, in a top-level function
+(`shareInFlightRequirements`) and in a local one
+(`Check.recursive_local_lookups`).
 
 Every definition of the group takes the requirements in the order the boundary
 collected them, so evidence parameters do not depend on which reference was
