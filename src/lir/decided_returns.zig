@@ -199,3 +199,81 @@ const CallGraph = struct {
         }
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+const UnreadStores = @import("unread_stores.zig");
+
+test "a returned call that changes part of a parameter is decided" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const change = try program.fallible(program.list);
+    const pair = try program.record(&.{ program.list, program.list });
+    const s = try program.local(pair);
+    const fails = try program.local(.u64);
+    const items = try program.local(program.list);
+    const result = try program.local(change.result);
+    const caller = try program.proc(&.{ s, fails }, try program.field(items, s, 0, try program.call(result, change.proc, &.{ items, fails }, try program.ret(result))), change.result);
+    try UnreadStores.runTest(&program, &.{caller});
+    // Both arms return the result as it is.
+    for (try program.arms(program.bodyOf(caller))) |arm| {
+        try std.testing.expectEqual(result, program.store.getCFStmt(arm).ret.value);
+    }
+}
+
+test "a returned call beside a list only another path uses is decided" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    // `if other change(b) else change({ a, b })`, whose callee never reads `b`
+    // out of the record. The record is given nothing for it, so `b` is still
+    // the caller's to hand back or release.
+    const pair = try program.record(&.{ program.list, program.list });
+    const change = try program.fallible(program.list);
+    const change_pair = try program.fallible(pair);
+    const a = try program.local(program.list);
+    const b = try program.local(program.list);
+    const other = try program.local(.u64);
+    const made = try program.local(pair);
+    const one = try program.local(change.result);
+    const two = try program.local(change.result);
+    const arm = try program.build(made, &.{ a, b }, try program.call(two, change_pair.proc, &.{ made, other }, try program.ret(two)));
+    const caller = try program.proc(&.{ a, b, other }, try program.branch(other, try program.call(one, change.proc, &.{ b, other }, try program.ret(one)), arm), change.result);
+    try UnreadStores.runTest(&program, &.{caller});
+    const arms = try program.arms(program.bodyOf(caller));
+    for (arms, [_]LIR.LocalId{ one, two }) |start, result| {
+        const call = try program.first(start, .assign_call);
+        for (try program.arms(program.store.getCFStmt(call).assign_call.next)) |returned| {
+            try std.testing.expectEqual(result, program.store.getCFStmt(returned).ret.value);
+        }
+    }
+}
+
+test "a returned call given everything, or one that replaces its caller's frame, stays as it is" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const change = try program.fallible(program.list);
+    const items = try program.local(program.list);
+    const fails = try program.local(.u64);
+    const result = try program.local(change.result);
+    const forwards = try program.proc(&.{ items, fails }, try program.call(result, change.proc, &.{ items, fails }, try program.ret(result)), change.result);
+
+    // `loop = |s, n| if n == 1 change(s.0) else loop({ a: s.0, b: s.1 }, n)`.
+    const pair = try program.record(&.{ program.list, program.list });
+    const s = try program.local(pair);
+    const n = try program.local(.u64);
+    const looping = try program.declare(&.{ s, n }, change.result);
+    const first = try program.local(program.list);
+    const again = try program.local(pair);
+    const next = try program.local(change.result);
+    const round = try program.field(first, s, 0, try program.build(again, &.{ first, first }, try program.call(next, looping, &.{ again, n }, try program.ret(next))));
+    const last = try program.local(change.result);
+    const taken = try program.local(program.list);
+    const leave = try program.field(taken, s, 0, try program.call(last, change.proc, &.{ taken, n }, try program.ret(last)));
+    try program.define(looping, try program.branch(n, leave, round));
+    try UnreadStores.runTest(&program, &.{ forwards, looping });
+
+    try std.testing.expectEqual(0, try program.count(forwards, .switch_stmt));
+    const leaving, const repeating = try program.arms(program.bodyOf(looping));
+    try std.testing.expectEqual(1, try program.countFrom(leaving, .switch_stmt));
+    try std.testing.expectEqual(0, try program.countFrom(repeating, .switch_stmt));
+}

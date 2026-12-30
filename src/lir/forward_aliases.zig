@@ -724,3 +724,86 @@ const Pass = struct {
         try BodyClone.renameReads(self.allocator, self.store, stmt_id, self, named);
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+test "every read of a value goes by its first name" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const given = try program.local(program.list);
+    const len = try program.local(.u64);
+    const measure = try program.proc(&.{given}, try program.lowLevel(len, .list_len, &.{given}, try program.ret(len)), .u64);
+
+    const pair = try program.record(&.{ program.list, program.list });
+    const s = try program.local(pair);
+    const w = try program.local(pair);
+    const part = try program.local(program.list);
+    const named = try program.local(program.list);
+    const result = try program.local(.u64);
+    const caller = try program.proc(&.{s}, try program.alias(w, s, try program.field(part, w, 1, try program.alias(named, part, try program.call(result, measure, &.{named}, try program.ret(result))))), .u64);
+    try run(std.testing.allocator, &program.store, &program.layouts);
+
+    const start = program.bodyOf(caller);
+    try program.expectField(start, part, s, 1);
+    try std.testing.expectEqual(part, program.argument(try program.first(start, .assign_call), 0));
+}
+
+test "a record built of every field of another is that record" {
+    for ([_]bool{ true, false }) |is_whole| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const pair = try program.record(&.{ program.list, program.list });
+        const given = try program.local(pair);
+        const taken = try program.local(program.list);
+        const callee = try program.proc(&.{given}, try program.field(taken, given, 0, try program.ret(taken)), program.list);
+
+        const s = try program.local(pair);
+        const a = try program.local(program.list);
+        const b = try program.local(program.list);
+        const again = try program.local(pair);
+        const result = try program.local(program.list);
+        // Swapping the fields makes another record.
+        const second: u32 = if (is_whole) 1 else 0;
+        const caller = try program.proc(&.{s}, try program.field(a, s, 0, try program.field(b, s, second, try program.build(again, &.{ a, b }, try program.call(result, callee, &.{again}, try program.ret(result))))), program.list);
+        try run(std.testing.allocator, &program.store, &program.layouts);
+        const passed = program.argument(try program.first(program.bodyOf(caller), .assign_call), 0);
+        try std.testing.expectEqual(if (is_whole) s else again, passed);
+    }
+}
+
+test "a name for a loop's value outlives a write of it only as its own value" {
+    for ([_]bool{ false, true }) |reads_after_write| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const a = try program.local(program.list);
+        const b = try program.local(program.list);
+        const cond = try program.local(.u64);
+        const cell = try program.local(program.list);
+        const before = try program.local(program.list);
+        const beside = try program.local(program.list);
+        const pair = try program.record(&.{ program.list, program.list });
+        const last = try program.local(pair);
+        const one_len = try program.local(.u64);
+        const other_len = try program.local(.u64);
+
+        const leave = try program.build(last, &.{ cell, cell }, try program.ret(last));
+        const jump = try program.jump(0);
+        const written = if (reads_after_write)
+            try program.set(cell, b, try program.lowLevel(other_len, .list_len, &.{before}, jump))
+        else
+            try program.lowLevel(other_len, .list_len, &.{before}, try program.set(cell, b, jump));
+        const body = try program.alias(before, cell, try program.alias(beside, cell, try program.lowLevel(one_len, .list_len, &.{beside}, try program.branch(cond, leave, written))));
+        const looping = try program.proc(&.{ a, b, cond }, try program.join(0, &.{cell}, body, try program.set(cell, a, try program.jump(0))), pair);
+        try run(std.testing.allocator, &program.store, &program.layouts);
+
+        // The length read in front of the write, or behind it, asks `before`
+        // only where the loop's value is another one by then.
+        var walk = try BodyClone.ReachableStmts.initWithAllocator(&program.store, program.bodyOf(looping), std.testing.allocator);
+        defer walk.deinit();
+        const asked = while (try walk.next()) |stmt_id| {
+            const stmt = program.store.getCFStmt(stmt_id);
+            if (stmt == .assign_low_level and stmt.assign_low_level.target == other_len) break GuardedList.at(program.store.getLocalSpan(stmt.assign_low_level.args), 0);
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(if (reads_after_write) before else cell, asked);
+    }
+}

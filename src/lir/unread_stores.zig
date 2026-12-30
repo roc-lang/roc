@@ -1522,101 +1522,18 @@ const Pass = struct {
     }
 };
 
-/// Two procedures over records of lists: `helper`, which uses its parameter
-/// some way, and `caller`, which builds the record it passes.
-const TestProgram = struct {
-    store: LirStore,
-    layouts: layout_mod.Store,
-    list: layout_mod.Idx,
-
-    fn init() Allocator.Error!TestProgram {
-        const gpa = std.testing.allocator;
-        var layouts = try layout_mod.Store.init(gpa, .u64);
-        errdefer layouts.deinit();
-        const list = try layouts.insertList(.i64);
-        return .{ .store = LirStore.init(gpa), .layouts = layouts, .list = list };
-    }
-
-    fn deinit(self: *TestProgram) void {
-        self.store.deinit();
-        self.layouts.deinit();
-    }
-
-    fn local(self: *TestProgram, layout_idx: layout_mod.Idx) Allocator.Error!LocalId {
-        return self.store.addLocal(.{ .layout_idx = layout_idx });
-    }
-
-    fn add(self: *TestProgram, stmt: LIR.CFStmt) Allocator.Error!CFStmtId {
-        return self.store.addCFStmt(stmt, .test_fixture);
-    }
-
-    fn ret(self: *TestProgram, value: LocalId) Allocator.Error!CFStmtId {
-        return self.add(.{ .ret = .{ .value = value } });
-    }
-
-    fn field(self: *TestProgram, target: LocalId, source: LocalId, index: u32, next: CFStmtId) Allocator.Error!CFStmtId {
-        return self.add(.{ .assign_ref = .{ .target = target, .op = .field(source, index), .next = next } });
-    }
-
-    fn build(self: *TestProgram, target: LocalId, fields: []const LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
-        return self.add(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = next } });
-    }
-
-    fn call(self: *TestProgram, target: LocalId, proc_id: LIR.LirProcSpecId, args: []const LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
-        return self.add(.{ .assign_call = .{ .target = target, .proc = proc_id, .args = try self.store.addLocalSpan(args), .next = next } });
-    }
-
-    fn lowLevel(self: *TestProgram, target: LocalId, op: LIR.LowLevel, args: []const LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
-        return self.add(.{ .assign_low_level = .{
-            .target = target,
-            .op = op,
-            .rc_effect = try self.store.addRcEffect(op.rcEffect()),
-            .args = try self.store.addLocalSpan(args),
-            .next = next,
-        } });
-    }
-
-    fn proc(self: *TestProgram, args: []const LocalId, body: CFStmtId, ret_layout: layout_mod.Idx) Allocator.Error!LIR.LirProcSpecId {
-        return self.store.addProcSpec(.{
-            .name = self.store.freshSyntheticSymbol(),
-            .identity = LIR.ProcIdentity.forTest(@intCast(self.store.procSpecCount())),
-            .args = try self.store.addLocalSpan(args),
-            .body = .some(body),
-            .ret_layout = ret_layout,
-        }, .none);
-    }
-
-    fn run(self: *TestProgram, entered_procs: []const LIR.LirProcSpecId) Allocator.Error!void {
-        const gpa = std.testing.allocator;
-        var entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, self.store.procSpecCount());
-        defer entered.deinit(gpa);
-        for (entered_procs) |entered_proc| entered.set(@backingInt(entered_proc));
-        try UnreadStores.run(gpa, &self.store, &self.layouts, &entered);
-    }
-
-    /// The statement defining `target` on the straight line that begins
-    /// `proc_id`.
-    fn definitionOf(self: *const TestProgram, proc_id: LIR.LirProcSpecId, target: LocalId) error{TestUnexpectedResult}!LIR.CFStmt {
-        var cursor = self.store.getProcSpecImmediate(proc_id).body.get().?;
-        while (true) {
-            const stmt = self.store.getCFStmt(cursor);
-            if (BodyClone.definedTarget(stmt) == target) return stmt;
-            cursor = BodyClone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
-        }
-    }
-
-    fn storedAt(self: *const TestProgram, proc_id: LIR.LirProcSpecId, product: LocalId, index: usize) error{TestUnexpectedResult}!LocalId {
-        const stmt = try self.definitionOf(proc_id, product);
-        return GuardedList.at(self.store.getLocalSpan(stmt.assign_struct.fields), index);
-    }
-
-    fn expectEmptyList(self: *const TestProgram, proc_id: LIR.LirProcSpecId, value: LocalId) error{TestUnexpectedResult}!void {
-        const stmt = try self.definitionOf(proc_id, value);
-        try std.testing.expect(stmt == .assign_list and stmt.assign_list.elems.isEmpty());
-    }
-};
-
 const UnreadStores = @This();
+const TestProgram = @import("test_program.zig");
+
+/// Run the pass over a test's program, where only `entered_procs` are entered
+/// from outside.
+pub fn runTest(program: *TestProgram, entered_procs: []const LIR.LirProcSpecId) Allocator.Error!void {
+    const gpa = std.testing.allocator;
+    var entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, program.store.procSpecCount());
+    defer entered.deinit(gpa);
+    for (entered_procs) |entered_proc| entered.set(@backingInt(entered_proc));
+    try UnreadStores.run(gpa, &program.store, &program.layouts, &entered);
+}
 
 test "a list the callee never reads is left out of the record built for it" {
     for ([_]bool{ false, true }) |reads_second| {
@@ -1635,7 +1552,7 @@ test "a list the callee never reads is left out of the record built for it" {
         const built = try program.local(pair);
         const result = try program.local(program.list);
         const caller = try program.proc(&.{ first, second }, try program.build(built, &.{ first, second }, try program.call(result, helper, &.{built}, try program.ret(result))), program.list);
-        try program.run(&.{caller});
+        try runTest(&program, &.{caller});
 
         const read: usize = @intFromBool(reads_second);
         const unread = 1 - read;
@@ -1665,7 +1582,7 @@ test "a list only asked for its length is stored as an empty list of that length
     const built = try program.local(pair);
     const result = try program.local(.u64);
     const caller = try program.proc(&.{ first, second }, try program.build(built, &.{ first, second }, try program.call(result, helper, &.{built}, try program.ret(result))), .u64);
-    try program.run(&.{caller});
+    try runTest(&program, &.{caller});
 
     try program.expectEmptyList(caller, try program.storedAt(caller, built, 0));
     const sized = (try program.definitionOf(caller, try program.storedAt(caller, built, 1))).assign_low_level;
@@ -1700,7 +1617,7 @@ test "a string and a tag union nothing reads are left out, whole records field b
     const built = try program.local(outer);
     const result = try program.local(program.list);
     const caller = try program.proc(&.{ nested, beside }, try program.build(built, &.{ nested, beside }, try program.call(result, helper, &.{built}, try program.ret(result))), program.list);
-    try program.run(&.{caller});
+    try runTest(&program, &.{caller});
 
     try program.expectEmptyList(caller, try program.storedAt(caller, built, 1));
     const rebuilt = try program.storedAt(caller, built, 0);
@@ -1738,7 +1655,7 @@ test "a tag union built only to be stored where nothing reads it holds nothing" 
         .payload = second,
         .next = try program.build(built, &.{ first, held }, try program.call(result, helper, &.{built}, try program.ret(result))),
     } }), program.list);
-    try program.run(&.{caller});
+    try runTest(&program, &.{caller});
 
     try std.testing.expectEqual(held, try program.storedAt(caller, built, 1));
     try std.testing.expect((try program.definitionOf(caller, held)).assign_tag.payload == null);
@@ -1765,7 +1682,7 @@ test "a list read only to be stored where nothing reads it is not read at all" {
         &.{ first, second },
         try program.call(result, helper, &.{built}, try program.ret(result)),
     ))), program.list);
-    try program.run(&.{caller});
+    try runTest(&program, &.{caller});
 
     try std.testing.expect((try program.definitionOf(caller, first)) == .assign_ref);
     try program.expectEmptyList(caller, second);
@@ -1786,7 +1703,7 @@ test "a list passed on its own is replaced only where something else consumes it
         const returned = if (consumes) list else other;
         const call = try program.call(result, measure, &.{list}, try program.ret(returned));
         const caller = try program.proc(&.{list}, try program.add(.{ .assign_list = .{ .target = other, .elems = .empty(), .next = call } }), program.list);
-        try program.run(&.{caller});
+        try runTest(&program, &.{caller});
 
         const passed = GuardedList.at(program.store.getLocalSpan((try program.definitionOf(caller, result)).assign_call.args), 0);
         try std.testing.expectEqual(!consumes, passed == list);
@@ -1816,7 +1733,7 @@ test "what a procedure entered from outside returns stays in its record" {
         const made = try program.local(pair);
         const result = try program.local(program.list);
         const caller = try program.proc(&.{ left, right }, try program.call(made, make, &.{ left, right }, try program.field(result, made, 0, try program.ret(result))), program.list);
-        try program.run(if (entered) &.{ caller, make } else &.{caller});
+        try runTest(&program, if (entered) &.{ caller, make } else &.{caller});
 
         try std.testing.expectEqual(first, try program.storedAt(make, built, 0));
         const stored = try program.storedAt(make, built, 1);

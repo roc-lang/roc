@@ -589,3 +589,57 @@ fn isCounted(counted: []const bool, local: LocalId) bool {
     const index = @backingInt(local);
     return index < counted.len and counted[index];
 }
+
+const TestProgram = @import("test_program.zig");
+
+test "a record knows which of its slots are which parameters'" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const pair = try program.record(&.{ program.list, program.list });
+    const three = try program.record(&.{ program.list, program.list, program.list });
+    const held = try program.result(program.list);
+    const s = try program.local(pair);
+    const t = try program.local(program.list);
+    const u = try program.local(program.list);
+    const second = try program.local(program.list);
+    const nothing = try program.local(program.list);
+    const swapped = try program.local(three);
+    const wrapped = try program.local(held);
+    const back = try program.local(program.list);
+    const bare = try program.local(held);
+    const twice = try program.local(program.list);
+    var stmts: [9]CFStmtId = undefined;
+    stmts[8] = try program.ret(u);
+    stmts[7] = try program.field(twice, s, 0, stmts[8]);
+    stmts[6] = try program.alias(twice, t, stmts[7]);
+    stmts[5] = try program.tag(bare, null, stmts[6]);
+    stmts[4] = try program.payload(back, wrapped, stmts[5]);
+    stmts[3] = try program.tag(wrapped, t, stmts[4]);
+    stmts[2] = try program.build(swapped, &.{ second, nothing, t }, stmts[3]);
+    stmts[1] = try program.add(.{ .assign_list = .{ .target = nothing, .elems = .empty(), .next = stmts[2] } });
+    stmts[0] = try program.field(second, s, 1, stmts[1]);
+    const params = try program.store.addLocalSpan(&.{ s, t });
+    const counted: [10]bool = @splat(true);
+
+    var records = ParamRecords.init(std.testing.allocator);
+    defer records.deinit();
+    try records.collect(&program.store, &program.layouts, &stmts, params, &counted);
+
+    // One list of the first parameter, nothing, and the whole second one.
+    try std.testing.expect(records.isRecord(swapped));
+    try std.testing.expectEqual(0b11, records.madeOf(swapped));
+    const parts = records.partsOf(swapped);
+    try std.testing.expectEqual(2, parts.len);
+    for (parts) |part| {
+        try std.testing.expectEqual(@as(u64, if (part.position == 0) 0b001 else 0b100), part.at.mask());
+        try std.testing.expectEqual(@as(u64, if (part.position == 0) 0b10 else 0b1), part.from.mask());
+        try std.testing.expectEqual(part.position == 1, records.isWhole(part));
+    }
+    // What is read back out of a tag is the parameter that went in.
+    try std.testing.expectEqual(0b10, records.madeOf(wrapped));
+    try std.testing.expect(records.holdsParam(back, 1));
+    // A tag that holds nothing holds no parameter, and neither does a name
+    // with two values.
+    try std.testing.expectEqual(0, records.madeOf(bare));
+    try std.testing.expectEqual(0, records.partsOf(twice).len);
+}

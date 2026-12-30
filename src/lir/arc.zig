@@ -21435,6 +21435,46 @@ test "RC outcome restitution preserves List Str on failure and seeds the success
     try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
 }
 
+test "RC outcome restitution hands back no parameter inside the value a procedure returns" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // The success outcome returns the list inside its result, at a return of
+    // its own, so only the failure outcome leaves it to be handed back.
+    const try_list = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+    });
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const held = try f.local(try_list);
+    const failed = try f.local(try_list);
+    const success = try f.assignTag(held, 1, param, try f.ret(held));
+    const failure = try f.assignTag(failed, 0, null, try f.ret(failed));
+    const callee = try f.addProc(&.{ param, choose }, try f.switchStmt(choose, success, failure, null), try_list);
+
+    const input = try f.local(f.list_i64);
+    const chosen = try f.local(.i64);
+    const call_result = try f.local(try_list);
+    const discriminant = try f.local(.u8);
+    const value = try f.local(f.list_i64);
+    const taken = try f.assignTagPayload(value, call_result, try f.ret(value));
+    const refine = try f.switchStmt(discriminant, taken, try f.ret(input), null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = callee,
+        .args = try f.span(&.{ input, chosen }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{chosen}, try f.assignList(input, &.{}, call), f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+
+    // The failure hands the caller's list back, and the success moves it.
+    try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(param, .incref));
+}
+
 test "RC emission units: a call demands an outcome-restitution variant within its callee's unit or when its callee's object publishes it" {
     // A checked mutation whose failure outcome leaves its list argument
     // untouched, called by a caller that reads the list again on failure, with
@@ -25382,6 +25422,8 @@ fn takeThroughRepeatedProjection(reads_name: bool) (Allocator.Error || error{ Te
     try testing.expectEqual(@as(usize, 0), f.countRc(taken, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(wrapper, .incref));
     const second_projection_stmt = f.store.getCFStmt(project_again);
+    std.debug.print("reads {} tag {t}\n", .{ reads_name, second_projection_stmt }); //DBG
+    if (second_projection_stmt == .assign_ref) std.debug.print("kind {t} src {} first {} wrapper {} second {}\n", .{ second_projection_stmt.assign_ref.op.kind, second_projection_stmt.assign_ref.op.source, first_view, wrapper, second_view }); //DBG
     try testing.expect(second_projection_stmt == .assign_ref);
     const second_projection = second_projection_stmt.assign_ref.op;
     try testing.expect(second_projection.kind == @as(LIR.RefOp.Kind, if (reads_name) .local else .field));

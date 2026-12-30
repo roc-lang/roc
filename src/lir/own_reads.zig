@@ -719,3 +719,55 @@ pub const OwnReads = struct {
         return local;
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+const ForwardAliases = @import("forward_aliases.zig");
+
+test "each call on a branch reads the field it is given itself" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const append = try program.fallible(program.list);
+    const pair = try program.record(&.{ program.list, program.list });
+
+    // `if cond append(s.a) else append(s.a)`, each handing back `s` when it
+    // fails, with one read of `s.a` in front of both.
+    const s = try program.local(pair);
+    const cond = try program.local(.u64);
+    const part = try program.local(program.list);
+    var calls: [2]CFStmtId = undefined;
+    for (&calls) |*call| {
+        const outcome = try program.local(append.result);
+        const changed = try program.local(program.list);
+        const rest = try program.local(program.list);
+        const made = try program.local(pair);
+        const succeeded = try program.payload(changed, outcome, try program.field(rest, s, 1, try program.build(made, &.{ changed, rest }, try program.ret(made))));
+        call.* = try program.call(outcome, append.proc, &.{ part, cond }, try program.match(outcome, succeeded, try program.ret(s)));
+    }
+    const caller = try program.proc(&.{ s, cond }, try program.field(part, s, 0, try program.branch(cond, calls[0], calls[1])), pair);
+    try ForwardAliases.run(std.testing.allocator, &program.store, &program.layouts);
+
+    const start = program.bodyOf(caller);
+    for (try program.arms(start)) |arm| {
+        const call = try program.first(arm, .assign_call);
+        try program.expectField(arm, program.argument(call, 0), s, 0);
+    }
+    try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(start, part));
+}
+
+test "a field nothing else needs is read once" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const append = try program.fallible(program.list);
+    const pair = try program.record(&.{ program.list, program.list });
+    const s = try program.local(pair);
+    const cond = try program.local(.u64);
+    const part = try program.local(program.list);
+    const outcome = try program.local(append.result);
+    const caller = try program.proc(&.{ s, cond }, try program.field(part, s, 0, try program.call(outcome, append.proc, &.{ part, cond }, try program.ret(outcome))), append.result);
+    try ForwardAliases.run(std.testing.allocator, &program.store, &program.layouts);
+    const start = program.bodyOf(caller);
+    try std.testing.expectEqual(part, program.argument(try program.first(start, .assign_call), 0));
+    try program.expectField(start, part, s, 0);
+    try std.testing.expectEqual(1, try program.count(caller, .assign_ref));
+}

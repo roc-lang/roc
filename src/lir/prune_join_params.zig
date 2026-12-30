@@ -599,3 +599,41 @@ fn noteRead(reads: *collections.DenseMap(LocalId, u32), local: LocalId) Allocato
 test {
     std.testing.refAllDecls(@This());
 }
+
+const TestProgram = @import("test_program.zig");
+
+/// A loop over a counter and two lists: `kept`, which every round hands on, and
+/// `changed`, which every round gives its other list where `swaps`.
+fn loopOverLists(program: *TestProgram, swaps: bool) Allocator.Error!LIR.LirProcSpecId {
+    const limit = try program.local(.u64);
+    const a = try program.local(program.list);
+    const b = try program.local(program.list);
+    const at = try program.local(.u64);
+    const kept = try program.local(program.list);
+    const changed = try program.local(program.list);
+    const next = try program.local(.u64);
+    const again = try program.local(program.list);
+    const done = try program.local(.u8);
+    const pair = try program.record(&.{ program.list, program.list });
+    const result = try program.local(pair);
+
+    const leave = try program.build(result, &.{ kept, changed }, try program.ret(result));
+    const back = try program.set(at, next, try program.set(kept, again, try program.set(changed, if (swaps) kept else changed, try program.jump(0))));
+    const round = try program.alias(again, kept, try program.lowLevel(next, .num_int_add_wrap, &.{ at, limit }, back));
+    const body = try program.lowLevel(done, .num_is_gte, &.{ at, limit }, try program.branch(done, leave, round));
+    const enter = try program.set(at, limit, try program.set(kept, a, try program.set(changed, b, try program.jump(0))));
+    return program.proc(&.{ limit, a, b }, try program.join(0, &.{ at, kept, changed }, body, enter), pair);
+}
+
+test "a loop carries only what a round can change" {
+    for ([_]bool{ false, true }) |swaps| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const looping = try loopOverLists(&program, swaps);
+        try runProc(&program.store, looping, std.testing.allocator, null);
+        const entered = try program.first(program.bodyOf(looping), .join);
+        const params = program.store.getLocalSpan(program.store.getCFStmt(entered).join.params);
+        // The counter stays in both, and a list every round may replace too.
+        try std.testing.expectEqual(if (swaps) @as(usize, 2) else 1, params.len);
+    }
+}

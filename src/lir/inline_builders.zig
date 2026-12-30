@@ -378,3 +378,82 @@ const CallTail = struct {
         } }, origin);
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+test "a helper that only builds a record takes the place of its calls" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const pair = try program.record(&.{ program.list, program.list });
+
+    const a = try program.local(program.list);
+    const b = try program.local(program.list);
+    const made = try program.local(pair);
+    const make = try program.proc(&.{ a, b }, try program.build(made, &.{ a, b }, try program.ret(made)), pair);
+
+    // A helper that calls the first with what it was given is one too.
+    const c = try program.local(program.list);
+    const swapped = try program.local(pair);
+    const make_twice = try program.proc(&.{c}, try program.call(swapped, make, &.{ c, c }, try program.ret(swapped)), pair);
+
+    const d = try program.local(program.list);
+    const first = try program.local(pair);
+    const second = try program.local(pair);
+    const both = try program.record(&.{ pair, pair });
+    const result = try program.local(both);
+    const caller = try program.proc(&.{d}, try program.call(first, make, &.{ d, d }, try program.call(second, make_twice, &.{d}, try program.build(result, &.{ first, second }, try program.ret(result)))), both);
+    try run(std.testing.allocator, &program.store, &program.layouts);
+
+    try std.testing.expectEqual(0, try program.count(make_twice, .assign_call));
+    try std.testing.expectEqual(0, try program.count(caller, .assign_call));
+    try std.testing.expectEqual(3, try program.count(caller, .assign_struct));
+}
+
+test "a helper that hands one helper's result to another stays a call" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    // Each `wrap` doubles what it is given, so substituting a chain of helpers
+    // that each call the one before twice in a row would double with every one.
+    const leaf = try program.record(&.{program.list});
+    const a = try program.local(leaf);
+    const made = try program.local(leaf);
+    const items = try program.local(program.list);
+    var step = try program.proc(&.{a}, try program.field(items, a, 0, try program.build(made, &.{items}, try program.ret(made))), leaf);
+    const plain = step;
+    for (0..3) |_| {
+        const given = try program.local(leaf);
+        const once = try program.local(leaf);
+        const twice = try program.local(leaf);
+        step = try program.proc(&.{given}, try program.call(once, step, &.{given}, try program.call(twice, step, &.{once}, try program.ret(twice))), leaf);
+    }
+    const given = try program.local(leaf);
+    const made_plain = try program.local(leaf);
+    const result = try program.local(leaf);
+    const caller = try program.proc(&.{given}, try program.call(made_plain, plain, &.{given}, try program.call(result, step, &.{made_plain}, try program.ret(result))), leaf);
+    const before = program.store.cfStmtCount();
+    try run(std.testing.allocator, &program.store, &program.layouts);
+
+    try std.testing.expectEqual(1, try program.count(caller, .assign_call));
+    // Only calls of the first helper went away: two in the helper that calls
+    // it twice, and one in the caller.
+    try std.testing.expect(program.store.cfStmtCount() - before <= 3 * 4);
+}
+
+test "a helper that decides something stays a call" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const leaf = try program.record(&.{program.list});
+    const cond = try program.local(.u64);
+    const a = try program.local(program.list);
+    const b = try program.local(program.list);
+    const from_a = try program.local(leaf);
+    const from_b = try program.local(leaf);
+    const choose = try program.proc(&.{ cond, a, b }, try program.branch(cond, try program.build(from_a, &.{a}, try program.ret(from_a)), try program.build(from_b, &.{b}, try program.ret(from_b))), leaf);
+
+    const c = try program.local(.u64);
+    const d = try program.local(program.list);
+    const result = try program.local(leaf);
+    const caller = try program.proc(&.{ c, d }, try program.call(result, choose, &.{ c, d, d }, try program.ret(result)), leaf);
+    try run(std.testing.allocator, &program.store, &program.layouts);
+    try std.testing.expectEqual(1, try program.count(caller, .assign_call));
+}

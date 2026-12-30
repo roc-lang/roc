@@ -932,3 +932,51 @@ const Pass = struct {
         return local;
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+const UnreadStores = @import("unread_stores.zig");
+
+/// `match change({ a, b }, fails) { Ok(r) => r, Err(_) => a }`.
+fn gatherAndRetry(program: *TestProgram, changes: bool) Allocator.Error!struct { proc: LIR.LirProcSpecId, record: LocalId, a: LocalId } {
+    const pair = try program.record(&.{ program.list, program.list });
+    const change = if (changes) try program.fallible(pair) else looks: {
+        const outcome = try program.result(program.list);
+        const value = try program.local(pair);
+        const fails = try program.local(.u64);
+        const items = try program.local(program.list);
+        const done = try program.local(outcome);
+        const failed = try program.local(outcome);
+        const body = try program.branch(fails, try program.tag(failed, null, try program.ret(failed)), try program.field(items, value, 0, try program.tag(done, items, try program.ret(done))));
+        break :looks TestProgram.Fallible{ .result = outcome, .proc = try program.proc(&.{ value, fails }, body, outcome) };
+    };
+    const a = try program.local(program.list);
+    const b = try program.local(program.list);
+    const fails = try program.local(.u64);
+    const made = try program.local(pair);
+    const outcome = try program.local(change.result);
+    const changed = try program.local(program.list);
+    const body = try program.build(made, &.{ a, b }, try program.call(outcome, change.proc, &.{ made, fails }, try program.match(outcome, try program.payload(changed, outcome, try program.ret(changed)), try program.ret(a))));
+    return .{ .proc = try program.proc(&.{ a, b, fails }, body, program.list), .record = made, .a = a };
+}
+
+test "a value used again after a failure is read back out of the record" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const update = try gatherAndRetry(&program, true);
+    try UnreadStores.runTest(&program, &.{update.proc});
+    const succeeded, const failed = try program.arms(program.bodyOf(update.proc));
+    const returned = program.store.getCFStmt(try program.first(failed, .ret)).ret.value;
+    try program.expectField(failed, returned, update.record, 0);
+    try std.testing.expectEqual(1, try program.countFrom(succeeded, .assign_ref));
+}
+
+test "a value a call never changes keeps its own name" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const update = try gatherAndRetry(&program, false);
+    try UnreadStores.runTest(&program, &.{update.proc});
+    _, const failed = try program.arms(program.bodyOf(update.proc));
+    try std.testing.expectEqual(update.a, program.store.getCFStmt(try program.first(failed, .ret)).ret.value);
+    try std.testing.expectEqual(0, try program.countFrom(failed, .assign_ref));
+}

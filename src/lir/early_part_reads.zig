@@ -1073,3 +1073,75 @@ const Moved = struct {
         return target;
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+const UnreadStores = @import("unread_stores.zig");
+
+/// `match change(s, fails) { Ok(a) => { a, b: s.b }, Err(_) => ... }`, whose
+/// failing arm returns `s` where `keeps`, and a record of new lists where it
+/// does not. Returns the procedure and the read of `s.b`.
+fn updatePair(program: *TestProgram, keeps: bool) Allocator.Error!struct { proc: LIR.LirProcSpecId, record: LocalId, rest: LocalId } {
+    const pair = try program.record(&.{ program.list, program.list });
+    const change = try program.fallible(pair);
+    // The record is read out of a parameter, so nothing else ends with it.
+    const outer = try program.record(&.{ pair, .u64 });
+    const s = try program.local(outer);
+    const fails = try program.local(.u64);
+    const inner = try program.local(pair);
+    const outcome = try program.local(change.result);
+    const changed = try program.local(program.list);
+    const rest = try program.local(program.list);
+    const made = try program.local(pair);
+    const succeeded = try program.payload(changed, outcome, try program.field(rest, inner, 1, try program.build(made, &.{ changed, rest }, try program.ret(made))));
+    const failed = if (keeps) try program.ret(inner) else none: {
+        const nothing = try program.local(program.list);
+        const empty = try program.local(pair);
+        const built = try program.build(empty, &.{ nothing, nothing }, try program.ret(empty));
+        break :none try program.add(.{ .assign_list = .{ .target = nothing, .elems = .empty(), .next = built } });
+    };
+    const body = try program.field(inner, s, 0, try program.call(outcome, change.proc, &.{ inner, fails }, try program.match(outcome, succeeded, failed)));
+    return .{ .proc = try program.proc(&.{ s, fails }, body, pair), .record = inner, .rest = rest };
+}
+
+test "a part one outcome reads is read before the call another outcome undoes" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const update = try updatePair(&program, true);
+    try UnreadStores.runTest(&program, &.{update.proc});
+    // The read runs on every path now, before the call takes the record.
+    const start = program.bodyOf(update.proc);
+    try program.expectField(start, update.rest, update.record, 1);
+    const succeeded, const failed = try program.arms(start);
+    try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(succeeded, update.rest));
+    try std.testing.expectEqual(update.record, program.store.getCFStmt(try program.first(failed, .ret)).ret.value);
+    var cursor = start;
+    while (program.store.getCFStmt(cursor) != .assign_call) : (cursor = BodyClone.linearNextOrNull(program.store.getCFStmt(cursor)).?) {
+        if (BodyClone.definedTarget(program.store.getCFStmt(cursor)) == update.rest) break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "a loop's record keeps its reads behind the call that changes it" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    // Each round gives the cell the call's result, so what the cell holds in
+    // front of the call is not what the read behind the write finds.
+    const pair = try program.record(&.{ program.list, program.list });
+    const change = try program.fallible(pair);
+    const s = try program.local(pair);
+    const fails = try program.local(.u64);
+    const cell = try program.local(pair);
+    const outcome = try program.local(change.result);
+    const changed = try program.local(program.list);
+    const stored = try program.local(pair);
+    const rest = try program.local(program.list);
+    const last = try program.local(pair);
+    const write = try program.set(cell, stored, try program.field(rest, cell, 1, try program.build(last, &.{ rest, rest }, try program.ret(last))));
+    const succeeded = try program.payload(changed, outcome, try program.build(stored, &.{ changed, changed }, write));
+    const body = try program.call(outcome, change.proc, &.{ cell, fails }, try program.match(outcome, succeeded, try program.ret(cell)));
+    const caller = try program.proc(&.{ s, fails }, try program.join(0, &.{cell}, body, try program.set(cell, s, try program.jump(0))), pair);
+    try UnreadStores.runTest(&program, &.{caller});
+    const joined = program.store.getCFStmt(program.bodyOf(caller)).join.body;
+    const arms = try program.arms(joined);
+    try program.expectField(arms[0], rest, cell, 1);
+}
