@@ -1034,7 +1034,23 @@ fn encodeObject(
 ) CompilationError![]const u8 {
     var dwarf_sections = try buildDwarf(allocator, lir_store, codegen, code, dwarf_procs, timing);
     defer dwarf_sections.deinit(allocator);
+    return encodeObjectWithDwarf(allocator, target, codegen, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, &dwarf_sections, timing);
+}
 
+/// Encode the compiled program as an object file carrying `dwarf_sections`.
+fn encodeObjectWithDwarf(
+    allocator: Allocator,
+    target: RocTarget,
+    codegen: anytype,
+    code: []const u8,
+    rodata: UnitImage.PiecedBytes,
+    zero_fill_size: u64,
+    symbols: []const ObjectWriter.Symbol,
+    relocations: []const IndexedRelocation,
+    rodata_relocations: []const ObjectWriter.IndexedDataRelocation,
+    dwarf_sections: *const Dwarf.Sections,
+    timing: ?*ObjectFileCompiler.Timing,
+) CompilationError![]const u8 {
     const object_encoding_started_ns = if (timing) |timings| timings.start() else 0;
     var output = std.ArrayList(u8).empty;
     errdefer output.deinit(allocator);
@@ -1102,7 +1118,6 @@ fn buildDwarf(
 /// built with the code references its assembly patched in place.
 fn buildCompositionImage(
     allocator: Allocator,
-    lir_store: *const LirStore,
     target: RocTarget,
     codegen: anytype,
     code: []const u8,
@@ -1111,12 +1126,10 @@ fn buildCompositionImage(
     symbols: []const ObjectWriter.Symbol,
     relocations: []const IndexedRelocation,
     rodata_relocations: []const ObjectWriter.IndexedDataRelocation,
-    dwarf_procs: []const Dwarf.ProcEntry,
+    dwarf_sections: *const Dwarf.Sections,
     patched: *const PatchedRefs,
     timing: ?*ObjectFileCompiler.Timing,
 ) CompilationError![]align(UnitImage.alignment.toByteUnits()) u8 {
-    var dwarf_sections = try buildDwarf(allocator, lir_store, codegen, code, dwarf_procs, timing);
-    defer dwarf_sections.deinit(allocator);
     const image_started = ObjectFileCompiler.Timing.startDetail(timing);
     defer _ = ObjectFileCompiler.Timing.lapDetail(timing, image_started, "unit_image_ns");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -1145,6 +1158,7 @@ fn buildCompositionImage(
         // the whole image together.
         .atoms = patched.atoms(),
         .pool_names = patched.pool_names.items,
+        .debug_pieces = dwarf_sections.pieces(),
     }) catch |err| switch (err) {
         error.OutOfMemory => return CompilationError.OutOfMemory,
         error.InvalidObject,
@@ -1880,15 +1894,18 @@ fn composeWithCodeGen(
     defer resolved.deinit(allocator);
     if (timing) |timings| timings.finish(symbol_relocations_started_ns, .symbol_relocations);
     if (options.unit_image) {
-        const image = try buildCompositionImage(allocator, &store, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, &patched_refs, timing);
+        var dwarf_sections = try buildDwarf(allocator, &store, &final, code, dwarf_procs.items, timing);
+        defer dwarf_sections.deinit(allocator);
+        const image = try buildCompositionImage(allocator, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, &dwarf_sections, &patched_refs, timing);
         errdefer allocator.free(image);
         if (options.check_unit_image or dev_diagnostics.isSet(.dev_unit_image_roundtrip)) {
-            const object_bytes = try encodeObject(allocator, &store, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, null);
+            const object_bytes = try encodeObjectWithDwarf(allocator, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, &dwarf_sections, null);
             defer allocator.free(object_bytes);
             const read_back = UnitImage.build(allocator, &.{object_bytes}, .{
                 .keep_debug = true,
                 .atoms = patched_refs.atoms(),
                 .pool_names = patched_refs.pool_names.items,
+                .debug_pieces = dwarf_sections.pieces(),
             }) catch |err| switch (err) {
                 error.OutOfMemory => return CompilationError.OutOfMemory,
                 error.InvalidObject,
