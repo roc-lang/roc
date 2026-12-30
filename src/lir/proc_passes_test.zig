@@ -789,8 +789,9 @@ test "LIR proc pass deletes pure definitions that only fed pruned join parameter
     const dead_kept = try store.addLocal(.{ .layout_idx = .u64 });
 
     // `reread` reads `alias`, and both exist only for the write to
-    // `dead_reread`. `sum` is computed by a low-level, which stays even though
-    // its only read is a deleted write. `kept` is also returned.
+    // `dead_reread`. `sum` is computed by a low-level that can crash, which
+    // stays even though its only read is a deleted write. `kept` is also
+    // returned.
     const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const write_kept = try store.addCFStmt(.{ .set_local = .{ .target = dead_kept, .value = kept, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
     const write_sum = try store.addCFStmt(.{ .set_local = .{ .target = dead_sum, .value = sum, .mode = .initialize_join_param, .next = write_kept } }, .test_fixture);
@@ -876,6 +877,76 @@ test "LIR proc pass prunes a join parameter whose only reader is a dead definiti
     try testing.expectEqual(kept, core.LirStore.GuardedList.at(params, 0));
     try testing.expectEqual(write_kept, pruned.remainder);
     try testing.expectEqual(ret, pruned.body);
+}
+
+test "LIR proc pass prunes a loop's length that only feeds itself and the switch that updates it" {
+    const LIR = core.LIR;
+    var store = core.LirStore.init(testing.allocator);
+    defer store.deinit();
+    const body_mark = store.bodyMark();
+    var layouts = try layout.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var join_ids = body_clone.JoinParamIndex.init(testing.allocator);
+    defer join_ids.deinit();
+    const loop_id = join_ids.freshJoinPoint();
+    const merge_id = join_ids.freshJoinPoint();
+
+    const start = try store.addLocal(.{ .layout_idx = .u64 });
+    const count = try store.addLocal(.{ .layout_idx = .u64 });
+    const length = try store.addLocal(.{ .layout_idx = .u64 });
+    const next_length = try store.addLocal(.{ .layout_idx = .u64 });
+    const grown = try store.addLocal(.{ .layout_idx = .u64 });
+    const is_full = try store.addLocal(.{ .layout_idx = .bool });
+    const lower = try store.addLocal(.{ .layout_idx = .u64 });
+
+    // loop(count, length): switch count { 0 => ret count, else => {
+    //     join merge(next_length): { lower = count - count; length := next_length; count := lower; jump loop }
+    //     is_full = length == start
+    //     switch is_full { 1 => { next_length := 0 written directly }, else => { grown = length + start; next_length := grown } }
+    // } }
+    // Nothing but the next length and `is_full` reads `length`.
+    const back = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const write_count = try store.addCFStmt(.{ .set_local = .{ .target = count, .value = lower, .mode = .initialize_join_param, .next = back } }, .test_fixture);
+    const write_length = try store.addCFStmt(.{ .set_local = .{ .target = length, .value = next_length, .mode = .initialize_join_param, .next = write_count } }, .test_fixture);
+    const merge_body = try store.addLowLevelStmt(lower, .num_int_sub_crash_on_overflow, &.{ count, count }, write_length, .test_fixture);
+    const full_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
+    const full = try store.addCFStmt(.{ .assign_literal = .{ .target = next_length, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = full_jump } }, .test_fixture);
+    const grow_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
+    const write_grown = try store.addCFStmt(.{ .set_local = .{ .target = next_length, .value = grown, .mode = .initialize_join_param, .next = grow_jump } }, .test_fixture);
+    const grow = try store.addLowLevelStmt(grown, .num_int_add_wrap, &.{ length, start }, write_grown, .test_fixture);
+    const full_switch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = is_full, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = full }}), .default_branch = grow } }, .test_fixture);
+    const compare = try store.addLowLevelStmt(is_full, .num_is_eq, &.{ length, start }, full_switch, .test_fixture);
+    const merge = try store.addCFStmt(.{ .join = .{ .id = merge_id, .params = try store.addLocalSpan(&.{next_length}), .body = merge_body, .remainder = compare } }, .test_fixture);
+    const done = try store.addCFStmt(.{ .ret = .{ .value = count } }, .test_fixture);
+    const loop_body = try store.addCFStmt(.{ .switch_stmt = .{ .cond = count, .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = done }}), .default_branch = merge } }, .test_fixture);
+    const enter = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const enter_length = try store.addCFStmt(.{ .set_local = .{ .target = length, .value = start, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+    const enter_count = try store.addCFStmt(.{ .set_local = .{ .target = count, .value = start, .mode = .initialize_join_param, .next = enter_length } }, .test_fixture);
+    const loop = try store.addCFStmt(.{ .join = .{ .id = loop_id, .params = try store.addLocalSpan(&.{ count, length }), .body = loop_body, .remainder = enter_count } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = try store.addLocalSpan(&.{start}),
+        .frame_locals = try store.addLocalSpan(&.{ start, count, length, next_length, grown, is_full, lower }),
+        .body = .some(loop),
+        .ret_layout = .u64,
+    }, .none);
+    try store.recordBodyChunk(proc, body_mark);
+
+    try passes.run(testing.allocator, &store, &layouts, .prune_join_params, null, null);
+
+    const pruned = store.getCFStmtImmediate(loop).join;
+    const params = store.getLocalSpan(pruned.params);
+    try testing.expectEqual(@as(usize, 1), params.len);
+    try testing.expectEqual(count, core.LirStore.GuardedList.at(params, 0));
+    // The switch on `is_full` decides nothing once both arms only jump, and
+    // the comparison it read goes with it. The subtraction can crash, so it
+    // would stay even if nothing read it.
+    const pruned_merge = store.getCFStmtImmediate(store.getCFStmtImmediate(loop_body).switch_stmt.default_branch).join;
+    try testing.expectEqual(@as(usize, 0), pruned_merge.params.len);
+    try testing.expectEqual(merge_id, store.getCFStmtImmediate(pruned_merge.remainder).jump.target);
+    try testing.expectEqual(merge_body, pruned_merge.body);
+    try testing.expectEqual(write_count, store.getCFStmtImmediate(merge_body).assign_low_level.next);
 }
 
 test "LIR proc pass keeps join parameters that are read or are procedure arguments" {
