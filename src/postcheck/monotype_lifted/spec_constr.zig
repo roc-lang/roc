@@ -19692,15 +19692,15 @@ test "SpecConstr keeps an uninitialized payload initializer on its own loop" {
     const payload_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = payload } });
     const result_tuple = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&.{ flag_ref, payload_ref }) } });
     const exit = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .break_ = result_tuple } });
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var cloner = Cloner.initForRewrite(&pass);
-    defer cloner.deinit();
     const source = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .loop_ = .{
         .params = try program.addTypedLocalSpan(&.{ .{ .local = flag, .ty = ty }, .{ .local = payload, .ty = ty } }),
         .initial_values = try program.addExprSpan(&.{ zero, empty_payload }),
         .body = exit,
     } } });
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
     const result = try cloner.cloneExpr(source);
     // No strict binding names the initializer ahead of the loop.
     try std.testing.expect(program.getExpr(result).data == .loop_);
