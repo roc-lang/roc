@@ -7010,6 +7010,10 @@ const Lowerer = struct {
         out_try_ty: Type.TypeId,
         sequence: Mono.TrySequence,
         next: LIR.CFStmtId,
+        /// Where both outcomes deliver the result; null when the `Err`
+        /// outcome leaves for a shared error target, so `Ok` alone delivers.
+        done: ?ValueJoin = null,
+        consumer_pushed: bool = false,
         input_try_local: LIR.LocalId = undefined,
         ok_variant: layout.VariantIndex = undefined,
         err_variant: layout.VariantIndex = undefined,
@@ -7022,6 +7026,10 @@ const Lowerer = struct {
         out_try_ty: Type.TypeId,
         sequence: Mono.TryRecordSequence,
         next: LIR.CFStmtId,
+        /// Where both outcomes deliver the result; null when the `Err`
+        /// outcome leaves for a shared error target, so `Ok` alone delivers.
+        done: ?ValueJoin = null,
+        consumer_pushed: bool = false,
         input_try_local: LIR.LocalId = undefined,
         ok_variant: layout.VariantIndex = undefined,
         err_variant: layout.VariantIndex = undefined,
@@ -7533,6 +7541,8 @@ const Lowerer = struct {
                 self.leaveValueJoin(&task.consumer_pushed);
             },
             .if_ => |*task| self.leaveValueJoin(&task.consumer_pushed),
+            .try_sequence => |*task| self.leaveValueJoin(&task.consumer_pushed),
+            .try_record_sequence => |*task| self.leaveValueJoin(&task.consumer_pushed),
             .block => |*task| {
                 var index = task.planned.items.len;
                 while (index != 0) {
@@ -7549,8 +7559,6 @@ const Lowerer = struct {
             .expr,
             .stmt,
             .payload_switch,
-            .try_sequence,
-            .try_record_sequence,
             .direct_call,
             => {},
         }
@@ -9920,7 +9928,7 @@ const Lowerer = struct {
     }
 
     /// The Err branch of a Try sequence without a shared error target: the
-    /// Err payload rewrapped in the output Try.
+    /// Err payload rewrapped in the output Try, delivered through `done`.
     fn tryErrRewrap(
         self: *Lowerer,
         where: LowerSite,
@@ -9929,12 +9937,13 @@ const Lowerer = struct {
         input_try_local: LIR.LocalId,
         err_variant: layout.VariantIndex,
         out_err_variant: layout.VariantIndex,
-        next: LIR.CFStmtId,
+        done: ValueJoin,
     ) Common.LowerError!LIR.CFStmtId {
+        const write = try self.valueDeliveryWrite(where, target, out_try_ty, done);
         const out_backing_ty = self.runtimeBackingType(out_try_ty);
         const out_backing_layout = try self.layoutOfType(out_backing_ty);
         const out_backing_local = try self.addLocalForLayout(out_backing_layout);
-        const boundary = try self.assignNominalBoundary(where, target, out_backing_local, out_backing_layout, next);
+        const boundary = try self.assignNominalBoundary(where, write.target, out_backing_local, out_backing_layout, write.next);
 
         const err_payload_layout = self.tagUnionPayloadLayout(self.result.store.getLocal(input_try_local).layout_idx, err_variant);
         const err_payload_local = try self.addLocalForLayout(err_payload_layout);
@@ -9965,8 +9974,15 @@ const Lowerer = struct {
             task.ok_variant = self.tagIndexByText(input_try_ty, "Ok");
             task.err_variant = self.tagIndexByText(input_try_ty, "Err");
             task.out_err_variant = self.tagIndexByText(task.out_try_ty, "Err");
-            return .{ .call = exprTask(where, task.target, sequence.ok_body, task.out_try_ty, task.next) };
+            if (sequence.err_target != null) {
+                return .{ .call = exprTask(where, task.target, sequence.ok_body, task.out_try_ty, task.next) };
+            }
+            const done = self.valueJoinFor(task.next, task.target);
+            task.done = done;
+            task.consumer_pushed = try self.enterValueJoin(done, task.target);
+            return .{ .call = try self.valueBranchTask(where, task.target, sequence.ok_body, task.out_try_ty, true, done, task.next) };
         };
+        self.leaveValueJoin(&task.consumer_pushed);
         const ok_payload_local = try self.localFor(sequence.ok_local);
         const ok_start = if (self.isZstLocal(ok_payload_local))
             try self.assignZst(where, ok_payload_local, ok_body)
@@ -9976,10 +9992,14 @@ const Lowerer = struct {
         const err_start = if (sequence.err_target) |err_target|
             try self.lowerTryErrJump(where, task.input_try_local, task.err_variant, err_target)
         else
-            try self.tryErrRewrap(where, task.target, task.out_try_ty, task.input_try_local, task.err_variant, task.out_err_variant, task.next);
+            try self.tryErrRewrap(where, task.target, task.out_try_ty, task.input_try_local, task.err_variant, task.out_err_variant, task.done.?);
 
         const switch_stmt = try self.discriminantSwitch(where, task.input_try_local, task.ok_variant, ok_start, err_start, sequence.err_is_cold);
-        return .{ .tail = exprTask(where, task.input_try_local, sequence.try_expr, null, switch_stmt) };
+        const delivered = if (task.done) |done|
+            try self.declareValueJoin(where, done, task.target, task.next, switch_stmt)
+        else
+            switch_stmt;
+        return .{ .tail = exprTask(where, task.input_try_local, sequence.try_expr, null, delivered) };
     }
 
     fn stepTryRecordSequence(self: *Lowerer, task: *TryRecordSequenceTask, input: ?LIR.CFStmtId) Common.LowerError!LowerStep {
@@ -9994,8 +10014,15 @@ const Lowerer = struct {
             task.err_variant = self.tagIndexByText(input_try_ty, "Err");
             task.out_err_variant = self.tagIndexByText(task.out_try_ty, "Err");
             task.ok_payload_ty = self.singleTagPayloadTypeByIndex(input_try_ty, task.ok_variant);
-            return .{ .call = exprTask(where, task.target, sequence.ok_body, task.out_try_ty, task.next) };
+            if (sequence.err_target != null) {
+                return .{ .call = exprTask(where, task.target, sequence.ok_body, task.out_try_ty, task.next) };
+            }
+            const done = self.valueJoinFor(task.next, task.target);
+            task.done = done;
+            task.consumer_pushed = try self.enterValueJoin(done, task.target);
+            return .{ .call = try self.valueBranchTask(where, task.target, sequence.ok_body, task.out_try_ty, true, done, task.next) };
         };
+        self.leaveValueJoin(&task.consumer_pushed);
         ok_start = try self.bindTryRecordPayloadField(
             where,
             sequence.rest_local,
@@ -10018,10 +10045,14 @@ const Lowerer = struct {
         const err_start = if (sequence.err_target) |err_target|
             try self.lowerTryErrJump(where, task.input_try_local, task.err_variant, err_target)
         else
-            try self.tryErrRewrap(where, task.target, task.out_try_ty, task.input_try_local, task.err_variant, task.out_err_variant, task.next);
+            try self.tryErrRewrap(where, task.target, task.out_try_ty, task.input_try_local, task.err_variant, task.out_err_variant, task.done.?);
 
         const switch_stmt = try self.discriminantSwitch(where, task.input_try_local, task.ok_variant, ok_start, err_start, sequence.err_is_cold);
-        return .{ .tail = exprTask(where, task.input_try_local, sequence.try_expr, null, switch_stmt) };
+        const delivered = if (task.done) |done|
+            try self.declareValueJoin(where, done, task.target, task.next, switch_stmt)
+        else
+            switch_stmt;
+        return .{ .tail = exprTask(where, task.input_try_local, sequence.try_expr, null, delivered) };
     }
 
     fn stepBlock(self: *Lowerer, frame: *LowerFrame, task: *BlockTask, input: ?LIR.CFStmtId) Common.LowerError!LowerStep {

@@ -2314,9 +2314,9 @@ fn finishLoweredOutput(
     frozen: *?LirProgram.FrozenStaticData,
 ) LowerResourceError!LoweredProgram {
     verifyArithmeticBoundary(&lowered.lir_result.store);
-    try verifyJoinBodies(&lowered.lir_result.store, allocator);
     PassDump.beginRun();
     PassDump.program(&lowered.lir_result, "lowered");
+    try verifyJoinBodies(&lowered.lir_result.store, allocator);
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
     var local_pass_metrics: LirPassParallelMetrics = .{};

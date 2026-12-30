@@ -29061,7 +29061,10 @@ of those branches jumps to it directly; a branch that is itself a branch never
 adds a join that only forwards the result outward. A loop delivers its result the same
 way: each `break` jumps to the loop's consumer, and a form that ends the loop's
 body sees that jump as its continuation, so none of them declares a join around
-what follows the loop. A `match`, `if`, initialized-payload
+what follows the loop. A generated `try_sequence` or `try_record_sequence` that
+names no shared error join has two paths that deliver its result, its `Ok` body
+and the rewrapped `Err`, and both arrive through the consumer too; one that does
+name a shared error join delivers only from its `Ok` body. A `match`, `if`, initialized-payload
 switch, callable dispatch, value-position join, or inlined body holding a
 `return` whose continuation is the `ret` of its result local declares no join
 either: each branch writes the result local and returns it, exactly as an early
