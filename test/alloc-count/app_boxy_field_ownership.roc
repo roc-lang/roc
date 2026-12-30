@@ -6,10 +6,10 @@ import pf.Host
 # Every shape below must move that list out of the value it rebuilds, so
 # appends stay in place. This pins allocations, not noisy elapsed time.
 
-# A record update over an open row, through the record and through its rest.
+# A record update over an open row, on the record and on a pattern's rest.
 push_open = |r, x| { ..r, items: r.items.append(x) }
 
-push_rest = |{ items, ..rest }, x| { ..rest, items: items.append(x) }
+push_rest = |{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }
 
 # A generic helper returning a field of a nominal payload.
 Pair(a) := { first : a, items : List(a) }
@@ -42,10 +42,10 @@ open_len = |n| {
 
 rest_len : U64 -> U64
 rest_len = |n| {
-    var $r = { tag: "rest", count: 7.U64, items: [] }
+    var $r = { count: 7.U64, items: [] }
     var $index = 0.U64
     while $index < n {
-        $r = push_rest($r, "Hello")
+        $r = push_rest({ tag: "rest", count: $r.count, items: $r.items }, "Hello")
         $index = $index + 1
     }
     $r.items.len() + $r.count - 7

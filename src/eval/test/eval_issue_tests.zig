@@ -4513,6 +4513,39 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "\"{\\\"x\\\":1}\"" },
     },
     .{
+        // repro for https://github.com/roc-lang/roc/issues/14292
+        // The encoder relation waits for the match to close the tag row, and
+        // its payload type is each use's to choose, so the definition has no
+        // derivation of its own to publish.
+        .name = "issue 14292: unannotated function encodes a tag union before matching on it",
+        .source_kind = .module,
+        .source =
+        \\f = |x| {
+        \\    json = Json.to_str(x)
+        \\    match x {
+        \\        None => (json, 0)
+        \\        Some(n) => (json, n)
+        \\    }
+        \\}
+        \\
+        \\main = f(Some(3.U8))
+        ,
+        .expected = .{ .inspect_str = "(\"{\\\"Some\\\":3}\", 3)" },
+    },
+    .{
+        // repro for https://github.com/roc-lang/roc/issues/14554
+        // The literal takes its default at the function's boundary, while the
+        // field beside it is encoded at the type each use supplies.
+        .name = "issue 14554: unannotated function encodes a literal beside its parameter at two types",
+        .source_kind = .module,
+        .source =
+        \\log_line = |text| Json.to_str({ level: "info", text })
+        \\
+        \\main = (log_line("started"), log_line(5.U8))
+        ,
+        .expected = .{ .inspect_str = "(\"{\\\"level\\\":\\\"info\\\",\\\"text\\\":\\\"started\\\"}\", \"{\\\"level\\\":\\\"info\\\",\\\"text\\\":5}\")" },
+    },
+    .{
         // repro for https://github.com/roc-lang/roc/issues/11770
         // A method annotated `_` whose body is erroneous has no declared
         // callable type, so its declaration is rejected like an unannotated

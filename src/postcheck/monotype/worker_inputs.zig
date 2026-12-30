@@ -108,6 +108,7 @@ pub const ProgramInputs = struct {
     type_names: NamePrefix = .{},
     method_names: NamePrefix = .{},
     record_field_labels: NamePrefix = .{},
+    shadowed_record_fields: Prefix(names.ShadowedLabel) = .{},
     tag_labels: NamePrefix = .{},
     export_names: NamePrefix = .{},
     external_symbol_names: NamePrefix = .{},
@@ -137,6 +138,7 @@ pub const ProgramInputs = struct {
         inline for (.{ "module_names", "module_identities", "type_names", "method_names", "record_field_labels", "tag_labels", "export_names", "external_symbol_names" }) |field| {
             @field(view.names, field) = try @field(self, field).capture(allocator, &@field(source.names, field));
         }
+        view.names.shadowed_record_fields = .fromBorrowedSlice(try self.shadowed_record_fields.capture(allocator, source.names.shadowed_record_fields.items()));
         view.names.proc_bases = .fromBorrowedSlice(try self.proc_bases.capture(allocator, source.names.proc_bases.items()));
         inline for (.{ "const_fn_evidence", "const_fn_evidence_targets", "const_fn_evidence_structurals", "const_fn_evidence_frames" }) |field| {
             @field(view, field) = try @field(self, field).capture(allocator, @field(source, field).unsafeRawItemsForView());

@@ -34,10 +34,7 @@ CONFLICTING TAG - issue_11621_conflicting_tag_payloads.md:12:1:12:4
 			(reflow " ")
 			(reflow "tag")
 			(reflow " ")
-			(reflow "comes from two places with different")
-			(reflow " ")
-			(reflow "payloads")
-			(reflow "."))
+			(reflow "comes from two places with different payloads."))
 		(document
 			(source-region (file "issue_11621_conflicting_tag_payloads.md") (start 12 1) (end 12 4) (annotation error) (line-text "use = |n| apply(describe, n)"))
 			(line-break)
