@@ -157,13 +157,11 @@ pub const FnShapes = packed struct(u8) {
     /// A tag, record, tuple, nominal, list, closure or compile-time value
     /// construction: the only sources of a known-shaped call argument.
     constructs_value: bool = false,
-    /// A loop.
-    loop: bool = false,
     /// A direct call to the function itself.
     self_call: bool = false,
     /// A `return` expression.
     contains_return: bool = false,
-    _: u3 = 0,
+    _: u4 = 0,
 
     pub fn merged(self: FnShapes, other: FnShapes) FnShapes {
         return @bitCast(@as(u8, @bitCast(self)) | @as(u8, @bitCast(other)));
@@ -1131,8 +1129,7 @@ pub const Program = struct {
                 self.shapes.constructs_value = true;
             },
             .tag, .record, .record_update, .tuple, .nominal, .list, .fn_ref, .lambda, .fn_def, .static_data_candidate, .comptime_value => self.shapes.constructs_value = true,
-            .loop_ => self.shapes.loop = true,
-            .local, .int_lit, .dec_lit, .str_lit, .bytes_lit, .typed_boundary, .row_widen, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .literal_rejected, .expect, .@"unreachable", .unit, .frac_f32_lit, .frac_f64_lit, .uninitialized => {},
+            .local, .int_lit, .dec_lit, .str_lit, .bytes_lit, .typed_boundary, .row_widen, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .literal_rejected, .expect, .@"unreachable", .unit, .frac_f32_lit, .frac_f64_lit, .uninitialized, .loop_ => {},
         }
     }
 

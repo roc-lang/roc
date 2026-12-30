@@ -221,7 +221,6 @@ const invariant = @import("base").invariant;
 const builtin = @import("builtin");
 const TypeDigestHasher = @import("base").TypeDigestHasher;
 const collections = @import("collections");
-const OptionalExprId = collections.OptionalId(Ast.ExprId);
 
 const SourceLoc = @import("base").SourceLoc;
 const Region = @import("base").Region;
