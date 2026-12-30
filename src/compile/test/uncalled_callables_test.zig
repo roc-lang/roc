@@ -190,3 +190,57 @@ test "function values called out of tags, lists, boxes, tuples and captures are 
         \\}
     , .{ .kept = &.{ "tagged!", "paired!", "boxed!", "captured!" }, .dropped = &.{"unread!"} });
 }
+
+test "a function value read out of a recursive type is kept" {
+    try expectBodies(
+        \\Node := [Branch({ kids : List(Node), size : U64 }), Leaf((U64 => U64))]
+        \\
+        \\leaf! : U64 => U64
+        \\leaf! = |x| {
+        \\    echo!("leaf ${x.to_str()}")
+        \\    x
+        \\}
+        \\
+        \\visit! : Node, U64 => U64
+        \\visit! = |node, n|
+        \\    match node {
+        \\        Branch({ kids, size }) => {
+        \\            var $total = size
+        \\            for kid in kids {
+        \\                $total = $total + visit!(kid, n)
+        \\            }
+        \\            $total
+        \\        }
+        \\        Leaf(f!) => f!(n)
+        \\    }
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    inner = Node.Branch({ kids: [Node.Leaf(|x| leaf!(x + n))], size: n })
+        \\    if visit!(Node.Branch({ kids: [inner], size: 1 }), n) == 0 { echo!("none") }
+        \\    Ok({})
+        \\}
+    , .{ .kept = &.{ "visit!", "leaf!" } });
+}
+
+test "a method only the runtime's comparison of a list calls is kept" {
+    try expectBodies(
+        \\close : U64, U64 -> Bool
+        \\close = |a, b| a // 10 == b // 10
+        \\
+        \\Reading := { at : U64 }.{
+        \\    is_eq : Reading, Reading -> Bool
+        \\    is_eq = |a, b| close(a.at, b.at)
+        \\}
+        \\
+        \\same = |a, b| a == b
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    first = [Reading.{ at: n }, Reading.{ at: n + 1 }]
+        \\    second = [Reading.{ at: n + 2 }, Reading.{ at: n + 3 }]
+        \\    echo!(if same(first, second) { "same" } else { "different" })
+        \\    Ok({})
+        \\}
+    , .{ .kept = &.{"close"} });
+}
