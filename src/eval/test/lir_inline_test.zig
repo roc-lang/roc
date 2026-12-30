@@ -6074,22 +6074,25 @@ fn containsJumpTo(
     return false;
 }
 
-fn findSingleLoopJoin(
+/// Every loop in `body`: more than one when the compiler made versions of a
+/// loop.
+fn findLoopJoins(
+    allocator: Allocator,
     store: *lir.LirStore,
     body: LIR.CFStmtId,
-) TestError!@FieldType(LIR.CFStmt, "join") {
+) TestError![]@FieldType(LIR.CFStmt, "join") {
     var walk = try lir.BodyClone.ReachableStmts.init(store, body);
     defer walk.deinit();
 
-    var found: ?@FieldType(LIR.CFStmt, "join") = null;
+    var loops = std.ArrayList(@FieldType(LIR.CFStmt, "join")).empty;
+    errdefer loops.deinit(allocator);
     while (try walk.next()) |stmt_id| {
         const stmt = store.getCFStmt(stmt_id);
         if (stmt != .join) continue;
-        if (!try containsJumpTo(store, stmt.join.body, stmt.join.id)) continue;
-        if (found != null) return error.TestUnexpectedResult;
-        found = stmt.join;
+        if (try containsJumpTo(store, stmt.join.body, stmt.join.id)) try loops.append(allocator, stmt.join);
     }
-    return found orelse error.TestUnexpectedResult;
+    if (loops.items.len == 0) return error.TestUnexpectedResult;
+    return loops.toOwnedSlice(allocator);
 }
 
 const PerElementConstructionSummary = struct {
@@ -6106,11 +6109,16 @@ fn perElementConstructionSummary(
 ) TestError!PerElementConstructionSummary {
     const store = &lowered.lir_result.store;
     const root_body = store.getProcSpecImmediate(try rootProc(lowered)).body.get() orelse return error.MissingRootProcedure;
-    const loop = try findSingleLoopJoin(store, root_body);
+    const loops = try findLoopJoins(allocator, store, root_body);
+    defer allocator.free(loops);
 
     var bodies = std.ArrayList(LIR.CFStmtId).empty;
     defer bodies.deinit(allocator);
-    try bodies.append(allocator, loop.body);
+    for (loops) |loop| try bodies.append(allocator, loop.body);
+
+    // A loop inside another is in both bodies.
+    var counted = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer counted.deinit();
 
     var visited_procs = collections.DenseMap(LIR.LirProcSpecId, void).init(allocator);
     defer visited_procs.deinit();
@@ -6120,6 +6128,7 @@ fn perElementConstructionSummary(
         var walk = try lir.BodyClone.ReachableStmts.init(store, body);
         defer walk.deinit();
         while (try walk.next()) |stmt_id| {
+            if ((try counted.getOrPut(stmt_id)).found_existing) continue;
             const stmt = store.getCFStmt(stmt_id);
             if (stmt == .assign_struct) summary.struct_assign_count += 1;
             if (stmt == .assign_tag) {
@@ -6143,20 +6152,23 @@ fn perElementConstructionSummary(
     return summary;
 }
 
-fn loopCarriedWrapperCount(lowered: *lir.CheckedPipeline.LoweredProgram) TestError!usize {
+fn loopCarriedWrapperCount(allocator: Allocator, lowered: *lir.CheckedPipeline.LoweredProgram) TestError!usize {
     const store = &lowered.lir_result.store;
     const layouts = &lowered.lir_result.layouts;
     const root_body = store.getProcSpecImmediate(try rootProc(lowered)).body.get() orelse return error.MissingRootProcedure;
-    const loop = try findSingleLoopJoin(store, root_body);
-    const params = store.getLocalSpan(loop.params);
+    const loops = try findLoopJoins(allocator, store, root_body);
+    defer allocator.free(loops);
     var count: usize = 0;
-    for (0..params.len) |index| {
-        const param_layout = layouts.getLayout(store.getLocal(GuardedList.at(params, index)).layout_idx);
-        if (param_layout.tag == .struct_ or param_layout.tag == .closure) {
-            count += 1;
-        } else if (param_layout.tag == .tag_union) {
-            const info = layouts.getTagUnionInfo(param_layout);
-            if (info.variants.len == 1) count += 1;
+    for (loops) |loop| {
+        const params = store.getLocalSpan(loop.params);
+        for (0..params.len) |index| {
+            const param_layout = layouts.getLayout(store.getLocal(GuardedList.at(params, index)).layout_idx);
+            if (param_layout.tag == .struct_ or param_layout.tag == .closure) {
+                count += 1;
+            } else if (param_layout.tag == .tag_union) {
+                const info = layouts.getTagUnionInfo(param_layout);
+                if (info.variants.len == 1) count += 1;
+            }
         }
     }
     return count;
@@ -6751,7 +6763,7 @@ test "issue 10991 optimized loops do not rebuild their iterators every element" 
         if (case.counted_loop) {
             const constructions = try perElementConstructionSummary(allocator, &optimized.lowered);
             try std.testing.expectEqual(@as(usize, 0), constructions.single_variant_tag_assign_count);
-            try std.testing.expectEqual(@as(usize, 0), try loopCarriedWrapperCount(&optimized.lowered));
+            try std.testing.expectEqual(@as(usize, 0), try loopCarriedWrapperCount(allocator, &optimized.lowered));
         }
         try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.custom"));
 
@@ -6762,7 +6774,7 @@ test "issue 10991 optimized loops do not rebuild their iterators every element" 
         if (case.counted_loop) {
             const constructions = try perElementConstructionSummary(allocator, &ordinary.lowered);
             try std.testing.expectEqual(@as(usize, 1), constructions.single_variant_tag_assign_count);
-            try std.testing.expectEqual(@as(usize, 1), try loopCarriedWrapperCount(&ordinary.lowered));
+            try std.testing.expectEqual(@as(usize, 1), try loopCarriedWrapperCount(allocator, &ordinary.lowered));
         }
     }
 }
