@@ -6,6 +6,9 @@ Main := [].{
     # A recursive nominal whose own record stores its recursive fields in
     # boxes, while the larger record holding them stores them inline.
     Tree := [Leaf, Node({ left : Tree, right : Tree })]
+
+    # A nominal whose backing extends its argument.
+    Bag(r) := { tag : Str, ..r }
 }
 
 items_of = |r| r.items
@@ -18,7 +21,20 @@ strip = |{ value: _, ..rest }| rest
 
 push = |r, x| { ..r, items: r.items.append(x) }
 
-push_rest = |{ items, ..rest }, x| { ..rest, items: items.append(x) }
+push_rest = |{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }
+
+without_items = |{ items: _, ..rest }| rest
+
+recount = |f, r| { ..f(r), count: r.count + r.items.len() }
+
+swap = |{ a, ..x }, { b, ..y }| ({ ..x, b: b + a }, { ..y, a: a + b })
+
+untag = |Main.Bag.{ tag, ..rest }| (tag, rest)
+
+strips : r -> List({ items : U64, ..r } -> r)
+strips = |_| [|{ items: _, ..rest }| rest]
+
+count_strips = |{ n: _, ..rest }| strips(rest).len()
 
 same : { ..a } -> { ..a }
 same = |r| r
@@ -75,4 +91,27 @@ expect {
 # A row naming no fields over the empty record.
 expect {
     same({}) == {} and same({ items: ["kept"] }).items == ["kept"]
+}
+
+# A rest a function value returns is updated with a field left in it.
+expect {
+    r = { count: 7.U64, items: ["kept"] }
+    recount(without_items, r) == { count: 8 } and r.items == ["kept"]
+}
+
+# Each rest is updated with the field the other pattern takes out.
+expect {
+    (p, q) = swap({ a: 1.U64, b: 2.U64 }, { a: 3.U64, b: 4.U64 })
+    p == { b: 5 } and q == { a: 5 }
+}
+
+# A nominal's rest is the record its argument names.
+expect {
+    untag(Main.Bag.{ tag: "a long heap allocated tag string", count: 7.U64 }) == ("a long heap allocated tag string", { count: 7 })
+}
+
+# The functions in the list take a record with a second `items`, which no value
+# has, so they compile and nothing calls them.
+expect {
+    count_strips({ n: 1.U64, items: 3.U64 }) == 1 and count_strips({ n: 1.U64, items: "three" }) == 1
 }
