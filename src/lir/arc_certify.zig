@@ -86,7 +86,7 @@
 //! Termination and re-walk bound: a group's partition strictly refines at
 //! most (relevant locals - 1) times, each conditional cell's
 //! may-already-released fact changes from false to true at most once, each
-//! name's known variant is dropped at most once, each active discriminant
+//! name's possible variants grow at most once per variant, each active discriminant
 //! association is dropped at most once, each name's lender
 //! conjunction grows at most (relevant locals - 1) times, and an immortal
 //! value's balance only falls until a mortal value takes its place. A group is
@@ -1148,13 +1148,14 @@ const State = struct {
     /// carrying outcome-conditioned ownership.
     outcome_discriminants: ArcSnapshot(ValueId, no_value),
     outcome_discriminant_count: usize = 0,
-    /// Discriminant each tag-union container value is proven to hold on this
-    /// exact path: reading a variant's payload proves it, and a discriminant
-    /// switch arm refines it. A dismantled union's residual release dispatches
-    /// on its discriminant, and this is what makes that dispatch certifiable:
-    /// on the path that took the variant's fields, the arms for other
-    /// variants and the whole-release default are infeasible.
-    known_variants: ArcSnapshot(collections.OptionalU32, .none),
+    /// Variants each tag-union container value may hold on this path:
+    /// reading a variant's payload proves that one, and a discriminant switch
+    /// edge rules out the variants it does not select. A dismantled union's
+    /// residual release dispatches on its discriminant, and this is what makes
+    /// that dispatch certifiable: on the path that took the variant's fields,
+    /// the arms for other variants and the whole-release default are
+    /// infeasible, and on every other path the taken variant's arm is.
+    possible_variants: ArcSnapshot(VariantSet, .any),
     /// Scalar discriminant locals read from a tag-union container value on
     /// this path, so a switch on one refines that container's variant.
     variant_discriminants: ArcSnapshot(ValueId, no_value),
@@ -1205,7 +1206,7 @@ const State = struct {
             .claims = ArcSnapshot(ClaimSet, .{}).init(proc_local_count),
             .repeat_claims = ArcSnapshot(?*const RepeatClaims, null).init(proc_local_count),
             .outcome_discriminants = ArcSnapshot(ValueId, no_value).init(local_dense.len),
-            .known_variants = ArcSnapshot(collections.OptionalU32, .none).init(proc_local_count),
+            .possible_variants = ArcSnapshot(VariantSet, .any).init(proc_local_count),
             .variant_discriminants = ArcSnapshot(ValueId, no_value).init(local_dense.len),
             .result_discriminant = .none,
             .result_witness = null,
@@ -1239,12 +1240,12 @@ const State = struct {
         }
     }
 
-    fn knownVariant(self: *const State, value: ValueId) ?u32 {
-        return self.known_variants.get(value).get();
+    fn possibleVariants(self: *const State, value: ValueId) VariantSet {
+        return self.possible_variants.get(value);
     }
 
-    fn setKnownVariant(self: *State, value: ValueId, variant: u32) Allocator.Error!void {
-        try self.put(&self.known_variants, value, collections.OptionalU32.some(variant));
+    fn setPossibleVariants(self: *State, value: ValueId, variants: VariantSet) Allocator.Error!void {
+        if (self.possibleVariants(value) != variants) try self.put(&self.possible_variants, value, variants);
     }
 
     fn variantDiscriminant(self: *const State, local: LIR.LocalId) ?ValueId {
@@ -1411,14 +1412,18 @@ test "forked state preserves independent tag-union variant witnesses" {
     var last_liveness: u64 = 0;
     var source = try State.init(arena.allocator(), &[_]collections.OptionalU32{.some(0)}, 2, &last_liveness);
     const value: ValueId = 1;
-    try source.setKnownVariant(value, 1);
+    var sets: VariantSets = .{};
+    defer sets.deinit(testing.allocator);
+    const one = try sets.only(testing.allocator, 1);
+    const two = try sets.only(testing.allocator, 2);
+    try source.setPossibleVariants(value, one);
     try source.put(&source.variant_discriminants, @backingInt(discriminant), value);
     var forked = try source.clone();
-    try forked.setKnownVariant(value, 2);
+    try forked.setPossibleVariants(value, two);
     try forked.put(&forked.variant_discriminants, @backingInt(discriminant), no_value);
 
-    try testing.expectEqual(@as(?u32, 1), source.knownVariant(value));
-    try testing.expectEqual(@as(?u32, 2), forked.knownVariant(value));
+    try testing.expectEqual(one, source.possibleVariants(value));
+    try testing.expectEqual(two, forked.possibleVariants(value));
     try testing.expectEqual(@as(?ValueId, value), source.variantDiscriminant(discriminant));
     try testing.expectEqual(@as(?ValueId, null), forked.variantDiscriminant(discriminant));
 }
@@ -1653,12 +1658,12 @@ const LocalSummary = struct {
     /// For owned locals: fields further units of the value gave away
     /// (`RepeatClaims`). Set identically on every member of the alias set.
     repeat_claims: ?*const RepeatClaims = null,
-    /// Discriminant the value is proven to hold on every represented path, if
-    /// any. Joins meet it: paths that disagree forget the variant
-    /// rather than walking separately. That loses nothing a residual dispatch
-    /// needs, because a path that took a variant's fields carries claims, and
-    /// claims already keep such paths in their own group.
-    known_variant: collections.OptionalU32 = .none,
+    /// Variants the value may hold on some represented path. Joins unite
+    /// them rather than walking separately. That loses nothing a residual
+    /// dispatch needs: a path that took a variant's fields carries claims,
+    /// which keep it in a group of its own, and a union of paths that each
+    /// rule the taken variant out rules it out too.
+    possible_variants: VariantSet = .any,
 };
 
 const unbound_summary = LocalSummary{ .class = .unbound, .repr = 0, .balance = 0, .condition = .none, .condition_mask = 0 };
@@ -1666,7 +1671,7 @@ const unbound_summary = LocalSummary{ .class = .unbound, .repr = 0, .balance = 0
 /// Association between a scalar discriminant local and the summarized
 /// tag-union container whose discriminant it holds. Carried in join and
 /// memo summaries so a later switch on the discriminant local still knows
-/// which container's `known_variant` it tests and refines.
+/// which container's `possible_variants` it tests and refines.
 const VariantDiscriminantSummary = struct {
     /// Raw `LocalId` of the scalar discriminant local.
     local: u32,
@@ -1862,6 +1867,82 @@ const MemoEntry = struct {
 };
 
 const ScalarFact = struct { value: u32, from_variant: bool };
+
+/// The variants a tag-union value may hold, as a set interned in
+/// `VariantSets`: equal sets are one id. `any` rules nothing out.
+const VariantSet = enum(u32) { any, _ };
+
+/// Interned nonempty sets of tag-union variants, each a sorted slice.
+const VariantSets = struct {
+    /// A set's position is its id minus one, after `VariantSet.any`.
+    sets: std.ArrayHashMapUnmanaged([]const u32, void, Context, true) = .empty,
+    scratch: std.ArrayList(u32) = .empty,
+
+    const Context = struct {
+        pub fn hash(_: Context, set: []const u32) u32 {
+            return @truncate(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(set)));
+        }
+        pub fn eql(_: Context, a: []const u32, b: []const u32, _: usize) bool {
+            return std.mem.eql(u32, a, b);
+        }
+    };
+
+    fn deinit(self: *VariantSets, allocator: Allocator) void {
+        for (self.sets.keys()) |set| allocator.free(set);
+        self.sets.deinit(allocator);
+        self.scratch.deinit(allocator);
+    }
+
+    /// The variants of `set`, or null when it rules none out.
+    fn members(self: *const VariantSets, set: VariantSet) ?[]const u32 {
+        return if (set == .any) null else self.sets.keys()[@backingInt(set) - 1];
+    }
+
+    fn contains(self: *const VariantSets, set: VariantSet, variant: u64) bool {
+        const listed = self.members(set) orelse return true;
+        const narrow = std.math.cast(u32, variant) orelse return false;
+        return std.mem.findScalar(u32, listed, narrow) != null;
+    }
+
+    /// The one variant `set` allows, when it allows exactly one.
+    fn sole(self: *const VariantSets, set: VariantSet) ?u32 {
+        const listed = self.members(set) orelse return null;
+        return if (listed.len == 1) listed[0] else null;
+    }
+
+    fn intern(self: *VariantSets, allocator: Allocator, sorted: []const u32) Allocator.Error!VariantSet {
+        std.debug.assert(sorted.len != 0);
+        const index = self.sets.getIndex(sorted) orelse blk: {
+            const owned = try allocator.dupe(u32, sorted);
+            errdefer allocator.free(owned);
+            try self.sets.putNoClobber(allocator, owned, {});
+            break :blk self.sets.count() - 1;
+        };
+        return @fromBackingInt(@intCast(index + 1));
+    }
+
+    fn only(self: *VariantSets, allocator: Allocator, variant: u32) Allocator.Error!VariantSet {
+        return self.intern(allocator, &.{variant});
+    }
+
+    fn unite(self: *VariantSets, allocator: Allocator, a: VariantSet, b: VariantSet) Allocator.Error!VariantSet {
+        if (a == b) return a;
+        const left = self.members(a) orelse return .any;
+        const right = self.members(b) orelse return .any;
+        self.scratch.clearRetainingCapacity();
+        try self.scratch.ensureTotalCapacity(allocator, left.len + right.len);
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < left.len or j < right.len) {
+            const take_left = j == right.len or (i < left.len and left[i] <= right[j]);
+            const variant = if (take_left) left[i] else right[j];
+            if (i < left.len and left[i] == variant) i += 1;
+            if (j < right.len and right[j] == variant) j += 1;
+            self.scratch.appendAssumeCapacity(variant);
+        }
+        return self.intern(allocator, self.scratch.items);
+    }
+};
 const ScalarFacts = collections.DenseMapUnmanaged(LIR.LocalId, ScalarFact);
 
 const WorkItem = union(enum) {
@@ -2076,6 +2157,7 @@ const Certifier = struct {
     summary_scratch: std.ArrayList(LocalSummary) = .empty,
     variant_discriminant_summary_scratch: std.ArrayList(VariantDiscriminantSummary) = .empty,
     variant_discriminant_meet_scratch: std.ArrayList(VariantDiscriminantSummary) = .empty,
+    variant_sets: VariantSets = .{},
     align_left_scratch: std.ArrayList(LocalSummary) = .empty,
     align_right_scratch: std.ArrayList(LocalSummary) = .empty,
     solve_left_scratch: std.ArrayList(LocalSummary) = .empty,
@@ -2263,6 +2345,7 @@ const Certifier = struct {
         self.summary_scratch.deinit(self.allocator);
         self.variant_discriminant_summary_scratch.deinit(self.allocator);
         self.variant_discriminant_meet_scratch.deinit(self.allocator);
+        self.variant_sets.deinit(self.allocator);
         self.align_left_scratch.deinit(self.allocator);
         self.align_right_scratch.deinit(self.allocator);
         self.solve_left_scratch.deinit(self.allocator);
@@ -3518,7 +3601,7 @@ const Certifier = struct {
             summary.maybe_uninitialized_unresolved = state.maybeUninitializedIsUnresolved(dense);
             summary.maybe_uninitialized_released = state.maybeUninitializedMayBeReleased(dense);
             if (summary.class != .unbound) {
-                if (state.knownVariant(value)) |known| summary.known_variant = .some(known);
+                summary.possible_variants = state.possibleVariants(value);
             }
             try self.summary_index_scratch.put(dense, @intCast(self.summary_scratch.items.len));
             try self.summary_scratch.append(self.allocator, summary);
@@ -3902,7 +3985,7 @@ const Certifier = struct {
             hasher.update(std.mem.asBytes(&entry.condition_mask));
             entry.claims.hashInto(&hasher);
             RepeatClaims.hashInto(entry.repeat_claims, &hasher);
-            hasher.update(std.mem.asBytes(&entry.known_variant));
+            hasher.update(std.mem.asBytes(&entry.possible_variants));
         }
         const vd_count: u32 = @intCast(summary.variant_discriminants.len);
         hasher.update(std.mem.asBytes(&vd_count));
@@ -3945,7 +4028,7 @@ const Certifier = struct {
             if (entry.immortal) self.values.items[value].immortal = true;
             if (!entry.claims.isEmpty()) try state.setClaims(value, entry.claims);
             if (entry.repeat_claims != null) try state.setRepeatClaims(value, entry.repeat_claims);
-            if (entry.known_variant.get()) |known| try state.setKnownVariant(value, known);
+            try state.setPossibleVariants(value, entry.possible_variants);
         }
 
         for (summary.locals) |entry| {
@@ -4266,8 +4349,8 @@ const Certifier = struct {
         /// The summary is subsumed: same partition, same balances.
         unchanged,
         /// The group's partition was refined (and balances re-attributed), a
-        /// conditional cell gained a may-already-released fact, a known
-        /// variant or discriminant association was dropped, an immortal
+        /// conditional cell gained a may-already-released fact, a possible
+        /// variant was added, a discriminant association was dropped, an immortal
         /// value's balance fell or gave way to a mortal one, or a lender
         /// conjunction grew. The body must be re-walked under the stricter
         /// state. Each of these moves one name strictly down a finite chain.
@@ -4327,10 +4410,7 @@ const Certifier = struct {
                     entry.maybe_uninitialized_released = true;
                     changed = true;
                 }
-                if (entry.known_variant != .none and entry.known_variant != arriving.known_variant) {
-                    entry.known_variant = .none;
-                    changed = true;
-                }
+                if (try self.unitePossibleVariants(entry, arriving)) changed = true;
                 if (lendersDisagree(entry.*, arriving) and try self.joinLenders(entry, arriving)) {
                     changed = true;
                 }
@@ -4377,10 +4457,7 @@ const Certifier = struct {
                 entry.maybe_uninitialized_released = true;
                 changed = true;
             }
-            if (entry.known_variant != .none and entry.known_variant != arriving.known_variant) {
-                entry.known_variant = .none;
-                changed = true;
-            }
+            if (try self.unitePossibleVariants(entry, arriving)) changed = true;
             if (entry.class == .unbound) continue;
             if (meetImmortal(entry, arriving)) changed = true;
             const representative = meet_repr[position];
@@ -4401,6 +4478,22 @@ const Certifier = struct {
         if (!changed and !vd_changed) return .unchanged;
         try self.commitGroupSummary(group, g, vd_changed);
         return .refined;
+    }
+
+    /// Adds the variants `arriving` may hold to `entry`'s. Returns whether
+    /// that added any.
+    fn unitePossibleVariants(self: *Certifier, entry: *LocalSummary, arriving: LocalSummary) Allocator.Error!bool {
+        if (entry.possible_variants == .any or entry.possible_variants == arriving.possible_variants) return false;
+        var united = try self.variant_sets.unite(self.allocator, entry.possible_variants, arriving.possible_variants);
+        // Naming every variant rules none out.
+        if (self.variant_sets.members(united)) |listed| {
+            if (self.tagUnionVariantCount(self.proc_locals.items[entry.dense])) |count| {
+                if (listed.len == count) united = .any;
+            }
+        }
+        if (united == entry.possible_variants) return false;
+        entry.possible_variants = united;
+        return true;
     }
 
     fn meetVariantDiscriminantsSamePartition(
@@ -5492,7 +5585,7 @@ const Certifier = struct {
             summary.maybe_uninitialized_unresolved = condition_unresolved and !declared_by_target;
             summary.maybe_uninitialized_released = condition_released and !declared_by_target;
             if (summary.class != .unbound) {
-                if (state.knownVariant(value)) |known| summary.known_variant = .some(known);
+                summary.possible_variants = state.possibleVariants(value);
             }
             try self.summary_index_scratch.put(dense, @intCast(self.summary_scratch.items.len));
             try self.summary_scratch.append(self.allocator, summary);
@@ -6134,7 +6227,7 @@ const Certifier = struct {
             if (!claims.isEmpty()) try target.setClaims(value, claims);
             const repeat = source.repeatClaimsOf(value);
             if (repeat != null) try target.setRepeatClaims(value, repeat);
-            if (source.knownVariant(value)) |known| try target.setKnownVariant(value, known);
+            try target.setPossibleVariants(value, source.possibleVariants(value));
             const info = self.values.items[value];
             try self.value_reach_stack.appendSlice(self.allocator, info.lenders);
             // A borrowed selection may keep a nonlocal lender across a
@@ -6351,7 +6444,7 @@ const Certifier = struct {
             .assign_ref => |s| switch (s.op.kind) {
                 .local => self.scalarOf(s.op.source),
                 .discriminant => if (self.isRc(s.op.source))
-                    .{ .value = state.knownVariant(state.valueOf(s.op.source)) orelse return null, .from_variant = true }
+                    .{ .value = self.variant_sets.sole(state.possibleVariants(state.valueOf(s.op.source))) orelse return null, .from_variant = true }
                 else
                     null,
                 .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => null,
@@ -6413,7 +6506,7 @@ const Certifier = struct {
                     try state.setVariantDiscriminant(target, source orelse no_value);
                 }
             }
-            if (state.known_variants.root != null) {
+            if (state.possible_variants.root != null) {
                 if (body_clone.writtenLocal(stmt.*)) |target| {
                     if (self.scalarResult(&state, stmt.*)) |fact| {
                         try self.segment_scalars.put(self.allocator, target, fact);
@@ -6600,7 +6693,7 @@ const Certifier = struct {
                     // A constructor is as strong a witness as a switch arm.
                     // Track the value (not the local) so copies see the same
                     // fact and a redefinition cannot change an old alias.
-                    if (self.isRc(assign.target)) try state.setKnownVariant(state.valueOf(assign.target), assign.discriminant);
+                    if (self.isRc(assign.target)) try state.setPossibleVariants(state.valueOf(assign.target), try self.variant_sets.only(self.allocator, assign.discriminant));
                     cursor = assign.next;
                 },
                 .store_struct => |assign| {
@@ -6749,29 +6842,24 @@ const Certifier = struct {
                         if (self.values.items[result].call_refinement == cursor) result else null
                     else
                         null;
-                    // A switch on a container's discriminant: arms for other
-                    // variants are infeasible once the variant is proven, and
-                    // an arm proves its variant where nothing did before.
+                    // A switch on a container's discriminant: arms for
+                    // variants it cannot hold are infeasible, an arm proves
+                    // its variant, and the default edge rules out every
+                    // variant with an arm.
                     const variant_container = state.variantDiscriminant(switch_stmt.cond);
-                    const known_variant: ?u32 = if (variant_container) |container| state.knownVariant(container) else blk: {
-                        const fact = self.scalarOf(switch_stmt.cond) orelse break :blk null;
-                        break :blk if (fact.from_variant) fact.value else null;
+                    const possible: VariantSet = if (variant_container) |container| state.possibleVariants(container) else blk: {
+                        const fact = self.scalarOf(switch_stmt.cond) orelse break :blk .any;
+                        break :blk if (fact.from_variant) try self.variant_sets.only(self.allocator, fact.value) else .any;
                     };
-                    var known_is_listed = false;
                     for (0..GuardedList.borrowLen(branches)) |branch_index| {
                         const branch = GuardedList.at(branches, branch_index);
-                        if (known_variant) |known| {
-                            if (branch.value != known) continue;
-                            known_is_listed = true;
-                        }
+                        if (!self.variant_sets.contains(possible, branch.value)) continue;
                         var branch_state = try state.clone();
                         errdefer branch_state.deinit();
                         branch_state.clearOutcomeDiscriminants();
                         if (variant_container) |container| {
-                            // A known variant is stored as an `OptionalU32`,
-                            // which holds the variant plus one.
-                            if (known_variant == null and std.math.cast(u32, branch.value +| 1) != null) {
-                                try branch_state.setKnownVariant(container, @intCast(branch.value));
+                            if (std.math.cast(u32, branch.value)) |variant| {
+                                try branch_state.setPossibleVariants(container, try self.variant_sets.only(self.allocator, variant));
                             }
                         }
                         if (outcome_result) |result| {
@@ -6781,16 +6869,11 @@ const Certifier = struct {
                         }
                         try self.appendBranch(work, segment, branch.body, branch_state);
                     }
-                    if (!known_is_listed) {
+                    if (try self.defaultVariants(variant_container, possible, branches)) |remaining| {
                         var default_state = try state.clone();
                         errdefer default_state.deinit();
                         default_state.clearOutcomeDiscriminants();
-                        if (variant_container) |container| {
-                            if (known_variant == null) {
-                                if (try self.soleDefaultVariant(container, branches)) |variant|
-                                    try default_state.setKnownVariant(container, variant);
-                            }
-                        }
+                        if (variant_container) |container| try default_state.setPossibleVariants(container, remaining);
                         if (outcome_result) |result| {
                             if (self.defaultCallOutcomeMask(result, branches)) |mask| {
                                 try self.restoreCallOutcome(&default_state, result, mask);
@@ -7141,41 +7224,64 @@ const Certifier = struct {
         info.payload_in_box = in_box;
     }
 
-    /// A default edge proves a variant when the explicit arms name every
-    /// other discriminant. In particular a later residual-release switch
-    /// must not inspect a payload whose arm was already ruled out.
-    fn soleDefaultVariant(self: *Certifier, value: ValueId, branches: anytype) Allocator.Error!?u32 {
-        const layout = self.layouts.getLayout(self.store.getLocal(self.values.items[value].origin).layout_idx);
-        if (layout.tag != .tag_union) return null;
-        const n = self.layouts.getTagUnionInfo(layout).variants.len;
-        if (n == 0 or branches.len != n - 1) return null;
-        if (n == 2) {
-            const arm = GuardedList.at(branches, 0).value;
-            return if (arm < 2) @intCast(1 - arm) else null;
-        }
-        var remaining = try std.DynamicBitSetUnmanaged.initFull(self.allocator, n);
+    /// The variants left for a switch's default edge once its arms have named
+    /// theirs, or null when none is and the edge is infeasible. `possible` is
+    /// what the discriminant's container may hold at the switch. In particular
+    /// a later residual-release switch must not inspect a payload whose arm
+    /// was already ruled out.
+    fn defaultVariants(
+        self: *Certifier,
+        container: ?ValueId,
+        possible: VariantSet,
+        branches: anytype,
+    ) Allocator.Error!?VariantSet {
+        const count = if (self.variant_sets.members(possible)) |listed|
+            listed[listed.len - 1] + 1
+        else
+            self.tagUnionVariantCount(self.values.items[container orelse return .any].origin) orelse return .any;
+        var remaining = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, count);
         defer remaining.deinit(self.allocator);
-        for (0..branches.len) |i| {
-            const arm = GuardedList.at(branches, i).value;
-            if (arm >= n or !remaining.isSet(@intCast(arm))) return null;
-            remaining.unset(@intCast(arm));
+        if (self.variant_sets.members(possible)) |listed| {
+            for (listed) |variant| remaining.set(variant);
+        } else {
+            remaining.setRangeValue(.{ .start = 0, .end = count }, true);
         }
-        return @intCast(remaining.findFirstSet().?);
+        for (0..GuardedList.borrowLen(branches)) |index| {
+            const arm = GuardedList.at(branches, index).value;
+            if (arm < count) remaining.unset(@intCast(arm));
+        }
+        var listed = std.ArrayList(u32).empty;
+        defer listed.deinit(self.allocator);
+        var iter = remaining.iterator(.{});
+        while (iter.next()) |variant| try listed.append(self.allocator, @intCast(variant));
+        if (listed.items.len == 0) return null;
+        if (possible == .any and listed.items.len == count) return .any;
+        return try self.variant_sets.intern(self.allocator, listed.items);
+    }
+
+    /// How many variants `local`'s layout has, when it is a tag union with any.
+    fn tagUnionVariantCount(self: *const Certifier, local: LIR.LocalId) ?u32 {
+        const layout = self.layouts.getLayout(self.store.getLocal(local).layout_idx);
+        if (layout.tag != .tag_union) return null;
+        const count = self.layouts.getTagUnionInfo(layout).variants.len;
+        return if (count == 0) null else @intCast(count);
     }
 
     /// Reading a variant's payload proves the tag union `value` holds that
     /// variant on this path; anything else is already undefined.
     fn recordPayloadVariant(self: *Certifier, state: *State, value: ValueId, discriminant: u32) CertifyError!void {
-        if (state.knownVariant(value)) |known| {
-            if (known != discriminant) {
-                return self.fail(
-                    "payload read of discriminant {d} on a value proven to hold discriminant {d}",
-                    .{ discriminant, known },
-                );
-            }
-        } else {
-            try state.setKnownVariant(value, discriminant);
+        const possible = state.possibleVariants(value);
+        if (!self.variant_sets.contains(possible, discriminant)) {
+            if (self.variant_sets.sole(possible)) |known| return self.fail(
+                "payload read of discriminant {d} on a value proven to hold discriminant {d}",
+                .{ discriminant, known },
+            );
+            return self.fail(
+                "payload read of discriminant {d} on a value proven not to hold it",
+                .{discriminant},
+            );
         }
+        try state.setPossibleVariants(value, try self.variant_sets.only(self.allocator, discriminant));
     }
 
     /// Whether `shell`, already validated against `layout_idx` by
@@ -13479,6 +13585,28 @@ fn certifyKnownVariantJoin(entry_variants: []const u32) CertifyError!void {
 
 test "certify known variant prunes a join body's infeasible arm" {
     try certifyKnownVariantJoin(&.{1});
+}
+
+test "certify variants met at a join prune the arm none of them can take" {
+    try certifyKnownVariantJoin(&.{ 1, 2 });
+    try certifyKnownVariantJoin(&.{ 2, 1 });
+    try testing.expectError(error.Certification, certifyKnownVariantJoin(&.{ 1, 2, 0 }));
+}
+
+test "variant sets hold each set once and unite by member" {
+    const gpa = testing.allocator;
+    var sets: VariantSets = .{};
+    defer sets.deinit(gpa);
+    const one = try sets.only(gpa, 1);
+    const four = try sets.only(gpa, 4);
+    const both = try sets.unite(gpa, four, one);
+    try testing.expectEqualSlices(u32, &.{ 1, 4 }, sets.members(both).?);
+    try testing.expectEqual(both, try sets.unite(gpa, one, both));
+    try testing.expectEqual(one, try sets.only(gpa, 1));
+    try testing.expectEqual(VariantSet.any, try sets.unite(gpa, both, .any));
+    try testing.expect(sets.contains(both, 4) and !sets.contains(both, 2) and sets.contains(.any, 2));
+    try testing.expectEqual(@as(?u32, 4), sets.sole(four));
+    try testing.expectEqual(@as(?u32, null), sets.sole(both));
 }
 
 test "issue 13304 certify reads the constructed variant after a switch on its alias" {

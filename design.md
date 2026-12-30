@@ -33865,7 +33865,7 @@ representation, not a live unit: a scalar field of a struct, or a scalar
 payload of an ordinary inline tag union, stays readable after every
 refcounted slot has left (derived equality of `[Leaf, Node(Tree, U64)]` takes
 and releases the child's recursion box, then reads the `U64`). Such a tag
-payload read still proves its variant against the value's known variant, and
+payload read still proves its variant against the variants the value may hold, and
 no payload, scalar or not, is read through a residual-shell tag union view.
 Path states keep the first word inline and share sparse
 persistent words for higher indices; forks and outcome-restitution receipts retain
@@ -34601,15 +34601,15 @@ Constructing a tag establishes the runtime discriminant on the tracked value;
 copying the value preserves that evidence without tying it to either local.
 Reading a variant's payload proves the container holds it (anything else is
 already undefined), and a switch arm on a discriminant read of that container
-proves the arm's variant where nothing did before. A default edge proves
-the sole remaining variant when the other discriminants are all listed.
-Arms a proven variant
-excludes are not walked: they cannot describe any runtime value, which is
+proves the arm's variant. A default edge rules out every variant with an arm.
+The knowledge is the set of variants the value may still hold, and arms outside
+it are not walked: they cannot describe any runtime value, which is
 exactly what lets the residual switch's default arm hold a whole release on a
-path whose container is fully claimed. Joins meet the knowledge rather than
-splitting on it—paths that disagree forget the variant—which loses nothing
-the dispatch needs, because a path that took a variant's fields carries
-claims, and claims already keep such paths in a group of their own.
+path whose container is fully claimed, and its taken variant's arm hold no
+release on a path that never took that variant. Joins unite the sets rather
+than splitting on them, which loses nothing the dispatch needs: a path that
+took a variant's fields carries claims, which keep it in a group of its own,
+and paths that each rule the taken variant out still rule it out together.
 Variant witnesses and discriminant-to-container relations use the same persistent
 proc-local snapshots as the rest of the certifier state, so a branch refinement
 changes only that branch while unchanged witness entries remain shared.
@@ -34756,14 +34756,14 @@ against the borrow typing rules:
   uninitialized edge removes its possible unit and binding. Presence
   conditions never survive an edge that has proved them true, so independent
   tests do not accumulate stale mode dimensions at later joins
-- proven tag-union variants (`known_variant`) and scalar discriminant
-  associations (`variant_discriminants`, mapping each discriminant local to
-  its container's alias-class representative) are carried in join and memo
-  summaries and met by intersection across incoming jumps—translating
-  container representatives through the refined must-alias partition and
-  dropping entries whose paths disagree—so a join body switching on a
-  discriminant computed before the join still prunes infeasible arms of a
-  proven variant; inner-join arrival frames preserve discriminant
+- the variants a tag union may hold (`possible_variants`) and scalar
+  discriminant associations (`variant_discriminants`, mapping each discriminant
+  local to its container's alias-class representative) are carried in join and
+  memo summaries. Incoming jumps unite the variants and intersect the
+  associations—translating container representatives through the refined
+  must-alias partition and dropping entries whose paths disagree—so a join
+  body switching on a discriminant computed before the join still prunes the
+  arms no incoming path can take; inner-join arrival frames preserve discriminant
   associations of frame containers whose discriminant local is not written
   inside the inner region
 - every call site satisfies the callee variant's signature, and every pinned
