@@ -14,10 +14,11 @@
 //! value in between. A join parameter is written on every edge into its join,
 //! so an alias of one is a snapshot: it is forwarded only when nothing reads
 //! it after a write of the parameter, and only where the parameter has another
-//! name or read for ARC to tell apart from it. A join only one jump enters
-//! merges nothing: a parameter one statement gives its value is no parameter of
-//! it but that statement's definition, and an alias if the statement moves
-//! another value in. Runs in every mode, after
+//! name or read for ARC to tell apart from it. A parameter only one
+//! statement ever gives a value, as when one path enters its join or a loop
+//! hands it on unchanged, merges nothing: it is no parameter but that
+//! statement's definition, and an alias if the statement moves another value
+//! in. Runs in every mode, after
 //! `ScopedGvn` where that runs, which leaves join parameters' aliases alone.
 
 const std = @import("std");
@@ -50,8 +51,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         .layouts = layouts,
         .writes = writes,
         .snapshot_reads = .init(allocator),
-        .entries = .init(allocator),
-        .sole_params = .init(allocator),
+        .param_writes = .init(allocator),
         .sources = .init(allocator),
         .deleted = .init(allocator),
     };
@@ -88,11 +88,10 @@ const Pass = struct {
     snapshots: std.ArrayList(CFStmtId) = .empty,
     /// How often each such source is read.
     snapshot_reads: collections.DenseMap(LocalId, u32),
-    /// The joins of the current procedure, and how many jumps enter each.
+    /// The joins of the current procedure.
     joins: std.ArrayList(CFStmtId) = .empty,
-    entries: collections.DenseMap(LIR.JoinPointId, u32),
-    /// The parameters of the joins one jump enters.
-    sole_params: collections.DenseMap(LocalId, SoleParam),
+    /// What gives each of their parameters its value.
+    param_writes: collections.DenseMap(LocalId, ParamWrite),
     /// Each forwarded alias's source.
     sources: collections.DenseMap(LocalId, LocalId),
     /// Each forwarded alias's definition, and the statement after it.
@@ -105,8 +104,7 @@ const Pass = struct {
         self.snapshots.deinit(self.allocator);
         self.snapshot_reads.deinit();
         self.joins.deinit(self.allocator);
-        self.entries.deinit();
-        self.sole_params.deinit();
+        self.param_writes.deinit();
         self.sources.deinit();
         self.deleted.deinit();
         self.operands.deinit(self.allocator);
@@ -117,7 +115,6 @@ const Pass = struct {
         self.stmts.clearRetainingCapacity();
         self.aliases.clearRetainingCapacity();
         self.joins.clearRetainingCapacity();
-        self.entries.clearRetainingCapacity();
         var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
         defer walk.deinit();
         const join_points = store.getJoinPointSpan(store.getProcSpecImmediate(proc_id).join_points);
@@ -126,7 +123,7 @@ const Pass = struct {
             try self.stmts.append(self.allocator, stmt_id);
             try self.note(stmt_id);
         }
-        try self.defineSoleParams(proc_id);
+        try self.defineParams(proc_id);
         if (self.aliases.items.len == 0) return;
 
         self.sources.clearRetainingCapacity();
@@ -145,27 +142,27 @@ const Pass = struct {
         try self.forwardSnapshots(proc_id);
     }
 
-    /// Take each parameter one statement gives its value off the joins one jump
-    /// enters.
-    fn defineSoleParams(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
+    /// Take each parameter only one statement gives a value off its join. Every
+    /// entry that does not write it hands on what it holds, so every read of it
+    /// follows that statement.
+    fn defineParams(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
         const store = self.store;
-        self.sole_params.clearRetainingCapacity();
+        if (self.joins.items.len == 0) return;
+        self.param_writes.clearRetainingCapacity();
         for (self.joins.items) |join_stmt| {
-            const join = store.getCFStmtImmediate(join_stmt).join;
-            if (self.entries.get(join.id) != 1) continue;
-            const params = store.getLocalSpan(join.params);
+            const params = store.getLocalSpan(store.getCFStmtImmediate(join_stmt).join.params);
             for (0..params.len) |index| {
                 const param = GuardedList.at(params, index);
                 if (self.writes[@backingInt(param)] == .pinned or store.getLocal(param).dyn != null) continue;
-                const entry = try self.sole_params.getOrPut(param);
+                const entry = try self.param_writes.getOrPut(param);
                 // A parameter of two joins has a value on two ways.
                 entry.value_ptr.* = if (entry.found_existing) .many else .unwritten;
             }
         }
-        if (self.sole_params.count() == 0) return;
+        if (self.param_writes.count() == 0) return;
         const args = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
         for (0..args.len) |index| {
-            if (self.sole_params.getPtr(GuardedList.at(args, index))) |param| param.* = .many;
+            if (self.param_writes.getPtr(GuardedList.at(args, index))) |param| param.* = .many;
         }
         for (self.stmts.items) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
@@ -175,12 +172,11 @@ const Pass = struct {
         }
         for (self.joins.items) |join_stmt| {
             var stmt = store.getCFStmt(join_stmt);
-            if (self.entries.get(stmt.join.id) != 1) continue;
             self.operands.clearRetainingCapacity();
             const params = store.getLocalSpan(stmt.join.params);
             for (0..params.len) |index| {
                 const param = GuardedList.at(params, index);
-                const written = self.sole_params.get(param) orelse SoleParam.many;
+                const written = self.param_writes.get(param) orelse ParamWrite.many;
                 if (written == .by) try self.defineOnce(param, written.by) else try self.operands.append(self.allocator, param);
             }
             if (self.operands.items.len == params.len) continue;
@@ -210,7 +206,7 @@ const Pass = struct {
     }
 
     /// What gives a parameter of a join its value.
-    const SoleParam = union(enum) {
+    const ParamWrite = union(enum) {
         unwritten,
         by: CFStmtId,
         many,
@@ -221,7 +217,7 @@ const Pass = struct {
         stmt: CFStmtId,
 
         fn note(self: *ParamWriter, local: LocalId) void {
-            const param = self.pass.sole_params.getPtr(local) orelse return;
+            const param = self.pass.param_writes.getPtr(local) orelse return;
             param.* = if (param.* == .unwritten) .{ .by = self.stmt } else .many;
         }
     };
@@ -327,13 +323,10 @@ const Pass = struct {
             .switch_stmt,
             .str_match,
             .str_match_set,
+            .jump,
             .ret,
             .crash,
             => {},
-            .jump => |jump| {
-                const entry = try self.entries.getOrPut(jump.target);
-                entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
-            },
         }
     }
 
