@@ -30667,6 +30667,11 @@ loop first; otherwise each combination with it would be a state of its own.
 - A loop and its joins become at most `max_copies` copies adding at most
   `max_added_stmts` statements; a loop that would need more is left whole.
 
+Pruning already knows every switch it keeps and the statements that define
+what each one reads, so it also reports whether any of them can decide on a tag
+the procedure names. Neither threading nor splitting changes a procedure where
+none can, so the phase skips it without analyzing it.
+
 The phase runs known-tag jump threading's rounds and splits when a round has
 nothing left to thread, reading the analysis that round leaves, so threading
 then continues over the copies. One splitting round splits every loop its
