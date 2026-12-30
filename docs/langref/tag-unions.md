@@ -295,6 +295,11 @@ Together, these rules mean adding a tag to a non-exhaustive tag union isn't a br
 Any code that compiled before the new tag was added still compiles after, so a package can add
 tags to one in a minor version, and [`roc bump`](packages#package-versions) treats it that way.
 
+The exception is when the type has [derived methods](static-dispatch#compiler-derived-methods) and
+the new tag's payload makes one of them need something it didn't before. For example, if the type
+derives `is_eq` and the new tag holds a function, then `==` stops working on that type. That is a
+breaking change, and [`roc bump`](packages#derived-methods-and-versions) reports it as one.
+
 Patterns outside `match` can't cover every value of a non-exhaustive tag union, so they give the
 same error as [any other pattern that might not match](pattern-matching#destructuring), even when
 they name the only tag the type lists:
