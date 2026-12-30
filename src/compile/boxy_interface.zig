@@ -346,17 +346,18 @@ pub const Digests = struct {
         const entries = artifact.method_registry.entries.items();
         if (entries.len == 0) return;
         const names = &artifact.canonical_names;
-        const checked_types = artifact.typesView();
-        const declarations = checked_types.nominal_declarations;
+        const declarations = artifact.checked_types.nominal_declarations.items();
+        const declared = try self.declarationNames(artifact);
+        defer self.gpa.free(declared);
         // Each declaration's place among the declarations of its name,
         // then the declarations by key for the owners' lookups.
         const by_name = try self.gpa.alloc(u32, declarations.len);
         defer self.gpa.free(by_name);
         for (by_name, 0..) |*slot, index| slot.* = @intCast(index);
-        std.mem.sort(u32, by_name, checked_types, struct {
-            fn lessThan(types_view: CheckedArtifact.CheckedTypeStoreView, a: u32, b: u32) bool {
-                const name_a = @backingInt(types_view.nominalDeclarationName(types_view.nominal_declarations[a]));
-                const name_b = @backingInt(types_view.nominalDeclarationName(types_view.nominal_declarations[b]));
+        std.mem.sort(u32, by_name, declared, struct {
+            fn lessThan(of: []const canonical.TypeNameId, a: u32, b: u32) bool {
+                const name_a = @backingInt(of[a]);
+                const name_b = @backingInt(of[b]);
                 return name_a < name_b or (name_a == name_b and a < b);
             }
         }.lessThan);
@@ -364,8 +365,8 @@ pub const Digests = struct {
         const owners = try self.gpa.alloc(Owner, declarations.len);
         defer self.gpa.free(owners);
         for (by_name, 0..) |index, at| {
-            const name = checked_types.nominalDeclarationName(declarations[index]);
-            const same = at != 0 and checked_types.nominalDeclarationName(declarations[by_name[at - 1]]) == name;
+            const name = declared[index];
+            const same = at != 0 and owners[at - 1].name == name;
             owners[at] = .{ .key = declarations[index].nominal, .name = name, .ordinal = if (same) owners[at - 1].ordinal + 1 else 0 };
         }
         const keyOrder = struct {
@@ -416,16 +417,23 @@ pub const Digests = struct {
         for (digests) |digest| hasher.update(&digest);
     }
 
+    /// The declared name of each of `artifact`'s nominal declarations, in
+    /// their order. The caller owns the result.
+    fn declarationNames(self: *Digests, artifact: *const Artifact) Allocator.Error![]canonical.TypeNameId {
+        const checked_types = artifact.typesView();
+        const names = try self.gpa.alloc(canonical.TypeNameId, checked_types.nominal_declarations.len);
+        for (names, checked_types.nominal_declarations) |*name, declaration| name.* = checked_types.nominalDeclarationName(declaration);
+        return names;
+    }
+
     /// The names a lowering gives `artifact`'s nominal declarations: each
     /// is its name and its position among the declarations sharing it
     /// (`types.Converter.declName`), so this hashes each name with the
     /// number of declarations of it, in name order. Where a declaration of
     /// another name lies changes no name.
     fn hashNominals(self: *Digests, hasher: *Sha256, artifact: *const Artifact) Allocator.Error!void {
-        const checked_types = artifact.typesView();
-        const names = try self.gpa.alloc(canonical.TypeNameId, checked_types.nominal_declarations.len);
+        const names = try self.declarationNames(artifact);
         defer self.gpa.free(names);
-        for (names, checked_types.nominal_declarations) |*name, declaration| name.* = checked_types.nominalDeclarationName(declaration);
         std.mem.sort(canonical.TypeNameId, names, &artifact.canonical_names, struct {
             fn lessThan(store: *const canonical.CanonicalNameStore, a: canonical.TypeNameId, b: canonical.TypeNameId) bool {
                 return std.mem.order(u8, store.typeNameText(a), store.typeNameText(b)) == .lt;
