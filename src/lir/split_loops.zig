@@ -1349,7 +1349,7 @@ const CopyRewriter = struct {
 const testing = std.testing;
 const PruneJoinParams = @import("prune_join_params.zig");
 
-/// Runs procedures made of the statements `TestLoop` builds, for tests.
+/// Runs the procedures tests build at random.
 pub const TestRun = struct {
     /// What the procedure returned.
     value: u64,
@@ -1418,7 +1418,7 @@ pub const TestRun = struct {
                     continue;
                 },
                 .ret => |s| return .{ .value = values.get(s.value) orelse return error.ReadsUnwritten, .tests = tests },
-                else => unreachable, // `TestLoop` builds no other statement
+                .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .dyn, .store_struct, .store_tag, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .crash => unreachable, // the tests that run procedures build no other statement
             };
             try scopes.put(next, scope);
             at = next;
@@ -1487,7 +1487,7 @@ const TestLoop = struct {
 
     /// A statement `fill` replaces.
     fn hole(self: *TestLoop) Allocator.Error!CFStmtId {
-        return self.add(.{ .jump = .{ .target = @fromBackingInt(0) } });
+        return self.add(.{ .jump = .{ .target = undefined } }); // `fill` replaces the statement before anything reads it
     }
 
     fn literal(self: *TestLoop, target: LocalId, value: i64, next: CFStmtId) Allocator.Error!CFStmtId {
@@ -1689,7 +1689,7 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
 
 /// Whether a loop that tests a first-pass flag after `work` other statements
 /// is split.
-fn splitsFlagLoop(work: usize) !bool {
+fn splitsFlagLoop(work: usize) (TestRun.Error || error{TestExpectedEqual})!bool {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var store = LirStore.init(testing.allocator);
