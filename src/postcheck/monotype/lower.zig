@@ -19206,8 +19206,8 @@ const CodecKind = enum {
     encoder,
 };
 
-/// The generated-codec contract a prepared format call belongs to.
-const CheckedCodecContractRef = struct {
+/// A generated-codec derivation paired with the module that owns it.
+const QualifiedCodecDerivation = struct {
     view: ModuleView,
     derivation: static_dispatch.GeneratedCodecDerivationId,
 };
@@ -65619,7 +65619,7 @@ const BodyContext = struct {
         dict_key_route: static_dispatch.DictKeyRoute,
         callable_node: NodeId,
         evidence_source: TargetEvidenceSource,
-        contract: CheckedCodecContractRef,
+        contract: QualifiedCodecDerivation,
     };
 
     fn generatedCodecTargetEvidenceSource(call: InstantiatedGeneratedCodecCall) TargetEvidenceSource {

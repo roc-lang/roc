@@ -315,7 +315,7 @@ fn expectEachParsedTypeAddsAtMost(
     comptime declarations: []const u8,
     comptime types: []const []const u8,
     limit: u64,
-) !void {
+) (harness.LowerToLirHarnessError || error{ TestUnexpectedResult, FormatHelpersSpecializedPerParsedType })!void {
     var previous: ?u64 = null;
     inline for (1..types.len + 1) |count| {
         const lowered = (try monotypeCounters(comptime jsonParsingApp(declarations, types, count))).body.deferred_template_bodies_lowered;
