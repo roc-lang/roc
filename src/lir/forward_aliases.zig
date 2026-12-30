@@ -405,20 +405,31 @@ const Pass = struct {
         for (self.stmts.items) |stmt_id| {
             if (!self.deleted.contains(stmt_id)) BodyClone.forEachStmtRead(self.store, self.store.getCFStmtImmediate(stmt_id).*, self, countRead);
         }
-        // Each value was noted after one that reads it, except where it is read
-        // out of a record noted before.
-        var dropped = true;
-        while (dropped) {
-            dropped = false;
-            for (self.operands.items) |local| {
-                if (self.unread.get(local).? != 0) continue;
-                const definition = self.parts.get(local).?;
-                if (self.deleted.contains(definition)) continue;
-                const stmt = self.store.getCFStmtImmediate(definition).*;
-                try self.deleted.put(definition, BodyClone.linearNext(stmt));
-                BodyClone.forEachStmtRead(self.store, stmt, self, uncountRead);
-                dropped = true;
+        // Deleting a value's definition can leave what it reads unread in turn.
+        const DropReads = struct {
+            pass: *Pass,
+
+            fn note(reads: *@This(), local: LocalId) Allocator.Error!void {
+                const name = reads.pass.named(local);
+                const count = reads.pass.unread.getPtr(name) orelse return;
+                count.* -= 1;
+                if (count.* == 0) try reads.pass.operands.append(reads.pass.allocator, name);
             }
+        };
+        var unread_count: usize = 0;
+        for (self.operands.items) |local| {
+            if (self.unread.get(local).? != 0) continue;
+            self.operands.items[unread_count] = local;
+            unread_count += 1;
+        }
+        self.operands.shrinkRetainingCapacity(unread_count);
+        while (self.operands.pop()) |local| {
+            const definition = self.parts.get(local).?;
+            if (self.deleted.contains(definition)) continue;
+            const stmt = self.store.getCFStmtImmediate(definition).*;
+            try self.deleted.put(definition, BodyClone.linearNext(stmt));
+            var reads = DropReads{ .pass = self };
+            try BodyClone.tryForEachStmtRead(self.store, stmt, &reads, DropReads.note);
         }
     }
 
@@ -433,10 +444,6 @@ const Pass = struct {
 
     fn countRead(self: *Pass, local: LocalId) void {
         if (self.unread.getPtr(self.named(local))) |count| count.* += 1;
-    }
-
-    fn uncountRead(self: *Pass, local: LocalId) void {
-        if (self.unread.getPtr(self.named(local))) |count| count.* -= 1;
     }
 
     /// Whether `value` names what `param` holds, as an alias of it or a field

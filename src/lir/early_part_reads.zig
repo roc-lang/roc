@@ -9,9 +9,11 @@
 //! that do not. So where the callee never updates what the success arm reads,
 //! this pass moves those reads in front of the call. ARC then retains the parts
 //! read there, moves the record in, and gets it back on the failing arm. A part
-//! the callee only stores in its result costs a retain either way. One it
-//! updates in place stays unread: the callee may update it on the failing
-//! outcome alone, and hand the record back untouched on the other.
+//! the callee only stores in its result costs a retain either way. So does one
+//! it can update in place where every arm that does not need the record uses
+//! that part. Where some arm uses neither, the part stays unread: the callee
+//! may update it on that arm's outcome alone, and hand the record back untouched
+//! on the others.
 //!
 //! The same holds of a record in one of the procedure's own parameters where an
 //! arm does nothing with it: the procedure can then hand the parameter back to
@@ -120,10 +122,19 @@ const Arm = struct {
     uses_record: bool = false,
 };
 
-/// A read of a part the callee does not update.
+/// A read of a part of the record.
 const PartRead = struct {
     arm: u32,
     stmt: u32,
+};
+
+/// A use in an arm of a part the callee can update.
+const ChangedUse = struct {
+    arm: u32,
+    /// The part itself, read here or before the call.
+    place: Place,
+    /// The statement reading it out of the record, where that is the use.
+    read: ?u32,
 };
 
 /// The statements control can reach from the call before the place the record
@@ -135,6 +146,8 @@ const Region = struct {
     work: std.ArrayList(u32) = .empty,
     arms: std.ArrayList(Arm) = .empty,
     reads: std.ArrayList(PartRead) = .empty,
+    /// Uses of parts the callee can update.
+    changed: std.ArrayList(ChangedUse) = .empty,
     /// Reads out of parts the callee does not update.
     nested: std.ArrayList(PartRead) = .empty,
     /// Reads that only name the record, what holds it, or a part of it.
@@ -150,6 +163,7 @@ const Region = struct {
         self.work.deinit(allocator);
         self.arms.deinit(allocator);
         self.reads.deinit(allocator);
+        self.changed.deinit(allocator);
         self.nested.deinit(allocator);
         self.names.deinit(allocator);
         self.entries.deinit();
@@ -396,10 +410,12 @@ const Pass = struct {
         return self.changesIn(record, self.firstSlot(record, local), local);
     }
 
-    const Use = enum { nothing, name, part, nested, record };
+    const Use = enum { nothing, name, part, nested, changed, record };
 
-    /// What `stmt` needs of the record.
-    fn useAt(self: *Pass, record: Record, stmt: *const LIR.CFStmt) Allocator.Error!Use {
+    /// What the statement `stmt_id` in `arm` needs of the record. Its uses of
+    /// parts the callee can update are added to `changed`.
+    fn useAt(self: *Pass, record: Record, changed: *std.ArrayList(ChangedUse), arm: u32, stmt_id: u32) Allocator.Error!Use {
+        const stmt = self.store.getCFStmtImmediate(@fromBackingInt(stmt_id));
         if (stmt.* == .assign_ref) read: {
             const assign = stmt.assign_ref;
             const field: ?u32 = switch (assign.op.kind) {
@@ -427,27 +443,35 @@ const Pass = struct {
                     if (!self.isRead(assign.target)) return .record;
                     const base = if (field) |index| ProductFields.of(self.store, self.layouts, assign.op.source).?.slotBase(index) else 0;
                     if (!self.changesIn(record, self.firstSlot(record, assign.op.source) + base, assign.target)) return .part;
-                    return if (follows and ProductFields.of(self.store, self.layouts, assign.target) != null) .name else .record;
+                    if (!follows) return .record;
+                    if (ProductFields.of(self.store, self.layouts, assign.target) != null) return .name;
+                    try changed.append(self.allocator, .{ .arm = arm, .place = try self.placeOf(assign.target), .read = stmt_id });
+                    return .changed;
                 },
             }
         }
         const Reads = struct {
             pass: *Pass,
             record: Record,
-            needs: bool = false,
+            changed: *std.ArrayList(ChangedUse),
+            arm: u32,
+            use: Use = .nothing,
 
             fn note(reads: *@This(), local: LocalId) Allocator.Error!void {
-                if (reads.needs) return;
-                reads.needs = switch (reads.pass.relate(reads.record, try reads.pass.placeOf(local), null)) {
-                    .apart => false,
-                    .around => true,
-                    .within => reads.pass.changesPart(reads.record, local),
-                };
+                const place = try reads.pass.placeOf(local);
+                switch (reads.pass.relate(reads.record, place, null)) {
+                    .apart => {},
+                    .around => reads.use = .record,
+                    .within => if (reads.pass.changesPart(reads.record, local)) {
+                        try reads.changed.append(reads.pass.allocator, .{ .arm = reads.arm, .place = place, .read = null });
+                        if (reads.use == .nothing) reads.use = .changed;
+                    },
+                }
             }
         };
-        var reads = Reads{ .pass = self, .record = record };
+        var reads = Reads{ .pass = self, .record = record, .changed = changed, .arm = arm };
         try BodyClone.tryForEachStmtRead(self.store, stmt.*, &reads, Reads.note);
-        return if (reads.needs) .record else .nothing;
+        return reads.use;
     }
 
     fn moveReads(self: *Pass, call: Call, result_switch: CFStmtId) Allocator.Error!bool {
@@ -475,6 +499,7 @@ const Pass = struct {
             if (region.arms.items[read.arm].needs_record) continue;
             if (!try self.canPrecede(&region, record, result_switch, read.stmt)) region.arms.items[read.arm].needs_record = true;
         }
+        try self.settleChanged(&region, record, result_switch);
         const can_hand_back = self.canHandBack(record);
         var uses_record = false;
         const gains = for (region.arms.items) |arm| {
@@ -496,6 +521,11 @@ const Pass = struct {
                 if (try self.canPrecede(&region, record, result_switch, read.stmt)) try moving.append(self.allocator, read.stmt);
             }
         };
+        if (gains) for (region.changed.items) |use| {
+            const read = use.read orelse continue;
+            if (region.arms.items[use.arm].needs_record) continue;
+            if (try self.canPrecede(&region, record, result_switch, read)) try moving.append(self.allocator, read);
+        };
         for (moving.items) |read| {
             if (try self.targetIsFree(&region, call.taker, read)) continue;
             moving.clearRetainingCapacity();
@@ -514,6 +544,45 @@ const Pass = struct {
         if (moved.next.count() == 0 and !reads_record) return false;
         if (moving.items.len == 0) region.entry_order.clearRetainingCapacity();
         try moved.commit(call.taker, region.entry_order.items, reads_record);
+        return true;
+    }
+
+    /// Decide which arms need the record for the sake of a part the callee can
+    /// update. Where the callee updates the part and gives such an arm its
+    /// result, the arm needs a unit of the part's own however it is read. But
+    /// another arm that needs neither the part nor the record can be given the
+    /// result of an update, which a unit held for this one would turn into a
+    /// copy. So the part is read before the call only where every arm uses it
+    /// or needs the record.
+    fn settleChanged(self: *Pass, region: *Region, record: Record, result_switch: CFStmtId) Allocator.Error!void {
+        for (region.changed.items) |use| {
+            const read = use.read orelse continue;
+            if (region.arms.items[use.arm].needs_record) continue;
+            if (!try self.canPrecede(region, record, result_switch, read)) region.arms.items[use.arm].needs_record = true;
+        }
+        // An arm found to need the record leaves fewer that must use a part, so
+        // an answer holds once no arm changes.
+        var settled = false;
+        while (!settled) {
+            settled = true;
+            for (region.changed.items) |use| {
+                if (region.arms.items[use.arm].needs_record or self.isUsedInEvery(region, use.place)) continue;
+                region.arms.items[use.arm].needs_record = true;
+                settled = false;
+            }
+        }
+    }
+
+    /// Whether every arm that does not need the record uses all of the part at
+    /// `place`.
+    fn isUsedInEvery(self: *const Pass, region: *const Region, place: Place) bool {
+        const part = self.path(place);
+        for (region.arms.items, 0..) |arm, index| {
+            if (arm.needs_record) continue;
+            for (region.changed.items) |use| {
+                if (use.arm == index and std.mem.startsWith(u32, part, self.path(use.place))) break;
+            } else return false;
+        }
         return true;
     }
 
@@ -561,10 +630,10 @@ const Pass = struct {
         while (region.work.pop()) |stmt_id| {
             const id: CFStmtId = @fromBackingInt(stmt_id);
             if ((try region.arm.getOrPut(id)).found_existing) continue;
-            const use = try self.useAt(record, self.store.getCFStmtImmediate(id));
+            const use = try self.useAt(record, &region.changed, arm, stmt_id);
             if (use != .nothing) region.arms.items[arm].uses_record = true;
             switch (use) {
-                .nothing => {},
+                .nothing, .changed => {},
                 .name => try region.names.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .part => try region.reads.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .nested => try region.nested.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),

@@ -17,6 +17,9 @@
 //! what `s` still holds, and each read of `s.a` reads it out of the record, so the
 //! reads in front of the call are the last uses of those parts.
 //!
+//! The same is done for a value inside a tag built for the call, as in
+//! `step(Wrap(a, b))`: it is read back out of the tag's payload.
+//!
 //! Every definition added here gives a local the value it already has.
 
 const std = @import("std");
@@ -187,6 +190,12 @@ const Edit = struct {
     refills: std.ArrayList(Refill) = .empty,
 };
 
+/// A value read back on the current arm, and the local that names it there.
+const Reread = struct {
+    root: LocalId,
+    name: LocalId,
+};
+
 /// The read of `from` in a statement reads `to` instead.
 const RenamedRead = struct {
     from: LocalId,
@@ -220,8 +229,8 @@ const Pass = struct {
     is_between: collections.DenseMap(CFStmtId, void),
     /// The ownership slots of the current record to read back.
     slots: u64 = 0,
-    /// The locals read back on the current arm.
-    reread: std.ArrayList(LocalId) = .empty,
+    /// The values read back on the current arm.
+    reread: std.ArrayList(Reread) = .empty,
     /// The definitions going before the current arm.
     before: std.ArrayList(LIR.CFStmt) = .empty,
     /// The records and tags built into the current record that lead to the
@@ -231,15 +240,17 @@ const Pass = struct {
     place: PlaceUses,
     /// The uses of the containers of the current value on the current arm.
     uses: std.ArrayList(Use) = .empty,
-    /// What the current arm changes: the reads that read a part out of the
-    /// record, and the statements that get a container built again.
+    /// What the current arm changes: the reads of a value by a new name, the
+    /// reads that read a part out of the record, and the statements that get a
+    /// container built again.
+    renames: std.ArrayList(struct { stmt: u32, rename: RenamedRead }) = .empty,
     value_reads: std.ArrayList(struct { stmt: u32, read: LIR.RefOp }) = .empty,
     edits: std.ArrayList(Edit) = .empty,
     /// How many parts were put back so far.
     refill_count: usize = 0,
     /// Owns the refills of `edits`.
     edit_arena: std.heap.ArenaAllocator,
-    /// The statements reached from an arm that a use of a container follows.
+    /// The statements reached from an arm that a use of one local follows.
     region: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     /// The switch on the current call's result.
     result_switch: CFStmtId = undefined, // set for each site
@@ -258,6 +269,7 @@ const Pass = struct {
         self.within.deinit(self.allocator);
         self.place.deinit();
         self.uses.deinit(self.allocator);
+        self.renames.deinit(self.allocator);
         self.value_reads.deinit(self.allocator);
         self.edits.deinit(self.allocator);
         self.edit_arena.deinit();
@@ -334,10 +346,6 @@ const Pass = struct {
             for (0..branches.len) |index| try self.addArm(&arms, GuardedList.at(branches, index).body);
             try self.addArm(&arms, result_switch.default_branch);
         }
-        // A record used again after the call keeps what it holds anyway.
-        for (arms.items) |arm| {
-            if (try self.usedFrom(arm, site.build.value)) return;
-        }
         for (arms.items) |arm| {
             try self.readBack(arms.items, arm, site.build);
             if (!self.changesArm()) continue;
@@ -374,6 +382,7 @@ const Pass = struct {
     fn clearArm(self: *Pass) void {
         self.reread.clearRetainingCapacity();
         self.before.clearRetainingCapacity();
+        self.renames.clearRetainingCapacity();
         self.value_reads.clearRetainingCapacity();
         self.edits.clearRetainingCapacity();
         _ = self.edit_arena.reset(.retain_capacity);
@@ -385,14 +394,42 @@ const Pass = struct {
     }
 
     fn changesUses(self: *const Pass) bool {
-        return self.value_reads.items.len != 0 or self.edits.items.len != 0;
+        return self.renames.items.len != 0 or self.value_reads.items.len != 0 or self.edits.items.len != 0;
     }
 
     /// Collect an arm that goes on with the program, once.
     fn addArm(self: *Pass, arms: *std.ArrayList(CFStmtId), arm: CFStmtId) Allocator.Error!void {
         switch (self.store.getCFStmtImmediate(arm).*) {
             .crash, .runtime_error, .comptime_exhaustiveness_failed => return,
-            else => {},
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            => {},
         }
         if (std.mem.findScalar(CFStmtId, arms.items, arm) == null) try arms.append(self.allocator, arm);
     }
@@ -455,8 +492,8 @@ const Pass = struct {
     ) Allocator.Error!void {
         const root = self.definitions.rootOf(self.store, operand);
         const reread = try self.rereadValue(arms, arm, root, operand, read);
-        if (try self.isNeededAround(arms, arm, root, operand)) try self.refill(arm, if (reread) .local(root) else read);
-        if (reread) return;
+        if (try self.isNeededAround(arms, arm, root, operand)) try self.refill(arm, if (reread) |name| .local(name) else read);
+        if (reread != null) return;
         const definition = (self.definitions.of(self.store, root) orelse return).*;
         if (definition != .assign_struct and definition != .assign_tag) return;
         // A record or a tag built into this part, whose own parts are used
@@ -607,13 +644,33 @@ const Pass = struct {
     fn collectUses(self: *Pass, arm: CFStmtId, local: LocalId, position: u32) Allocator.Error!bool {
         if (!try self.place.usedFrom(self.store, &self.order, @backingInt(arm), local, position)) return true;
         // `usedFrom` left the uses that touch the value marked.
+        if (!try self.ownsUses(arm, local, touchesValue)) return false;
+        const found_before = self.uses.items.len;
+        for (self.region.keys()) |stmt| {
+            if (self.place.isTouching(stmt)) try self.uses.append(self.allocator, .{ .stmt = stmt, .kind = .whole, .local = local, .position = position });
+        }
+        const found_end = self.uses.items.len;
+        for (found_before..found_end) |found| try self.narrow(found);
+        return true;
+    }
+
+    fn touchesValue(self: *const Pass, stmt: u32, _: LocalId) bool {
+        return self.place.isTouching(stmt);
+    }
+
+    fn readsLocal(self: *const Pass, stmt: u32, local: LocalId) bool {
+        return self.order.reads(stmt, local);
+    }
+
+    /// Collect, in `region`, the statements between the start of `arm` and the
+    /// uses of `local` that `isUse` names, which `order` has marked. False where
+    /// some of them can also be reached without `arm`.
+    fn ownsUses(self: *Pass, arm: CFStmtId, local: LocalId, comptime isUse: fn (*const Pass, u32, LocalId) bool) Allocator.Error!bool {
         self.region.clearRetainingCapacity();
         try self.region.put(self.allocator, @backingInt(arm), {});
-        const found_before = self.uses.items.len;
         var index: usize = 0;
         while (index < self.region.count()) : (index += 1) {
             const stmt = self.region.keys()[index];
-            if (self.place.isTouching(stmt)) try self.uses.append(self.allocator, .{ .stmt = stmt, .kind = .whole, .local = local, .position = position });
             if (self.order.defines(stmt, local)) continue;
             const Successors = struct {
                 pass: *Pass,
@@ -623,7 +680,7 @@ const Pass = struct {
                 fn note(successors: *@This(), successor: u32) void {
                     if (successors.failure != null) return;
                     const pass = successors.pass;
-                    if (!pass.place.isTouching(successor) and
+                    if (!isUse(pass, successor, successors.local) and
                         (pass.order.defines(successor, successors.local) or !pass.order.after(successor, successors.local))) return;
                     pass.region.put(pass.allocator, successor, {}) catch |err| {
                         successors.failure = err;
@@ -641,8 +698,6 @@ const Pass = struct {
                 } else if (!self.region.contains(pred) or self.order.defines(pred, local)) return false;
             }
         }
-        const found_end = self.uses.items.len;
-        for (found_before..found_end) |found| try self.narrow(found);
         return true;
     }
 
@@ -678,11 +733,14 @@ const Pass = struct {
         }
     }
 
-    /// Change the uses in `value_reads` and `edits`. What goes in front of
+    /// Change the uses in `renames`, `value_reads` and `edits`. What goes in front of
     /// `arm` itself ends up in `before`.
     fn applyEdits(self: *Pass, proc: LIR.LirProcSpecId, arm: CFStmtId) Allocator.Error!void {
         if (!self.changesUses()) return;
         self.is_stale = true;
+        for (self.renames.items) |use| {
+            try BodyClone.renameReads(self.allocator, self.store, @fromBackingInt(use.stmt), use.rename, RenamedRead.name);
+        }
         for (self.value_reads.items) |use| self.store.getCFStmtPtr(@fromBackingInt(use.stmt)).assign_ref.op = use.read;
         var inserted = std.ArrayList(LIR.CFStmt).empty;
         defer inserted.deinit(self.allocator);
@@ -800,9 +858,9 @@ const Pass = struct {
     }
 
     /// Read `root`'s value back through `read` into the locals naming it that
-    /// `arm` uses. Nothing is read back when every arm uses
-    /// one: the caller then keeps the value whatever the call does. False when
-    /// `arm` uses none.
+    /// `arm` uses. Nothing is read back when every arm uses one: the caller then
+    /// keeps the value whatever the call does. Returns a local that names the
+    /// value on `arm`, or null when `arm` uses none.
     fn rereadValue(
         self: *Pass,
         arms: []const CFStmtId,
@@ -810,23 +868,25 @@ const Pass = struct {
         root: LocalId,
         operand: LocalId,
         read: LIR.RefOp,
-    ) Allocator.Error!bool {
-        if (std.mem.findScalar(LocalId, self.reread.items, root) != null) return true;
-        if (!try self.namesRoot(root, operand)) return false;
+    ) Allocator.Error!?LocalId {
+        for (self.reread.items) |reread| {
+            if (reread.root == root) return reread.name;
+        }
+        if (!try self.namesRoot(root, operand)) return null;
         for (self.between.items) |stmt| {
-            if (self.order.defines(stmt, root)) return false;
+            if (self.order.defines(stmt, root)) return null;
         }
         for (arms) |other| {
             if (!try self.namedFrom(other, root)) break;
-        } else return true;
+        } else return root;
         var first: ?LocalId = null;
-        if (try self.usedFrom(arm, root)) try self.defineAgain(&first, root, read);
+        if (try self.usedFrom(arm, root)) try self.defineAgain(&first, arm, root, read);
         for (self.aliasesOf(root)) |entry| {
-            if (try self.namesRoot(root, entry.alias) and try self.usedFrom(arm, entry.alias)) try self.defineAgain(&first, entry.alias, read);
+            if (try self.namesRoot(root, entry.alias) and try self.usedFrom(arm, entry.alias)) try self.defineAgain(&first, arm, entry.alias, read);
         }
-        if (first == null) return false;
-        try self.reread.append(self.allocator, root);
-        return true;
+        const name = first orelse return null;
+        try self.reread.append(self.allocator, .{ .root = root, .name = name });
+        return name;
     }
 
     fn namesRoot(self: *Pass, root: LocalId, local: LocalId) Allocator.Error!bool {
@@ -842,7 +902,25 @@ const Pass = struct {
         return false;
     }
 
-    fn defineAgain(self: *Pass, first: *?LocalId, local: LocalId, read: LIR.RefOp) Allocator.Error!void {
+    /// Have the uses of `local` on `arm` use what `read` reads. Where only `arm`
+    /// reaches them they read a local of their own, `first` once there is one:
+    /// a record with a single definition can have its fields moved out of it.
+    /// Otherwise `local` itself is defined again.
+    fn defineAgain(self: *Pass, first: *?LocalId, arm: CFStmtId, local: LocalId, read: LIR.RefOp) Allocator.Error!void {
+        // Marks the uses of `local`.
+        _ = try self.order.usesAfter(@backingInt(arm), local);
+        if (try self.ownsUses(arm, local, readsLocal)) {
+            const name = first.* orelse name: {
+                const added = try self.addLocal(self.store.getLocal(local));
+                try self.before.append(self.allocator, .{ .assign_ref = .{ .target = added, .op = read, .next = undefined } });
+                first.* = added;
+                break :name added;
+            };
+            for (self.region.keys()) |stmt| {
+                if (self.order.reads(stmt, local)) try self.renames.append(self.allocator, .{ .stmt = stmt, .rename = .{ .from = local, .to = name } });
+            }
+            return;
+        }
         const op = if (first.*) |defined| LIR.RefOp.local(defined) else read;
         if (first.* == null) first.* = local;
         try self.before.append(self.allocator, .{ .assign_ref = .{ .target = local, .op = op, .next = undefined } });

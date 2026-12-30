@@ -218,7 +218,7 @@ pub fn checkedRuntimeLoweringConfig(
             .list_in_place_map = listInPlaceMapForOpt(opt, specialization_strategy),
             .zero_dict_seed = zeroDictSeedForOpt(opt),
             .site_code_keys = siteCodeKeysForOpt(opt),
-            .own_consumed_params = opt == .dev and specialization_strategy == .lss,
+            .own_consumed_params = !optimizeLirForOpt(opt) and specialization_strategy == .lss,
             .tag_reachability = tagReachabilityForOpt(opt),
             .scoped_gvn = optimizeLirForOpt(opt),
             .sink_pure = optimizeLirForOpt(opt),

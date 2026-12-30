@@ -121,7 +121,7 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v92: the layout store keeps each struct field's first ownership slot
 ///      (`struct_field_ownership_slots`).
 /// v93: `RefExtra` marks representation-only list field reads
-///      (`representation_list_field`).
+///      (`representation_field`).
 /// v94: a `for` loop's step slot is a dynamic operation (`erased_slot`).
 /// v95: a dynamic packing records whether its placement is decided at run
 ///      time (`heap_if_refcounted`).

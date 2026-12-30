@@ -869,12 +869,16 @@ test "LIR proc pass prunes a join parameter whose only reader is a dead definiti
     var metrics: passes.ParallelMetrics = .{};
     try passes.run(testing.allocator, &store, &layouts, .prune_join_params, null, &metrics);
 
-    try testing.expectEqual(join, store.getProcSpecImmediate(proc).body.get().?);
+    // The one write of `kept` stores a value from outside the join, so it is
+    // bound there instead.
+    try testing.expectEqual(write_kept, store.getProcSpecImmediate(proc).body.get().?);
+    const bound = store.getCFStmtImmediate(write_kept).assign_ref;
+    try testing.expectEqual(kept, bound.target);
+    try testing.expectEqual(LIR.RefOp.local(value), bound.op);
+    try testing.expectEqual(join, bound.next);
     const pruned = store.getCFStmtImmediate(join).join;
-    const params = store.getLocalSpan(pruned.params);
-    try testing.expectEqual(@as(usize, 1), params.len);
-    try testing.expectEqual(kept, core.LirStore.GuardedList.at(params, 0));
-    try testing.expectEqual(write_kept, pruned.remainder);
+    try testing.expectEqual(@as(usize, 0), store.getLocalSpan(pruned.params).len);
+    try testing.expectEqual(jump, pruned.remainder);
     try testing.expectEqual(ret, pruned.body);
 }
 

@@ -33254,9 +33254,10 @@ locals by position in the procedure's frame.
 of a parameter, such as a list it appends to, serves two kinds of callers: one
 that is done with its argument could hand the list over, and one that reads the
 argument again must keep it. An optimized build borrows the parameter and emits
-an owned variant for the callers that can use one. A specialized dev build and
-compile-time evaluation emit no such optional variants, so a borrowed parameter
-would leave every caller's list shared and every append a copy. They set
+an owned variant for the callers that can use one. A specialized dev build, the
+interpreter running specialized code, and compile-time evaluation emit no such
+optional variants, so a borrowed parameter would leave every caller's list
+shared and every append a copy. They set
 `own_consumed_params` (`TargetConfig`, `LirPolicy`, `Arc.InsertOptions`): the
 base signature owns each parameter whose unit, or the unit of a value read out
 of it at any depth, the procedure consumes, and borrows a parameter the

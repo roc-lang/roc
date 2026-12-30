@@ -4008,7 +4008,7 @@ const OpaqueEdge = enum {
 
 /// What fusion leaves of a join: how often it is declared, how many edges
 /// still build the union, and how many jumps still enter it.
-const OpaqueEdgeShape = struct { union_joins: u32, tag_builds: u32, jumps_to_union_join: u32 };
+const OpaqueEdgeShape = struct { union_joins: u32, tag_builds: u32, jumps_to_union_join: u32, matches: u32 };
 
 /// Fuse a join that one literal edge and one `opaque_edge` enter.
 fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape {
@@ -4107,7 +4107,7 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
 
     try run(&store, &layouts);
 
-    var shape: OpaqueEdgeShape = .{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0 };
+    var shape: OpaqueEdgeShape = .{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0, .matches = 0 };
     var walk = try body_clone.ReachableStmts.init(&store, store.getProcSpecImmediate(proc).body.get().?);
     defer walk.deinit();
     while (try walk.next()) |stmt_id| {
@@ -4115,33 +4115,34 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
         if (stmt == .join and stmt.join.id == join_id) shape.union_joins += 1;
         if (stmt == .assign_tag and stmt.assign_tag.target == param) shape.tag_builds += 1;
         if (stmt == .jump and stmt.jump.target == join_id) shape.jumps_to_union_join += 1;
+        if (stmt == .assign_ref and stmt.assign_ref.op.kind == .discriminant) shape.matches += 1;
     }
     return shape;
 }
 
 test "tag case fusion redirects a literal edge around a join that a constant edge also enters" {
-    // The join survives for the edge reading static data, still matching the
-    // union that edge passes, and the literal edge bypasses it.
+    // The literal edge bypasses the join, and the edge reading static data,
+    // left as the only one, matches the union it passes itself.
     try std.testing.expectEqual(
-        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        OpaqueEdgeShape{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0, .matches = 1 },
         try fuseBesideOpaqueEdge(.constant),
     );
     try std.testing.expectEqual(
-        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        OpaqueEdgeShape{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0, .matches = 1 },
         try fuseBesideOpaqueEdge(.moved_constant),
     );
 }
 
 test "tag case fusion keeps a join of payload-free unions that an edge carrying a computed union enters" {
     try std.testing.expectEqual(
-        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 1, .jumps_to_union_join = 2 },
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 1, .jumps_to_union_join = 2, .matches = 1 },
         try fuseBesideOpaqueEdge(.computed),
     );
 }
 
 test "tag case fusion redirects a literal edge around a computed edge where the union can hold refcounted data" {
     try std.testing.expectEqual(
-        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        OpaqueEdgeShape{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0, .matches = 1 },
         try fuseBesideOpaqueEdge(.computed_counted),
     );
 }

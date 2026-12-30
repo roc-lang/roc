@@ -498,7 +498,7 @@ pub const Summary = struct {
         forwards: *collections.CsrGroups(Forward).Builder,
 
         pub fn holds(self: Recorder, target: LIR.LocalId) ReadWalk.Holds {
-            if (!self.rc_local[@backingInt(target)] or self.solution.isRepresentationListField(target)) return .representation;
+            if (!self.rc_local[@backingInt(target)] or self.solution.isRepresentationField(target)) return .representation;
             return if (self.solution.isBorrowed(target) and self.solution.mergeSourcesOf(target).len == 0) .borrowed else .owned;
         }
 

@@ -5357,7 +5357,7 @@ test "promote versions a counted append loop on its slack into a check-free copy
     }
 }
 
-test "promote keeps capacity checks when a back edge supplies an outside list" {
+test "promote leaves a loop alone when every back edge supplies an outside list" {
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
     const store = &f.store;
@@ -5375,14 +5375,15 @@ test "promote keeps capacity checks when a back edge supplies an outside list" {
     store.getCFStmtPtr(alias).assign_ref.next = zero;
     store.getCFStmtPtr(back_write).set_local.value = replacement;
 
-    // Each iteration replaces the carried list with a fresh empty allocation.
-    // The capacity observed at entry cannot justify unchecked future appends.
+    // Each iteration replaces the carried list with a fresh empty allocation,
+    // so no append's result comes around again and there is no room to track
+    // from one to the next.
     try run(store, &f.layouts);
     const head = store.getCFStmtImmediate(built.loop).join;
     const shape = try appendShapeOf(store, head.body, head.id, head.id);
-    try testing.expectEqual(@as(u32, 1), shape.unsafe_appends);
-    try testing.expectEqual(@as(u32, 1), shape.reserves);
-    try testing.expectEqual(@as(u32, 2), shape.switches);
+    try testing.expectEqual(@as(u32, 0), shape.unsafe_appends);
+    try testing.expectEqual(@as(u32, 0), shape.reserves);
+    try testing.expectEqual(@as(u32, 1), shape.switches);
 }
 
 test "promote budgets an append whose pass ends in a non-terminating inner loop" {

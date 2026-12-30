@@ -4635,8 +4635,7 @@ pub const RowTail = enum(u8) {
     /// An implicitly opened row of an annotated definition that the
     /// annotation bounds (design.md "Polarity"): the definition's body can
     /// never add a tag to the row, only an instantiation of the definition
-    /// can. `.boxy` seals such a scheme variable to the empty row (design.md
-    /// "Sealed Result Rows").
+    /// can.
     bounded,
     /// An uncommitted record tail (design.md "Uncommitted Record Tails"):
     /// every instantiation commits it to the empty record or makes its record
@@ -31675,6 +31674,17 @@ pub const ClosedRowNodeWalk = struct {
     }
 };
 
+/// Whether a scheme variable is the open tail of a tag row, which may seal.
+/// The body of the scheme's definition adds no tag to a row its scheme leaves
+/// open, whether an annotation opened the row (`RowTail.bounded`) or the
+/// definition's own type does.
+fn tagTailCandidate(payload: CheckedTypePayload) bool {
+    return switch (payload) {
+        .flex => |flex| flex.row_tail != .uncommitted_record and flex.row_default == .empty_tag_union and payload.variableSealsToRowDefault(),
+        .rigid, .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => false,
+    };
+}
+
 /// Whether a scheme variable is an uncommitted record tail that may seal.
 fn recordTailCandidate(payload: CheckedTypePayload) bool {
     return switch (payload) {
@@ -32008,8 +32018,8 @@ const SealedSchemeSlots = struct {
         }
     }
 
-    /// Decide which bounded tag-row tails seal: those only the result's
-    /// conversion reach holds.
+    /// Decide which tag-row tails seal: those only the result's conversion
+    /// reach holds.
     fn sealTagRows(
         self: *SealedSchemeSlots,
         variables: []const CheckedTypeId,
@@ -32022,11 +32032,7 @@ const SealedSchemeSlots = struct {
         if (builtin.is_test) self.expanded = 0;
         for (variables) |variable| {
             const payload = self.types.payload(variable);
-            const bounded = switch (payload) {
-                .flex => |flex| flex.row_tail == .bounded and flex.row_default == .empty_tag_union and payload.variableSealsToRowDefault(),
-                .rigid, .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => false,
-            };
-            if (bounded) try self.candidates.put(self.allocator, variable, true);
+            if (tagTailCandidate(payload)) try self.candidates.put(self.allocator, variable, true);
         }
         var remaining = self.candidates.count();
         if (remaining == 0) return;
@@ -32163,18 +32169,13 @@ pub const SealedSchemeVarWalk = if (builtin.is_test) struct {
     }
 
     /// Whether scheme variable `variable` of the function type `fn_root` is
-    /// sealed: a flex tag-row tail that an annotation bounds, whose row
-    /// default is the empty row, and whose constraints closing the row
-    /// discharges, and that nothing the worker exchanges with code outside
-    /// it involves.
+    /// sealed: a flex tag-row tail whose row default is the empty row, whose
+    /// constraints closing the row discharges, and that nothing the worker
+    /// exchanges with code outside it involves.
     pub fn sealed(self: *SealedSchemeVarWalk, variable: CheckedTypeId, fn_root: CheckedTypeId, evidence_params: []const static_dispatch.EvidenceParamRecord) Allocator.Error!bool {
         const payload = self.types.payload(variable);
         if (recordTailCandidate(payload)) return true;
-        const bounded = switch (payload) {
-            .flex => |flex| flex.row_tail == .bounded and flex.row_default == .empty_tag_union and payload.variableSealsToRowDefault(),
-            .rigid, .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => false,
-        };
-        if (!bounded) return false;
+        if (!tagTailCandidate(payload)) return false;
         // Polarity also opens a row in a callback's parameter, which the
         // definition produces but which no instantiation of its result
         // converts: a variable at such a position, or anywhere else outside

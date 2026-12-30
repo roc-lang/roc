@@ -227,7 +227,7 @@ pub const Solution = struct {
     representation_alias: std.bit_set.DynamicBitSetUnmanaged,
     /// Concrete struct field reads yielding a closed list whose every use
     /// reads only its saved list descriptor representation.
-    representation_list_field: std.bit_set.DynamicBitSetUnmanaged,
+    representation_field: std.bit_set.DynamicBitSetUnmanaged,
     /// Owned leader anchoring each local's liveness; the local itself when
     /// the binding is owned or is a borrowed parameter.
     leader: []u32,
@@ -365,7 +365,7 @@ pub const Solution = struct {
         self.borrowed.deinit(self.allocator);
         self.borrowed_call_result.deinit(self.allocator);
         self.representation_alias.deinit(self.allocator);
-        self.representation_list_field.deinit(self.allocator);
+        self.representation_field.deinit(self.allocator);
         self.allocator.free(self.leader);
         self.allocator.free(self.alias_source);
         self.allocator.free(self.borrow_source);
@@ -444,9 +444,11 @@ pub const Solution = struct {
         return index < self.representation_alias.capacity() and self.representation_alias.isSet(index);
     }
 
-    pub fn isRepresentationListField(self: *const Solution, local: LIR.LocalId) bool {
+    /// Whether `local` is a closed list or a struct read out of a concrete
+    /// struct whose every use reads only the bytes that read copies.
+    pub fn isRepresentationField(self: *const Solution, local: LIR.LocalId) bool {
         const index = @backingInt(local);
-        return index < self.representation_list_field.capacity() and self.representation_list_field.isSet(index);
+        return index < self.representation_field.capacity() and self.representation_field.isSet(index);
     }
 
     /// The binding whose representation `local` copies: `local` itself when
@@ -648,7 +650,7 @@ pub const Solution = struct {
         while (iter.next()) |entry| {
             const alias = @backingInt(entry.key_ptr.*);
             const representative = @backingInt(entry.value_ptr.*);
-            if (!self.borrowed.isSet(alias) or self.representation_alias.isSet(alias) or self.representation_list_field.isSet(alias)) continue;
+            if (!self.borrowed.isSet(alias) or self.representation_alias.isSet(alias) or self.representation_field.isSet(alias)) continue;
             self.borrow_source[alias] = .some(representative);
             self.alias_source[alias] = .some(representative);
             if (self.leader[alias] != self.leader[representative]) try left_groups.append(allocator, self.leader[alias]);
@@ -1010,6 +1012,20 @@ pub fn readsOnlyInlineRepresentation(store: *const LirStore, layouts: *const lay
     if (op.kind != .field) return false;
     if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return false;
     return layouts.getLayout(store.getLocal(op.source).layout_idx).tag == .struct_;
+}
+
+/// Whether `op` copies into `target` a value that can be read on its own after
+/// its container's units have left: a closed list or a struct, out of a
+/// concrete struct that stores it in place. A slot that can sit in a recursion
+/// box is read through that box, whose bytes last only as long as its unit.
+fn copiesInlineRepresentation(store: *const LirStore, layouts: *const layout_mod.Store, op: LIR.RefOp, target: LIR.LocalId) bool {
+    const source = store.getLocal(op.source);
+    if (layouts.getLayout(source.layout_idx).tag != .struct_) return false;
+    if (source.product != .none and arc_dismantle.ProductFields.of(store, layouts, op.source).?.at(op.index).boxable) return false;
+    return switch (layouts.getLayout(store.getLocal(target).layout_idx).tag) {
+        .list, .list_of_zst, .struct_ => true,
+        .scalar, .box, .box_of_zst, .tag_union, .closure, .erased_callable, .zst, .hole, .ptr, .dynamic => false,
+    };
 }
 
 /// Whether each local can lead to a counted allocation: it holds one, or it is
@@ -1776,8 +1792,8 @@ pub fn solveWithOptions(
         errdefer borrowed_call_result.deinit(allocator);
         var representation_alias = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
         errdefer representation_alias.deinit(allocator);
-        var representation_list_field = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
-        errdefer representation_list_field.deinit(allocator);
+        var representation_field = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        errdefer representation_field.deinit(allocator);
         const leader = try allocator.alloc(u32, local_count);
         errdefer allocator.free(leader);
         // Every borrowed local with a lender and every pure alias records its
@@ -1814,8 +1830,8 @@ pub fn solveWithOptions(
                 leader[local_index] = local_index;
                 borrow_source[local_index] = .none;
             }
-            if (representation_info.list_fields.isSet(arc_index)) {
-                representation_list_field.set(local_index);
+            if (representation_info.fields.isSet(arc_index)) {
+                representation_field.set(local_index);
                 borrowed.set(local_index);
                 leader[local_index] = local_index;
                 borrow_source[local_index] = .none;
@@ -1841,7 +1857,7 @@ pub fn solveWithOptions(
         for (binding.extra_items.items, extra_anchor_items) |anchor, *item| item.* = @fromBackingInt(domain.localAt(anchor));
         var extras_iter = binding.extras.iterator();
         while (extras_iter.next()) |entry| {
-            if (representation_info.aliases.isSet(entry.key_ptr.*) or representation_info.list_fields.isSet(entry.key_ptr.*)) continue;
+            if (representation_info.aliases.isSet(entry.key_ptr.*) or representation_info.fields.isSet(entry.key_ptr.*)) continue;
             extra_anchors.putAssumeCapacity(domain.localAt(entry.key_ptr.*), entry.value_ptr.*);
         }
         var merge_lender = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
@@ -1859,7 +1875,7 @@ pub fn solveWithOptions(
             var merges = binding.borrowed.iterator(.{});
             while (merges.next()) |index| {
                 const arc_index: u32 = @intCast(index);
-                if (representation_info.aliases.isSet(arc_index) or representation_info.list_fields.isSet(arc_index)) continue;
+                if (representation_info.aliases.isSet(arc_index) or representation_info.fields.isSet(arc_index)) continue;
                 if (paramIsBorrowed(&solver, arc_index)) continue;
                 if (!solver.join_param.isSet(arc_index) and solver.defs[arc_index] != .borrow_many) continue;
                 raw_sources.clearRetainingCapacity();
@@ -1894,7 +1910,7 @@ pub fn solveWithOptions(
             .borrowed = borrowed,
             .borrowed_call_result = borrowed_call_result,
             .representation_alias = representation_alias,
-            .representation_list_field = representation_list_field,
+            .representation_field = representation_field,
             .leader = leader,
             .alias_source = alias_source,
             .borrow_source = borrow_source,
@@ -2576,10 +2592,10 @@ const OutcomeParam = struct {
     position: usize,
     bit: arc_sig.ParamMask,
 
-    /// Applies a consumption of `local` to the parameter's ownership row.
-    /// False rejects the capability: the parameter itself was already spent
-    /// on this path, or `local`'s same-value origin is ambiguous and may be
-    /// the parameter.
+    /// Applies a consumption of `local` to the parameter's ownership row. One
+    /// that finds the parameter spent retains a unit of its own. False rejects
+    /// the capability: `local`'s same-value origin is ambiguous and may be the
+    /// parameter.
     fn consume(self: *const OutcomeParam, state: *OutcomeWalkState, local: LIR.LocalId) bool {
         const origin = self.origins.originOf(local);
         const is_param = origin == self.local;
@@ -3806,11 +3822,11 @@ fn appendPublishedOutcomes(
 /// boundaries keep their contracts.
 const RepresentationAnalysis = struct {
     aliases: std.bit_set.DynamicBitSetUnmanaged,
-    list_fields: std.bit_set.DynamicBitSetUnmanaged,
+    fields: std.bit_set.DynamicBitSetUnmanaged,
 
     fn deinit(self: *RepresentationAnalysis, allocator: Allocator) void {
         self.aliases.deinit(allocator);
-        self.list_fields.deinit(allocator);
+        self.fields.deinit(allocator);
     }
 };
 
@@ -3820,8 +3836,8 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
     const count = domain.arc_to_local.len;
     var aliases = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     errdefer aliases.deinit(allocator);
-    var list_fields = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
-    errdefer list_fields.deinit(allocator);
+    var fields = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
+    errdefer fields.deinit(allocator);
     const field_sources = try allocator.alloc(OptionalU32, count);
     defer allocator.free(field_sources);
     @memset(field_sources, .none);
@@ -3847,7 +3863,7 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
             const target = domain.indexOf(repr.target) orelse continue;
             if (solver.defs[target] != .borrow_capable or solver.join_param.isSet(target)) continue;
             const source = domain.indexOf(repr.source) orelse continue;
-            list_fields.set(target);
+            fields.set(target);
             field_sources[target] = .some(source);
         },
         .alias, .join_target, .join_incoming, .consume, .destroy, .read => {},
@@ -3869,7 +3885,7 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         },
         .field_repr => |repr| {
             const target = domain.indexOf(repr.target);
-            if (target == null or !list_fields.isSet(target.?)) try Seed.add(solver, &required, &work, repr.source);
+            if (target == null or !fields.isSet(target.?)) try Seed.add(solver, &required, &work, repr.source);
         },
         .join_incoming => |incoming| try Seed.add(solver, &required, &work, incoming.source),
     };
@@ -3881,14 +3897,14 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         if (aliases.isSet(target)) {
             if (solver.alias_source[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
         }
-        if (list_fields.isSet(target)) {
+        if (fields.isSet(target)) {
             if (field_sources[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
         }
     }
     required.toggleAll();
     aliases.setIntersection(required);
-    list_fields.setIntersection(required);
-    return .{ .aliases = aliases, .list_fields = list_fields };
+    fields.setIntersection(required);
+    return .{ .aliases = aliases, .fields = fields };
 }
 
 const BindingResult = struct {
@@ -6103,8 +6119,6 @@ const HandedBackParams = struct {
                 variant: u32,
             },
         },
-        /// The slots that hold refcounted units; a tag union has one slot.
-        required: u64,
         /// The slots whose units demanded components hold, as last settled.
         consumed: u64 = 0,
         /// Whether the parameter was found to gain nothing from being handed
@@ -6169,9 +6183,9 @@ const HandedBackParams = struct {
                 const param = GuardedList.at(params, position);
                 const index = solver.domain.indexOf(param) orelse continue;
                 if (!paramIsBorrowed(solver, index)) continue;
-                const required = try containerSlots(solver, param) orelse continue;
-                try places.put(param, .at(solver, param, @intCast(result.containers.items.len), required, 0));
-                try result.containers.append(allocator, .{ .source = .{ .param = index }, .required = required });
+                const slots = try containerSlots(solver, param) orelse continue;
+                try places.put(param, .at(solver, param, @intCast(result.containers.items.len), slots, 0));
+                try result.containers.append(allocator, .{ .source = .{ .param = index } });
             }
             if (result.containers.items.len == first_container) continue;
 
@@ -6201,9 +6215,9 @@ const HandedBackParams = struct {
                         // The payload holds every unit of the union on the
                         // paths that read it.
                         try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
-                        const required = try containerSlots(solver, assign.target) orelse continue;
-                        const container = try result.payloadContainer(allocator, first_container, source, assign.op.variant_index, required);
-                        try places.put(assign.target, .at(solver, assign.target, container, required, 0));
+                        const slots = try containerSlots(solver, assign.target) orelse continue;
+                        const container = try result.payloadContainer(allocator, first_container, source, assign.op.variant_index);
+                        try places.put(assign.target, .at(solver, assign.target, container, slots, 0));
                     },
                     .tag_payload => {
                         if (arc_dismantle.projectionOwnsAllRc(store, layouts, assign.op.source, assign.target, arc_dismantle.encodeProjection(assign.op).?)) {
@@ -6214,12 +6228,7 @@ const HandedBackParams = struct {
                         if (union_layout.tag != .tag_union) continue;
                         const payload_idx = layouts.getTagUnionInfo(union_layout).variants.get(assign.op.variant_index).payload_layout;
                         if (layouts.getLayout(payload_idx).tag != .struct_ or layouts.ownershipSlotCount(payload_idx) > 64) continue;
-                        var payload_slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
-                        defer payload_slots.deinit(allocator);
-                        try layouts.appendRcSlots(allocator, payload_idx, 0, &payload_slots);
-                        var required: u64 = 0;
-                        for (payload_slots.items) |slot| required |= @as(u64, 1) << @intCast(slot.slot);
-                        const container = try result.payloadContainer(allocator, first_container, source, assign.op.variant_index, required);
+                        const container = try result.payloadContainer(allocator, first_container, source, assign.op.variant_index);
                         const first: u6 = @intCast(layouts.ownershipSlotBase(payload_idx, assign.op.index));
                         const slots = arc_read_slots.allSlots(layouts.ownershipSlotCount(store.getLocal(assign.target).layout_idx)) << first;
                         try places.put(assign.target, .at(solver, assign.target, container, slots, first));
@@ -6235,7 +6244,7 @@ const HandedBackParams = struct {
     /// The container for the payload of `variant` in the union at `place`,
     /// which every read of that payload in the procedure shares. The
     /// procedure's containers start at `first_container`.
-    fn payloadContainer(self: *HandedBackParams, allocator: Allocator, first_container: usize, place: Place, variant: u32, required: u64) Allocator.Error!u32 {
+    fn payloadContainer(self: *HandedBackParams, allocator: Allocator, first_container: usize, place: Place, variant: u32) Allocator.Error!u32 {
         for (self.containers.items[first_container..], first_container..) |existing, index| {
             if (existing.source != .payload) continue;
             const payload = existing.source.payload;
@@ -6243,7 +6252,6 @@ const HandedBackParams = struct {
         }
         try self.containers.append(allocator, .{
             .source = .{ .payload = .{ .container = place.container, .slots = place.slots, .variant = variant } },
-            .required = required,
         });
         return @intCast(self.containers.items.len - 1);
     }
@@ -6377,13 +6385,13 @@ const ReusedArguments = struct {
     }
 };
 
-/// Demands each borrowed parameter whose demanded components hold every unit
-/// of it, in a procedure that would hand it back on some outcome that leaves
-/// it untouched, to a caller that can use it again. The base procedure would
-/// retain each component where it consumes it, so owning the parameter costs a
-/// caller that keeps its argument nothing on those outcomes, and lets a caller
-/// that needs it again only on the others move its unit in and get it back
-/// (design.md "Mode Specialization"). Appends each newly demanded parameter to
+/// Demands each borrowed parameter that a demanded component holds some unit
+/// of, in a procedure that would hand the parameter back on some outcome that
+/// leaves it untouched, to a caller that can use it again. Owning it lets a
+/// caller that needs it again only on such outcomes move its unit in and get it
+/// back. Borrowing it, the procedure would retain the component where it
+/// consumes it, and an update would copy (design.md "Mode Specialization").
+/// Appends each newly demanded parameter to
 /// `demanded`. A parameter the procedure already owns for the parts it consumes
 /// takes its arguments whole instead, so that each can come back whole, and
 /// each newly demanded argument is appended.
@@ -7672,11 +7680,7 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 inline .field, .tag_payload, .tag_payload_struct => |kind| {
                     try liftVisibilityLink(solver, assign.target, assign.op.source);
                     if (!readsOnlyInlineRepresentation(store, solver.layouts, assign.op, assign.target)) {
-                        const target_tag = solver.layouts.getLayout(store.getLocal(assign.target).layout_idx).tag;
-                        if (kind == .field and
-                            solver.layouts.getLayout(store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
-                            (target_tag == .list or target_tag == .list_of_zst))
-                        {
+                        if (kind == .field and copiesInlineRepresentation(store, solver.layouts, assign.op, assign.target)) {
                             try solver.unique_facts.append(allocator, .{ .field_repr = .{ .target = assign.target, .source = assign.op.source } });
                         } else {
                             try solver.unique_facts.append(allocator, .{ .read = assign.op.source });

@@ -3204,8 +3204,8 @@ const Inserter = struct {
             .local => if (self.store.getLocal(assign.op.source).layout_idx != self.store.getLocal(assign.target).layout_idx) {
                 arcInvariant("ARC attached representation-shell fields to a layout-changing alias");
             },
-            .field => if (shell_view == null and !self.ownership.isProjection(assign.target)) {
-                arcInvariant("ARC attached representation-shell fields to a field read that is no view and no complete projection");
+            .field => if (shell_view == null and !self.ownership.isProjection(assign.target) and !self.solution.isRepresentationField(assign.target)) {
+                arcInvariant("ARC attached representation-shell fields to a field read that is no view, no complete projection, and no read of bytes alone");
             },
             .discriminant,
             .tag_payload,
@@ -3438,7 +3438,7 @@ const Inserter = struct {
                         .payload_boxable = self.store.stmtRowOrDefault(assign.extra).payload_boxable,
                         .releases_recursion_box = step.take_assign_ref_target and
                             (self.readsBoxableField(assign.op) or self.store.stmtRowOrDefault(assign.extra).payload_boxable),
-                        .representation_list_field = self.solution.isRepresentationListField(assign.target),
+                        .representation_field = self.solution.isRepresentationField(assign.target),
                         .residual_shell_absent_fields = try self.materializeResidualShellAbsentFields(
                             assign,
                             step.residual_shell_absent_mask,
@@ -3835,6 +3835,13 @@ const Inserter = struct {
         // A representation alias carries its source's bytes, so
         // an alias of it records the shell of that source.
         const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
+        // A struct whose own bytes are all anything reads names every stored
+        // unit absent, and so does a copy of it.
+        const bytes_only = if (assign.op.kind == .local) shell_source else assign.target;
+        if (self.solution.isRepresentationField(bytes_only)) {
+            step.residual_shell_all_rc_fields_absent = self.layouts.getLayout(self.store.getLocal(assign.target).layout_idx).tag == .struct_;
+            return;
+        }
         if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
             // A view copies its container's representation,
             // including slots already given away on this path.
@@ -5983,14 +5990,14 @@ const Inserter = struct {
 
         const Pending = struct { decision: CompleteProjectionDecision, next: LIR.CFStmtId, unit: LIR.LocalId };
         var pending = std.ArrayList(Pending).empty;
-        // The parameters and records some restitution boundary of this
-        // procedure hands back; only their places gain uses under the outcome
-        // contract.
+        // The parameters some restitution boundary of this procedure hands
+        // back, and the records and parts it hands them back in; only their
+        // places gain uses under the outcome contract.
         var restituted: arc_sig.ParamMask = 0;
-        var restituted_records = std.ArrayList(LIR.LocalId).empty;
+        var handed_back = std.ArrayList(LIR.LocalId).empty;
         for (self.solution.procStatements(proc)) |stmt| {
             restituted |= self.solution.restitutionParamsAt(stmt);
-            try restituted_records.appendSlice(scratch, self.solution.restitutionPlacesAt(stmt));
+            try handed_back.appendSlice(scratch, self.solution.restitutionPlacesAt(stmt));
             const root = self.dismantles.completeTakeRoot(stmt) orelse continue;
             const assign = self.store.getCFStmtImmediate(stmt).assign_ref;
             if (self.isBindingBorrowed(assign.target)) continue;
@@ -6018,7 +6025,7 @@ const Inserter = struct {
         var restituted_places = std.ArrayList(LIR.LocalId).empty;
         const available = self.solution.availableOutcomeSpanOf(proc);
         if (!available.isEmpty()) {
-            for (restituted_records.items) |record| try restituted_places.append(scratch, self.ownershipPlaceLeader(record));
+            for (handed_back.items) |local| try restituted_places.append(scratch, self.ownershipPlaceLeader(local));
             const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
             for (0..GuardedList.borrowLen(params)) |position| {
                 const bit = arc_sig.paramBit(position) orelse break;
@@ -6176,9 +6183,9 @@ const Inserter = struct {
     /// Exact initial ownership-place composition rule: between a binding that
     /// carries the root's unit (an ownership-complete field read or a pure
     /// same-value alias of the root) and its checked direct call, only
-    /// same-container aliases, non-RC field reads, statements that do not
-    /// mention the container, and calls that only look at the carrier may
-    /// intervene. Branches and loops may too, where every path that goes on
+    /// same-container aliases, looks at the container's fields and its
+    /// discriminant, statements that do not mention the container, and calls
+    /// that only look at the carrier may intervene. Branches and loops may too, where every path that goes on
     /// meets again before the call: each then brings the carrier to the call. An owned
     /// alias bound where the carrier dies takes the unit on. The call's
     /// explicit outcome switch must then guard every later use of the root with
@@ -7464,7 +7471,7 @@ const Inserter = struct {
     /// Whether a projection into `target` uses the stored unit it reads, for
     /// `stmtPlaceUses`.
     pub fn placeReadUsesUnit(self: *const Inserter, target: LIR.LocalId) bool {
-        return self.localContainsRefcounted(target) and !self.solution.isRepresentationListField(target);
+        return self.localContainsRefcounted(target) and !self.solution.isRepresentationField(target);
     }
 
     /// An emission with an outcome convention hands each restituted
@@ -8619,7 +8626,7 @@ const Inserter = struct {
     /// only the raw bit through `noteReadBeforeRebindLocal`: they must not
     /// extend group or call-result liveness.
     fn noteLivenessUseLocal(self: *const Inserter, reads: *Row, local: LIR.LocalId) ResourceError!void {
-        if (self.solution.isRepresentationAlias(local) or self.solution.isRepresentationListField(local)) return;
+        if (self.solution.isRepresentationAlias(local) or self.solution.isRepresentationField(local)) return;
         if (self.rawLivenessBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.groupBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.valueUseBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
@@ -8806,7 +8813,7 @@ const Inserter = struct {
             switch (current) {
                 .assign_ref => |assign| {
                     if (!self.solution.isRepresentationAlias(assign.target) and
-                        !self.solution.isRepresentationListField(assign.target) and
+                        !self.solution.isRepresentationField(assign.target) and
                         !arc_solve.readsOnlyInlineRepresentation(self.store, self.layouts, assign.op, assign.target))
                     {
                         try self.noteLivenessUseRefOp(reads, assign.op);
@@ -10988,13 +10995,7 @@ test "RC a function that matches a tag union inside its record takes a list out 
     const target = try firstCallee(&f, caller);
     try testing.expect(target != update);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
-    var cursor = f.store.getProcSpecImmediate(target).body.get().?;
-    while (true) {
-        const stmt = f.store.getCFStmt(cursor);
-        if (stmt == .ret) break;
-        try testing.expect(stmt != .incref);
-        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
-    }
+    try testing.expectEqual(@as(usize, 1), f.countRc(list, .incref));
 }
 
 test "RC forwarded wrapper borrows a part of its container only when that part is read after the wrapper" {
@@ -11876,6 +11877,15 @@ const ArcTest = struct {
     /// inventory covers every local allocated so far.
     fn addProcPendingBody(self: *ArcTest, args: []const LIR.LocalId, ret_layout: layout_mod.Idx) Allocator.Error!LIR.LirProcSpecId {
         return try self.addProcWithBody(args, null, ret_layout);
+    }
+
+    /// Give `proc` every local allocated so far, where its body was built after
+    /// it was registered.
+    fn declareAllLocals(self: *ArcTest, proc: LIR.LirProcSpecId) Allocator.Error!void {
+        const frame_locals = try self.allocator.alloc(LIR.LocalId, self.store.localCount());
+        defer self.allocator.free(frame_locals);
+        for (frame_locals, 0..) |*frame_local, index| frame_local.* = @fromBackingInt(@intCast(index));
+        self.store.getProcSpecPtr(proc).frame_locals = try self.span(frame_locals);
     }
 
     fn addProcWithBody(self: *ArcTest, args: []const LIR.LocalId, body: ?LIR.CFStmtId, ret_layout: layout_mod.Idx) Allocator.Error!LIR.LirProcSpecId {
@@ -22600,13 +22610,12 @@ test "RC outcome restitution releases every returned argument before a nested jo
     try testing.expect(remaining > 0);
 }
 
-test "RC outcome restitution keeps a field a callee passes to a hosted call inside the returned record" {
+test "RC outcome restitution hands back no record whose field every outcome passes to a hosted call" {
     // A stable procedure owns a record whose first field it passes to a
     // hosted call, then returns a tag chosen by the hosted result without
-    // touching the record again. Every outcome hands the record's exact
-    // entry unit back to a caller that demands restitution, so the field
-    // must be retained for the hosted call rather than taken out of the
-    // record: certification rejects a returned record missing a field.
+    // touching the record again. The hosted call takes the field's unit on the
+    // way to every outcome, so none has the whole record to hand back, and a
+    // caller that uses its record again keeps a reference of its own.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
@@ -22660,9 +22669,9 @@ test "RC outcome restitution keeps a field a callee passes to a hosted call insi
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{});
 
-    // The caller lends its record to the outcome variant without a retain.
-    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
-    try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(handle, .incref));
 }
 
 /// A stable procedure owning a record whose only refcounted field it passes to
@@ -22703,11 +22712,10 @@ const CompleteProjectionCallee = struct {
     }
 };
 
-test "RC outcome restitution retains a complete projection a callee passes to a hosted call" {
+test "RC outcome restitution hands back no record whose one refcounted field every outcome passes to a hosted call" {
     // The projection owns all of the record's refcounted state, so its read
-    // could move the record's unit into the hosted call. Every outcome hands
-    // that unit back to a caller that demands restitution, so the read must
-    // retain instead: certification rejects a boundary missing the unit.
+    // moves the record's unit into the hosted call, and no outcome has it to
+    // hand back.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const callee = try CompleteProjectionCallee.init(&f);
@@ -22742,12 +22750,9 @@ test "RC outcome restitution retains a complete projection a callee passes to a 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{});
 
-    // The caller lends its record to the outcome variant without a retain,
-    // and that variant retains the projection for the hosted call. The base
-    // procedure, which releases its parameter, moves the unit instead.
-    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
-    try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
-    try testing.expectEqual(@as(usize, 1), f.countRc(callee.handle, .incref));
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(callee.handle, .incref));
 }
 
 test "RC outcome restitution leaves a complete projection's move to a caller that lets the record die" {
@@ -25260,6 +25265,10 @@ test "RC a field passed out of a record nested in a dying record is taken once, 
 }
 
 test "RC field takes through a complete projection repeated in a join body" {
+    for ([_]bool{ false, true }) |reads_name| try takeThroughRepeatedProjection(reads_name);
+}
+
+fn takeThroughRepeatedProjection(reads_name: bool) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -25268,16 +25277,23 @@ test "RC field takes through a complete projection repeated in a join body" {
     // taken branch consumes the list and jumps to a join, and projected again
     // in the join's body to read the scalar. The body is entered only through
     // that jump, so the first projection dominates the second: the second is
-    // its alias, and the list moves out of the dying record without a retain.
+    // its alias where it reads the record's name too, and copies bytes alone
+    // where it reads only the scalar. Either way the list moves out of the dying
+    // record without a retain.
     const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
         .{ .index = 0, .layout = f.list_i64 },
         .{ .index = 1, .layout = .i64 },
+        .{ .index = 2, .layout = .str },
     });
     const wrapper_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
         .{ .index = 0, .layout = inner_layout },
     });
     const list = try f.local(f.list_i64);
     const scalar = try f.local(.i64);
+    const name = try f.local(.str);
+    const read_name_target = try f.local(.str);
+    const name_len = try f.local(.i64);
+    const result_name = try f.local(.str);
     const inner = try f.local(inner_layout);
     const wrapper = try f.local(wrapper_layout);
     const first_view = try f.local(inner_layout);
@@ -25291,8 +25307,13 @@ test "RC field takes through a complete projection repeated in a join body" {
     const join_id = f.freshJoinPointId();
 
     const ret = try f.ret(result);
-    const make_result = try f.assignStruct(result, &.{ cell, tag }, ret);
-    const read_tag = try f.assignRefField(tag, second_view, 1, make_result);
+    const make_result = try f.assignStruct(result, &.{ cell, tag, result_name }, ret);
+    var after_tag = try f.assignLiteralStr(result_name, "result", make_result);
+    if (reads_name) {
+        const look = try f.assignLowLevel(name_len, &.{read_name_target}, LIR.LowLevel.RcEffect.none(), after_tag);
+        after_tag = try f.assignRefField(read_name_target, second_view, 2, look);
+    }
+    const read_tag = try f.assignRefField(tag, second_view, 1, after_tag);
     const project_again = try f.assignRefField(second_view, wrapper, 0, read_tag);
     const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const initialize = try f.setLocal(cell, changed, .initialize_join_param, jump);
@@ -25307,8 +25328,9 @@ test "RC field takes through a complete projection repeated in a join body" {
         .remainder = project_first,
     } }, .test_fixture);
     const make_wrapper = try f.assignStruct(wrapper, &.{inner}, join);
-    const make_inner = try f.assignStruct(inner, &.{ list, scalar }, make_wrapper);
-    const assign_scalar = try f.assignI64(scalar, 0, make_inner);
+    const make_inner = try f.assignStruct(inner, &.{ list, scalar, name }, make_wrapper);
+    const assign_name = try f.assignLiteralStr(name, "name", make_inner);
+    const assign_scalar = try f.assignI64(scalar, 0, assign_name);
     const body = try f.assignList(list, &.{}, assign_scalar);
     _ = try f.addProc(&.{cond}, body, inner_layout);
 
@@ -25319,8 +25341,9 @@ test "RC field takes through a complete projection repeated in a join body" {
     try testing.expectEqual(@as(usize, 0), f.countRc(wrapper, .incref));
     const second_projection_stmt = f.store.getCFStmt(project_again);
     try testing.expect(second_projection_stmt == .assign_ref);
-    try testing.expect(second_projection_stmt.assign_ref.op.kind == .local);
-    try testing.expectEqual(first_view, second_projection_stmt.assign_ref.op.source);
+    const second_projection = second_projection_stmt.assign_ref.op;
+    try testing.expect(second_projection.kind == @as(LIR.RefOp.Kind, if (reads_name) .local else .field));
+    try testing.expectEqual(if (reads_name) first_view else wrapper, second_projection.source);
 }
 
 test "RC field takes through a nested complete projection whose outer read repeats in a join body" {
@@ -25332,9 +25355,9 @@ test "RC field takes through a nested complete projection whose outer read repea
     // records are projected before a switch whose taken branch consumes the
     // list and jumps to a join, and the outer record is projected again in
     // the join's body to read the scalar. The inner projection's take covers
-    // the outer projection on its way to the root, so the second outer
-    // projection is an alias of the first, and the list moves out of the
-    // dying record without a retain.
+    // the outer projection on its way to the root, and the second outer
+    // projection copies bytes alone, so the list moves out of the dying record
+    // without a retain.
     const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
         .{ .index = 0, .layout = f.list_i64 },
         .{ .index = 1, .layout = .i64 },
@@ -25394,8 +25417,8 @@ test "RC field takes through a nested complete projection whose outer read repea
     try testing.expectEqual(@as(usize, 0), f.countRc(wrapper, .incref));
     const second_projection_stmt = f.store.getCFStmt(project_again);
     try testing.expect(second_projection_stmt == .assign_ref);
-    try testing.expect(second_projection_stmt.assign_ref.op.kind == .local);
-    try testing.expectEqual(first_middle, second_projection_stmt.assign_ref.op.source);
+    try testing.expect(second_projection_stmt.assign_ref.op.kind == .field);
+    try testing.expectEqual(wrapper, second_projection_stmt.assign_ref.op.source);
 }
 
 test "RC field death keeps a union field a later owned complete read folds into a taking read" {
@@ -25544,8 +25567,8 @@ test "RC an owned read through a repeated complete projection earns its paramete
     defer f.deinit();
 
     // The callee reads the outer record twice: once for its scalar, and again
-    // to reach the tag union whose payload is a pair of lists. The second read
-    // is an alias of the first, so the pair still comes from the parameter. One
+    // to reach the tag union whose payload is a pair of lists. The first read
+    // copies bytes alone, so the pair still comes from the parameter. One
     // arm takes a list from the pair and the other moves the pair whole, so the
     // pair is owned.
     const union_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{f.pair_list});
@@ -25624,8 +25647,8 @@ test "RC an owned read through a repeated complete projection earns its paramete
     try f.run();
 
     const repeated_read = f.store.getCFStmt(read_outer_again).assign_ref;
-    try testing.expect(repeated_read.op.kind == .local);
-    try testing.expectEqual(first_outer, repeated_read.op.source);
+    try testing.expect(repeated_read.op.kind == .field);
+    try testing.expectEqual(param, repeated_read.op.source);
 
     // Only the base retains the pair. The owned variant the caller selects
     // moves it out of the dying record.
@@ -26764,6 +26787,7 @@ test "RC interprocedural: a recursive tail argument whose lists are never read s
         } }, .test_fixture);
         const recursive_body = try f.assignI64(next_counter, 0, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignStruct(next_pair, &.{ first, second }, tail_call))));
         f.store.setProcSpecBody(recurse, try f.switchStmt(counter, base_body, recursive_body, null));
+        try f.declareAllLocals(recurse);
         try f.run();
 
         // The tail call replaces the frame that holds the new pair. Where no
@@ -27715,9 +27739,9 @@ test "ARC outcome refinement is found past the release of a partly taken contain
 }
 
 test "ARC descriptor-backed outcome spends an erased call's closure and argument record" {
-    // The success path's erased call spends the closure and the input; a
-    // success that also returns the spent input consumes it twice, which
-    // rejects the whole capability.
+    // The success path's erased call spends the closure and the input. A
+    // success that also returns the input spends its unit once all the same:
+    // one of the two uses takes a reference of its own.
     for ([_]bool{ false, true }) |reuses_input| {
         var d = try DynFixture.init();
         defer d.deinit();
@@ -27746,7 +27770,7 @@ test "ARC descriptor-backed outcome spends an erased call's closure and argument
         try d.run(&.{});
         // Rows are (discriminant, restituted parameter mask): failure hands
         // back the input (position 0) and the closure (position 1).
-        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, if (reuses_input) &.{} else &.{ 0, 0b11, 1, 0 });
+        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, &.{ 0, 0b11, 1, 0 });
     }
 }
 
@@ -27802,8 +27826,10 @@ test "an outcome's refining switch is found past the RC statements placed before
                 } }, .test_fixture);
             },
         };
+        // A read that leaves its field's unit where it is, whole, is no
+        // bookkeeping.
         const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .skipped);
-        try testing.expectEqual(@as(?LIR.CFStmtId, refine), found);
+        try testing.expectEqual(if (placed == .read_field) null else @as(?LIR.CFStmtId, refine), found);
         // Before RC insertion each of these is the program's own statement.
         try testing.expectEqual(null, try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .absent));
     }
