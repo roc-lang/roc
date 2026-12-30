@@ -588,12 +588,7 @@ const Pass = struct {
             },
         };
         if (new_locals.items.len == 0) return;
-        const frame = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).frame_locals);
-        for (0..frame.len) |index| try new_locals.append(allocator, GuardedList.at(frame, index));
-        const frame_locals = try self.store.addLocalSpan(new_locals.items);
-        const updated = self.store.getProcSpecPtr(proc);
-        updated.frame_locals = frame_locals;
-        if (self.store.procNeedsStackProbe(self.layouts, updated.*)) updated.stack_probe = .required;
+        try body_clone.addFrameLocals(self.store, self.layouts, proc, new_locals.items, allocator);
     }
 
     /// Replace the statement that reads a static struct or tag with one that

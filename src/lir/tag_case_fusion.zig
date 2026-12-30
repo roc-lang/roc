@@ -606,17 +606,7 @@ fn runProcWithStats(
         rewritten = &mutated;
     }
     if (new_locals.locals.items.len == 0) return rewrote_any;
-    const old_frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
-    var frame = try std.ArrayList(LIR.LocalId).initCapacity(allocator, old_frame.len + new_locals.locals.items.len);
-    defer frame.deinit(allocator);
-    for (0..old_frame.len) |index| frame.appendAssumeCapacity(GuardedList.at(old_frame, index));
-    frame.appendSliceAssumeCapacity(new_locals.locals.items);
-    std.mem.sort(LIR.LocalId, frame.items, {}, body_clone.localIdLessThan);
-    const unique_len = body_clone.uniqueSortedLocals(frame.items);
-    const frame_locals = try store.addLocalSpan(frame.items[0..unique_len]);
-    const updated = store.getProcSpecPtr(proc);
-    updated.frame_locals = frame_locals;
-    if (store.procNeedsStackProbe(layouts, updated.*)) updated.stack_probe = .required;
+    try body_clone.addFrameLocals(store, layouts, proc, new_locals.locals.items, allocator);
     return true;
 }
 

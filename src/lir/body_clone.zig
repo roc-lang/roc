@@ -149,6 +149,21 @@ pub const ForwardedAlias = struct {
     next: CFStmtId,
 };
 
+/// Add `new_locals` to a procedure's frame, which lists each local once in id
+/// order, and require a stack probe when the frame has grown to need one.
+pub fn addFrameLocals(store: *LirStore, layouts: *const layout_mod.Store, proc: LIR.LirProcSpecId, new_locals: []const LocalId, allocator: Allocator) Allocator.Error!void {
+    const old_frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
+    var frame = try std.ArrayList(LocalId).initCapacity(allocator, old_frame.len + new_locals.len);
+    defer frame.deinit(allocator);
+    for (0..old_frame.len) |index| frame.appendAssumeCapacity(GuardedList.at(old_frame, index));
+    frame.appendSliceAssumeCapacity(new_locals);
+    std.mem.sort(LocalId, frame.items, {}, localIdLessThan);
+    const frame_locals = try store.addLocalSpan(frame.items[0..uniqueSortedLocals(frame.items)]);
+    const updated = store.getProcSpecPtr(proc);
+    updated.frame_locals = frame_locals;
+    if (store.procNeedsStackProbe(layouts, updated.*)) updated.stack_probe = .required;
+}
+
 /// Make a procedure's list of join points name exactly the joins its body
 /// declares, as they are declared, for a rewrite that removes joins or moves
 /// their bodies. A body the list names stays part of the program, so a stale

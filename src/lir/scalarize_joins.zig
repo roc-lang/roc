@@ -228,8 +228,7 @@ const StructCascade = struct {
     inherited: std.ArrayList(LIR.CFStmtId),
 };
 
-/// A single-variant tag build that was the payload of a tag eliminated this
-/// round. The eliminated tag's payload reads now alias it (`inherited`), so
+/// A tag build that was the payload of a tag eliminated this round. The eliminated tag's payload reads now alias it (`inherited`), so
 /// they are its reads.
 const TagCascade = struct {
     local: LIR.LocalId,
@@ -247,7 +246,7 @@ const BuildSite = struct {
 const TagBuild = struct {
     uses: u32,
     init_uses: u32,
-    /// Whole-value uses: every use that is neither a single-variant read, a
+    /// Whole-value uses: every use that is neither a tag read, a
     /// transparent alias, nor an `initialize_join_param` value.
     whole_uses: u32 = 0,
     /// Whole-value uses as another tag build's payload.
@@ -349,8 +348,8 @@ const Pass = struct {
     /// Tag payload/discriminant projections per source. Unlike a whole-value
     /// use, these remain transparent through `ref.local` chains.
     tag_reads: LocalRuns(LIR.CFStmtId),
-    /// Literal tag constructors per target, used for exact single-variant
-    /// scalar replacement.
+    /// Literal tag constructors per target, used for exact scalar
+    /// replacement.
     tag_builds: collections.DenseMap(LIR.LocalId, TagBuild),
     /// Every tag-literal statement defining each local.
     tag_sites: LocalRuns(TagBuildSite),
@@ -993,18 +992,44 @@ const Pass = struct {
         return info.variants.get(0).payload_layout;
     }
 
-    fn validSingleVariantRead(self: *const Pass, stmt_id: LIR.CFStmtId, payload_layout: layout_mod.Idx) bool {
+    /// The one variant a tag local is known to hold.
+    const HeldVariant = struct {
+        variant_index: u32,
+        discriminant: u32,
+        payload_layout: layout_mod.Idx,
+
+        /// The variant of a single-variant union with this payload.
+        fn only(payload_layout: layout_mod.Idx) HeldVariant {
+            return .{ .variant_index = 0, .discriminant = 0, .payload_layout = payload_layout };
+        }
+    };
+
+    /// The variant `local`'s one build makes, when it is a tag union.
+    fn builtVariant(self: *const Pass, local: LIR.LocalId, site: TagBuildSite) ?HeldVariant {
+        const local_layout = self.layouts.getLayout(self.store.getLocal(local).layout_idx);
+        if (local_layout.tag != .tag_union) return null;
+        const variants = self.layouts.getTagUnionInfo(local_layout).variants;
+        if (site.variant_index >= variants.len) return null;
+        return .{
+            .variant_index = site.variant_index,
+            .discriminant = site.discriminant,
+            .payload_layout = variants.get(site.variant_index).payload_layout,
+        };
+    }
+
+    /// Whether the read's result is known from `held` and its payload.
+    fn validVariantRead(self: *const Pass, stmt_id: LIR.CFStmtId, held: HeldVariant) bool {
         const stmt = self.store.getCFStmtImmediate(stmt_id);
         if (stmt.* != .assign_ref) return false;
         const op = stmt.assign_ref.op;
         if (op.kind == .discriminant) return true;
         if (op.kind == .tag_payload_struct) {
-            return op.variant_index == 0 and op.tag_discriminant == 0;
+            return op.variant_index == held.variant_index and op.tag_discriminant == held.discriminant;
         }
         if (op.kind != .tag_payload) return false;
         const tag_payload = op;
-        if (tag_payload.variant_index != 0 or tag_payload.tag_discriminant != 0) return false;
-        const payload = self.layouts.getLayout(payload_layout);
+        if (tag_payload.variant_index != held.variant_index or tag_payload.tag_discriminant != held.discriminant) return false;
+        const payload = self.layouts.getLayout(held.payload_layout);
         if (payload.tag == .struct_) {
             const info = self.layouts.getStructInfo(payload);
             var field_count: usize = 0;
@@ -1016,15 +1041,15 @@ const Pass = struct {
         return tag_payload.index == 0;
     }
 
-    /// Replaces a single-variant tag read with a direct read of `payload`.
+    /// Replaces a read of a tag holding `held` with a direct read of `payload`.
     /// The replacement is a `join_scalarize` statement at the read's origin.
-    fn rewriteSingleVariantRead(self: *Pass, stmt_id: LIR.CFStmtId, payload: LIR.LocalId, payload_layout: layout_mod.Idx) ScalarizeError!void {
+    fn rewriteVariantRead(self: *Pass, stmt_id: LIR.CFStmtId, payload: LIR.LocalId, held: HeldVariant) ScalarizeError!void {
         const assign = self.store.getCFStmtImmediate(stmt_id).assign_ref;
         const replacement: LIR.CFStmt = switch (assign.op.kind) {
             .discriminant => .{ .assign_literal = .{
                 .target = assign.target,
                 .value = .{ .i64_literal = .{
-                    .value = 0,
+                    .value = held.discriminant,
                     .layout_idx = self.store.getLocal(assign.target).layout_idx,
                 } },
                 .next = assign.next,
@@ -1036,37 +1061,37 @@ const Pass = struct {
             },
             .tag_payload => blk: {
                 var updated = assign;
-                updated.op = if (self.layouts.getLayout(payload_layout).tag == .struct_)
+                updated.op = if (self.layouts.getLayout(held.payload_layout).tag == .struct_)
                     LIR.RefOp.field(payload, assign.op.index)
                 else
                     LIR.RefOp.local(payload);
                 break :blk .{ .assign_ref = updated };
             },
-            .local, .field, .list_reinterpret, .nominal => unreachable, // validSingleVariantRead admitted only these reads
+            .local, .field, .list_reinterpret, .nominal => unreachable, // validVariantRead admitted only these reads
         };
         try self.store.replaceCFStmt(stmt_id, replacement, scalarizeOrigin(self.store.stmtOrigin(stmt_id)));
     }
 
-    fn validateSingleVariantReads(
+    fn validateVariantReads(
         self: *const Pass,
         direct_reads: []const LIR.CFStmtId,
         closure_reads: []const LIR.CFStmtId,
-        payload_layout: layout_mod.Idx,
+        held: HeldVariant,
     ) bool {
-        for (direct_reads) |stmt| if (!self.validSingleVariantRead(stmt, payload_layout)) return false;
-        for (closure_reads) |stmt| if (!self.validSingleVariantRead(stmt, payload_layout)) return false;
+        for (direct_reads) |stmt| if (!self.validVariantRead(stmt, held)) return false;
+        for (closure_reads) |stmt| if (!self.validVariantRead(stmt, held)) return false;
         return true;
     }
 
-    fn rewriteSingleVariantReads(
+    fn rewriteVariantReads(
         self: *Pass,
         direct_reads: []const LIR.CFStmtId,
         closure_reads: []const LIR.CFStmtId,
         payload: LIR.LocalId,
-        payload_layout: layout_mod.Idx,
+        held: HeldVariant,
     ) ScalarizeError!void {
-        for (direct_reads) |stmt| try self.rewriteSingleVariantRead(stmt, payload, payload_layout);
-        for (closure_reads) |stmt| try self.rewriteSingleVariantRead(stmt, payload, payload_layout);
+        for (direct_reads) |stmt| try self.rewriteVariantRead(stmt, payload, held);
+        for (closure_reads) |stmt| try self.rewriteVariantRead(stmt, payload, held);
     }
 
     fn removeAliasClosure(self: *Pass, closure: *const AliasClosure) ScalarizeError!void {
@@ -1343,7 +1368,7 @@ const Pass = struct {
 
     fn tryEliminateLocalTag(self: *Pass, local: LIR.LocalId, build: TagBuild) ScalarizeError!bool {
         if (!try self.eliminateTag(local, build, 0, &.{})) return false;
-        // Nested single-variant wrappers dissolve here rather than one layer
+        // Nested tags dissolve here rather than one layer
         // per round: each eliminated tag hands its payload build the reads
         // that now alias it.
         while (self.tag_cascade.pop()) |item| {
@@ -1357,7 +1382,7 @@ const Pass = struct {
 
     /// Whether `alias` (an eliminated tag's payload read, now `alias =
     /// ref.local payload`) is a single-definition local observed only through
-    /// single-variant reads and transparent aliases, as `resolveAliases` would
+    /// tag reads and transparent aliases, as `resolveAliases` would
     /// have found it had the read been an alias when collected.
     fn inheritedTagAliasIsTransparent(self: *const Pass, alias: LIR.LocalId) bool {
         return (self.write_other.get(alias) orelse 0) == 1 and
@@ -1369,8 +1394,8 @@ const Pass = struct {
             !self.tag_builds.contains(alias);
     }
 
-    /// Eliminates `local`'s single-variant tag build when its only uses are
-    /// single-variant reads, direct, through transparent aliases, or through
+    /// Eliminates `local`'s one tag build when its only uses are reads of the
+    /// discriminant or of the payload of the variant it builds, direct, through transparent aliases, or through
     /// `inherited` aliases left by the tag it was the payload of, plus
     /// `payload_uses` whole-value uses as that tag's payload.
     fn eliminateTag(self: *Pass, local: LIR.LocalId, build: TagBuild, payload_uses: u32, inherited: []const LIR.CFStmtId) ScalarizeError!bool {
@@ -1379,13 +1404,12 @@ const Pass = struct {
         if (self.join_params.contains(local) or self.write_other.contains(local) or other_uses or self.alias_defs.contains(local)) return false;
         const sites = self.tag_sites.slice(local);
         if (sites.len != 1) return false;
-        const payload_layout = self.singleVariantPayloadLayout(local) orelse return false;
         const site = sites[0];
+        const held = self.builtVariant(local, site) orelse return false;
         if (self.removed.contains(site.stmt)) return false;
         const payload = site.payload.get() orelse return false;
-        if (site.variant_index != 0 or site.discriminant != 0) return false;
         const assign = self.store.getCFStmtImmediate(site.stmt).assign_tag;
-        if (self.store.getLocal(payload).layout_idx != payload_layout) return false;
+        if (self.store.getLocal(payload).layout_idx != held.payload_layout) return false;
 
         var closure = try self.aliasClosureOf(local);
         defer closure.deinit(self.allocator);
@@ -1412,12 +1436,12 @@ const Pass = struct {
         if (direct_forwards.len != 0 or closure.tag_forwards.items.len != 0) return false;
         const direct_reads: []const LIR.CFStmtId = if (self.tag_reads.get(local)) |reads| reads else &.{};
         if (direct_reads.len == 0 and closure.tag_reads.items.len == 0) return false;
-        if (!self.validateSingleVariantReads(direct_reads, closure.tag_reads.items, payload_layout)) return false;
+        if (!self.validateVariantReads(direct_reads, closure.tag_reads.items, held)) return false;
 
-        // A payload that is itself a single-variant build inherits the payload
+        // A payload that is itself a tag build inherits the payload
         // reads, which the rewrite below turns into aliases of it.
         // A rewritten payload is read through a snapshot, not directly.
-        if (self.tag_builds.contains(payload) and !self.mayBeRewritten(payload) and self.singleVariantPayloadLayout(payload) != null) {
+        if (self.tag_builds.contains(payload) and !self.mayBeRewritten(payload)) {
             var item: TagCascade = .{ .local = payload, .payload_uses = 1, .inherited = .empty };
             errdefer item.inherited.deinit(self.allocator);
             for ([_][]const LIR.CFStmtId{ direct_reads, closure.tag_reads.items }) |reads| for (reads) |read_stmt| {
@@ -1431,7 +1455,7 @@ const Pass = struct {
         // The reads take the payload as the build read it.
         var value = [_]LIR.LocalId{payload};
         try self.snapshotRewrittenOperands(site.stmt, assign.next, &value);
-        try self.rewriteSingleVariantReads(direct_reads, closure.tag_reads.items, value[0], payload_layout);
+        try self.rewriteVariantReads(direct_reads, closure.tag_reads.items, value[0], held);
         try self.removeAliasClosure(&closure);
         return true;
     }
@@ -1502,7 +1526,7 @@ const Pass = struct {
         if (writes.len == 0 and alias_writes.len == 0 and direct_builds.len == 0) return false;
         if (self.anyRoundClaimed(&.{ direct_reads, closure.tag_reads.items, direct_forwards, closure.tag_forwards.items, closure.stmts.items, writes, alias_writes }) or
             self.anyRoundClaimedBuild(direct_builds)) return false;
-        if (!self.validateSingleVariantReads(direct_reads, closure.tag_reads.items, payload_layout)) return false;
+        if (!self.validateVariantReads(direct_reads, closure.tag_reads.items, .only(payload_layout))) return false;
 
         for (writes) |write_stmt| {
             const write = self.store.getCFStmtImmediate(write_stmt).set_local;
@@ -1563,21 +1587,21 @@ const Pass = struct {
                 .tag_payload, .tag_payload_struct => snapshots.need(read.op.source, 1),
                 // A discriminant read becomes a literal.
                 .discriminant => {},
-                .local, .field, .list_reinterpret, .nominal => unreachable, // validSingleVariantRead admitted only these reads
+                .local, .field, .list_reinterpret, .nominal => unreachable, // validVariantRead admitted only these reads
             }
         }
         for (closure.tag_forwards.items) |stmt| snapshots.need(self.forwardSource(stmt), 1);
         try self.defineAliasSnapshots(&closure, &snapshots, &.{payload_param});
 
-        for (direct_reads) |stmt| try self.rewriteSingleVariantRead(stmt, payload_param, payload_layout);
+        for (direct_reads) |stmt| try self.rewriteVariantRead(stmt, payload_param, .only(payload_layout));
         for (closure.tag_reads.items) |stmt| {
             const source = self.store.getCFStmtImmediate(stmt).assign_ref.op.source;
             const payload = switch (self.store.getCFStmtImmediate(stmt).assign_ref.op.kind) {
                 .discriminant => payload_param,
                 .tag_payload, .tag_payload_struct => snapshots.of(source)[0],
-                .local, .field, .list_reinterpret, .nominal => unreachable, // validSingleVariantRead admitted only these reads
+                .local, .field, .list_reinterpret, .nominal => unreachable, // validVariantRead admitted only these reads
             };
-            try self.rewriteSingleVariantRead(stmt, payload, payload_layout);
+            try self.rewriteVariantRead(stmt, payload, .only(payload_layout));
         }
         for (direct_forwards) |stmt| try self.rewriteTagForward(stmt, payload_param, payload_layout);
         for (closure.tag_forwards.items) |stmt| try self.rewriteTagForward(stmt, snapshots.of(self.forwardSource(stmt))[0], payload_layout);
@@ -3111,6 +3135,51 @@ test "scalarize reads a deleted single-variant tag's rewritten payload where the
     try testing.expectEqual(v, snapshot.op.source);
     try testing.expectEqual(rewrite_v, snapshot.next);
     try testing.expectEqual(snapshot.target, store.getCFStmtImmediate(read_n).assign_ref.op.source);
+}
+
+/// Scalarize `t = B(x); view = t; d = discriminant view; n = payload view` over
+/// `[A(i64), B(i64)]`, reading the payload of the variant `read`, and return
+/// the statements that define `t`, `d` and `n`.
+fn testLocalTagReads(read: u16) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })![3]LIR.CFStmt {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const x = try store.addLocal(.{ .layout_idx = .i64 });
+    const t = try store.addLocal(.{ .layout_idx = try f.layouts.putTagUnion(&.{ .i64, .i64 }) });
+    const view = try store.addLocal(.{ .layout_idx = store.getLocal(t).layout_idx });
+    const d = try store.addLocal(.{ .layout_idx = .u32 });
+    const n = try store.addLocal(.{ .layout_idx = .i64 });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = n } }, .test_fixture);
+    const debug = try store.addCFStmt(.{ .debug = .{ .message = d, .next = ret } }, .test_fixture);
+    const read_n = try store.addCFStmt(.{ .assign_ref = .{ .target = n, .op = .tagPayloadStruct(view, read, read), .next = debug } }, .test_fixture);
+    const read_d = try store.addCFStmt(.{ .assign_ref = .{ .target = d, .op = .discriminant(view), .next = read_n } }, .test_fixture);
+    const alias = try store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(t), .next = read_d } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_tag = .{ .target = t, .variant_index = 1, .discriminant = 1, .payload = x, .next = alias } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(16),
+        .args = try store.addLocalSpan(&.{x}),
+        .body = .some(build),
+        .ret_layout = .i64,
+    }, .none);
+    try run(store, &f.layouts);
+    const n_stmt = store.getCFStmtImmediate(read_n).*;
+    if (n_stmt.assign_ref.op.kind == .local) try testing.expectEqual(x, n_stmt.assign_ref.op.source);
+    return .{ store.getCFStmtImmediate(build).*, store.getCFStmtImmediate(read_d).*, n_stmt };
+}
+
+test "scalarize reads the payload and discriminant of the variant a local tag holds" {
+    _, const d, const n = try testLocalTagReads(1);
+    try testing.expectEqual(1, d.assign_literal.value.i64_literal.value);
+    try testing.expectEqual(LIR.RefOp.Kind.local, n.assign_ref.op.kind);
+}
+
+test "scalarize keeps a local tag that is read as another variant" {
+    const t, const d, const n = try testLocalTagReads(0);
+    try testing.expect(t == .assign_tag);
+    try testing.expectEqual(LIR.RefOp.Kind.discriminant, d.assign_ref.op.kind);
+    try testing.expectEqual(LIR.RefOp.Kind.tag_payload_struct, n.assign_ref.op.kind);
 }
 
 test "scalarize keeps parameters whose alias escapes whole" {
