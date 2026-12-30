@@ -109,8 +109,9 @@ const Region = struct {
     work: std.ArrayList(u32) = .empty,
     arms: std.ArrayList(Arm) = .empty,
     reads: std.ArrayList(PartRead) = .empty,
-    /// Reads that only name the record, what holds it, or a part of it the
-    /// callee can consume.
+    /// Reads out of parts the callee does not consume.
+    nested: std.ArrayList(PartRead) = .empty,
+    /// Reads that only name the record, what holds it, or a part of it.
     names: std.ArrayList(PartRead) = .empty,
 
     fn deinit(self: *Region, allocator: Allocator) void {
@@ -119,6 +120,7 @@ const Region = struct {
         self.work.deinit(allocator);
         self.arms.deinit(allocator);
         self.reads.deinit(allocator);
+        self.nested.deinit(allocator);
         self.names.deinit(allocator);
     }
 };
@@ -282,7 +284,7 @@ const Pass = struct {
         return self.takesFrom(record, self.firstSlot(record, local), local);
     }
 
-    const Use = enum { nothing, name, part, record };
+    const Use = enum { nothing, name, part, nested, record };
 
     /// What `stmt` needs of the record.
     fn useAt(self: *Pass, record: Record, stmt: *const LIR.CFStmt) Allocator.Error!Use {
@@ -296,7 +298,11 @@ const Pass = struct {
             const source = try self.placeOf(assign.op.source);
             switch (self.relate(record, source, null)) {
                 .apart => return .nothing,
-                .within => if (!self.takesPart(record, assign.op.source)) return .nothing,
+                // A record read out of the given one is a view of it, so what
+                // is read through the view follows it in front of the call.
+                .within => if (!self.takesPart(record, assign.op.source)) {
+                    return if (field == null) .name else if (self.readDefining(assign.target) != null) .nested else .nothing;
+                },
                 .around => {},
             }
             // A name for the record, or for what holds it, is followed to its
@@ -366,6 +372,10 @@ const Pass = struct {
         for (region.reads.items) |read| {
             if (!region.arms.items[read.arm].needs_record) try moved.move(@fromBackingInt(read.stmt));
         }
+        for (region.nested.items) |read| {
+            if (region.arms.items[read.arm].needs_record) continue;
+            if (try self.onlyThroughCall(&region, result_switch, read.stmt)) try moved.move(@fromBackingInt(read.stmt));
+        }
         // A name nothing reads from is still a read of the record.
         var index = region.names.items.len;
         while (index != 0) {
@@ -426,6 +436,7 @@ const Pass = struct {
                 .nothing => {},
                 .name => try region.names.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .part => try region.reads.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
+                .nested => try region.nested.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .record => region.arms.items[arm].needs_record = true,
             }
             const writes = self.order.defines(stmt_id, record.place.root);
