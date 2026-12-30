@@ -492,8 +492,8 @@ test "a constant reads what the procedure aliases it calls through read" {
         \\second_alias = second
         \\literal : {} -> n where [n.from_numeral : Numeral -> Try(n, [InvalidNumeral(Str)])]
         \\literal = |{}| 77
-        \\odd : {} -> Odd
-        \\odd = literal
+        \\odd_by_name : {} -> Odd
+        \\odd_by_name = literal
         \\Cell := [C(U64)].{
         \\    get : Cell -> U64
         \\    get = get_with
@@ -516,7 +516,7 @@ test "a constant reads what the procedure aliases it calls through read" {
         \\by_name_generic : U64
         \\by_name_generic = second_alias("a", 1)
         \\by_name_literal : Odd
-        \\by_name_literal = odd({})
+        \\by_name_literal = odd_by_name({})
         \\by_dispatch : U64
         \\by_dispatch = Cell.C(1).get()
         \\by_dispatch_generic : U64

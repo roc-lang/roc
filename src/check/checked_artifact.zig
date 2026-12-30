@@ -38859,7 +38859,10 @@ pub const CheckedModuleArtifact = struct {
     /// evidence nodes that tell apart equal types ending in one, and gives a
     /// literal argument root's entry wrapper no named row nodes
     /// (`TemplateTagTail.instance`).
-    const serialized_layout_version: u32 = 120;
+    /// Version 121 records a method's exact procedure alias when the chain
+    /// ends at a local procedure too, and gives a dispatch through an alias
+    /// the literal arguments of the alias's own scheme.
+    const serialized_layout_version: u32 = 121;
 
     /// Comptime fingerprint of `Serialized`'s layout. It is appended to the baked
     /// builtin artifact blob and checked on load in Debug builds

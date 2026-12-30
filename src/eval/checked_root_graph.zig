@@ -452,7 +452,9 @@ pub const Walker = struct {
     }
 
     /// The template whose scheme literal edge `edge` of `module`
-    /// instantiates, when a listed module holds it.
+    /// instantiates, when a listed module holds it. For a dispatch through a
+    /// procedure alias, the procedure the alias reaches: its body, not the
+    /// alias's, passes evidence to the schemes requiring the instance.
     fn edgeCallee(self: *const Walker, module: u32, edge: checked.LiteralEdge) ?TemplateKey {
         const artifact = self.modules[module];
         return switch (edge) {
@@ -609,17 +611,38 @@ pub const Walker = struct {
             if (stamps_of[@backingInt(id)] == self.evidence_visit) continue;
             stamps_of[@backingInt(id)] = self.evidence_visit;
             const node = plans.evidenceNode(id);
-            switch (node.target.kind) {
-                .procedure => |procedure| try self.pushTemplate(procedure.template),
-                .callable_binding => |binding| try self.readCallableBinding(binding),
-                .local_proc, .structural => {},
-            }
+            try self.walkTarget(node.target);
             switch (node.nested) {
                 .resolved => try self.walkEntries(module, plans.nestedEvidence(node)),
                 .through_alias => try self.walkEntries(module, plans.aliasScopeEvidence(node)),
                 .recursive => |repeated| try self.nodes.append(self.allocator, repeated),
                 .from_callable => {},
             }
+        }
+    }
+
+    /// What a dispatch to `target` runs: the procedure it reaches and, for a
+    /// method bound to a top-level procedure alias, the alias's entry
+    /// wrapper, whose forwarded lookup owns the literal arguments and the
+    /// evidence the alias supplies (design.md "Procedure Aliases").
+    fn walkTarget(self: *Walker, target: static_dispatch.MethodTarget) Allocator.Error!void {
+        switch (target.kind) {
+            .procedure => |procedure| try self.pushTemplate(procedure.template),
+            .callable_binding => |binding| try self.readCallableBinding(binding),
+            .local_proc, .structural => {},
+        }
+        const alias = target.alias orelse return;
+        switch (alias.binding) {
+            .top_level => |pattern| {
+                const module = self.moduleOf(alias.module) orelse return;
+                const root = self.modules[module].compile_time_roots.lookupIdByPattern(pattern) orelse
+                    base.invariant("compile-time finalization invariant violated: a procedure alias has no compile-time root", .{});
+                const wrapper = self.rootWrapper(module, root) orelse
+                    base.invariant("compile-time finalization invariant violated: a procedure alias has no entry wrapper", .{});
+                try self.pending.append(self.allocator, wrapper);
+            },
+            // A local alias's scope belongs to the template declaring it.
+            .local => {},
         }
     }
 
@@ -647,11 +670,7 @@ pub const Walker = struct {
         const artifact = self.modules[module];
         switch (edge) {
             .literal => {},
-            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
-                .procedure => |procedure| try self.pushTemplate(procedure.template),
-                .callable_binding => |binding| try self.readCallableBinding(binding),
-                .local_proc, .structural => {},
-            },
+            .node => |id| try self.walkTarget(artifact.static_dispatch_plans.evidenceNode(id).target),
             .use, .pattern_base => {
                 const expr = edge.useExpr(artifact.compile_time_roots);
                 const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
@@ -744,7 +763,15 @@ pub const Walker = struct {
                 .lifted, .synthetic => base.invariant("compile-time finalization invariant violated: a checked procedure dependency named a post-check template", .{}),
             },
             .callable_eval_template => |template_id| {
-                const root = artifact.callable_eval_templates.templates[@backingInt(template_id)].root;
+                const callable = artifact.callable_eval_templates.templates[@backingInt(template_id)];
+                const root = callable.root;
+                // A procedure alias has no value of its own: its use runs the
+                // procedure its entry wrapper's lookup forwards to, with the
+                // literal arguments and the evidence that lookup supplies.
+                if (callable.forwarded_lookup != .none) {
+                    if (self.rootWrapper(module, root)) |wrapper| return try self.pending.append(self.allocator, wrapper);
+                    base.invariant("compile-time finalization invariant violated: a procedure alias has no entry wrapper", .{});
+                }
                 // A polymorphic binding is read as the instance its use's
                 // edge names (design.md "Polymorphic Constants").
                 if (artifact.entry_wrappers.lookupByRoot(root)) |wrapper| if (artifact.checked_procedure_templates.isPolymorphicConstantWrapper(wrapper.template.template)) return;
