@@ -58698,11 +58698,19 @@ fn staticDispatchConstraintAcceptsCandidate(
     ) orelse return false;
     const def_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
 
+    // A kept probe keeps this copy, and the copy's requirements derive from
+    // the constraint it answers. The dispatch pass that selects the method
+    // records the scheme use.
+    const evidence: InstantiationEvidence = .{ .dispatch_target = .{
+        .node_idx = 0,
+        .constraint_fn_var = constraint.fn_var,
+        .records_scheme_use = false,
+    } };
     const method_var = if (method_lookup.is_this_module) blk: {
-        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, .none);
+        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, evidence);
     } else blk: {
         const imported_scheme = try self.importedMethodScheme(method_lookup);
-        break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, .none);
+        break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, evidence);
     };
 
     // The real unify wrapper, not the throwaway-store probe unify: on the commit
@@ -65087,11 +65095,22 @@ fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
 
 /// Inference has finished, so judge every repeated state it left undecided:
 /// a state whose types still aren't known is a recursive dispatch error.
+///
+/// Inspection's use of an override is a function `T -> Str`: it is called at
+/// every instantiation of its owner, and the rest of the instance is fixed by
+/// nothing else. So a variable a requirement of that use still exposes is
+/// quantified, as one in the body of a function making the same call is.
 fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     self.settling_dispatch_repeats = true;
     defer self.settling_dispatch_repeats = false;
     if (env.deferred_static_dispatch_constraints.items().len > 0) {
         try self.checkStaticDispatchConstraints(env, true);
+    }
+    if (self.open_recursive_dispatches.items.len == 0) return;
+    var inspect_uses: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer inspect_uses.deinit(self.gpa);
+    for (self.cir.inspect_override_instances.items()) |instance| {
+        try inspect_uses.put(self.gpa, instance.callableVar(), {});
     }
     var index: usize = 0;
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
@@ -65099,6 +65118,7 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
         if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
             try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        if (inspect_uses.contains(self.dispatchDerivationRoot(open.constraint.fn_var))) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
     self.open_recursive_dispatches.clearRetainingCapacity();
