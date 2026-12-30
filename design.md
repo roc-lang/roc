@@ -28919,7 +28919,12 @@ reads the same values there, and is not live across an argument that
 branches. A jump from a join point's remainder that supplies one tag union builds
 it in the parameter itself, as a value join's branches do, rather than in a
 temporary copied into the parameter; the parameters are in scope only in the
-body, so that argument cannot read them. The join a `match` or `if` declares for its own result is a consumer in the
+body, so that argument cannot read them. A branch that gives the parameter a
+counted value that already exists, another local or a part of one, writes it with
+an explicit `initialize_join_param`. That tells ARC which value the branch gives
+the parameter, so it can take a list out of a dying record on the branch that gives
+the list. A branch that constructs a value builds it in the parameter, where
+tag-case fusion looks for the tag. The join a `match` or `if` declares for its own result is a consumer in the
 same sense while its branches are lowered, so a `match` or `if` that ends one
 of those branches jumps to it directly; a branch that is itself a branch never
 adds a join that only forwards the result outward. A `match`, `if`, initialized-payload
@@ -30542,7 +30547,10 @@ once; a guard failure re-enters the residual tree for the rows below it without
 re-testing columns already known. Exhaustiveness is consumed, never re-derived:
 a tag test whose arms cover the occurrence type's committed variant set emits
 its last arm as the switch default (a single-variant union emits no dispatch at
-all); open matches keep a failure terminal. Both lowerers end a failed match
+all); open matches keep a failure terminal. A specialized `match` on a tuple or
+record literal whose tree reads nothing but single fields builds no struct: each
+item goes into a local of its own, and the tree reads those. A struct built there
+would hold each item for as long as any arm reads another. Both lowerers end a failed match
 or destructure in `comptime_exhaustiveness_failed`, naming its checked
 exhaustiveness site, exactly when the site is in a compile-time root's own
 expression (not in a function it calls or defines) and checking left the site
@@ -31203,6 +31211,17 @@ record built of such fields, when a call takes the value and one of these holds:
   call does. Only a read right before the call is then the field's last use, and
   can take it.
 
+"Used after it" asks about the field's own place: a later use that only reads
+another field of the record is none.
+
+The payload of a tag union can be such a value as well. It is taken out of the
+union by one read of everything the variant holds, and the union itself is a field
+of a record the program goes on to use. When the union was read out of that record
+in front of a branch, another path uses the record again, and the arm that reads the
+payload gives one of its parts away, however deeply the part lies in the payload,
+then that arm reads the union from the record itself. ARC can take the parts out of
+the union there and leave the other paths a whole record.
+
 A use reads the field again only where the record cannot have changed since the
 first read: every statement on every path between them only reads the record's
 fields or does not touch it. Otherwise the shared read stays.
@@ -31213,7 +31232,10 @@ use `v` and the other `s.inner`. Where the argument is a record built for the
 call and one of its fields is used again after it, that value gets a single name:
 a second read of the same field of the same unchanged record takes the name of the
 first, and a read of the field out of the argument record becomes the value that
-was stored there, through as many nested records as were built for the call.
+was stored there, through as many nested records as were built for the call. The value
+may be a loop's variable, which has a definition on every way into the loop. What
+matters is that nothing writes it, or the record it was read from, between the two
+reads.
 
 ### Own Exits
 
@@ -31233,6 +31255,12 @@ define the copy's own locals instead. An exit that is a lone return stays shared
 because each jump to one already says what it hands back, and so does one that
 runs an operation or a call. Procedures that pass on nothing they built keep
 their shared exits.
+
+Paths can also share an exit without a jump, where the arms of a branch, or a
+branch and the body of a join, go on to one statement. What is left from there is
+an exit too when it is such a straight line, and it may end in a jump to another
+exit instead of a return. Each path that comes to it takes a copy of it, except
+one.
 
 ### Unread Stores
 
@@ -31255,7 +31283,8 @@ its length or capacity (*measured*), and the read ones whose value is
 records the flows from local to local: an alias, a field read (the slots of
 that field), a record construction (the slots of the field the operand fills),
 an argument of a direct call (the slots of the callee's parameter that hold
-them, as in "Borrowed Read Slots"), a write of a join parameter, and a returned
+them, as in "Borrowed Read Slots"; a list passed to a list parameter of another
+layout, as a procedure shared by many item types has, fills its one slot), a write of a join parameter, and a returned
 value into the results of the calls that return it, when only direct calls
 enter the procedure. Every other use reads the whole value. A body-less
 procedure of another object uses the slots its object records as read, and
@@ -31350,7 +31379,9 @@ A read moves only when all of these hold:
 Where a path that does not pass the call joins the way to a read, as when two
 calls' results lead to one arm, that path makes the read itself just before it
 joins. When the record was stored inside a record or tag built for the call, the
-reads go in front of the statement that stored it. When a longer-lived record
+reads go in front of the statement that stored it. A write on some path that does
+not lead from the call to the read is no obstacle, so arms of one loop body that
+each write the same variable do not stop each other's reads. When a longer-lived record
 is needed after the call and the argument was read out of it before a branch, the
 call reads its argument itself, so each branch takes the part and gets it back on
 its own. A dynamic record's parts are read into locals of the caller's frame.
@@ -31380,6 +31411,25 @@ from what `s` still holds, and each read of `s.a` reads the argument record. A
 container is rebuilt only where no other arm needs it whole around the call,
 where nothing wrote it since the part was read, and where every use of it on the arm
 can be found.
+
+Ownership has one unit for everything a tag holds. In `match s.tag { Pair(a, b) =>
+match step(b) { Ok(new) => ..., Err(_) => s } }` no record is built for the call,
+but taking `b` out of `s.tag` leaves the tag without `a` too, and nothing can be read
+out of what remains. So a list or string a call is given that was read out of a tag
+is treated as a value built for the call, where some arm uses the tag, or anything the
+tag lies in, again. Each other part of the tag the program still needs is read in
+front of the call, or named by a read that already stands there, and later reads of
+it use that name. Each use of the tag on the arm builds it again from those parts and
+from what the call handed back, through as many tags and records as lie between. All
+the values one call is given out of one tag are put back together. An arm that only
+uses the parts, and never the tag, needs none of this: ARC hands a part back by
+itself.
+
+The parts can be read in front of the call only where the program already knows
+which variant the tag is. A helper that is given the whole state and matches on the
+tag itself leaves its caller nothing to read before the call, so reading another part
+of that tag after the helper succeeded copies the list the helper changed ("What Still
+Copies").
 
 Rereads run last. A step that moves or rewrites statements records the
 procedures it changed, and the pass finds their definitions again before it uses
@@ -34308,6 +34358,10 @@ convention. These cases follow from that and are not gaps in the rules above:
   that path says whether the callee handed the list back.
 - A second call changes another list of the same record while the first call's
   result waits for its match.
+- After a helper that was given the whole state took one part of a tag in it and
+  succeeded, the caller matches on the old state's tag for another part. Before
+  the call the caller has not matched, so it cannot name that part. Matching on the
+  tag first and passing the helper the part copies nothing.
 - A retry passes the lists it was given in each other's places, so each
   parameter's unit lies in another parameter on the next round.
 - A helper calls a method through a dictionary. That is an erased call, which owns
@@ -34753,10 +34807,11 @@ every LIR tag id, so a payload view with no guarding switch, because tag
 reachability removed it or because the union has a single tag, qualifies
 exactly like a guarded one. A second view, a second variant, or any other
 occurrence of the union keeps its whole release. So lowering reads the payloads
-of a variant that holds counted data in more than one through a single view: it
+of a variant that has several, any of them counted, through a single view: it
 reads everything the variant holds into one local and each payload out of that
-(`payloadView`). One payload can then leave the union
-while another stays. The shape this serves is a
+(`payloadView`). All the payloads one pattern binds share the view, so taking one
+apart is never refused because another, a number beside it for example, was read
+separately. One payload can then leave the union while another stays. The shape this serves is a
 call returning `Try` of a record whose fields are moved out under `Ok`:
 without it every such field pays a retain and the whole result a release, on
 every call.
