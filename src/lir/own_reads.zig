@@ -26,6 +26,11 @@
 //! front of the call and by another behind it, as `v` and `s.inner` do after
 //! `v = s.inner`. It is given one name first, whether the second one reads the
 //! same field again or reads the value back out of the record built for the call.
+//!
+//! `match s.tag { Pair(a, b) => ... }` reads the tag out of `s`, and then all
+//! the tag holds at once. Where an arm gives a part of that away and another
+//! path needs `s` again, the arm reads the tag from `s` itself, right in front of
+//! the first use of a part.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -75,7 +80,16 @@ pub const OwnReads = struct {
     is_dead: collections.DenseMap(CFStmtId, void),
     /// Statements this pass added that go on with the program.
     moved: std.ArrayList(CFStmtId) = .empty,
+    /// What `findLaterRead` follows: a tag payload and the parts read out of it.
+    parts: std.ArrayList(LocalId) = .empty,
+    /// The reads of tag payloads that go behind a branch they stand in front of,
+    /// each followed by the reads of its parts that go with it.
+    late_reads: std.ArrayList(CFStmtId) = .empty,
+    late_payloads: std.ArrayList(LatePayload) = .empty,
 
+    /// The reads `late_reads[first_read..end]`, which go right in front of
+    /// `before`. That statement is `placed_before` once they are made.
+    const LatePayload = struct { before: CFStmtId, first_read: u32, end: u32, placed_before: ?CFStmtId = null };
     const Definition = struct { stmt: CFStmtId, was: LIR.CFStmt };
 
     pub fn init(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store) OwnReads {
@@ -102,6 +116,9 @@ pub const OwnReads = struct {
         self.dead.deinit(self.allocator);
         self.is_dead.deinit();
         self.moved.deinit(self.allocator);
+        self.late_payloads.deinit(self.allocator);
+        self.late_reads.deinit(self.allocator);
+        self.parts.deinit(self.allocator);
     }
 
     /// Rewrite the uses in the procedure `proc_id`. `parts` are its reads of
@@ -118,6 +135,8 @@ pub const OwnReads = struct {
         self.chosen.clearRetainingCapacity();
         self.is_chosen.clearRetainingCapacity();
         self.line_ends.clearRetainingCapacity();
+        self.late_payloads.clearRetainingCapacity();
+        self.late_reads.clearRetainingCapacity();
         if (parts.len == 0 or consumers.len == 0) return;
         try self.collectDefinitions(parts);
         var order: ?UseOrder = null;
@@ -162,14 +181,29 @@ pub const OwnReads = struct {
             if (self.is_chosen.contains(tag) or (self.use_counts.get(tag) orelse 0) < 2) continue;
             if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
             if (!try self.isTakenApart(&order.?, read.target)) continue;
-            if (try self.isLastUse(&order.?, payload_read, tag)) try self.choose(tag);
+            if (std.mem.findScalar(CFStmtId, self.late_reads.items, payload_read) != null) continue;
+            if (try self.findLaterRead(&order.?, payload_read, read.target)) |late| {
+                // `isLastUse` leaves what holds the tag in `holders`.
+                if (try self.isLastUse(&order.?, late.before, tag) and
+                    try self.canReadAt(&order.?, self.definitions.getPtr(tag).?.stmt, @backingInt(late.before), .only_looks))
+                {
+                    try self.late_payloads.append(self.allocator, late);
+                    try self.choose(tag);
+                    continue;
+                }
+                self.late_reads.shrinkRetainingCapacity(late.first_read);
+            }
+            if (!try self.isLastUse(&order.?, payload_read, tag)) continue;
+            try self.choose(tag);
         };
         if (self.chosen.items.len == 0) return;
         try self.collectDead(&order.?);
+        for (self.late_reads.items) |read| try self.noteDead(read);
         self.added.clearRetainingCapacity();
         for (self.chosen.items) |value| {
             for (order.?.topology.reads_of.row(value)) |use| try self.rewriteUse(&order.?, @fromBackingInt(use));
         }
+        for (0..self.late_payloads.items.len) |index| try self.readLater(&order.?, index);
         try BodyClone.addFrameLocals(self.allocator, self.store, proc_id, self.added.items);
     }
 
@@ -311,6 +345,110 @@ pub const OwnReads = struct {
     fn takenArgs(self: *const OwnReads, consumer: CFStmtId) @TypeOf(self.store.getLocalSpan(LIR.LocalSpan.empty())) {
         const stmt = self.store.getCFStmtImmediate(consumer);
         return self.store.getLocalSpan(if (stmt.* == .assign_call) stmt.assign_call.args else stmt.assign_low_level.args);
+    }
+
+    /// Where the first use of `payload`, or of a part read out of it, stands
+    /// behind a branch only one arm of which uses any of them, and
+    /// `payload_read` in front of the branch: how to make `payload_read` and the
+    /// reads of parts right in front of that use. Every other use follows it.
+    fn findLaterRead(self: *OwnReads, order: *UseOrder, payload_read: CFStmtId, payload: LocalId) Allocator.Error!?LatePayload {
+        self.parts.clearRetainingCapacity();
+        try self.parts.append(self.allocator, payload);
+        const first_read: u32 = @intCast(self.late_reads.items.len);
+        try self.late_reads.append(self.allocator, payload_read);
+        var found: ?LatePayload = null;
+        var behind_branch = false;
+        var cursor = self.store.getCFStmtImmediate(payload_read).assign_ref.next;
+        while (order.topology.preds.rowAt(@backingInt(cursor)).len == 1) {
+            const stmt = self.store.getCFStmtImmediate(cursor);
+            if (self.readsPart(order, cursor)) {
+                const goes_on = BodyClone.linearNextOrNull(stmt.*);
+                const passes_on = stmt.* == .assign_ref and order.topology.defs_of.row(stmt.assign_ref.target).len == 1;
+                if (behind_branch and (goes_on != null or stmt.* == .ret)) {
+                    found = .{ .before = cursor, .first_read = first_read, .end = @intCast(self.late_reads.items.len) };
+                    behind_branch = false;
+                }
+                if (!passes_on or self.is_chosen.contains(stmt.assign_ref.op.source)) break;
+                try self.parts.append(self.allocator, stmt.assign_ref.target);
+                if (!self.is_chosen.contains(stmt.assign_ref.target)) try self.late_reads.append(self.allocator, cursor);
+                cursor = goes_on.?;
+            } else if (stmt.* == .switch_stmt) {
+                const switch_stmt = stmt.switch_stmt;
+                if (switch_stmt.continuation != null) break;
+                var only: ?CFStmtId = if (try self.usesPartFrom(order, switch_stmt.default_branch)) switch_stmt.default_branch else null;
+                const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
+                const shared = for (0..branches.len) |index| {
+                    const arm = GuardedList.at(branches, index).body;
+                    if (!try self.usesPartFrom(order, arm)) continue;
+                    if (only != null) break true;
+                    only = arm;
+                } else false;
+                if (shared) break;
+                cursor = only orelse break;
+                behind_branch = true;
+            } else if (stmt.* == .join) {
+                cursor = stmt.join.remainder;
+            } else cursor = BodyClone.linearNextOrNull(stmt.*) orelse break;
+        }
+        if (found) |late| {
+            if (!self.isPlaceOfLate(self.late_reads.items[first_read..late.end])) {
+                self.late_reads.shrinkRetainingCapacity(late.end);
+                return late;
+            }
+        }
+        self.late_reads.shrinkRetainingCapacity(first_read);
+        return null;
+    }
+
+    /// Whether other reads go right in front of one of `reads`, which then has
+    /// to stay where it is.
+    fn isPlaceOfLate(self: *const OwnReads, reads: []const CFStmtId) bool {
+        for (self.late_payloads.items) |late| if (std.mem.findScalar(CFStmtId, reads, late.before) != null) return true;
+        return false;
+    }
+
+    fn readsPart(self: *const OwnReads, order: *const UseOrder, stmt: CFStmtId) bool {
+        for (self.parts.items) |part| if (order.reads(@backingInt(stmt), part)) return true;
+        return false;
+    }
+
+    /// Whether `stmt` or something after it uses one of `parts`.
+    fn usesPartFrom(self: *const OwnReads, order: *UseOrder, stmt: CFStmtId) Allocator.Error!bool {
+        for (self.parts.items) |part| {
+            if (order.reads(@backingInt(stmt), part) or try order.usesAfter(@backingInt(stmt), part)) return true;
+        }
+        return false;
+    }
+
+    /// Make the reads of the late payload at `index` where they belong, with a
+    /// read of the tag of their own.
+    fn readLater(self: *OwnReads, order: *const UseOrder, index: usize) Allocator.Error!void {
+        const store = self.store;
+        const late = self.late_payloads.items[index];
+        // Reads made there for a tag this one may lie in come first.
+        var place = late.before;
+        for (self.late_payloads.items[0..index]) |earlier| {
+            if (earlier.before == late.before) place = earlier.placed_before.?;
+        }
+        self.before.clearRetainingCapacity();
+        const payload_read = self.late_reads.items[late.first_read];
+        const tag = try self.own(order, store.getCFStmtImmediate(payload_read).assign_ref.op.source, null);
+        for (self.late_reads.items[late.first_read..late.end], 0..) |read, position| {
+            var stmt = store.getCFStmt(read);
+            if (position == 0) stmt.assign_ref.op.source = tag;
+            // Each use of a chosen part reads it itself.
+            if (!self.is_chosen.contains(stmt.assign_ref.target)) try self.before.append(self.allocator, stmt);
+        }
+        const origin = store.stmtOrigin(payload_read);
+        var next = try store.addCFStmt(store.getCFStmt(place), store.stmtOrigin(place));
+        try self.moved.append(self.allocator, next);
+        self.late_payloads.items[index].placed_before = next;
+        while (self.before.pop()) |added| {
+            var read = added;
+            BodyClone.linearNextPtr(&read).?.* = next;
+            if (self.before.items.len == 0) return store.replaceCFStmt(place, read, origin);
+            next = try store.addCFStmt(read, origin);
+        }
     }
 
     /// Whether something other than a read is given a counted value that lies in
@@ -815,6 +953,56 @@ test "a field nothing else needs is read once" {
     try std.testing.expectEqual(part, program.argument(try program.first(start, .assign_call), 0));
     try program.expectField(start, part, s, 0);
     try std.testing.expectEqual(1, try program.count(caller, .assign_ref));
+}
+
+test "a tag is taken apart behind the branch whose other arm needs the state" {
+    // `match s.tag { Pair(a, b) => if go { ..s, tag: Pair(a, change(b)) } else s, _ => s }`,
+    // which reads the payload and `b` in front of the branch on `go`. Where the
+    // other arm uses `a`, the reads have to stay in front of it.
+    for ([_]bool{ true, false }) |only_one| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const pair = try program.record(&.{ program.list, program.list });
+        const tag_layout = try program.result(pair);
+        const state_layout = try program.record(&.{ tag_layout, program.list });
+
+        const s = try program.local(state_layout);
+        const go = try program.local(.u64);
+        const tag = try program.local(tag_layout);
+        const held = try program.local(pair);
+        const a = try program.local(program.list);
+        const b = try program.local(program.list);
+        const log = try program.local(program.list);
+        const changed = try program.local(program.list);
+        const length = try program.local(.u64);
+        const other = try program.local(program.list);
+        const new_pair = try program.local(pair);
+        const new_tag = try program.local(tag_layout);
+        const new_state = try program.local(state_layout);
+        var taken = try program.build(new_state, &.{ new_tag, log }, try program.ret(new_state));
+        taken = try program.field(log, s, 1, try program.build(new_pair, &.{ a, changed }, try program.tag(new_tag, new_pair, taken)));
+        taken = try program.lowLevel(changed, .list_reverse, &.{b}, try program.field(a, held, 0, taken));
+        const kept = try program.ret(s);
+        const looks = try program.field(other, held, 0, try program.lowLevel(length, .list_len, &.{other}, kept));
+        const chosen = try program.branch(go, taken, if (only_one) kept else looks);
+        const on_pair = try program.wholePayload(held, tag, try program.field(b, held, 1, chosen));
+        const body = try program.field(tag, s, 0, try program.match(tag, on_pair, try program.ret(s)));
+        const proc = try program.proc(&.{ s, go }, body, state_layout);
+        try ForwardAliases.run(std.testing.allocator, &program.store, &program.layouts);
+
+        const reads_tag, _ = try program.arms(program.bodyOf(proc));
+        const takes, _ = try program.arms(reads_tag);
+        if (only_one) {
+            const payload_read = (try program.definitionFrom(takes, held)).assign_ref.op;
+            try std.testing.expectEqual(LIR.RefOp.Kind.tag_payload_struct, payload_read.kind);
+            try program.expectField(takes, payload_read.source, s, 0);
+            try program.expectField(takes, b, held, 1);
+            try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(reads_tag, held));
+        } else {
+            try std.testing.expectEqual(tag, (try program.definitionFrom(reads_tag, held)).assign_ref.op.source);
+            try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(takes, held));
+        }
+    }
 }
 
 test "an arm that takes a tag apart reads the tag itself where another arm needs the state" {

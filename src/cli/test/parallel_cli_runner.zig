@@ -2034,7 +2034,7 @@ const issue_13702_state_loop_tags_stderr =
 const issue_13702_state_loop_parts_stderr =
     "one of pair 0/247077, one by one 0/185762, both of pair 0/612207, pushed 0/960130, " ++
     "both pushed 0/485981, in record 0/247077, put back 0/247077, given up 0/2146, " ++
-    "beside number 0/448256, of three 0/590, nested 0/205728";
+    "beside number 0/448256, of three 0/590, nested 0/205728, sized 0/498249, within 0/185762";
 
 const issue_13702_state_loop_chains_stderr =
     "a 0/3666, b 0/1833, c 0/1976, d 0/1911, e 0/2093, f 0/1963, g 0/2028, h 0/1833, " ++

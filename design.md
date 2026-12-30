@@ -31315,6 +31315,9 @@ in front of a branch, another path uses the record again, and the arm that reads
 payload gives one of its parts away, however deeply the part lies in the payload,
 then that arm reads the union from the record itself. ARC can take the parts out of
 the union there and leave the other paths a whole record.
+A payload read in front of a branch only one arm of which uses it, or uses a part
+read out of it there, moves behind the branch with those reads first, right in front
+of the first use.
 
 A use reads the field again only where the record cannot have changed since the
 first read: every statement on every path between them only reads the record's

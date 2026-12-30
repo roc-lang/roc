@@ -11,6 +11,10 @@ Pair : { named : [Pair(List(U64), List(U64)), Neither], log : List(U64) }
 
 Boxed : { named : [One({ a : List(U64), b : List(U64) }), Neither], log : List(U64) }
 
+Sized : { log : List(U64), named : [Sized({ a : U64, b : List(U64), c : List(U64) }), Neither] }
+
+Within : [Within(List(U64), [Both(List(U64), List(U64)), Done]), Neither]
+
 Counted : { named : [Counted(List(U64), U64), Neither], log : List(U64) }
 
 Triple : [Triple(List(U64), U64, List(U64), List(U64)), Neither]
@@ -28,6 +32,12 @@ add = |list, k| if (k > 900) add(list, k - 900) else if (k % 7 == 0) Err(Bad) el
 
 add_both : { a : List(U64), b : List(U64) }, U64 -> Try({ a : List(U64), b : List(U64) }, [Bad])
 add_both = |r, k| if (k > 900) add_both(r, k - 900) else if (k % 7 == 0) Err(Bad) else Ok({ a: r.a.append(k), b: r.b.append(k + 1) })
+
+add_sized : { a : U64, b : List(U64), c : List(U64) }, U64 -> Try({ a : U64, b : List(U64), c : List(U64) }, [Bad])
+add_sized = |r, k| if (k % 7 == 0) Err(Bad) else Ok({ a: r.a, b: r.b, c: r.c.append(k) })
+
+add_once : List(U64), U64 -> Try(List(U64), [Bad])
+add_once = |list, k| if (k % 7 == 0) Err(Bad) else Ok(list.append(k))
 
 push : List(U64), U64 -> List(U64)
 push = |list, k| if (k > 900) push(list, k - 900) else list.append(k)
@@ -176,6 +186,39 @@ nested = |s, k| if (k == 0) s else nested(
 	k - 1,
 )
 
+# The helper is small enough to take the place of its call, and puts the tag's
+# record together again itself.
+sized : Sized, U64 -> Sized
+sized = |s, k| if (k == 0) s else sized(
+	match s.named {
+		Sized(r) => match add_sized(r, k) {
+			Ok(new) => { log: s.log, named: Sized(new) }
+			Err(_) => s
+		}
+		Neither => s
+	},
+	k - 1,
+)
+
+# As above for the first of two helpers, with the lists in a tag inside the tag.
+within : Within, U64 -> Within
+within = |s, k| if (k == 0) s else within(
+	match s {
+		Within(log, inner) => match inner {
+			Both(a, b) => match add_once(b, k) {
+				Ok(second) => match add(a, k + 1) {
+					Ok(first) => Within(log, Both(first, second))
+					Err(_) => Within(log, Both(a, second))
+				}
+				Err(_) => Within(log, inner)
+			}
+			Done => Within(log, inner)
+		}
+		Neither => s
+	},
+	k - 1,
+)
+
 in_pair : Pair -> U64
 in_pair = |s| match s.named {
 	Pair(a, b) => mixed(s.log, mixed(b, mixed(a, 7)))
@@ -246,6 +289,32 @@ nested! = |n| {
 	result("nested", allocs, contents)
 }
 
+sized! : U64 => Str
+sized! = |n| {
+	s = { log: items(n + 20), named: if (n > 900) Neither else Sized({ a: n, b: items(n), c: items(n + 10) }) }
+	before = Host.alloc_count!()
+	end = sized(s, 20)
+	allocs = Host.alloc_count!() - before
+	contents = match end.named {
+		Sized(r) => mixed(end.log, mixed(r.c, mixed(r.b, r.a)))
+		Neither => 0
+	}
+	result("sized", allocs, contents)
+}
+
+within! : U64 => Str
+within! = |n| {
+	s = if (n > 900) Neither else Within(items(n + 20), if (n > 800) Done else Both(items(n), items(n + 10)))
+	before = Host.alloc_count!()
+	end = within(s, 20)
+	allocs = Host.alloc_count!() - before
+	contents = match end {
+		Within(log, Both(a, b)) => mixed(log, mixed(b, mixed(a, 7)))
+		_ => 0
+	}
+	result("within", allocs, contents)
+}
+
 result : Str, U64, U64 -> Str
 result = |name, allocs, contents| "${name} ${allocs.to_str()}/${contents.to_str()}"
 
@@ -264,6 +333,8 @@ run! = |input| {
 		counted!(n),
 		three!(n),
 		nested!(n),
+		sized!(n),
+		within!(n),
 	]
 	Str.join_with(cases, ", ")
 }
