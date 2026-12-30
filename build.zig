@@ -4989,6 +4989,10 @@ pub fn build(b: *std.Build) void {
     build_test_zig_step.dependOn(&guarded_list_violation_exe.step);
     run_test_zig_step.dependOn(run_guarded_list_violations_step);
 
+    var linux_32_bit_hosts: [linux_32_bit_host_queries.len]ResolvedTarget = undefined;
+    for (linux_32_bit_host_queries, &linux_32_bit_hosts) |query, *host| {
+        host.* = withSha256Floor(b, b.resolveTargetQuery(query), optimize);
+    }
     for (module_tests_result.tests) |module_test| {
         // Standalone module tests have fresh roots, so display-version imports
         // must be declared separately from the production modules.
@@ -5069,8 +5073,8 @@ pub fn build(b: *std.Build) void {
 
         // Nothing reads these test binaries, so Zig analyzes them without
         // generating code or linking.
-        for (linux_32_bit_host_queries) |query| {
-            const host_check = addTestForTarget(b, module_test.test_step, withSha256Floor(b, b.resolveTargetQuery(query), optimize));
+        for (linux_32_bit_hosts) |host| {
+            const host_check = addTestForTarget(b, module_test.test_step, host);
             unit_test_runner.configure(host_check);
             run_check_32_bit_hosts_step.dependOn(&host_check.step);
         }
