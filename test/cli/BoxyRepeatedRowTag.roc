@@ -5,12 +5,12 @@
 BoxyRepeatedRowTag := [].{}
 
 lookup : Str -> Try(Str, [Missing(Str)])
-lookup = |name| if name == "missing" Err(Missing("no value has this name in the table")) else Ok(name)
+lookup = |name| if (name == "missing") Err(Missing("no value has this name in the table")) else Ok(name)
 
 ## Requires `map_err` of its argument, whose error row its result ends in.
 checked = |value| {
 	found = value.map_err(|_| Refused)?
-	if found == "refused" Err(Refused) else Ok(found)
+	if (found == "refused") Err(Refused) else Ok(found)
 }
 
 same = |value| {
@@ -44,7 +44,7 @@ expect both(lookup("kept")) == (Ok("kept"), Ok("kept"))
 through_local = |value| {
 	local = |given| {
 		found = given.map_err(|_| Refused)?
-		if found == "refused" Err(Refused) else Ok(found)
+		if (found == "refused") Err(Refused) else Ok(found)
 	}
 	_ = local(value)?
 	value
@@ -56,10 +56,10 @@ expect through_local(lookup("refused")) == Err(Refused)
 through_local_value = |value| {
 	local = |given| {
 		found = given.map_err(|_| Refused)?
-		if found == "refused" Err(Refused) else Ok(found)
+		if (found == "refused") Err(Refused) else Ok(found)
 	}
 	results = [value].map(local)
-	if results.len() == 0 Err(Refused) else value
+	if (results.len() == 0) Err(Refused) else value
 }
 
 expect through_local_value(lookup("kept")) == Ok("kept")
@@ -77,7 +77,7 @@ expect through_alias(lookup("kept")) == Ok("kept")
 
 through_value = |value| {
 	results = [value].map(checked)
-	if results.len() == 0 Err(Refused) else value
+	if (results.len() == 0) Err(Refused) else value
 }
 
 expect through_value(lookup("kept")) == Ok("kept")
@@ -85,7 +85,7 @@ expect through_value(lookup("kept")) == Ok("kept")
 ## The repeated tag holds a payload larger than the rest of the row.
 described = |value| {
 	found = value.map_err(|_| Because({ code: 7.U64, line: 8.U64, column: 9.U64, reason: "the value was refused outright" }))?
-	if found == "refused" Err(Because({ code: 1.U64, line: 2.U64, column: 3.U64, reason: "the name itself is refused here" })) else Ok(found)
+	if (found == "refused") Err(Because({ code: 1.U64, line: 2.U64, column: 3.U64, reason: "the name itself is refused here" })) else Ok(found)
 }
 
 same_described = |value| {
@@ -96,3 +96,40 @@ same_described = |value| {
 expect same_described(lookup("kept")) == Ok("kept")
 expect same_described(lookup("missing")) == Err(Because({ code: 7, line: 8, column: 9, reason: "the value was refused outright" }))
 expect same_described(lookup("refused")) == Err(Because({ code: 1, line: 2, column: 3, reason: "the name itself is refused here" }))
+
+## The result holds the method's own error row beside the row that ends in it,
+## in either order.
+outer_first = |value| {
+	inner = value.map_err(|_| Refused)
+	outer = || {
+		found = inner?
+		if (found == "refused") Err(Refused) else Ok(found)
+	}
+	(outer(), inner)
+}
+
+inner_first = |value| {
+	(outer, inner) = outer_first(value)
+	(inner, outer)
+}
+
+## A use of a name a destructuring binds, called directly and used as a value.
+through_destructured = |value| {
+	(first, _) = (outer_first, 1.U64)
+	{ second, .. } = { second: inner_first, count: 2.U64 }
+	(first(value), [value].map(second), value)
+}
+
+expect through_destructured(lookup("kept")) == ((Ok("kept"), Ok("kept")), [(Ok("kept"), Ok("kept"))], Ok("kept"))
+expect through_destructured(lookup("refused")) == ((Err(Refused), Ok("refused")), [(Ok("refused"), Err(Refused))], Ok("refused"))
+expect through_destructured(lookup("missing")) == ((Err(Refused), Err(Refused)), [(Err(Refused), Err(Refused))], Err(Missing("no value has this name in the table")))
+
+## A destructuring of a name another destructuring binds.
+through_destructured_twice = |value| {
+	(first, _) = (outer_first, 1.U64)
+	(second, _) = (first, 2.U64)
+	(second(value), value)
+}
+
+expect through_destructured_twice(lookup("kept")) == ((Ok("kept"), Ok("kept")), Ok("kept"))
+expect through_destructured_twice(lookup("missing")) == ((Err(Refused), Err(Refused)), Err(Missing("no value has this name in the table")))
