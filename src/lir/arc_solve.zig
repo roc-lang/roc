@@ -2011,6 +2011,30 @@ fn enterOutcomeWalk(
     return false;
 }
 
+/// Add to `returned`, the locals a procedure returns, every local whose value
+/// some statement copies into one of them.
+pub fn followReturnedCopies(
+    allocator: Allocator,
+    store: *const LirStore,
+    proc_stmts: []const LIR.CFStmtId,
+    returned: *collections.DenseMap(LIR.LocalId, void),
+) Allocator.Error!void {
+    var copies = std.ArrayList(LIR.CFStmtId).empty;
+    defer copies.deinit(allocator);
+    for (proc_stmts) |stmt_id| {
+        if (body_clone.copiedLocal(store.getCFStmtImmediate(stmt_id).*) != null) try copies.append(allocator, stmt_id);
+    }
+    var grew = copies.items.len != 0;
+    while (grew) {
+        grew = false;
+        for (copies.items) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (!returned.contains(body_clone.writtenLocal(stmt.*).?)) continue;
+            if (!(try returned.getOrPut(body_clone.copiedLocal(stmt.*).?)).found_existing) grew = true;
+        }
+    }
+}
+
 /// A procedure whose rows a caller needs.
 const RowWork = struct {
     proc: LIR.LirProcSpecId,
@@ -2871,6 +2895,8 @@ const OutcomeSolver = struct {
         self.continuations.clearRetainingCapacity();
         self.forwards.clearRetainingCapacity();
 
+        try followReturnedCopies(allocator, store, proc_stmts, returned_locals);
+
         statement_indices.clearRetainingCapacity();
         for (proc_stmts, 0..) |stmt, index| try statement_indices.putNoClobber(stmt, @intCast(index));
         try self.escape_discriminants.resize(allocator, proc_stmts.len);
@@ -2965,13 +2991,16 @@ const OutcomeSolver = struct {
                 const current: LIR.CFStmtId = @fromBackingInt(@intCast(walk.stmt));
                 const stmt = store.getCFStmtImmediate(current);
                 var next_state = walk;
-                // A constructor of a returned local with a fixed discriminant
-                // establishes a new witness. Any other write of the witnessed
-                // local kills the previous one.
+                // A constructor of a returned local, or of one copied into it,
+                // with a fixed discriminant establishes a new witness, and a
+                // copy of the witness is the next one. Any other write of the
+                // witnessed local kills it.
                 if (body_clone.writtenLocal(stmt.*)) |target| {
                     if (returned_locals.contains(target)) {
                         if (body_clone.constructedDiscriminant(store, stmt.*)) |discriminant| {
                             next_state.discriminant = .of(discriminant);
+                            next_state.witness = @backingInt(target);
+                        } else if (next_state.discriminant != .none and body_clone.copiedLocal(stmt.*) == @as(?LIR.LocalId, @fromBackingInt(next_state.witness))) {
                             next_state.witness = @backingInt(target);
                         } else if (next_state.discriminant != .none and next_state.witness == @backingInt(target)) {
                             next_state.discriminant = .none;

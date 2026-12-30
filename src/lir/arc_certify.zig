@@ -2201,7 +2201,7 @@ const Certifier = struct {
     current_proc_body: LIR.CFStmtId = undefined,
     /// The locals an outcome-specialized procedure returns, whose
     /// constructors are its discriminant witnesses. Empty for any other.
-    returned_locals: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
+    returned_locals: collections.DenseMap(LIR.LocalId, void),
     current_stmt: LIR.CFStmtId = undefined,
     /// Join whose body the current segment certifies, for diagnostics.
     current_origin_join: ?LIR.JoinPointId = null,
@@ -2246,6 +2246,7 @@ const Certifier = struct {
             .liveness_arena = base.SingleThreadArena.init(allocator),
             .erased_owners = erased_owner.Owners.init(allocator),
             .seen_outcomes = std.AutoHashMap(u32, void).init(allocator),
+            .returned_locals = .init(allocator),
             .diag = diag,
             .work_stats = work_stats,
         };
@@ -2315,7 +2316,7 @@ const Certifier = struct {
         self.erased_owners.deinit();
         self.erased_call_owner_checks.deinit(self.allocator);
         self.seen_outcomes.deinit();
-        self.returned_locals.deinit(self.allocator);
+        self.returned_locals.deinit();
         self.value_walk_scratch.deinit(self.allocator);
         self.proven_live.deinit(self.allocator);
     }
@@ -6157,8 +6158,9 @@ const Certifier = struct {
                 if (!self.isRc(returned) or (!returns_tag_union and proc.dyn_result.get() != returned)) {
                     return self.fail("outcome-specialized proc did not return an RC-bearing top-level tag union", .{});
                 }
-                try self.returned_locals.put(self.allocator, returned, {});
+                try self.returned_locals.put(returned, {});
             }
+            try arc_solve.followReturnedCopies(self.allocator, self.store, proc_stmts.items, &self.returned_locals);
             const params = self.store.getLocalSpan(proc.args);
             var previous: ?u32 = null;
             for (published_outcomes) |outcome| {
@@ -6671,6 +6673,8 @@ const Certifier = struct {
                     if (self.returned_locals.contains(target)) {
                         if (body_clone.constructedDiscriminant(self.store, stmt.*)) |discriminant| {
                             state.result_discriminant = .of(discriminant);
+                            state.result_witness = target;
+                        } else if (state.result_witness != null and state.result_witness == body_clone.copiedLocal(stmt.*)) {
                             state.result_witness = target;
                         } else if (state.result_witness == target) {
                             state.result_discriminant = .none;

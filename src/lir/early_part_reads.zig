@@ -6,9 +6,16 @@
 //! whole when `push` fails. A procedure that leaves its argument whole on an
 //! outcome can hand it back there (design.md "Outcome-Conditioned Argument
 //! Restitution"), but only to a caller that reads nothing of it on the outcomes
-//! that do not. So where the callee never consumes what the success arm reads,
+//! that do not. So where the callee never updates what the success arm reads,
 //! this pass moves those reads in front of the call. ARC then retains the parts
-//! read there, moves the record in, and gets it back on the failing arm.
+//! read there, moves the record in, and gets it back on the failing arm. A part
+//! the callee only stores in its result costs a retain either way. One it
+//! updates in place stays unread: the callee may update it on the failing
+//! outcome alone, and hand the record back untouched on the other.
+//!
+//! The same holds of a record in one of the procedure's own parameters where an
+//! arm does nothing with it: the procedure can then hand the parameter back to
+//! its caller there, once it has it back from the call.
 //!
 //! A read moves only where the place it reads holds one value from the call to
 //! the read, and where the call is the only way to the read.
@@ -38,6 +45,8 @@ pub const Call = struct {
     record: LocalId,
     /// The record's ownership slots whose value the callee can consume.
     taken: u64,
+    /// Those of them the callee can update in place.
+    changed: u64,
 };
 
 /// Move reads in front of each of `calls` that gains from it. The calls of one
@@ -90,11 +99,13 @@ const Relation = enum {
 
 const Arm = struct {
     head: CFStmtId,
-    /// Something here needs the record, or a part the callee can consume.
+    /// Something here needs the record, or a part the callee can update.
     needs_record: bool = false,
+    /// Something here names the record or reads any of it.
+    uses_record: bool = false,
 };
 
-/// A read of a part the callee does not consume.
+/// A read of a part the callee does not update.
 const PartRead = struct {
     arm: u32,
     stmt: u32,
@@ -109,7 +120,7 @@ const Region = struct {
     work: std.ArrayList(u32) = .empty,
     arms: std.ArrayList(Arm) = .empty,
     reads: std.ArrayList(PartRead) = .empty,
-    /// Reads out of parts the callee does not consume.
+    /// Reads out of parts the callee does not update.
     nested: std.ArrayList(PartRead) = .empty,
     /// Reads that only name the record, what holds it, or a part of it.
     names: std.ArrayList(PartRead) = .empty,
@@ -129,7 +140,7 @@ const Region = struct {
 const Record = struct {
     local: LocalId,
     place: Place,
-    taken: u64,
+    changed: u64,
     /// Whether the record holds every refcounted part of its root, so handing
     /// it over hands over the root, and what lies beside it in the root is read
     /// before the call too.
@@ -273,15 +284,15 @@ const Pass = struct {
         return first;
     }
 
-    fn takesFrom(self: *const Pass, record: Record, first: u32, local: LocalId) bool {
+    fn changesIn(self: *const Pass, record: Record, first: u32, local: LocalId) bool {
         const count = self.layouts.ownershipSlotCount(self.store.getLocal(local).layout_idx);
-        return count != 0 and (record.taken >> @intCast(first)) & arc_read_slots.allSlots(count) != 0;
+        return count != 0 and (record.changed >> @intCast(first)) & arc_read_slots.allSlots(count) != 0;
     }
 
-    /// Whether the callee can consume some of the part of `record` that `local`
+    /// Whether the callee can update some of the part of `record` that `local`
     /// names.
-    fn takesPart(self: *const Pass, record: Record, local: LocalId) bool {
-        return self.takesFrom(record, self.firstSlot(record, local), local);
+    fn changesPart(self: *const Pass, record: Record, local: LocalId) bool {
+        return self.changesIn(record, self.firstSlot(record, local), local);
     }
 
     const Use = enum { nothing, name, part, nested, record };
@@ -300,7 +311,7 @@ const Pass = struct {
                 .apart => return .nothing,
                 // A record read out of the given one is a view of it, so what
                 // is read through the view follows it in front of the call.
-                .within => if (!self.takesPart(record, assign.op.source)) {
+                .within => if (!self.changesPart(record, assign.op.source)) {
                     return if (field == null) .name else if (self.readDefining(assign.target) != null) .nested else .nothing;
                 },
                 .around => {},
@@ -314,7 +325,7 @@ const Pass = struct {
                 .within => {
                     if (self.readDefining(assign.target) == null) return .record;
                     const base = if (field) |index| ProductFields.of(self.store, self.layouts, assign.op.source).?.slotBase(index) else 0;
-                    if (!self.takesFrom(record, self.firstSlot(record, assign.op.source) + base, assign.target)) return .part;
+                    if (!self.changesIn(record, self.firstSlot(record, assign.op.source) + base, assign.target)) return .part;
                     return if (follows and ProductFields.of(self.store, self.layouts, assign.target) != null) .name else .record;
                 },
             }
@@ -329,7 +340,7 @@ const Pass = struct {
                 reads.needs = switch (reads.pass.relate(reads.record, try reads.pass.placeOf(local), null)) {
                     .apart => false,
                     .around => true,
-                    .within => reads.pass.takesPart(reads.record, local),
+                    .within => reads.pass.changesPart(reads.record, local),
                 };
             }
         };
@@ -342,7 +353,7 @@ const Pass = struct {
         const store = self.store;
         const value = store.getLocal(call.record);
         if (value.dyn != null or value.product != .none) return false;
-        const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .taken = call.taken, .holds_root = self.holdsRoot(call.record) };
+        const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .changed = call.changed, .holds_root = self.holdsRoot(call.record) };
         if (self.order.defines(@backingInt(call.call), record.place.root)) return false;
         // Only the call may lead to the switch.
         var between = result_switch;
@@ -363,8 +374,9 @@ const Pass = struct {
             if (region.arms.items[read.arm].needs_record) continue;
             if (!try self.onlyThroughCall(&region, result_switch, read.stmt)) region.arms.items[read.arm].needs_record = true;
         }
+        const can_hand_back = self.canHandBack(record.place.root);
         for (region.arms.items) |arm| {
-            if (arm.needs_record) break;
+            if (arm.needs_record or (can_hand_back and !arm.uses_record)) break;
         } else return false;
 
         var moved = Moved{ .pass = self, .record = record, .next = .init(self.allocator) };
@@ -432,7 +444,9 @@ const Pass = struct {
         while (region.work.pop()) |stmt_id| {
             const id: CFStmtId = @fromBackingInt(stmt_id);
             if ((try region.arm.getOrPut(id)).found_existing) continue;
-            switch (try self.useAt(record, self.store.getCFStmtImmediate(id))) {
+            const use = try self.useAt(record, self.store.getCFStmtImmediate(id));
+            if (use != .nothing) region.arms.items[arm].uses_record = true;
+            switch (use) {
                 .nothing => {},
                 .name => try region.names.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .part => try region.reads.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
@@ -459,6 +473,21 @@ const Pass = struct {
             if (successors.err) |err| return err;
             if (unresolved) region.arms.items[arm].needs_record = true;
         }
+    }
+
+    /// Whether `local` is a parameter the procedure can hand back on some of
+    /// its outcomes, which are the variants of the tag union it returns.
+    fn canHandBack(self: *const Pass, local: LocalId) bool {
+        const proc = self.store.getProcSpec(self.proc);
+        if (proc.dyn_result == .none) {
+            const result = self.layouts.getLayout(proc.ret_layout);
+            if (result.tag != .tag_union or self.layouts.getTagUnionInfo(result).variants.len < 2) return false;
+        }
+        const params = self.store.getLocalSpan(proc.args);
+        for (0..GuardedList.borrowLen(params)) |index| {
+            if (GuardedList.at(params, index) == local) return true;
+        }
+        return false;
     }
 
     /// Whether every way to `stmt` passes the switch, and then no write of the

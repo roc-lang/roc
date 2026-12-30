@@ -883,6 +883,13 @@ pub fn constructedDiscriminant(store: *const LirStore, stmt: LIR.CFStmt) ?u32 {
     };
 }
 
+/// The local whose value a statement gives its target as it is.
+pub fn copiedLocal(stmt: LIR.CFStmt) ?LocalId {
+    if (stmt == .set_local) return stmt.set_local.value;
+    if (stmt == .assign_ref and stmt.assign_ref.op.kind == .local) return stmt.assign_ref.op.source;
+    return null;
+}
+
 /// Call `visit(ctx, successor)` for every statement control can transfer to
 /// directly from `stmt`: a straight-line `next`, switch arms before the
 /// default, both payload-initialization arms, match hits before misses, and
