@@ -152,6 +152,18 @@ Since values in Roc are immutable, a closure captures the captured value itself,
 location in memory that might change later. So `add_five` will always add 5, no matter what
 happens after it was created. (See [Performance](#performance) for how closures are stored.)
 
+A function can only capture constants. Capturing a [variable](naming#var-keyword) gives an error
+at compile time. To use a variable's current value in a closure, you can assign it to a constant
+first, and capture that:
+
+```roc
+var $amount = 1
+$amount = $amount + 4
+
+amount = $amount
+add_amount = |n| n + amount # `|n| n + $amount` would be an error
+```
+
 ## Purity Inference
 
 Roc infers which functions are pure and which are effectful.
@@ -203,6 +215,42 @@ By default, recursive functions have an increased risk of stack overflowing comp
 non-recursive functions, although [tail-call optimization](#tail-call-optimization)
 can eliminate that risk for some recursive functions. (In doing so, the optimization does
 mean a function that recurses forever will loop forever instead of overflowing the stack.)
+
+### Where Recursion Is Allowed
+
+A recursive function has to be defined either at the top level or as a plain lambda. So this
+local function is allowed:
+
+```roc
+count = |n| if n == 0 { 0 } else { count(n - 1) + 1 }
+```
+
+However, if `memoize` is a function that takes a function and returns one, this gives an error at
+compile time when it's inside a block:
+
+```roc
+count = memoize(|n| if n == 0 { 0 } else { count(n - 1) + 1 }) # ERROR! count isn't a plain lambda.
+```
+
+That's because `memoize` could return something that holds the function it was given, and that
+function would hold `count`. That would make `count` hold a reference to itself, and by design, Roc
+has no way to express [reference cycles](expressions#reference-cycles). (At the top level, functions
+refer to `count` by name instead of holding onto it, so the same definition is allowed there.)
+
+You can fix this by wrapping the definition in a lambda that passes its argument on:
+
+```roc
+count = |arg| memoize(|n| if n == 0 { 0 } else { count(n - 1) + 1 })(arg)
+```
+
+The tradeoff is that `memoize` now runs every time `count` is called, instead of once.
+
+For the same reason, a local value that isn't a function can't refer to itself at all, even from
+inside a function it holds:
+
+```roc
+thing = { call: |{}| thing } # ERROR! thing is a record, not a function.
+```
 
 ### Recursion and Type Variables
 

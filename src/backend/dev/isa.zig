@@ -82,6 +82,16 @@ pub const Abi = enum {
         };
     }
 
+    /// Whether the generated code carries AArch64 Branch Target
+    /// Identification landing pads (`RocTarget.usesBranchTargetIdentification`):
+    /// AAPCS64 code is ELF code, the only kind whose loaders honor BTI.
+    pub fn usesBranchTargetIdentification(self: Abi) bool {
+        return switch (self) {
+            .aarch64_aapcs => true,
+            .x86_64_sysv, .x86_64_windows, .aarch64_apple, .aarch64_windows => false,
+        };
+    }
+
     /// The C ABI the generated code calls and is called through.
     pub fn cAbi(self: Abi) layout.abi.Target {
         return switch (self) {
@@ -126,6 +136,15 @@ test "isaOfOrNull gives x64 targets x86_64, arm64 targets aarch64, others none" 
         else
             null;
         try std.testing.expectEqual(expected, isaOfOrNull(@field(RocTarget, name)));
+    }
+}
+
+test "an ABI uses BTI exactly when every target it compiles does" {
+    inline for (@typeInfo(RocTarget).@"enum".field_names) |name| {
+        const target = @field(RocTarget, name);
+        if (abiOfOrNull(target)) |abi| {
+            try std.testing.expectEqual(target.usesBranchTargetIdentification(), abi.usesBranchTargetIdentification());
+        }
     }
 }
 

@@ -467,7 +467,20 @@ pub const Constants = struct {
     /// 223: each module carries the types and names its importers read.
     /// 224: a selected hoisted root records the range of destructure validations
     /// inside its expression.
-    pub const CACHE_VERSION = 224;
+    /// 225: each module lists the declarations in its function bodies that
+    /// have no implementation, separately from its definitions.
+    /// 226: a deferred import reference can ask whether an alias shadows an
+    /// imported type, and records where that type's import is written.
+    /// 227: a read of a `var` from inside another function is a runtime error
+    /// with its own diagnostic, so no closure captures a `var`.
+    /// 228: each module records the component comparisons of its derived
+    /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
+    /// 229: a rejected reference to a local value from a function inside its own
+    /// definition has a diagnostic of its own.
+    /// 230: each codec requirement a binding scheme captured records whether
+    /// it is validation-only.
+    /// 231: CommonIdents carries the builtin Hasher's qualified ident.
+    pub const CACHE_VERSION = 231;
 };
 
 /// Configuration for the Roc cache system.

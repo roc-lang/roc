@@ -260,6 +260,9 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
+    /// The checked module that declares the procedure, whose store the other
+    /// fields index.
+    module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
     /// Exact checked statement whose lexical position declares this target.
@@ -291,7 +294,6 @@ pub const MethodTargetKind = union(enum(u8)) {
 
 /// Public `MethodTarget` declaration.
 pub const MethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -320,7 +322,6 @@ pub const MethodAliasId = enum(u32) { _ };
 /// to a procedure alias, so the alias lives in the storing table's
 /// `method_aliases` pool rather than inline in every target.
 pub const StoredMethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -334,7 +335,6 @@ pub const StoredMethodTarget = struct {
             break :blk .some(id);
         } else .none;
         return .{
-            .module_idx = target.module_idx,
             .def_idx = target.def_idx,
             .kind = target.kind,
             .callable_ty = target.callable_ty,
@@ -345,7 +345,6 @@ pub const StoredMethodTarget = struct {
     /// The target, with its alias read from the storing table's pool.
     pub fn resolve(self: StoredMethodTarget, aliases: []const MethodAlias) MethodTarget {
         return .{
-            .module_idx = self.module_idx,
             .def_idx = self.def_idx,
             .kind = self.kind,
             .callable_ty = self.callable_ty,
@@ -439,6 +438,12 @@ pub const MethodRegistryEntry = struct {
     /// The evidence of inspection's use of this override at
     /// `inspect_override`, published with the module's dispatch evidence.
     inspect_evidence: collections.OptionalId(EvidenceNodeId) = .none,
+    /// The literals inspection's use leaves open in the owner's type
+    /// arguments, a range of `CheckedProcedureTemplateTable.literal_requirements_pool`
+    /// (design.md "Literal Arguments"): each inspected type gives the use one
+    /// literal argument per entry. Empty where the owner takes no type
+    /// argument.
+    inspect_literal_requirements: artifact_serialize.Span = .{},
 };
 
 /// The `to_inspect` method generic inspection calls for an owner, the checked
@@ -448,6 +453,9 @@ pub const InspectOverride = struct {
     target: MethodTarget,
     callable_ty: CheckedTypeId,
     evidence: EvidenceNodeId,
+    literal_requirements: artifact_serialize.Span,
+    /// The override's position in `MethodRegistry.entries`.
+    entry: u32,
 };
 
 /// Public `MethodRegistry` declaration.
@@ -489,14 +497,22 @@ pub const MethodRegistry = struct {
     pub fn inspectOverride(self: *const MethodRegistry, key: MethodKey) ?InspectOverride {
         var normalized = key;
         collections.CompactWriter.zeroValuePadding(MethodKey, @ptrCast(&normalized));
-        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        const index = artifact_serialize.binarySearchIndexByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        return self.inspectOverrideAt(@intCast(index));
+    }
+
+    /// The inspect override entry `index` holds, or null when it holds none.
+    pub fn inspectOverrideAt(self: *const MethodRegistry, index: u32) ?InspectOverride {
+        const found = self.entries.items()[index];
         const callable_ty = found.inspect_override.get() orelse return null;
         return .{
-            .target = self.entryTarget(found.*) orelse
+            .target = self.entryTarget(found) orelse
                 base.invariant("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
             .callable_ty = callable_ty,
             .evidence = found.inspect_evidence.get() orelse
                 base.invariant("checked static dispatch registry invariant violated: inspect override had no published use evidence", .{}),
+            .literal_requirements = found.inspect_literal_requirements,
+            .entry = index,
         };
     }
 
@@ -608,7 +624,7 @@ pub const MethodRegistry = struct {
                 } else if (promotedProcedureTargetForMethodBinding(module, local_templates, entry.value)) |promoted| blk: {
                     referenced_callable_var = promoted.callable_var;
                     break :blk promoted.kind;
-                } else if (localProcedureTargetForMethodBinding(module, module_index, entry.key.owner, entry.value)) |local|
+                } else if (localProcedureTargetForMethodBinding(module, owner_artifact, module_index, entry.key.owner, entry.value)) |local|
                     .{ .local_proc = local }
                 else if (try referencedMethodTarget(module, referenced_targets, entry.value)) |referenced| switch (referenced) {
                     // A method bound to a rejected binding is a rejected
@@ -648,7 +664,6 @@ pub const MethodRegistry = struct {
                 try entries.append(allocator, .{
                     .key = method_key,
                     .target = try StoredMethodTarget.store(allocator, &method_aliases, .{
-                        .module_idx = module_idx,
                         .def_idx = def_idx,
                         .kind = target_kind,
                         .callable_ty = callable_ty,
@@ -798,6 +813,7 @@ fn unsupportedGeneratedMethodBinding(
 
 fn localProcedureTargetForMethodBinding(
     module: TypedCIR.Module,
+    owner_artifact: canonical.CheckedModuleDigest,
     module_index: anytype,
     owner_statement: CIR.Statement.Idx,
     binding: ModuleEnv.MethodBinding,
@@ -833,6 +849,7 @@ fn localProcedureTargetForMethodBinding(
     }
 
     return .{
+        .module = owner_artifact,
         .binder = decl.pattern,
         .expr = decl.expr,
         .context_anchor = owner_statement,
@@ -1264,12 +1281,19 @@ pub const EvidenceNested = union(enum(u8)) {
     /// Checking recorded the target scheme instantiation, so publication
     /// resolved every nested obligation explicitly.
     resolved: artifact_serialize.Span,
-    /// Target selection occurred after checking settled the dispatcher, or
-    /// checking explicitly closed a concrete recursive dispatch. The edge
-    /// derives the target's declared evidence params from their
+    /// Target selection occurred after checking settled the dispatcher. The
+    /// edge derives the target's declared evidence params from their
     /// checker-recorded paths over its concrete callable, and from the
     /// callables of the requirement targets it selects.
     from_callable,
+    /// Checking closed a recursive dispatch: this edge restates the
+    /// obligation of the node named here, whose evidence reaches this edge,
+    /// so its evidence is that node's, which holds more than its type
+    /// determines: sealing makes any other recursive edge `from_callable`.
+    /// Checking also proved the target's evidence params derive from this
+    /// edge's callable as `from_callable`'s do, for a consumer that selects
+    /// methods by type.
+    recursive: EvidenceNodeId,
     /// The edge instantiated the scheme of the exact procedure alias the
     /// target was reached through (`EvidenceTargetInstantiation.alias`), and
     /// publication resolved every obligation of that alias's scheme, in its
@@ -1292,6 +1316,10 @@ pub const EvidenceNode = struct {
     /// this edge, in the target scheme's `scheme_vars` order. Empty for a
     /// monomorphic target.
     subst: artifact_serialize.Span = .{},
+    /// Whether the dispatcher's type alone selects this target and all of its
+    /// evidence, so a consumer that knows only the type reaches the same
+    /// answer. Set when publication seals the evidence graph.
+    determined_by_type: bool = false,
 };
 
 /// An `EvidenceNode` as a published plan table stores it: its target's alias
@@ -1303,6 +1331,7 @@ pub const StoredEvidenceNode = struct {
     instantiation: EvidenceTargetInstantiation,
     nested: EvidenceNested = .{ .resolved = .{} },
     subst: artifact_serialize.Span = .{},
+    determined_by_type: bool = false,
 
     /// Store `node`, appending its target's alias, if it has one, to `aliases`.
     pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
@@ -1313,6 +1342,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = node.instantiation,
             .nested = node.nested,
             .subst = node.subst,
+            .determined_by_type = node.determined_by_type,
         };
     }
 
@@ -1325,6 +1355,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = self.instantiation,
             .nested = self.nested,
             .subst = self.subst,
+            .determined_by_type = self.determined_by_type,
         };
     }
 };
@@ -1421,10 +1452,17 @@ pub const EvidenceParamRecord = struct {
     source: EvidenceParamSource = .scheme_callable,
     path: EvidencePath = .{},
     /// For a captured codec requirement (`.scheme_requirement`) that the
-    /// owning scheme's body hands on from an edge at its own scope rather
-    /// than dispatching it itself: that edge, and the evidence parameter of
+    /// owning scheme's body hands on from an edge rather than dispatching it
+    /// itself: that edge, the scope it is in, and the evidence parameter of
     /// the scheme the edge instantiates that this one fills there.
     forwarded: ForwardedRequirement = .{},
+
+    /// Whether this parameter and `other`, a parameter of a scheme nested in
+    /// this one's or enclosing it, state one requirement: the same method of
+    /// the same types.
+    pub fn statesRequirementOf(self: *const EvidenceParamRecord, other: *const EvidenceParamRecord) bool {
+        return self.method == other.method and self.dispatcher_ty == other.dispatcher_ty and self.callable_ty == other.callable_ty;
+    }
 };
 
 /// An edge inside a scheme's body that instantiates another scheme: a use of
@@ -1437,13 +1475,16 @@ pub const RequirementEdge = union(enum(u8)) {
 };
 
 /// Where a captured codec requirement of a scheme comes from when the
-/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge at
-/// the scheme's own scope whose evidence fills `callee_param` of the
-/// instantiated scheme with this requirement. A requirement the body
-/// dispatches itself has no edge.
+/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge
+/// whose evidence fills `callee_param` of the instantiated scheme with this
+/// requirement. A requirement the body dispatches itself has no edge.
 pub const ForwardedRequirement = struct {
     edge: RequirementEdge = .none,
     callee_param: u32 = 0,
+    /// The innermost generalized local whose body holds the edge, or `.none`
+    /// for an edge in the template's own body. It is the scheme's own scope,
+    /// or one its scope encloses.
+    scope: collections.OptionalId(DispatchScopeId) = .none,
 };
 
 /// Exact producer-authored source of an evidence parameter's dispatcher.
@@ -1576,7 +1617,9 @@ pub const StaticDispatchCallPlan = struct {
     args: artifact_serialize.Span = .{},
     result_mode: StaticDispatchResultMode,
     /// Exact generated-codec contract selected for a structural parser or
-    /// encoder call. Absent for every other resolution kind.
+    /// encoder call, or the contract of a derived comparison or hash whose
+    /// type does not determine its component methods. Absent for every other
+    /// resolution.
     generated_codec_derivation: collections.OptionalId(GeneratedCodecDerivationId) = .none,
     /// Assigned by `resolveTotalDispatchPlans` during CheckedModule construction; the default is
     /// a construction placeholder the pass overwrites for every plan.
@@ -1591,17 +1634,43 @@ pub const StaticDispatchCallPlan = struct {
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
     std.debug.assert(@sizeOf(StoredEvidenceNode) == 140);
-    std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 132);
+    std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 136);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
 pub const StaticDispatchPlanId = enum(u32) { _ };
 
-/// Kind of compiler-generated codec whose internal calls checking validated.
+/// Kind of compiler-generated method whose internal calls checking validated:
+/// a codec, or a derived `is_eq` or `to_hash` (design.md "Derived Comparison
+/// Evidence").
 pub const GeneratedCodecDerivationKind = enum(u8) {
     parser,
     encoder,
+    equality,
+    hash,
+
+    /// The derivation kind of a structural method, or null when lowering
+    /// derives the method without a checked contract.
+    pub fn ofStructural(kind: StructuralKind) ?GeneratedCodecDerivationKind {
+        return switch (kind) {
+            .parser => .parser,
+            .encoder => .encoder,
+            .equality => .equality,
+            .hash => .hash,
+            .map, .map_effectful => null,
+        };
+    }
+
+    /// Whether the kind derives a comparison or hash. Its contract is present
+    /// only where the compared type does not determine the methods its
+    /// components use; a codec's always is.
+    pub fn isComparison(kind: GeneratedCodecDerivationKind) bool {
+        return switch (kind) {
+            .equality, .hash => true,
+            .parser, .encoder => false,
+        };
+    }
 };
 
 /// Stable index of a checked generated-codec derivation contract.
@@ -1640,7 +1709,8 @@ pub const DictKeyRoute = enum(u32) {
     codec_with_key_start = 3,
 };
 
-/// One exact method edge inside a compiler-generated parser or encoder.
+/// One exact method edge inside a compiler-generated parser or encoder, or
+/// one component of a derived comparison or hash.
 pub const GeneratedCodecCall = struct {
     method: canonical.MethodNameId,
     /// Dense producer role among distinct subject obligations for `method`.
@@ -1658,7 +1728,10 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 32);
 }
 
-/// Exact checked contract for one compiler-generated codec instantiation.
+/// Exact checked contract for one compiler-generated codec instantiation, or
+/// one derived comparison or hash. A comparison's or hash's calls are the
+/// component methods its type alone does not determine; its callable stands in
+/// each callable role and its operand type in each shape role.
 pub const GeneratedCodecDerivation = struct {
     /// Producer-proven equivalence class of the complete codec proof graph.
     /// Source/frozen roles remain specific to this contract for replay.
@@ -2131,9 +2204,9 @@ pub const StaticDispatchPlanTable = struct {
                         .result_mode = .{ .equality = .{
                             .structural_allowed = true,
                             .negated = eq.negated,
-                            .discriminant = if (zeroPayloadTagIdent(module, eq.rhs)) |tag_ident|
+                            .discriminant = if (module.moduleEnvConst().store.payloadFreeTag(eq.rhs)) |tag_ident|
                                 .{ .value_operand = 0, .tag = try names.internTagIdent(idents, tag_ident) }
-                            else if (zeroPayloadTagIdent(module, eq.lhs)) |tag_ident|
+                            else if (module.moduleEnvConst().store.payloadFreeTag(eq.lhs)) |tag_ident|
                                 .{ .value_operand = 1, .tag = try names.internTagIdent(idents, tag_ident) }
                             else
                                 null,
@@ -2505,12 +2578,22 @@ pub const StaticDispatchPlanTable = struct {
         return self.evidence_nodes.items()[@backingInt(id)].resolve(self.method_aliases.items());
     }
 
+    /// The node that holds the evidence of `id`: itself, or for a recursive
+    /// dispatch the node it repeats.
+    pub fn evidenceSource(self: *const StaticDispatchPlanTable, id: EvidenceNodeId) EvidenceNodeId {
+        var source = id;
+        while (true) switch (self.evidence_nodes.items()[@backingInt(source)].nested) {
+            .recursive => |repeated| source = repeated,
+            .resolved, .from_callable, .through_alias => return source,
+        };
+    }
+
     /// The evidence node's nested evidence, in the target scheme's canonical
     /// evidence-param order.
     pub fn nestedEvidence(self: *const StaticDispatchPlanTable, node: EvidenceNode) []const CheckedEvidence {
         const span = switch (node.nested) {
             .resolved => |resolved| resolved,
-            .from_callable => {
+            .from_callable, .recursive => {
                 base.invariant("callable-derived target evidence has no resolved checked-evidence span", .{});
             },
             .through_alias => {
@@ -2525,7 +2608,7 @@ pub const StaticDispatchPlanTable = struct {
     pub fn aliasScopeEvidence(self: *const StaticDispatchPlanTable, node: EvidenceNode) []const CheckedEvidence {
         const span = switch (node.nested) {
             .through_alias => |through_alias| through_alias,
-            .resolved, .from_callable => {
+            .resolved, .from_callable, .recursive => {
                 base.invariant("target evidence was read as an alias scope's evidence", .{});
             },
         };
@@ -2856,12 +2939,10 @@ fn sourceCallableHasEqualityShape(
     const args = store.sliceVars(func.args);
     if (args.len != 2) return false;
     // The operands have one type, which their classes need not show: equal
-    // types can be separate classes (design.md "Class Comparisons"). Each
-    // operand may end in its own uncommitted tag tail; the shape asks only
-    // whether they read as one type.
+    // types can be separate classes (design.md "Class Comparisons").
     const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
     const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
-    if (!try checked_types.store.view().sameRenderedType(left_ty, right_ty)) return false;
+    if (!try checked_types.store.view().equalAsWritten(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }
@@ -3075,13 +3156,6 @@ fn pushExprOperands(
     return .{ .start = start, .len = len };
 }
 
-fn zeroPayloadTagIdent(module: TypedCIR.Module, expr_idx: CIR.Expr.Idx) ?Ident.Idx {
-    const data = module.expr(expr_idx).data;
-    if (data == .e_zero_argument_tag) return data.e_zero_argument_tag.name;
-    if (data == .e_tag and data.e_tag.args.span.len == 0) return data.e_tag.name;
-    return null;
-}
-
 fn reachedOperand(bodies: anytype, expr: CIR.Expr.Idx) CIR.Expr.Idx {
     if (!bodies.index().reachesExpr(expr)) {
         base.invariant(
@@ -3215,9 +3289,9 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
         };
         var evidence_nodes = [_]StoredEvidenceNode{.{
             .target = .{
-                .module_idx = 7,
                 .def_idx = @fromBackingInt(@intCast(8)),
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = @fromBackingInt(@intCast(9)),
                     .expr = @fromBackingInt(@intCast(10)),
                     .context_anchor = @fromBackingInt(@intCast(12)),
@@ -3301,10 +3375,10 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
 
 fn testMethodTarget(def_idx: CIR.Def.Idx) StoredMethodTarget {
     return .{
-        .module_idx = 0,
         .def_idx = def_idx,
         .kind = .{
             .local_proc = .{
+                .module = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .binder = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .expr = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .context_anchor = undefined, // The lookup test only asserts def_idx; target kind is never read.

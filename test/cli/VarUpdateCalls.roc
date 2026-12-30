@@ -115,12 +115,12 @@ push_all = |stack, items| {
 expect push_all({ items: [] }, [1, 2, 3]) == Ok({ items: [1, 2, 3] })
 expect push_all({ items: [] }, [1, 2, 3, 4]) == Err(Full)
 
-# When the call returns `Err`, the binding keeps its value: the `?` returns
-# before anything is assigned.
+# When the call returns `Err`, the `?` handler turns it into the error to
+# return, and nothing is assigned.
 push_reporting : Stack, U64 -> Try(Stack, [Full(List(U64))])
 push_reporting = |stack, item| {
     var $stack = stack
-    $stack->checked_push(item) ? |_| Full(Stack.items_of($stack))
+    $stack->checked_push(item) ? |_| Full(Stack.items_of(stack))
     Ok($stack)
 }
 
@@ -130,7 +130,7 @@ expect push_reporting({ items: [1, 2, 3] }, 4) == Err(Full([1, 2, 3]))
 pop_reporting : Stack -> Try(U64, [Empty(List(U64))])
 pop_reporting = |stack| {
     var $stack = stack
-    top = $stack->pop() ? |_| Empty(Stack.items_of($stack))
+    top = $stack->pop() ? |_| Empty(Stack.items_of(stack))
     Ok(top)
 }
 
