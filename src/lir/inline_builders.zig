@@ -1,0 +1,376 @@
+//! Substitutes the body of a small procedure that only arranges its arguments
+//! in its result at each direct call of it (design.md "Record Helpers").
+//!
+//! A call hides where the parts of its result came from. After
+//! `x = mk(s.a, s.b)` a caller cannot tell that `x.a` is the list `s.a`, so
+//! passing `x` on and keeping `s` for a failure path would need a second
+//! reference to the list, and an update of it would copy it. Substituting
+//! `mk`'s body leaves a record built from `s.a` and `s.b`, which every later
+//! step reads as such.
+//!
+//! A builder is a straight line of statements ending in a return, made of
+//! reads of its parameters, literals, at most one operation, and records and
+//! tags each used exactly once, inside the next one built or as the result.
+//! Its work is therefore bounded by the values its call would pass and
+//! return, whatever builders it calls in turn, so substituting it never makes
+//! a chain of helpers grow faster than their results do.
+
+const std = @import("std");
+const base = @import("base");
+const layout_mod = @import("layout");
+const core = @import("lir_core");
+const collections = @import("collections");
+const BodyClone = @import("body_clone.zig");
+
+const Allocator = std.mem.Allocator;
+const GuardedList = collections.GuardedList;
+const LIR = core.LIR;
+const LirStore = core.LirStore;
+const CFStmtId = LIR.CFStmtId;
+const LocalId = LIR.LocalId;
+const LirProcSpecId = LIR.LirProcSpecId;
+
+/// Substitute every builder at every direct call that may depend on its body.
+/// Runs while each procedure's body chunks are recorded.
+pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store) Allocator.Error!void {
+    const proc_count = store.procSpecCount();
+    const kinds = try allocator.alloc(Kind, proc_count);
+    defer allocator.free(kinds);
+    @memset(kinds, .unknown);
+    var pass: Pass = .{
+        .allocator = allocator,
+        .store = store,
+        .layouts = layouts,
+        .kinds = kinds,
+        .values = .init(allocator),
+        .clones = .init(allocator),
+    };
+    defer pass.deinit();
+
+    var any = false;
+    for (0..proc_count) |index| {
+        if (try pass.classify(@fromBackingInt(@intCast(index)))) any = true;
+    }
+    if (!any) return;
+    for (0..proc_count) |index| try pass.rewriteProc(@fromBackingInt(@intCast(index)));
+}
+
+const Kind = enum { unknown, open, builder, other };
+
+/// What one local of a procedure being classified holds.
+const Value = enum {
+    /// A parameter, a part of one, a literal, or an operation's result: any
+    /// number of statements may use it.
+    given,
+    /// A record or tag the procedure built and has not used yet.
+    built,
+    /// A built value that is now part of another.
+    placed,
+};
+
+const Pass = struct {
+    allocator: Allocator,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    /// By procedure.
+    kinds: []Kind,
+    /// The procedures being classified, each waiting on the one above it.
+    open: std.ArrayList(LirProcSpecId) = .empty,
+    /// The locals of the procedure being classified.
+    values: collections.DenseMap(LocalId, Value),
+    /// The calls of the procedure being classified, in order.
+    calls: std.ArrayList(CFStmtId) = .empty,
+    clones: BodyClone.CloneScratch,
+    /// The locals added to the procedure being rewritten, in creation order.
+    added: std.ArrayList(LocalId) = .empty,
+
+    fn deinit(self: *Pass) void {
+        self.open.deinit(self.allocator);
+        self.values.deinit();
+        self.calls.deinit(self.allocator);
+        self.clones.deinit();
+        self.added.deinit(self.allocator);
+    }
+
+    /// Whether `root` is a builder. A builder calls only builders, whose
+    /// bodies then take the place of its calls, so it ends up calling nothing.
+    fn classify(self: *Pass, root: LirProcSpecId) Allocator.Error!bool {
+        if (self.kinds[@backingInt(root)] == .unknown) try self.enter(root);
+        while (self.open.getLastOrNull()) |proc_id| {
+            const kind: Kind = switch (try self.examine(proc_id)) {
+                .waits_for => |callee| {
+                    try self.enter(callee);
+                    continue;
+                },
+                .builder => .builder,
+                .other => .other,
+            };
+            if (kind == .builder and self.calls.items.len != 0) {
+                self.added.clearRetainingCapacity();
+                for (self.calls.items) |call| try self.substitute(proc_id, call);
+                try self.finishProc(proc_id);
+            }
+            self.kinds[@backingInt(proc_id)] = kind;
+            _ = self.open.pop();
+        }
+        return self.kinds[@backingInt(root)] == .builder;
+    }
+
+    fn enter(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!void {
+        self.kinds[@backingInt(proc_id)] = .open;
+        try self.open.append(self.allocator, proc_id);
+    }
+
+    const Finding = union(enum) { builder, other, waits_for: LirProcSpecId };
+
+    fn examine(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!Finding {
+        const store = self.store;
+        const proc = store.getProcSpecImmediate(proc_id);
+        const body = proc.body.get() orelse return .other;
+        if (proc.abi != .roc or proc.hosted.get() != null or proc.is_static_initializer or proc.dyn_result != .none) return .other;
+        if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(proc.ret_layout))) return .other;
+
+        self.values.clearRetainingCapacity();
+        self.calls.clearRetainingCapacity();
+        const params = store.getLocalSpan(proc.args);
+        for (0..params.len) |index| {
+            if (!try self.define(GuardedList.at(params, index), .given)) return .other;
+        }
+        var operations: u32 = 0;
+        var next = body;
+        while (true) {
+            const stmt_id = next;
+            switch (store.getCFStmt(stmt_id)) {
+                .assign_ref => |ref| {
+                    const value = self.values.get(ref.op.source) orelse return .other;
+                    const kind: Value = switch (value) {
+                        .given => .given,
+                        .built => switch (ref.op.kind) {
+                            .local, .nominal, .list_reinterpret => built: {
+                                try self.values.put(ref.op.source, .placed);
+                                break :built .built;
+                            },
+                            .discriminant, .field, .tag_payload, .tag_payload_struct => return .other,
+                        },
+                        .placed => return .other,
+                    };
+                    if (!try self.define(ref.target, kind)) return .other;
+                    next = ref.next;
+                },
+                .assign_literal => |literal| {
+                    if (!try self.define(literal.target, .given)) return .other;
+                    next = literal.next;
+                },
+                .assign_low_level => |operation| {
+                    operations += 1;
+                    if (operations > 1 or !self.areGiven(operation.args)) return .other;
+                    if (!try self.define(operation.target, .given)) return .other;
+                    next = operation.next;
+                },
+                .assign_list => |list| {
+                    if (list.elems.len != 0 or !try self.define(list.target, .given)) return .other;
+                    next = list.next;
+                },
+                .assign_struct => |record| {
+                    if (!try self.placeAll(record.fields)) return .other;
+                    if (!try self.define(record.target, .built)) return .other;
+                    next = record.next;
+                },
+                .assign_tag => |tag| {
+                    if (tag.payload) |payload| if (!try self.place(payload)) return .other;
+                    if (!try self.define(tag.target, .built)) return .other;
+                    next = tag.next;
+                },
+                .assign_call => |call| {
+                    if (!self.mayDependOn(proc_id, call.proc)) return .other;
+                    switch (self.kinds[@backingInt(call.proc)]) {
+                        .unknown => return .{ .waits_for = call.proc },
+                        .open, .other => return .other,
+                        .builder => {},
+                    }
+                    if (!self.fits(call.proc, call.target, call.args)) return .other;
+                    if (!try self.placeAll(call.args)) return .other;
+                    if (!try self.define(call.target, .built)) return .other;
+                    try self.calls.append(self.allocator, stmt_id);
+                    next = call.next;
+                },
+                .ret => |ret| {
+                    if (!try self.place(ret.value)) return .other;
+                    return .builder;
+                },
+                .init_uninitialized,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .dyn,
+                .debug,
+                .expect,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .crash,
+                => return .other,
+            }
+        }
+    }
+
+    /// Note what `local` holds; false when a builder cannot hold it, because
+    /// its storage or layout is decided by another local.
+    fn define(self: *Pass, local: LocalId, value: Value) Allocator.Error!bool {
+        if (!self.isPlain(local)) return false;
+        try self.values.put(local, value);
+        return true;
+    }
+
+    fn isPlain(self: *const Pass, local: LocalId) bool {
+        const info = self.store.getLocal(local);
+        return info.dyn == null and info.product == .none;
+    }
+
+    /// Use `local` as a part of a built value, or as the result.
+    fn place(self: *Pass, local: LocalId) Allocator.Error!bool {
+        switch (self.values.get(local) orelse return false) {
+            .given => return true,
+            .built => {
+                try self.values.put(local, .placed);
+                return true;
+            },
+            .placed => return false,
+        }
+    }
+
+    fn placeAll(self: *Pass, span: LIR.LocalSpan) Allocator.Error!bool {
+        const locals = self.store.getLocalSpan(span);
+        for (0..locals.len) |index| {
+            if (!try self.place(GuardedList.at(locals, index))) return false;
+        }
+        return true;
+    }
+
+    fn areGiven(self: *const Pass, span: LIR.LocalSpan) bool {
+        const locals = self.store.getLocalSpan(span);
+        for (0..locals.len) |index| {
+            if (self.values.get(GuardedList.at(locals, index)) != .given) return false;
+        }
+        return true;
+    }
+
+    /// Whether the code of `caller` may hold a copy of `callee`'s body: both
+    /// are compiled together, and an edit of the body recompiles the caller
+    /// (design.md "Procedure Signatures And Edits").
+    fn mayDependOn(self: *const Pass, caller: LirProcSpecId, callee: LirProcSpecId) bool {
+        const from = self.store.getProcSpecImmediate(caller);
+        const to = self.store.getProcSpecImmediate(callee);
+        return from.emission_unit.shares(to.emission_unit) and (to.code_key == null or from.code_key != null);
+    }
+
+    /// Whether the arguments and target of a call have exactly the layouts of
+    /// the parameters and result they stand for.
+    fn fits(self: *const Pass, callee: LirProcSpecId, target: LocalId, args: LIR.LocalSpan) bool {
+        const store = self.store;
+        const proc = store.getProcSpecImmediate(callee);
+        if (!self.isPlain(target) or store.getLocal(target).layout_idx != proc.ret_layout) return false;
+        const params = store.getLocalSpan(proc.args);
+        const locals = store.getLocalSpan(args);
+        std.debug.assert(params.len == locals.len);
+        for (0..params.len) |index| {
+            const arg = GuardedList.at(locals, index);
+            if (!self.isPlain(arg)) return false;
+            if (store.getLocal(arg).layout_idx != store.getLocal(GuardedList.at(params, index)).layout_idx) return false;
+        }
+        return true;
+    }
+
+    fn rewriteProc(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!void {
+        const store = self.store;
+        const proc = store.getProcSpecImmediate(proc_id);
+        if (proc.body.get() == null or proc.is_static_initializer) return;
+        self.added.clearRetainingCapacity();
+        var substituted = false;
+        // Substituting appends statements, which hold no call, after every
+        // recorded chunk.
+        for (store.procBodyChunks(proc_id)) |chunk| {
+            for (chunk.cf_stmts.start..chunk.cf_stmts.start + chunk.cf_stmts.len) |row| {
+                const stmt_id: CFStmtId = @fromBackingInt(@intCast(row));
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* != .assign_call) continue;
+                const call = stmt.assign_call;
+                if (self.kinds[@backingInt(call.proc)] != .builder) continue;
+                if (!self.mayDependOn(proc_id, call.proc) or !self.fits(call.proc, call.target, call.args)) continue;
+                try self.substitute(proc_id, stmt_id);
+                substituted = true;
+            }
+        }
+        if (substituted) try self.finishProc(proc_id);
+    }
+
+    /// Put the body of the builder that `call_id` calls in the call's place.
+    fn substitute(self: *Pass, caller: LirProcSpecId, call_id: CFStmtId) Allocator.Error!void {
+        const store = self.store;
+        const call = store.getCFStmt(call_id).assign_call;
+        const callee = store.getProcSpec(call.proc);
+        const origin = store.stmtOrigin(call_id);
+        const scope = try store.addInlineScope(.{
+            .source_identity = callee.identity,
+            .copies_site_code = callee.code_key != null,
+            .source_name = store.procDebugNameString(call.proc),
+            .source_loc = store.procLoc(call.proc),
+            .call_site = origin.loc,
+            .parent = origin.inline_scope,
+        });
+        // A builder declares no join, so no join identity is drawn.
+        var cloner = try BodyClone.BodyCloner(CallTail).initWithInlineScopeOuterInScratch(
+            store,
+            .{ .target = call.target, .next = call.next },
+            scope,
+            0,
+            &self.clones,
+        );
+        defer cloner.deinit();
+        const params = store.getLocalSpan(callee.args);
+        const args = store.getLocalSpan(call.args);
+        for (0..params.len) |index| {
+            try cloner.local_map.put(GuardedList.at(params, index), GuardedList.at(args, index));
+        }
+        const first = try cloner.cloneStmt(callee.body.get().?);
+        try store.replaceCFStmt(call_id, store.getCFStmt(first), store.stmtOrigin(first));
+        try self.added.appendSlice(self.allocator, cloner.new_locals.items);
+        const spec = store.getProcSpecPtr(caller);
+        spec.shapes = spec.shapes.merged(callee.shapes);
+    }
+
+    /// Record what the substitutions added to the frame of `proc_id`.
+    fn finishProc(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!void {
+        const store = self.store;
+        try BodyClone.addFrameLocals(self.allocator, store, proc_id, self.added.items);
+        const spec = store.getProcSpecPtr(proc_id);
+        if (store.procNeedsStackProbe(self.layouts, spec.*)) spec.stack_probe = .required;
+    }
+};
+
+/// Ends a substituted body by naming its result as the call's and going on
+/// after the call.
+const CallTail = struct {
+    target: LocalId,
+    next: CFStmtId,
+
+    pub fn cloneRet(self: *CallTail, cloner: anytype, value: LocalId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+        return cloner.store.addCFStmt(.{ .assign_ref = .{
+            .target = self.target,
+            .op = LIR.RefOp.local(try cloner.mapLocal(value)),
+            .next = self.next,
+        } }, origin);
+    }
+};

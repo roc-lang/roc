@@ -21191,6 +21191,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
 fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
     return switch (step) {
         .erased_owner => "Erased Owner",
+        .inline_builders => "Inline Builders",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
         .stable_signatures => "Stable Signatures",
@@ -21274,7 +21275,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .stable_signatures, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .prune_proc_params, .scoped_gvn, .forward_aliases, .sink_pure, .unread_stores => {
+            .erased_owner, .inline_builders, .return_slot, .str_append, .stable_signatures, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .prune_proc_params, .scoped_gvn, .forward_aliases, .sink_pure, .unread_stores => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },

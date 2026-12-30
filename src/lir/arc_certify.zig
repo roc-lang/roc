@@ -3634,11 +3634,12 @@ const Certifier = struct {
                 return self.fail("outcome restitution named non-refcounted parameter position {d}", .{position});
             }
             const value = try self.requireLive(state, param);
-            if (self.values.items[value].origin != param or !self.param_records.keepsValue(param) or
-                state.balanceOf(value) != 1 or
-                !state.claimsOf(value).isEmpty() or
-                state.holderOf(value) != no_value)
-            {
+            const kept = self.values.items[value].origin == param and self.param_records.keepsValue(param) and
+                state.claimsOf(value).isEmpty() and state.holderOf(value) == no_value;
+            // Read back out of the record it was stored in, the parameter's
+            // unit may still be that record's to give up.
+            if (kept and state.balanceOf(value) == 0 and try self.tryClaim(state, value)) continue;
+            if (!kept or state.balanceOf(value) != 1) {
                 return self.fail(
                     "outcome {d} did not preserve the exact entry unit of parameter {d}",
                     .{ discriminant, position },

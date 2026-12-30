@@ -36,6 +36,7 @@ const SinkPure = @import("sink_pure.zig");
 const UnreadStores = @import("unread_stores.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const StableSignatures = @import("stable_signatures.zig");
+const InlineBuilders = @import("inline_builders.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
 const DebugPrint = @import("debug_print.zig");
 const PassDump = @import("pass_dump.zig");
@@ -948,6 +949,8 @@ pub const stmt_kind_count = @typeInfo(std.meta.Tag(LIR.CFStmt)).@"enum".field_na
 pub const PassStep = enum {
     /// Resolving `.boxy` erased calls' ownership sources.
     erased_owner,
+    /// Substituting procedures that only arrange their arguments in a result.
+    inline_builders,
     return_slot,
     str_append,
     /// Giving callers with a code key their own versions of stable procedures.
@@ -2384,6 +2387,13 @@ fn finishLoweredOutput(
     if (target.reuse_boxes) segment.add(.box_reuse);
     try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
     PassDump.program(&lowered.lir_result, "after_proc_passes");
+    // Every mode: a call hides which of the caller's values its result holds,
+    // so a list passed through a small helper would look shared and be copied
+    // (design.md "Record Helpers").
+    var inline_builders_scope = PassStepScope.begin(target.timing, .inline_builders);
+    try InlineBuilders.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+    inline_builders_scope.end();
+    PassDump.program(&lowered.lir_result, "after_inline_builders");
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
     lowered.lir_result.store.releaseBodyChunks();
