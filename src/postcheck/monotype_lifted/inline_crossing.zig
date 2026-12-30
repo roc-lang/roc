@@ -64,6 +64,17 @@ pub const result_consumers: Consumers = .initMany(&.{ .match, .call, .loop });
 /// a walk follows into and through.
 pub const known_parts: Consumers = .full;
 
+/// Which consumers a query counts.
+pub const Scope = enum {
+    /// Every consumer.
+    every,
+    /// Only a `match` on the path to a callable: one whose own result can hold
+    /// a function, so that selecting its arm decides which callable reaches
+    /// the code around it, or one whose selected arm builds a part that
+    /// meets such a `match`.
+    callable,
+};
+
 /// One step from a value into a part of it. Field and tag labels are
 /// interned, so equal labels have equal ids, and a read meets the part it
 /// names by label whatever type a row coercion shows the part at.
@@ -73,7 +84,16 @@ pub const Step = struct {
     index: u32,
 
     /// What kind of part a step names.
-    pub const Kind = enum(u8) { field, item, payload, capture };
+    pub const Kind = enum(u8) {
+        field,
+        item,
+        payload,
+        capture,
+        /// Not a part of a seed: the value of the `match` `label` in body
+        /// `index`, an arm of which a known part selected. Always the first
+        /// step of a walk's path.
+        selected,
+    };
 
     /// The record field `name`.
     pub fn field(name: names.RecordFieldNameId) Step {
@@ -93,6 +113,11 @@ pub const Step = struct {
     /// Capture slot `slot` of a value of function `fn_id`.
     pub fn capture(fn_id: Ast.FnId, slot: u32) Step {
         return .{ .kind = .capture, .label = @backingInt(fn_id), .index = slot };
+    }
+
+    /// The value of the `match` `expr` in `body`.
+    fn selected(expr: Ast.ExprId, body: Ast.FnId) Step {
+        return .{ .kind = .selected, .label = @backingInt(expr), .index = @backingInt(body) };
     }
 
     /// Whether `a` and `b` name the same part.
@@ -207,6 +232,53 @@ pub const Index = struct {
     /// that lies on no call cycle and passes none of its calls a value it
     /// builds where the callee consumes it.
     wrapper: []bool,
+    /// For an index built on demand, the bodies indexed so far.
+    on_demand: ?std.DynamicBitSetUnmanaged = null,
+
+    /// An index of `program`'s functions that holds no body yet: a session
+    /// indexes each body when a query first reads it. `components` names each
+    /// function's strongly connected component of the call graph.
+    pub fn initOnDemand(gpa: Allocator, program: *const Ast.Program, components: []const u32) Allocator.Error!*Index {
+        const fn_count = program.fnCount();
+        if (components.len != fn_count) Common.invariant("inline crossing was given call graph components for another program");
+        const self = try gpa.create(Index);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .bodies = &.{},
+            .use_head = &.{},
+            .returns = &.{},
+            .scc = &.{},
+            .on_cycle = &.{},
+            .references = &.{},
+            .first_referrer = &.{},
+            .wrapper = &.{},
+        };
+        errdefer self.freeColumns();
+        const bodies = try gpa.alloc(?Ast.ExprId, fn_count);
+        self.bodies = bodies;
+        for (bodies, 0..) |*body, raw| body.* = switch (program.getFnAt(raw).body) {
+            .roc => |expr| expr,
+            .hosted => null,
+        };
+        self.use_head = try gpa.alloc(collections.OptionalU32, program.exprCount());
+        @memset(self.use_head, .none);
+        self.returns = try gpa.alloc(std.ArrayList(Ast.ExprId), fn_count);
+        for (self.returns) |*list| list.* = .empty;
+        self.scc = try gpa.dupe(u32, components);
+        self.on_demand = try std.DynamicBitSetUnmanaged.initEmpty(gpa, fn_count);
+        return self;
+    }
+
+    /// Index the body of `fn_id`, if this index is built on demand and does
+    /// not hold it yet.
+    fn require(self: *Index, program: *const Ast.Program, fn_id: Ast.FnId) Allocator.Error!void {
+        const held = if (self.on_demand) |*bodies| bodies else return;
+        const raw = @backingInt(fn_id);
+        if (held.isSet(raw)) return;
+        held.set(raw);
+        if (self.bodies[raw]) |body| try self.indexFn(program, fn_id, body);
+    }
 
     /// Index the source bodies of `program`'s original functions.
     pub fn build(gpa: Allocator, program: *const Ast.Program, source_bodies: []const ?Ast.ExprId) Allocator.Error!*Index {
@@ -237,6 +309,11 @@ pub const Index = struct {
 
     /// Free the index.
     pub fn deinit(self: *Index) void {
+        self.freeColumns();
+        self.gpa.destroy(self);
+    }
+
+    fn freeColumns(self: *Index) void {
         const gpa = self.gpa;
         gpa.free(self.bodies);
         gpa.free(self.use_head);
@@ -254,7 +331,7 @@ pub const Index = struct {
         gpa.free(self.first_referrer);
         self.constructions.deinit(gpa);
         gpa.free(self.wrapper);
-        gpa.destroy(self);
+        if (self.on_demand) |*held| held.deinit(gpa);
     }
 
     fn isOriginal(self: *const Index, fn_id: Ast.FnId) bool {
@@ -735,13 +812,13 @@ pub const Index = struct {
                         const args = program.exprSpan(call.args);
                         for (0..args.len) |i| {
                             var built: BuiltOracle = .{ .session = session, .body = body_fn, .expr = GuardedList.at(args, i) };
-                            if (try session.calleeConsumes(built.oracle(), callee, .{ .kind = .arg, .index = @intCast(i) })) return true;
+                            if (try session.calleeConsumes(built.oracle(), .every, callee, .{ .kind = .arg, .index = @intCast(i) })) return true;
                         }
                         const ops = program.captureOperandSpan(call.captures);
                         for (0..ops.len) |i| {
                             const op = GuardedList.at(ops, i);
                             var built: BuiltOracle = .{ .session = session, .body = body_fn, .expr = op.value };
-                            if (try session.calleeConsumes(built.oracle(), callee, .{ .kind = .capture, .index = captureSlot(program, callee, op.id) })) return true;
+                            if (try session.calleeConsumes(built.oracle(), .every, callee, .{ .kind = .capture, .index = captureSlot(program, callee, op.id) })) return true;
                         }
                     },
                     .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => {},
@@ -811,6 +888,8 @@ pub const RootFrame = struct { fn_id: Ast.FnId, call_expr: ?Ast.ExprId };
 pub const Session = struct {
     gpa: Allocator,
     index: *const Index,
+    /// The same index when this session indexes the bodies its queries read.
+    on_demand: ?*Index = null,
     program: *const Ast.Program,
     paths: SeqTable(Step),
     suffix_memo: collections.DenseMapUnmanaged(PathId, PathId) = .empty,
@@ -818,6 +897,9 @@ pub const Session = struct {
     /// Built passes, kept for the session's life.
     built_arena: collections.SingleThreadArena,
     reads_memo: std.AutoHashMapUnmanaged(ReadsKey, bool) = .empty,
+    /// Whether a value of each type asked about, or met on the way, can hold
+    /// a function.
+    callable_memo: collections.DenseMapUnmanaged(Type.TypeId, bool) = .empty,
     walk: Walk,
 
     /// Start a session over `index` reading `program`.
@@ -832,6 +914,19 @@ pub const Session = struct {
         };
     }
 
+    /// Start a session that indexes into `index`, which no other session may
+    /// share, each body of `program` its queries read.
+    pub fn initOnDemand(gpa: Allocator, index: *Index, program: *const Ast.Program) Allocator.Error!Session {
+        var self = try init(gpa, index, program);
+        self.on_demand = index;
+        return self;
+    }
+
+    /// Have the index hold the body of `fn_id`.
+    fn requireBody(self: *Session, fn_id: Ast.FnId) Allocator.Error!void {
+        if (self.on_demand) |index| try index.require(self.program, fn_id);
+    }
+
     /// Free the session.
     pub fn deinit(self: *Session) void {
         self.paths.deinit(self.gpa);
@@ -839,7 +934,55 @@ pub const Session = struct {
         self.built_memo.deinit(self.gpa);
         self.built_arena.deinit();
         self.reads_memo.deinit(self.gpa);
+        self.callable_memo.deinit(self.gpa);
         self.walk.arena.deinit();
+    }
+
+    /// Whether a value of type `root` can hold a function: a function or
+    /// erased callable, or a named type whose backing is not visible, anywhere
+    /// in the type.
+    pub fn typeHoldsCallable(self: *Session, root: Type.TypeId) Allocator.Error!bool {
+        if (self.callable_memo.get(root)) |known| return known;
+        const types = &self.program.types;
+        var visited: collections.DenseMapUnmanaged(Type.TypeId, void) = .empty;
+        defer visited.deinit(self.gpa);
+        var pending: std.ArrayList(Type.TypeId) = .empty;
+        defer pending.deinit(types.allocator);
+        try pending.append(types.allocator, root);
+        const holds = while (pending.pop()) |ty| {
+            if (self.callable_memo.get(ty)) |known| {
+                if (known) break true;
+                continue;
+            }
+            if ((try visited.getOrPut(self.gpa, ty)).found_existing) continue;
+            switch (types.get(ty)) {
+                .func, .erased => break true,
+                .named => |named| if (named.backing.get() == null) break true,
+                .primitive, .record, .tuple, .tag_union, .list, .box, .zst, .hole => {},
+            }
+            try types.appendChildTypes(ty, &pending);
+        } else false;
+        if (holds) {
+            try self.callable_memo.put(self.gpa, root, true);
+        } else {
+            // Every type the walk met is part of one that holds no function.
+            var met = visited.keyIterator();
+            while (met.next()) |ty| try self.callable_memo.put(self.gpa, ty.*, false);
+        }
+        return holds;
+    }
+
+    /// Whether `fn_id` neither takes, captures nor returns a value that can
+    /// hold a function, so inlining a call to it moves no callable across a
+    /// procedure boundary.
+    pub fn signatureIsCallableFree(self: *Session, fn_id: Ast.FnId) Allocator.Error!bool {
+        const f = self.program.getFn(fn_id);
+        if (try self.typeHoldsCallable(f.ret)) return false;
+        for ([_]Ast.Span(Ast.TypedLocal){ f.args, f.captures }) |span| {
+            const slots = self.program.typedLocalSpan(span);
+            for (0..slots.len) |i| if (try self.typeHoldsCallable(GuardedList.at(slots, i).ty)) return false;
+        }
+        return true;
     }
 
     /// The path of `steps`.
@@ -905,6 +1048,18 @@ pub const Session = struct {
     /// on every path that produces it.
     pub fn builtExprAt(self: *Session, body: Ast.FnId, expr: Ast.ExprId, path: PathId) Allocator.Error!Built {
         return self.evalBuilt(exprKey(@backingInt(body), expr, path));
+    }
+
+    /// Whether some arm of the `match` that `selected` names builds the part
+    /// at `path` of its value, as a constructor serving `kinds`.
+    fn someArmBuilds(self: *Session, selected: Step, path: []const Step, kinds: Consumers) Allocator.Error!bool {
+        const part = try self.pathOf(path);
+        const branches = self.program.branchSpan(self.program.getExpr(@fromBackingInt(selected.label)).data.match_.branches);
+        for (0..branches.len) |i| {
+            const built = try self.builtExprAt(@fromBackingInt(selected.index), GuardedList.at(branches, i).body, part);
+            if (built.kinds.intersectWith(kinds).count() != 0) return true;
+        }
+        return false;
     }
 
     /// Evaluate `root` and everything it needs on an explicit stack, so
@@ -973,6 +1128,7 @@ pub const Session = struct {
         const p = self.program;
         const path = key.path;
         const body_fn = key.body;
+        try self.requireBody(@fromBackingInt(body_fn));
         switch (key.kind) {
             .result => {
                 const body = self.index.bodies[key.id] orelse return .{};
@@ -1127,9 +1283,9 @@ pub const Session = struct {
 
     /// Whether a known part of the value passed at `slot` meets an argument
     /// consumer inside `callee`'s extent.
-    pub fn calleeConsumes(self: *Session, oracle: Oracle, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
+    pub fn calleeConsumes(self: *Session, oracle: Oracle, scope: Scope, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
         if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, argument_consumers, callee, &.{});
+        try self.walk.begin(self, oracle, argument_consumers, scope, callee, &.{});
         defer self.walk.end();
         try self.walk.enterCall(null, callee, slot, .root, 0);
         return self.walk.run();
@@ -1140,9 +1296,9 @@ pub const Session = struct {
     /// the callee's extent, or through its result in the caller's
     /// continuation up through `frames`, the inline frames the call sits in,
     /// innermost last, above the body of `root_fn`.
-    pub fn argumentCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
+    pub fn argumentCrosses(self: *Session, oracle: Oracle, scope: Scope, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
         if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, argument_consumers, root_fn, frames);
+        try self.walk.begin(self, oracle, argument_consumers, scope, root_fn, frames);
         defer self.walk.end();
         const root = try self.walk.rootEntry(frames.len);
         if (std.debug.runtime_safety and !self.index.bodyHolds(self.walk.entries.items[root].fn_id, call_expr)) {
@@ -1155,9 +1311,9 @@ pub const Session = struct {
     /// Whether a part of `call_expr`'s result that the oracle knows meets a
     /// result consumer in the caller's continuation up through `frames`, as
     /// for `argumentCrosses`.
-    pub fn resultCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId) Allocator.Error!bool {
+    pub fn resultCrosses(self: *Session, oracle: Oracle, scope: Scope, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId) Allocator.Error!bool {
         if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
-        try self.walk.begin(self, oracle, result_consumers, root_fn, frames);
+        try self.walk.begin(self, oracle, result_consumers, scope, root_fn, frames);
         defer self.walk.end();
         const root = try self.walk.rootEntry(frames.len);
         if (std.debug.runtime_safety and !self.index.bodyHolds(self.walk.entries.items[root].fn_id, call_expr)) {
@@ -1607,6 +1763,7 @@ const Item = struct {
     kind: Kind,
     id: u32,
     /// For `access`, the number of the field access's segments already read.
+    /// For `pat`, the optional id of the `match` whose arm the pattern selects.
     aux: u32,
 
     const Kind = enum(u8) { expr, local, pat, access };
@@ -1619,8 +1776,10 @@ const Item = struct {
         return .{ .kind = .local, .id = @backingInt(id), .aux = 0 };
     }
 
-    fn pat(id: Ast.PatId) Item {
-        return .{ .kind = .pat, .id = @backingInt(id), .aux = 0 };
+    /// A pattern, and the `match` it selects an arm of, if it is not a
+    /// binding's.
+    fn pat(id: Ast.PatId, selects: collections.OptionalId(Ast.ExprId)) Item {
+        return .{ .kind = .pat, .id = @backingInt(id), .aux = @backingInt(selects) };
     }
 };
 
@@ -1640,6 +1799,8 @@ const Walk = struct {
     session: *Session = undefined,
     oracle: Oracle = undefined,
     counted: Consumers = .{},
+    /// Which `match`es and loops count.
+    scope: Scope = .every,
     frames: []const RootFrame = &.{},
     /// The body beneath every inline frame, when the walk may climb that far.
     root_fn: ?Ast.FnId = null,
@@ -1714,11 +1875,12 @@ const Walk = struct {
         return self.arena.allocator();
     }
 
-    fn begin(self: *Walk, session: *Session, oracle: Oracle, counted: Consumers, root_fn: ?Ast.FnId, frames: []const RootFrame) Allocator.Error!void {
+    fn begin(self: *Walk, session: *Session, oracle: Oracle, counted: Consumers, scope: Scope, root_fn: ?Ast.FnId, frames: []const RootFrame) Allocator.Error!void {
         self.session = session;
         self.root_fn = root_fn;
         self.oracle = oracle;
         self.counted = counted;
+        self.scope = scope;
         self.frames = frames;
         self.hit = false;
         self.nodes = .empty;
@@ -1743,13 +1905,33 @@ const Walk = struct {
     fn known(self: *Walk, path: PathId, kinds: Consumers) Allocator.Error!bool {
         var steps: std.ArrayList(Step) = .empty;
         try self.session.stepsOf(self.alloc(), path, &steps);
+        if (steps.items.len != 0 and steps.items[0].kind == .selected) {
+            return self.session.someArmBuilds(steps.items[0], steps.items[1..], kinds);
+        }
         return self.oracle.known(self.oracle.ctx, steps.items, kinds);
     }
 
-    fn consume(self: *Walk, config: Config, kind: Consumer) Allocator.Error!void {
+    /// Meet consumer `kind`, which for a `match` selects an arm of `selects`
+    /// if it is not a binding's.
+    fn consume(self: *Walk, config: Config, kind: Consumer, selects: collections.OptionalId(Ast.ExprId)) Allocator.Error!void {
         if (config.node != 0) return;
         if (!self.counted.contains(kind)) return;
-        if (try self.known(config.path, .initOne(kind))) self.hit = true;
+        switch (self.scope) {
+            .every => if (try self.known(config.path, .initOne(kind))) {
+                self.hit = true;
+            },
+            .callable => {
+                if (kind != .match) return;
+                const match = selects.get() orelse return;
+                if (!try self.known(config.path, .initOne(kind))) return;
+                if (try self.session.typeHoldsCallable(self.session.program.getExpr(match).ty)) {
+                    self.hit = true;
+                    return;
+                }
+                const made = try self.session.paths.push(self.session.gpa, .root, .selected(match, self.entries.items[config.entry].fn_id));
+                try self.addConfig(config.entry, Item.expr(match), made, 0);
+            },
+        }
     }
 
     fn addConfig(self: *Walk, entry: u32, item: Item, path: PathId, node: u32) Allocator.Error!void {
@@ -1765,6 +1947,7 @@ const Walk = struct {
             self.root_fn orelse Common.invariant("a crossing walk climbed beneath its inline frames without a root body")
         else
             self.frames[depth - 1].fn_id;
+        try self.session.requireBody(fn_id);
         const key: EntryKey = .{ .fn_id = fn_id, .slot_kind = .arg, .slot = .none, .path = .root, .node = 0, .root_depth = .some(@intCast(depth)) };
         const gop = try self.entry_map.getOrPut(self.alloc(), key);
         if (!gop.found_existing) {
@@ -1805,6 +1988,7 @@ const Walk = struct {
         const index = self.session.index;
         if (!index.isOriginal(callee)) return;
         if (index.bodies[@backingInt(callee)] == null) return;
+        try self.session.requireBody(callee);
         if (caller) |c| {
             // Within a call cycle, a part wrapped in a frame the cycle
             // itself pushed grows on every round, and the clone never
@@ -1928,7 +2112,7 @@ const Walk = struct {
                 const access = p.getExpr(e).data.field_access;
                 const segs = p.fieldAccessSegmentSpan(access.segments);
                 if (c.item.aux == segs.len) return self.addConfig(c.entry, Item.expr(e), c.path, c.node);
-                try self.consume(c, .project);
+                try self.consume(c, .project, .none);
                 const next: Item = .{ .kind = .access, .id = c.item.id, .aux = c.item.aux + 1 };
                 try self.descend(c.entry, next, c.path, c.node, Step.field(GuardedList.at(segs, c.item.aux).field));
             },
@@ -1953,7 +2137,7 @@ const Walk = struct {
             .receiver => |parent| switch (p.getExpr(parent).data) {
                 .field_access => try self.addConfig(c.entry, .{ .kind = .access, .id = @backingInt(parent), .aux = 0 }, c.path, c.node),
                 .tuple_access => |a| {
-                    try self.consume(c, .project);
+                    try self.consume(c, .project, .none);
                     try self.descend(c.entry, Item.expr(parent), c.path, c.node, Step.item(a.elem_index));
                 },
                 .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected, .comptime_value => Common.invariant("a receiver use named a parent that reads no part"),
@@ -1966,17 +2150,17 @@ const Walk = struct {
                 const node = try self.pushNode(self.entries.items[c.entry].fn_id, u.loop, u.parent, .{ .update = u.parent }, c.path, c.node);
                 try self.addConfig(c.entry, Item.expr(u.parent), c.path, node);
             },
-            .pattern => |pat_id| try self.addConfig(c.entry, Item.pat(pat_id), c.path, c.node),
+            .pattern => |pat_id| try self.addConfig(c.entry, Item.pat(pat_id, .none), c.path, c.node),
             // A recursive binding re-enters its own value: only an
             // unwrapped part can do so without growing.
-            .rec_pattern => |pat_id| if (c.node == 0) try self.addConfig(c.entry, Item.pat(pat_id), c.path, c.node),
+            .rec_pattern => |pat_id| if (c.node == 0) try self.addConfig(c.entry, Item.pat(pat_id, .none), c.path, c.node),
             .scrutinee => |m| {
-                try self.consume(c, .match);
+                try self.consume(c, .match, .some(m));
                 const bs = p.branchSpan(p.getExpr(m).data.match_.branches);
-                for (0..bs.len) |i| try self.addConfig(c.entry, Item.pat(GuardedList.at(bs, i).pat), c.path, c.node);
+                for (0..bs.len) |i| try self.addConfig(c.entry, Item.pat(GuardedList.at(bs, i).pat, .some(m)), c.path, c.node);
             },
             .callee => |call| {
-                try self.consume(c, .call);
+                try self.consume(c, .call, .none);
                 // Calling a function value built around the known part
                 // enters its body at the capture.
                 if (c.node != 0) switch (self.nodes.items[c.node].frame) {
@@ -1990,7 +2174,7 @@ const Walk = struct {
             },
             .proc_arg => |pa| try self.enterCall(.{ .entry = c.entry, .call = pa.call }, pa.callee, pa.slot, c.path, c.node),
             .loop_init => |li| {
-                try self.consume(c, .loop);
+                try self.consume(c, .loop, .none);
                 try self.addConfig(c.entry, Item.local(li.local), c.path, c.node);
             },
             .into_local => |il| {
@@ -2013,30 +2197,31 @@ const Walk = struct {
 
     fn stepPattern(self: *Walk, c: Config) Allocator.Error!void {
         const p = self.session.program;
+        const selects: collections.OptionalId(Ast.ExprId) = @fromBackingInt(c.item.aux);
         switch (p.getPat(@fromBackingInt(c.item.id)).data) {
             .bind => |local| try self.addConfig(c.entry, Item.local(local), c.path, c.node),
             .as => |as_| {
                 try self.addConfig(c.entry, Item.local(as_.local), c.path, c.node);
-                try self.addConfig(c.entry, Item.pat(as_.pattern), c.path, c.node);
+                try self.addConfig(c.entry, Item.pat(as_.pattern, selects), c.path, c.node);
             },
-            .nominal => |inner| try self.addConfig(c.entry, Item.pat(inner), c.path, c.node),
+            .nominal => |inner| try self.addConfig(c.entry, Item.pat(inner, selects), c.path, c.node),
             .tag => |tag| {
-                try self.consume(c, .match);
+                try self.consume(c, .match, selects);
                 const ps = p.patSpan(tag.payloads);
-                for (0..ps.len) |i| try self.descend(c.entry, Item.pat(GuardedList.at(ps, i)), c.path, c.node, Step.payload(tag.name, @intCast(i)));
+                for (0..ps.len) |i| try self.descend(c.entry, Item.pat(GuardedList.at(ps, i), selects), c.path, c.node, Step.payload(tag.name, @intCast(i)));
             },
             .record => |span| {
-                try self.consume(c, .project);
+                try self.consume(c, .project, .none);
                 const ds = p.recordDestructSpan(span);
                 for (0..ds.len) |i| {
                     const d = GuardedList.at(ds, i);
-                    try self.descend(c.entry, Item.pat(d.pattern), c.path, c.node, Step.field(d.name));
+                    try self.descend(c.entry, Item.pat(d.pattern, selects), c.path, c.node, Step.field(d.name));
                 }
             },
             .tuple => |span| {
-                try self.consume(c, .project);
+                try self.consume(c, .project, .none);
                 const ps = p.patSpan(span);
-                for (0..ps.len) |i| try self.descend(c.entry, Item.pat(GuardedList.at(ps, i)), c.path, c.node, Step.item(@intCast(i)));
+                for (0..ps.len) |i| try self.descend(c.entry, Item.pat(GuardedList.at(ps, i), selects), c.path, c.node, Step.item(@intCast(i)));
             },
             // A list, literal, or string pattern reads no part a walk can
             // know.
@@ -2262,7 +2447,7 @@ fn testConsumes(t: *TestProgram, seed: *TestSeed, callee: Ast.FnId) Allocator.Er
     defer index.deinit();
     var session = try Session.init(gpa, index, &t.program);
     defer session.deinit();
-    return session.calleeConsumes(seed.oracle(), callee, .{ .kind = .arg, .index = 0 });
+    return session.calleeConsumes(seed.oracle(), .every, callee, .{ .kind = .arg, .index = 0 });
 }
 
 /// Whether every returning path of `fn_id` reads `part` of its last parameter,
@@ -2546,8 +2731,8 @@ test "an argument the callee returns meets the caller's match" {
     var session = try Session.init(gpa, index, &t.program);
     defer session.deinit();
     var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
-    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), identity, .{ .kind = .arg, .index = 0 }));
-    try std.testing.expect(try session.argumentCrosses(seed.oracle(), caller, &.{}, call, identity, .{ .kind = .arg, .index = 0 }));
+    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .every, identity, .{ .kind = .arg, .index = 0 }));
+    try std.testing.expect(try session.argumentCrosses(seed.oracle(), .every, caller, &.{}, call, identity, .{ .kind = .arg, .index = 0 }));
 }
 
 test "a deep recursive walk over a wide recursive type follows only known structure" {
@@ -2626,16 +2811,16 @@ test "a projected record result is productive only when a known tag or callable 
     var opaque_record: TestSeed = .{ .known_paths = &.{
         .{ .steps = &.{}, .kinds = record_kinds },
     } };
-    try std.testing.expect(!try session.resultCrosses(opaque_record.oracle(), caller_project, &.{}, call_plain));
-    try std.testing.expect(!try session.resultCrosses(opaque_record.oracle(), caller_match, &.{}, call_matched));
+    try std.testing.expect(!try session.resultCrosses(opaque_record.oracle(), .every, caller_project, &.{}, call_plain));
+    try std.testing.expect(!try session.resultCrosses(opaque_record.oracle(), .every, caller_match, &.{}, call_matched));
 
     // A known tag inside the returned record still crosses through the field read to the match.
     var tagged_record: TestSeed = .{ .known_paths = &.{
         .{ .steps = &.{}, .kinds = record_kinds },
         .{ .steps = &.{field}, .kinds = tag_kinds },
     } };
-    try std.testing.expect(!try session.resultCrosses(tagged_record.oracle(), caller_project, &.{}, call_plain));
-    try std.testing.expect(try session.resultCrosses(tagged_record.oracle(), caller_match, &.{}, call_matched));
+    try std.testing.expect(!try session.resultCrosses(tagged_record.oracle(), .every, caller_project, &.{}, call_plain));
+    try std.testing.expect(try session.resultCrosses(tagged_record.oracle(), .every, caller_match, &.{}, call_matched));
 }
 
 test "builtAt follows field reads when a constructor copies fields from a config record and terminates on recursive field reads" {

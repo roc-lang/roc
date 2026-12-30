@@ -300,17 +300,26 @@ pub const ProcedureUsage = struct {
     }
 };
 
+/// A direct call to another function, and the function whose body holds it.
+pub const DirectCall = struct {
+    expr: Ast.ExprId,
+    owner: Ast.FnId,
+};
+
 /// Allocator-owned storage for an exact post-SpecConstr procedure-use inventory.
 pub const OwnedProcedureUsage = struct {
     allocator: Allocator,
     items: []ProcedureUse,
+    /// Every direct call in a reached body to another function.
+    calls: []DirectCall,
 
     pub fn empty(allocator: Allocator) OwnedProcedureUsage {
-        return .{ .allocator = allocator, .items = &.{} };
+        return .{ .allocator = allocator, .items = &.{}, .calls = &.{} };
     }
 
     pub fn deinit(self: *OwnedProcedureUsage) void {
         if (self.items.len != 0) self.allocator.free(self.items);
+        if (self.calls.len != 0) self.allocator.free(self.calls);
         self.* = empty(self.allocator);
     }
 
@@ -456,7 +465,8 @@ pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *As
 pub fn collectProcedureUsage(allocator: Allocator, program: *const Ast.Program) Allocator.Error!OwnedProcedureUsage {
     var usage = try ProgramProcedureUsage.collect(allocator, program);
     defer usage.deinit();
-    return .{ .allocator = allocator, .items = usage.takeFnUses(program) };
+    const calls = try usage.takeCalls(program);
+    return .{ .allocator = allocator, .items = usage.takeFnUses(program), .calls = calls };
 }
 
 const Shape = union(enum) {
@@ -2163,7 +2173,7 @@ const Pass = struct {
         try self.createSpecializations(original_fn_count);
         try self.renormalizeSplitBodies(original_fn_count);
         try self.projectUnusedLoopResults();
-        var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
+        var worker_calls: std.ArrayList(DirectCall) = .empty;
         defer worker_calls.deinit(self.allocator);
         const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
             .beside_original => null,
@@ -2249,9 +2259,11 @@ const Pass = struct {
         }
         if (builtin.mode == .debug) try program_usage.verifyFresh(self.program);
 
+        const calls = try program_usage.takeCalls(self.program);
         return .{
             .allocator = self.allocator,
             .items = program_usage.takeFnUses(self.program),
+            .calls = calls,
         };
     }
 
@@ -4078,7 +4090,7 @@ const Pass = struct {
     /// already reach, so a kept worker's function stays unreached. A call in
     /// a redirected worker's own body is left as it is, since that body is
     /// left unreached.
-    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage, calls: []const ProgramProcedureUsage.CallSite) Common.LowerError!void {
+    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage, calls: []const DirectCall) Common.LowerError!void {
         const fn_count = self.program.fnCount();
         const sources = try self.allocator.alloc(?WorkerSource, fn_count);
         defer self.allocator.free(sources);
@@ -12312,6 +12324,14 @@ const Cloner = struct {
     /// worker's body whose callee builds the worker's source function, also
     /// always inline; any other call inlines only when inlining is productive.
     fn admitsDirectInline(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!DirectInlineAdmission {
+        const r = try self.admitsDirectInlineX(expr_id, callee, call);
+        if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v.len > 1) {
+            @import("std").debug.print("ADMIT {s} free={} fn={d} expr={d} worker={} loop={d} depth={d} in={d}\n", .{ @tagName(r), try self.crossingSession().signatureIsCallableFree(callee), @backingInt(callee), @backingInt(expr_id), self.worker_source_fn != null, self.loop_stack.items.len, self.inline_stack.items.len, if (self.inline_stack.items.len > 0) @backingInt(self.inline_stack.items[self.inline_stack.items.len - 1].fn_id) else 0 });
+        };
+        return r;
+    }
+
+    fn admitsDirectInlineX(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!DirectInlineAdmission {
         // A prefix function holds statements that read no gainable slot;
         // inlining it would copy them again.
         if (self.pass.prefix_fns.contains(callee)) return .residual;
@@ -12324,7 +12344,9 @@ const Cloner = struct {
         }
         if (!self.inline_direct_requires_productivity) return .required;
         const index = self.crossingIndex();
-        if (index.isWrapper(callee)) return .required;
+        const experiment = @import("base").dev_diagnostics.get(.crossing_experiment);
+        const free = experiment != null and experiment.?[0] != '0' and try self.crossingSession().signatureIsCallableFree(callee);
+        if (!(free and experiment.?[0] == '2') and index.isWrapper(callee)) return .required;
         // A callable worker's recursion stays in the worker: a residual call
         // that builds the worker's source would put the source beside the
         // worker in one lambda set, while the inlined construction
@@ -12400,8 +12422,9 @@ const Cloner = struct {
         for (frames, self.inline_stack.items[boundary..]) |*frame, active| frame.* = .{ .fn_id = active.fn_id, .call_expr = active.call_expr };
 
         const root_fn = self.crossing_root_fn;
+        const scope: InlineCrossing.Scope = if (@import("base").dev_diagnostics.get(.crossing_experiment) != null and @import("base").dev_diagnostics.get(.crossing_experiment).?[0] != '0' and try session.signatureIsCallableFree(callee)) .callable else .every;
         var result_seed: ResultSeed = .{ .cloner = self, .callee = callee, .call = call };
-        if (try session.resultCrosses(result_seed.oracle(), root_fn, frames, expr_id)) return .inline_required;
+        if (try session.resultCrosses(result_seed.oracle(), scope, root_fn, frames, expr_id)) return .inline_required;
 
         const program = self.pass.program;
         const operands = program.captureOperandSpan(call.captures);
@@ -12409,7 +12432,7 @@ const Cloner = struct {
             const operand = GuardedList.at(operands, index);
             var seed: ArgumentSeed = .{ .cloner = self, .expr = operand.value };
             const slot = InlineCrossing.captureSlot(program, callee, operand.id);
-            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .capture, .index = slot })) return .inline_required;
+            if (try session.argumentCrosses(seed.oracle(), scope, root_fn, frames, expr_id, callee, .{ .kind = .capture, .index = slot })) return .inline_required;
         }
 
         const raw = @backingInt(callee);
@@ -12427,11 +12450,11 @@ const Cloner = struct {
         for (crosses, 0..) |*arg_crosses, index| {
             var seed: ArgumentSeed = .{ .cloner = self, .expr = GuardedList.at(args, index) };
             const slot: InlineCrossing.Slot = .{ .kind = .arg, .index = @intCast(index) };
-            arg_crosses.* = try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, slot);
+            arg_crosses.* = try session.argumentCrosses(seed.oracle(), scope, root_fn, frames, expr_id, callee, slot);
             if (!arg_crosses.*) continue;
             if (!return_is_gainable) {
                 if (used_args) |uses| {
-                    if (uses[index] and try session.calleeConsumes(seed.oracle(), callee, slot)) {
+                    if (uses[index] and try session.calleeConsumes(seed.oracle(), scope, callee, slot)) {
                         any_specializable = true;
                         continue;
                     }
@@ -15389,6 +15412,9 @@ const ProgramProcedureUsage = struct {
     /// While `collectRecordingCalls` counts the program, where it records
     /// the calls it counts to functions from `first` on.
     recording: ?CallRecording = null,
+    /// Every direct call counted into a reached body, including calls a body
+    /// no longer holds (`takeCalls`).
+    calls: std.ArrayList(DirectCall) = .empty,
     stack: std.ArrayList(Ast.ExprChild),
 
     const CallSiteSum = struct {
@@ -15396,16 +15422,9 @@ const ProgramProcedureUsage = struct {
         owner: u32 = 0,
     };
 
-    /// A direct call to another function, and the function whose body holds
-    /// it.
-    const CallSite = struct {
-        expr: Ast.ExprId,
-        owner: Ast.FnId,
-    };
-
     const CallRecording = struct {
         first: usize,
-        calls: *std.ArrayList(CallSite),
+        calls: *std.ArrayList(DirectCall),
     };
 
     const Direction = enum { add, remove };
@@ -15502,6 +15521,7 @@ const ProgramProcedureUsage = struct {
         if (self.scope_uses.len != 0) allocator.free(self.scope_uses);
         self.live.deinit(allocator);
         self.stack.deinit(allocator);
+        self.calls.deinit(allocator);
         self.* = undefined;
     }
 
@@ -15528,6 +15548,23 @@ const ProgramProcedureUsage = struct {
         const fn_uses = self.fn_uses;
         self.fn_uses = &.{};
         return fn_uses;
+    }
+
+    /// The direct calls of the bodies still reached. Moving a called body
+    /// replaces its call and leaves the moved function unreached.
+    fn takeCalls(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error![]DirectCall {
+        var kept: usize = 0;
+        for (self.calls.items) |call| {
+            if (!self.reached.isSet(@backingInt(call.owner))) continue;
+            switch (useOf(program, call.expr, call.owner)) {
+                .call => {},
+                .none, .value => continue,
+            }
+            self.calls.items[kept] = call;
+            kept += 1;
+        }
+        self.calls.shrinkRetainingCapacity(kept);
+        return self.calls.toOwnedSlice(self.allocator);
     }
 
     /// Record that the single external call `call_expr` in `caller` of
@@ -15760,6 +15797,7 @@ const ProgramProcedureUsage = struct {
                         if (is_call) {
                             site.expr +%= @backingInt(id);
                             site.owner +%= @backingInt(owner);
+                            try self.calls.append(allocator, .{ .expr = id, .owner = owner });
                             if (self.recording) |recording| {
                                 if (index >= recording.first) try recording.calls.append(allocator, .{ .expr = id, .owner = owner });
                             }

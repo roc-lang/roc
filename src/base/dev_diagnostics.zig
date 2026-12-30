@@ -111,6 +111,8 @@ pub const Var = enum {
     /// variants each value call's callee was lowered with. Not written on
     /// Windows.
     lambda_set_export,
+    /// EXPERIMENT 13973 (temporary).
+    crossing_experiment,
 
     /// The variable's name in the environment.
     pub fn envName(comptime self: Var) [:0]const u8 {
@@ -144,6 +146,7 @@ pub const Var = enum {
             .lifted_ir_export => "ROC_LIFTED_IR_EXPORT",
             .checker_speculation_stats => "ROC_CHECKER_SPECULATION_STATS",
             .lambda_set_export => "ROC_LAMBDA_SET_EXPORT",
+            .crossing_experiment => "ROC_CROSSING_EXPERIMENT",
         };
     }
 };

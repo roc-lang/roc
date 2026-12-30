@@ -2034,7 +2034,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     // Inline decisions are made per function at each instance of its group.
     const spec_usage = try postcheck.LambdaSolved.Instances.procedureUsage(allocator, &solved, procedure_usage.items);
     defer allocator.free(spec_usage);
-    const inline_plan = try postcheck.SolvedInline.analyze(allocator, target.inline_mode, spec_usage, &solved);
+    const inline_plan = try postcheck.SolvedInline.analyze(allocator, target.inline_mode, spec_usage, procedure_usage.calls, &solved);
     inline_plan_timing_scope.end();
 
     return .{

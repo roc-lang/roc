@@ -9,6 +9,8 @@ const WrapperBody = @import("monotype_lifted/wrapper_body.zig");
 const Solved = @import("lambda_solved/ast.zig");
 const SolvedType = @import("lambda_solved/type.zig");
 const Instances = @import("lambda_solved/instances.zig");
+const SpecConstr = @import("monotype_lifted/spec_constr.zig");
+const SolvedCrossing = @import("solved_crossing.zig");
 const SpecFnId = Instances.SpecFnId;
 const GuardedList = collections.GuardedList;
 
@@ -24,7 +26,8 @@ pub const Mode = enum {
     /// inlined, since substituting them makes no caller's code depend on
     /// another procedure's source.
     procedures,
-    /// Inline wrappers, and bodies the whole program calls exactly once.
+    /// Inline wrappers, bodies the whole program calls exactly once, and
+    /// calls a known value crosses (`SolvedCrossing`).
     wrappers,
     /// Inline wrappers, and bodies whose module's source calls them at
     /// exactly one site (`FnTemplate.single_source_call`). Both depend only on
@@ -58,6 +61,8 @@ pub const Plan = struct {
     /// inlined `return` delivers the call's result; it never leaves the
     /// caller.
     returns: []const bool = &.{},
+    /// The calls a known value crosses, by where each is lowered.
+    contexts: *const SolvedCrossing.Contexts = &.{},
 
     /// Whether `fn_id`'s inline body holds a `return`.
     pub fn bodyReturns(self: Plan, fn_id: SpecFnId) bool {
@@ -78,16 +83,55 @@ pub const Plan = struct {
         return self.kinds[index];
     }
 
-    /// The body to inline for a direct call to `callee` lowered while
-    /// lowering `owner`'s body, if the plan inlines that call.
-    pub fn bodyForCall(self: Plan, callee: SpecFnId, owner: ?SpecFnId) ?Lifted.ExprId {
+    /// Where a direct call is lowered.
+    pub const CallPlace = struct {
+        /// The function whose body holds the call.
+        owner: ?SpecFnId,
+        /// The context of that body.
+        context: SolvedCrossing.Context,
+        /// The call expression; absent for a call lowering makes for a
+        /// member of a value call's lambda set.
+        call: ?Lifted.ExprId,
+    };
+
+    /// A direct call the plan inlines.
+    pub const InlinedCall = struct {
+        body: Lifted.ExprId,
+        /// The context the body is lowered in.
+        context: SolvedCrossing.Context,
+        /// Whether a known value crosses the call. Every other call is
+        /// inlined for what its callee is (`kind`).
+        crosses: bool,
+    };
+
+    /// How the plan inlines a direct call to `callee` lowered at `place`, if
+    /// it does.
+    pub fn inlinedCall(self: Plan, callee: SpecFnId, place: CallPlace) ?InlinedCall {
+        const known: ?SolvedCrossing.Contexts.Call = if (place.call) |call| self.contexts.callIn(place.context, call, callee) else null;
+        if (known) |call| if (call.crosses) return .{
+            .body = call.body,
+            .context = .{ .node = .some(call.node), .copied = true },
+            .crosses = true,
+        };
         const body = self.bodyForFn(callee) orelse return null;
-        if (self.kind(callee) == .source_single_use) {
-            if (owner) |owning_fn| {
+        switch (self.kind(callee)) {
+            .none => Common.invariant("an inline body had no inline kind"),
+            .wrapper => {},
+            .single_use => if (place.context.copied) return null,
+            .source_single_use => if (place.owner) |owning_fn| {
                 if (self.kind(owning_fn) == .wrapper) return null;
-            }
+            },
         }
-        return body;
+        return .{
+            .body = body,
+            .context = .{ .node = if (known) |call| .some(call.node) else .none, .copied = place.context.copied },
+            .crosses = false,
+        };
+    }
+
+    /// The body some call to `fn_id` inlines, if any does.
+    pub fn anyInlinedBody(self: Plan, fn_id: SpecFnId) ?Lifted.ExprId {
+        return self.bodyForFn(fn_id) orelse self.contexts.crossedBody(fn_id);
     }
 
     pub fn bodyForFn(self: Plan, fn_id: SpecFnId) ?Lifted.ExprId {
@@ -107,38 +151,115 @@ pub const OwnedPlan = struct {
     inline_bodies: InlineBodies,
     kinds: []InlineKind,
     returns: []bool,
+    contexts: SolvedCrossing.Contexts,
 
     pub fn empty(allocator: std.mem.Allocator) OwnedPlan {
-        return .{ .allocator = allocator, .inline_bodies = .{}, .kinds = &.{}, .returns = &.{} };
+        return .{ .allocator = allocator, .inline_bodies = .{}, .kinds = &.{}, .returns = &.{}, .contexts = .{} };
     }
 
     pub fn deinit(self: *OwnedPlan) void {
         self.inline_bodies.deinit(self.allocator);
         if (self.kinds.len != 0) self.allocator.free(self.kinds);
         if (self.returns.len != 0) self.allocator.free(self.returns);
+        self.contexts.deinit(self.allocator);
         self.* = empty(self.allocator);
     }
 
     pub fn view(self: *const OwnedPlan) Plan {
-        return .{ .inline_bodies = self.inline_bodies.view(), .kinds = self.kinds, .returns = self.returns };
+        return .{ .inline_bodies = self.inline_bodies.view(), .kinds = self.kinds, .returns = self.returns, .contexts = &self.contexts };
     }
 };
 
 /// Analyze a Lambda Solved program and produce explicit inline decisions for
 /// every function at every instance of its group (`Instances.SpecFnId`).
-/// `procedure_usage` is indexed by spec function.
+/// `procedure_usage` is indexed by spec function, and `calls` holds the direct
+/// calls it counts.
 pub fn analyze(
     allocator: std.mem.Allocator,
     mode: Mode,
     procedure_usage: []const Instances.ProcedureUse,
+    calls: []const SpecConstr.DirectCall,
     solved: *const Solved.Program,
 ) std.mem.Allocator.Error!OwnedPlan {
-    return switch (mode) {
-        .none => try InlineAnalyzer.run(allocator, procedure_usage, solved, .type_only_operands),
-        .procedures => try InlineAnalyzer.run(allocator, procedure_usage, solved, .provided_low_level),
+    var plan = switch (mode) {
+        .none => return InlineAnalyzer.run(allocator, procedure_usage, solved, .type_only_operands),
+        .procedures => return InlineAnalyzer.run(allocator, procedure_usage, solved, .provided_low_level),
+        .wrappers_and_source_single_use => return InlineAnalyzer.run(allocator, procedure_usage, solved, .source),
         .wrappers => try InlineAnalyzer.run(allocator, procedure_usage, solved, .program),
-        .wrappers_and_source_single_use => try InlineAnalyzer.run(allocator, procedure_usage, solved, .source),
     };
+    errdefer plan.deinit();
+    plan.contexts = try SolvedCrossing.run(allocator, solved, plan.kinds, procedure_usage, calls);
+    return plan;
+}
+
+/// Count the lifted expressions in `body` up to `limit`, treating constant
+/// reads (`.static_data_candidate` and `.comptime_value`) as one expression so
+/// cache restoration never changes the measured size.
+pub fn exprSizeWithin(allocator: std.mem.Allocator, program: *const Lifted.Program, body: Lifted.ExprId, limit: u32) std.mem.Allocator.Error!u32 {
+    var count: u32 = 0;
+    var stack: std.ArrayList(Lifted.ExprChild) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .expr = body });
+    while (stack.pop()) |child| switch (child) {
+        .stmt => |stmt_id| try Lifted.appendStmtChildren(allocator, program, stmt_id, &stack),
+        .expr => |expr_id| {
+            count += 1;
+            if (count >= limit) return limit;
+            switch (program.getExpr(expr_id).data) {
+                .static_data_candidate, .comptime_value, .lambda, .fn_def => {},
+                .@"unreachable",
+                .local,
+                .unit,
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .def_ref,
+                .fn_ref,
+                .list,
+                .tuple,
+                .record,
+                .record_update,
+                .tag,
+                .typed_boundary,
+                .row_widen,
+                .nominal,
+                .dbg,
+                .expect,
+                .expect_err,
+                .literal_rejected,
+                .let_,
+                .call_proc,
+                .call_value,
+                .low_level,
+                .field_access,
+                .tuple_access,
+                .structural_eq,
+                .structural_hash,
+                .match_,
+                .if_,
+                .block,
+                .loop_,
+                .break_,
+                .continue_,
+                .return_,
+                .join_point,
+                .jump,
+                .uninitialized,
+                .uninitialized_payload,
+                .if_initialized_payload,
+                .try_sequence,
+                .try_record_sequence,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                => try Lifted.appendChildren(allocator, program, expr_id, &stack),
+            }
+        },
+    };
+    return count;
 }
 
 const Decision = union(enum) {
@@ -239,6 +360,7 @@ const InlineAnalyzer = struct {
             .inline_bodies = inline_bodies,
             .kinds = kinds,
             .returns = returns,
+            .contexts = .{},
         };
     }
 
@@ -931,78 +1053,13 @@ const InlineAnalyzer = struct {
         }
     }
 
-    /// Count lifted expressions in `fn_id`'s body up to `limit`, treating
-    /// constant reads (`.static_data_candidate` and `.comptime_value`) as one
-    /// expression so cache restoration never changes the measured size.
+    /// The size of `fn_id`'s body (`exprSizeWithin`).
     fn fnExprSizeWithin(self: *const InlineAnalyzer, fn_id: SpecFnId, limit: u32) std.mem.Allocator.Error!u32 {
         const body = switch (self.solved.lifted.getFn(self.source(fn_id)).body) {
             .roc => |expr| expr,
             .hosted => return 0,
         };
-        var count: u32 = 0;
-        var stack: std.ArrayList(Lifted.ExprChild) = .empty;
-        defer stack.deinit(self.allocator);
-        try stack.append(self.allocator, .{ .expr = body });
-        while (stack.pop()) |child| switch (child) {
-            .stmt => |stmt_id| try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &stack),
-            .expr => |expr_id| {
-                count += 1;
-                if (count >= limit) return limit;
-                switch (self.solved.lifted.getExpr(expr_id).data) {
-                    .static_data_candidate, .comptime_value, .lambda, .fn_def => {},
-                    .@"unreachable",
-                    .local,
-                    .unit,
-                    .int_lit,
-                    .frac_f32_lit,
-                    .frac_f64_lit,
-                    .dec_lit,
-                    .str_lit,
-                    .bytes_lit,
-                    .def_ref,
-                    .fn_ref,
-                    .list,
-                    .tuple,
-                    .record,
-                    .record_update,
-                    .tag,
-                    .typed_boundary,
-                    .row_widen,
-                    .nominal,
-                    .dbg,
-                    .expect,
-                    .expect_err,
-                    .literal_rejected,
-                    .let_,
-                    .call_proc,
-                    .call_value,
-                    .low_level,
-                    .field_access,
-                    .tuple_access,
-                    .structural_eq,
-                    .structural_hash,
-                    .match_,
-                    .if_,
-                    .block,
-                    .loop_,
-                    .break_,
-                    .continue_,
-                    .return_,
-                    .join_point,
-                    .jump,
-                    .uninitialized,
-                    .uninitialized_payload,
-                    .if_initialized_payload,
-                    .try_sequence,
-                    .try_record_sequence,
-                    .crash,
-                    .checked_error,
-                    .comptime_exhaustiveness_failed,
-                    => try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &stack),
-                }
-            },
-        };
-        return count;
+        return exprSizeWithin(self.allocator, &self.solved.lifted, body, limit);
     }
 
     fn wrapperCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) std.mem.Allocator.Error!?Lifted.ExprId {

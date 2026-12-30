@@ -38,6 +38,8 @@ pub const LambdaMono = struct {
 /// Decision-tree match compiler for the direct solved-to-LIR lowering.
 pub const MatchTree = @import("match_tree.zig");
 pub const SolvedInline = @import("solved_inline.zig");
+/// Direct calls inlined because a known value crosses them.
+pub const SolvedCrossing = @import("solved_crossing.zig");
 pub const SolvedLirLower = @import("solved_lir_lower.zig");
 pub const ComptimeScalarValues = @import("comptime_scalar_values.zig");
 /// The erased callables completed compile-time values hold.
@@ -78,6 +80,7 @@ test "postcheck declarations are referenced" {
     std.testing.refAllDecls(@import("lambda_mono/type.zig"));
     std.testing.refAllDecls(@import("match_tree.zig"));
     std.testing.refAllDecls(@import("solved_inline.zig"));
+    std.testing.refAllDecls(@import("solved_crossing.zig"));
     std.testing.refAllDecls(@import("solved_lir_lower.zig"));
     std.testing.refAllDecls(@import("proc_identity.zig"));
     std.testing.refAllDecls(@import("structural_test.zig"));

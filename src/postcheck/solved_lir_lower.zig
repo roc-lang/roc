@@ -23,6 +23,7 @@ const Mono = @import("monotype/ast.zig");
 const Lifted = @import("monotype_lifted/ast.zig");
 const IrExport = @import("monotype_lifted/ir_export.zig");
 const SolvedInline = @import("solved_inline.zig");
+const SolvedCrossing = @import("solved_crossing.zig");
 const proc_identity = @import("proc_identity.zig");
 const Solved = @import("lambda_solved/ast.zig");
 const SolvedType = @import("lambda_solved/type.zig");
@@ -783,8 +784,11 @@ const LowerSite = struct {
     /// The function, at its instance, whose body this construct belongs to:
     /// the procedure being lowered, or the callee of the inlined call around
     /// it. It owns the calls lowered here, which decides whether a
-    /// source-single-use callee is inlined (`SolvedInline.Plan.bodyForCall`).
+    /// source-single-use callee is inlined (`SolvedInline.Plan.inlinedCall`).
     owner: ?SpecFnId = null,
+    /// Where that body is being lowered, which decides which of its calls
+    /// inline because a known value crosses them.
+    context: SolvedCrossing.Context = .{},
 
     const Mode = enum {
         /// Lowering a user-written construct.
@@ -1974,6 +1978,7 @@ const Lowerer = struct {
             .outer = parent.outer,
             .mode = .source,
             .owner = parent.owner,
+            .context = parent.context,
         };
     }
 
@@ -1988,6 +1993,7 @@ const Lowerer = struct {
             .outer = parent.outer,
             .mode = .source,
             .owner = parent.owner,
+            .context = parent.context,
         };
     }
 
@@ -2740,7 +2746,7 @@ const Lowerer = struct {
             const spec = self.lowerer.fn_specs.items[@backingInt(target)];
             const captures_allowed = kind == .direct or spec.capture_ty == .none;
             if (spec.abi == .finite and captures_allowed and !is_cold and !spec.return_reuse.enabled()) {
-                if (try self.lowerer.inlineBodyForKnownCall(target, null)) |body| try self.addAt(.{ .expr = body }, spec.env);
+                if (self.lowerer.inline_plan.anyInlinedBody(self.lowerer.solved.instances.specFn(spec.source, spec.env))) |body| try self.addAt(.{ .expr = body }, spec.env);
             }
         }
 
@@ -3110,7 +3116,9 @@ const Lowerer = struct {
 
                 const erased_owner_use_start = self.erased_call_owner_uses.items.len;
                 var where = try self.bodySite(body_expr);
-                where.owner = self.solved.instances.specFn(spec.source, spec.env);
+                const own_spec_fn = self.solved.instances.specFn(spec.source, spec.env);
+                where.owner = own_spec_fn;
+                where.context = self.inline_plan.contexts.procedure(own_spec_fn);
                 var body = try self.lowerExprReturn(where, body_expr, entry.ret);
                 if (self.return_forwarding_repeatable_depth != 0) {
                     Common.invariant("function lowering left a repeatable return-forwarding region active");
@@ -6776,6 +6784,7 @@ const Lowerer = struct {
         where: LowerSite,
         target: LIR.LocalId,
         result_ty: Type.TypeId,
+        call_expr: Lifted.ExprId,
         callee: Lifted.FnId,
         /// The instance of the callee's group the call names.
         callee_env: Env,
@@ -6797,6 +6806,9 @@ const Lowerer = struct {
         where: LowerSite,
         target: LIR.LocalId,
         result_ty: Type.TypeId,
+        /// The direct call this lowers; absent for a call to a member of a
+        /// value call's lambda set.
+        call_expr: ?Lifted.ExprId = null,
         callee: Type.FnId,
         /// Borrowed from the lifted program.
         args: []const Lifted.ExprId,
@@ -6849,7 +6861,7 @@ const Lowerer = struct {
         /// Borrowed like `arg_locals`. One local per callee capture, in
         /// capture order.
         capture_locals: []const LIR.LocalId,
-        body_expr: Lifted.ExprId,
+        inlined: SolvedInline.Plan.InlinedCall,
         next: LIR.CFStmtId,
         /// Each emitted copy has its own bindings, including locals
         /// bound by the body itself, not only parameters and captures.
@@ -8736,6 +8748,7 @@ const Lowerer = struct {
             .where = where,
             .target = target,
             .result_ty = result_ty,
+            .call_expr = expr_id,
             .callee = callee,
             .callee_env = Instances.referenceEnv(self.solved, expr_id, callee, self.type_env),
             .args = args,
@@ -8775,6 +8788,7 @@ const Lowerer = struct {
                 .where = task.where,
                 .target = task.target,
                 .result_ty = task.result_ty,
+                .call_expr = task.call_expr,
                 .callee = task.target_fn,
                 .args = args,
                 .capture_arg = null,
@@ -8786,7 +8800,7 @@ const Lowerer = struct {
         if (task.demand_shaped) Common.invariant("a demand-shaped call targeted a capturing procedure");
         if (capture_items.len != task.capture_operands.len) Common.invariant("direct call capture operand count differed from callee capture count");
         if (!task.is_cold and return_reuse == .none) {
-            if (try self.inlineBodyForKnownCall(task.target_fn, task.where.owner) != null) {
+            if (self.inlinedCall(task.target_fn, task.where, task.call_expr) != null) {
                 const capture_values = try self.allocator.alloc(Lifted.ExprId, capture_items.len);
                 errdefer self.allocator.free(capture_values);
                 for (capture_items, task.capture_operands, capture_values) |capture, operand, *value| {
@@ -8798,6 +8812,7 @@ const Lowerer = struct {
                     .where = task.where,
                     .target = task.target,
                     .result_ty = task.result_ty,
+                    .call_expr = task.call_expr,
                     .callee = task.target_fn,
                     .args = args,
                     .capture_arg = null,
@@ -8819,6 +8834,7 @@ const Lowerer = struct {
                 .where = task.where,
                 .target = task.target,
                 .result_ty = task.result_ty,
+                .call_expr = task.call_expr,
                 .callee = task.target_fn,
                 .args = args,
                 .capture_arg = task.capture_local,
@@ -8832,6 +8848,7 @@ const Lowerer = struct {
             .where = task.where,
             .target = task.target,
             .result_ty = task.result_ty,
+            .call_expr = task.call_expr,
             .callee = task.target_fn,
             .args = args,
             .capture_arg = task.capture_local,
@@ -8934,7 +8951,7 @@ const Lowerer = struct {
         // input, so preserve the specialized call boundary until inlining can
         // model destination demand directly.
         if (task.capture_arg == null and !task.is_cold and !has_return_reuse) {
-            if (try self.inlineBodyForKnownCall(callee, task.where.owner)) |body_expr| {
+            if (self.inlinedCall(callee, task.where, task.call_expr)) |inlined| {
                 // An argument that reads a caller local at the parameter's
                 // exact type binds the inlined parameter to that local
                 // itself. A snapshot temp would be a second name bound before
@@ -8962,7 +8979,7 @@ const Lowerer = struct {
                     .callee = callee,
                     .arg_locals = arg_locals,
                     .capture_locals = capture_locals,
-                    .body_expr = body_expr,
+                    .inlined = inlined,
                     .next = after_call,
                 } } };
             }
@@ -9027,7 +9044,7 @@ const Lowerer = struct {
         const spec = self.fn_specs.items[@backingInt(task.callee)];
         if (spec.abi != .finite) Common.invariant("attempted to inline a non-finite function spec");
         const callee_spec_fn = self.solved.instances.specFn(spec.source, spec.env);
-        if (builtin.mode == .debug) switch (self.inline_plan.kind(callee_spec_fn)) {
+        if (builtin.mode == .debug and !task.inlined.crosses) switch (self.inline_plan.kind(callee_spec_fn)) {
             .single_use, .source_single_use => try self.lane_scratch.noteSingleUseInlined(callee_spec_fn),
             .none, .wrapper => {},
         };
@@ -9058,12 +9075,13 @@ const Lowerer = struct {
         var callee_parent = task.where;
         callee_parent.outer = try self.addKnownCallInlineScope(task.where, spec.source, source_fn);
         callee_parent.owner = callee_spec_fn;
+        callee_parent.context = task.inlined.context;
         // The callee's body reads its types under the callee's instance.
         task.saved_env = self.type_env;
         self.type_env = spec.env;
         frame.cursor = 1;
         if (!self.inline_plan.bodyReturns(callee_spec_fn)) {
-            return .{ .call = exprTask(callee_parent, task.target, task.body_expr, null, task.next) };
+            return .{ .call = exprTask(callee_parent, task.target, task.inlined.body, null, task.next) };
         }
 
         // Every `return` in the body, and the body's own result, arrive at
@@ -9081,7 +9099,7 @@ const Lowerer = struct {
             .forwards_return = self.current_return_target == task.target,
             .repeatable_depth = self.return_forwarding_repeatable_depth,
         };
-        return .{ .call = try self.valueBranchTask(callee_parent, task.target, task.body_expr, ret_ty, true, done, task.next) };
+        return .{ .call = try self.valueBranchTask(callee_parent, task.target, task.inlined.body, ret_ty, true, done, task.next) };
     }
 
     /// No binding created while emitting the callee escapes its body.
@@ -11098,13 +11116,18 @@ const Lowerer = struct {
     /// The body to inline for a direct call to `callee` lowered in `owner`'s
     /// body. Worker preparation passes no owner, which admits every body the
     /// call could inline.
-    fn inlineBodyForKnownCall(self: *Lowerer, callee: Type.FnId, owner: ?SpecFnId) Common.LowerError!?Lifted.ExprId {
+    /// How the plan inlines a call to `callee` lowered at `where`, if it does.
+    fn inlinedCall(self: *const Lowerer, callee: Type.FnId, where: LowerSite, call: ?Lifted.ExprId) ?SolvedInline.Plan.InlinedCall {
         const spec = self.fn_specs.items[@backingInt(callee)];
-        const body_expr = self.inline_plan.bodyForCall(self.solved.instances.specFn(spec.source, spec.env), owner) orelse return null;
+        const inlined = self.inline_plan.inlinedCall(self.solved.instances.specFn(spec.source, spec.env), .{
+            .owner = where.owner,
+            .context = where.context,
+            .call = call,
+        }) orelse return null;
 
         if (spec.abi != .finite) Common.invariant("inline plan selected a non-finite function spec");
 
-        return body_expr;
+        return inlined;
     }
 
     fn erasedCallArgsPlan(self: *Lowerer, args: []const LIR.LocalId) Common.LowerError!LIR.ErasedCallArgsPlanId {
