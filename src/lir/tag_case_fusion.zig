@@ -723,7 +723,8 @@ const Discovery = struct {
     stats: *WorkStats,
     allocator: Allocator,
     analysis: *body_clone.AnalysisScratch,
-    /// Every local a statement in the procedure writes a tag to. A join is
+    /// Every local a statement in the procedure writes a tag to, whether it
+    /// builds the tag there or moves in one just built. A join is
     /// fused only when literal tag writes to its parameter produce it, so a
     /// parameter outside this set is decided before its regions are
     /// inventoried. Statements a rewrite leaves unreachable may keep their
@@ -768,7 +769,7 @@ const Discovery = struct {
             defer targets_walk.deinit();
             while (try targets_walk.next()) |stmt_id| {
                 const stmt = store.getCFStmtImmediate(stmt_id);
-                if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+                if (stmt.* == .assign_tag) try noteTagWrite(store, &tag_targets, stmt.assign_tag);
             }
         }
         var walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
@@ -803,7 +804,13 @@ const Discovery = struct {
     fn rewrote(self: *Discovery, candidate: *const Candidate, first_new_stmt: usize) ResourceError!void {
         for (first_new_stmt..self.store.cfStmtCount()) |index| {
             const stmt = self.store.getCFStmtImmediate(@fromBackingInt(@intCast(index)));
-            if (stmt.* == .assign_tag) try self.tag_targets.put(stmt.assign_tag.target, {});
+            if (stmt.* == .assign_tag) try noteTagWrite(self.store, &self.tag_targets, stmt.assign_tag);
+        }
+        // A redirected edge moves its payload into the variant's parameter,
+        // so a payload built as a tag is a tag write to that parameter.
+        for (candidate.builds.items) |build| {
+            const edge = self.store.getCFStmtImmediate(build.stmt);
+            if (edge.* == .set_local and self.tag_targets.contains(edge.set_local.value)) try self.tag_targets.put(edge.set_local.target, {});
         }
         if (self.stale) |*joins| {
             // The join's statement and the wrappers it keeps now reach new
@@ -953,8 +960,13 @@ const Discovery = struct {
                 }
                 if (stmt.* != .assign_tag) continue;
                 const assign = stmt.assign_tag;
-                if (assign.target != param) continue;
-                const edge_jump = producerEdgeJump(store, assign.next, param, assign.payload, join.id) orelse continue;
+                if (assign.target != param) {
+                    // The edge drops the tag it moves, so nothing else may
+                    // read it.
+                    if (movedInto(store, assign) != param) continue;
+                    if ((try self.graph.get()).reads.get(assign.target) != 1) continue;
+                }
+                const edge_jump = producerEdgeJump(store, edgeStart(store, assign, param), param, assign.payload, join.id) orelse continue;
                 const build: BuildSite = .{
                     .stmt = stmt_id,
                     .edge_jump = edge_jump,
@@ -986,7 +998,9 @@ const Discovery = struct {
             var shared_edge = false;
             {
                 for (builds.items) |build| {
-                    var current = store.getCFStmtImmediate(build.stmt).assign_tag.next;
+                    const assign = store.getCFStmtImmediate(build.stmt).assign_tag;
+                    var current = edgeStart(store, assign, param);
+                    if ((predecessors.get(assign.next) orelse 0) != 1) shared_edge = true;
                     while (true) {
                         if ((predecessors.get(current) orelse 0) != 1) shared_edge = true;
                         if (current == build.edge_jump) break;
@@ -1067,7 +1081,7 @@ fn scanRewrittenProc(
             if (entry.found_existing) continue;
             entry.value_ptr.* = false;
             const stmt = store.getCFStmtImmediate(frame.stmt);
-            if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+            if (stmt.* == .assign_tag) try noteTagWrite(store, tag_targets, stmt.assign_tag);
             try stack.append(allocator, .{ .stmt = frame.stmt, .finished = true });
             successors.clearRetainingCapacity();
             try body_clone.appendSuccessors(store, &successors, frame.stmt, allocator);
@@ -1168,6 +1182,31 @@ fn constantEdge(store: *const LirStore, stmt: LIR.CFStmt, param: LIR.LocalId, jo
     const set = move.set_local;
     if (set.target != param or set.value != read.target or set.mode != .initialize_join_param) return false;
     return producerEdgeJump(store, set.next, param, read.target, join_id) != null;
+}
+
+const AssignTag = @FieldType(LIR.CFStmt, "assign_tag");
+
+/// The join parameter the statement after `assign` moves its tag into, if
+/// that is what the statement does. An edge whose payload is itself a tag has
+/// this form once its own union is fused: the payload is built, then moved
+/// into the variant's parameter.
+fn movedInto(store: *const LirStore, assign: AssignTag) ?LIR.LocalId {
+    const move = store.getCFStmtImmediate(assign.next);
+    if (move.* != .set_local) return null;
+    const set = move.set_local;
+    return if (set.value == assign.target and set.mode == .initialize_join_param) set.target else null;
+}
+
+/// The first statement on a producer edge once `param` holds the tag
+/// `assign` builds: the one after `assign`, or after the move that follows it.
+fn edgeStart(store: *const LirStore, assign: AssignTag, param: LIR.LocalId) LIR.CFStmtId {
+    return if (assign.target == param) assign.next else store.getCFStmtImmediate(assign.next).set_local.next;
+}
+
+/// Record the locals `assign` writes a tag to.
+fn noteTagWrite(store: *const LirStore, tag_targets: *collections.DenseMap(LIR.LocalId, void), assign: AssignTag) ResourceError!void {
+    try tag_targets.put(assign.target, {});
+    if (movedInto(store, assign)) |param| try tag_targets.put(param, {});
 }
 
 /// Follow a producer edge from the statement after its constructor to the
@@ -1641,7 +1680,7 @@ fn applyCandidate(
         stats.variant_lookups += 1;
         const dest_index = candidate.variants.indices.get(variantKey(build.variant_index, build.discriminant)).?;
         const dest = dests.items[dest_index];
-        const edge = try redirectProducerEdge(store, store.getCFStmtImmediate(build.stmt).assign_tag.next, build.edge_jump, dest.join_id);
+        const edge = try redirectProducerEdge(store, edgeStart(store, store.getCFStmtImmediate(build.stmt).assign_tag, candidate.param), build.edge_jump, dest.join_id);
         if (dest.payload_param.get()) |payload_param| {
             const payload = build.payload.get() orelse unreachable; // Variants.add rejects candidates whose builds of one variant disagree on having a payload
             try store.replaceCFStmt(build.stmt, .{ .set_local = .{
@@ -3439,6 +3478,12 @@ const OpaqueEdge = enum {
     constant,
     /// Read from static data into a local the edge moves into the parameter.
     moved_constant,
+    /// Built as a tag in a local that only the edge's move into the parameter
+    /// reads.
+    moved_tag,
+    /// Built as a tag in a local the edge moves into the parameter and an arm
+    /// also reads.
+    moved_tag_read_again,
     /// Received by the procedure.
     computed,
 };
@@ -3461,6 +3506,7 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
     const selector = try store.addLocal(.{ .layout_idx = .bool });
     const received = try store.addLocal(.{ .layout_idx = tag_layout });
     const staged = try store.addLocal(.{ .layout_idx = tag_layout });
+    const again = try store.addLocal(.{ .layout_idx = tag_layout });
     const zero = try store.addLocal(.{ .layout_idx = .u64 });
     const one = try store.addLocal(.{ .layout_idx = .u64 });
     const join_id: LIR.JoinPointId = @fromBackingInt(@intCast(body_clone.firstFreshJoinPoint(&store)));
@@ -3480,7 +3526,11 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
     const consume = try store.addCFStmt(.{ .switch_stmt = .{
         .cond = disc,
         .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = branch_zero }}),
-        .default_branch = branch_one,
+        .default_branch = if (opaque_edge == .moved_tag_read_again) try store.addCFStmt(.{ .assign_ref = .{
+            .target = again,
+            .op = .local(staged),
+            .next = branch_one,
+        } }, .test_fixture) else branch_one,
     } }, .test_fixture);
     const read_disc = try store.addCFStmt(.{ .assign_ref = .{
         .target = disc,
@@ -3500,6 +3550,12 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
     // Fusion reads only that an edge reads static data, never which datum,
     // and nothing here evaluates the read.
     const datum: LIR.StaticDataLiteral = .{ .id = undefined };
+    const move_staged = try store.addCFStmt(.{ .set_local = .{
+        .target = param,
+        .value = staged,
+        .mode = .initialize_join_param,
+        .next = jump_opaque,
+    } }, .test_fixture);
     const pass_received = switch (opaque_edge) {
         .constant => try store.addCFStmt(.{ .assign_literal = .{
             .target = param,
@@ -3509,12 +3565,14 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
         .moved_constant => try store.addCFStmt(.{ .assign_literal = .{
             .target = staged,
             .value = .{ .static_data = datum },
-            .next = try store.addCFStmt(.{ .set_local = .{
-                .target = param,
-                .value = staged,
-                .mode = .initialize_join_param,
-                .next = jump_opaque,
-            } }, .test_fixture),
+            .next = move_staged,
+        } }, .test_fixture),
+        .moved_tag, .moved_tag_read_again => try store.addCFStmt(.{ .assign_tag = .{
+            .target = staged,
+            .variant_index = 1,
+            .discriminant = 1,
+            .payload = null,
+            .next = move_staged,
         } }, .test_fixture),
         .computed => try store.addCFStmt(.{ .assign_ref = .{
             .target = param,
@@ -3538,7 +3596,7 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
         .identity = LIR.ProcIdentity.forTest(1),
         .args = try store.addLocalSpan(&.{ selector, received }),
         .body = .some(body),
-        .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, received, staged, zero, one }),
+        .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, received, staged, again, zero, one }),
         .ret_layout = .u64,
     }, .none);
 
@@ -3566,6 +3624,18 @@ test "tag case fusion redirects a literal edge around a join that a constant edg
     try std.testing.expectEqual(
         OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
         try fuseBesideOpaqueEdge(.moved_constant),
+    );
+}
+
+test "tag case fusion redirects an edge that moves in a tag it just built" {
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 0, .tag_builds = 0, .jumps_to_union_join = 0 },
+        try fuseBesideOpaqueEdge(.moved_tag),
+    );
+    // Another reader of the built tag still needs it, so the edge is opaque.
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 1, .jumps_to_union_join = 2 },
+        try fuseBesideOpaqueEdge(.moved_tag_read_again),
     );
 }
 

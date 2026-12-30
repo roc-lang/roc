@@ -14236,6 +14236,12 @@ the constant edges, and every literal edge is redirected around it. So in
 reaches its arm directly and `$list` is dead across the append on that path.
 An edge carrying a union the procedure computes, such as a call's result,
 keeps the join as lowered.
+A literal edge builds the tag in the join's parameter, or in a local that only
+its move into the parameter reads. Fusing a union leaves the second form
+wherever that union's payload is itself a literal tag, so the `match` on the
+payload fuses as well: in `match checked(a, b) { Ok(v) => v, Err(Overflow) => a,
+Err(Odd) => 7 }` with `checked` inlined, every edge reaches its arm and neither
+the `Try` nor its error is built.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union

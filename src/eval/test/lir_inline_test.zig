@@ -157,6 +157,9 @@ const LowerModuleOptions = struct {
     promote_loop_appends: bool = true,
     prove_ranges: bool = false,
     list_in_place_map: bool = false,
+    /// Share repeated pure computations and delete unread ones, as optimized
+    /// builds do.
+    remove_redundant_reads: bool = false,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     imports: []const helpers.ModuleSource = &.{},
 };
@@ -223,6 +226,8 @@ fn lowerModuleWithOptions(
             .prove_ranges = options.prove_ranges,
             .list_in_place_map = options.list_in_place_map,
             .tag_reachability = options.tag_reachability,
+            .scoped_gvn = options.remove_redundant_reads,
+            .sink_pure = options.remove_redundant_reads,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
         },
     );
@@ -18059,6 +18064,8 @@ fn expectShapeWithin(source: []const u8, limits: ShapeLimits) TestError!void {
         .tag_reachability = true,
         .prove_ranges = true,
         .list_in_place_map = true,
+        .remove_redundant_reads = true,
+        .inline_expects = .omit,
     });
     defer lowered_source.deinit(allocator);
     const lowered = &lowered_source.lowered;
