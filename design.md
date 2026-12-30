@@ -17606,10 +17606,14 @@ change them all.
 Relating a checked root to a wider request pairs the two results' rows from
 the top (`ResultRowPairs`): a pair is WIDER when the function's own
 row is closed and the request's lists all its labels, at the same payload
-arity, and others, or when a payload pair under it is wider. Wider pairs stay
-apart, and every other component they share is related as usual, so the
-request still binds the template's payload types. When the result pair is not
-wider, the two function types relate whole. A result that is a named type,
+arity, and others, or when a payload pair under it is wider. An open row is
+never wider by its own labels, because its tail takes the others, but a closed
+payload row under it can be: `wrap = |c| match c { Red => One(c), Blue =>
+One(c) }` returns an open row around its argument's closed one. Wider pairs
+stay apart, and every other component they share is related as usual, the tail
+of an open row included, which takes the tags only the request lists. So the
+request still binds the template's payload types and its result row's variable.
+When the result pair is not wider, the two function types relate whole. A result that is a named type,
 `Try` included, always relates whole, so its call keeps its own row and a `?`
 or a `row_widen` joins it. The graph may present either side as a bare row or
 as a nominal, and both are read as rows.

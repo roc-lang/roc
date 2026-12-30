@@ -3828,7 +3828,7 @@ const ResultRowPairs = struct {
     /// each payload, and the tail of an own row that is open, which takes the
     /// tags only the request lists. The components are gathered first, since
     /// relating one can join classes that name others.
-    fn relateSharedPayloads(self: *const ResultRowPairs, graph: *InstGraph) Allocator.Error!void {
+    fn relateSharedComponents(self: *const ResultRowPairs, graph: *InstGraph) Allocator.Error!void {
         var shared: std.ArrayList(Key) = .empty;
         defer shared.deinit(graph.allocator);
         for (self.pairs.values()) |pair| {
@@ -3842,7 +3842,7 @@ const ResultRowPairs = struct {
             }
             if (!try graph.tagRowIsClosed(pair.key.own)) try shared.append(graph.allocator, try openTail(graph, pair.key));
         }
-        for (shared.items) |payload| try relateRequestComponent(graph, payload.own, payload.request);
+        for (shared.items) |component| try relateRequestComponent(graph, component.own, component.request);
     }
 
     /// The tail of an open own row, and the request's row without the own
@@ -3917,8 +3917,8 @@ const ResultRowPairs = struct {
 };
 
 /// Whether a request's result row is wider than a function's own, at the row
-/// itself or at a payload row under it (design.md "Closed Result
-/// Rows At Template Boundaries"). Nothing is related here.
+/// itself or at a payload row under it (design.md "Closed Result Rows At
+/// Template Boundaries"). Nothing is related here.
 fn requestResultIsWider(graph: *InstGraph, own_ret: NodeId, request_ret: NodeId) Allocator.Error!bool {
     var rows: ResultRowPairs = .{};
     defer rows.deinit(graph.allocator);
@@ -3962,7 +3962,7 @@ fn widerResultFunction(
     var rows: ResultRowPairs = .{};
     defer rows.deinit(graph.allocator);
     if (!try rows.collect(graph, own.ret, request_ret)) return null;
-    try rows.relateSharedPayloads(graph);
+    try rows.relateSharedComponents(graph);
     return try graph.newNode(.{ .func = .{
         .args = try graph.arena().dupe(NodeId, own.args),
         .ret = request_ret,
@@ -78931,6 +78931,72 @@ test "issue 11235: request arguments normalize overlapping return extensions bef
     try std.testing.expectEqual(@as(usize, 1), normalized.tags.len);
     try std.testing.expectEqual(a, normalized.tags[0].name);
     try std.testing.expect(try graph.tagRowIsClosed(checked_ret));
+}
+
+test "a request wider only at a payload row stays apart from an open result row" {
+    const gpa = std.testing.allocator;
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const a = try name_store.internTagLabel("A");
+    const b = try name_store.internTagLabel("B");
+    const one = try name_store.internTagLabel("One");
+    const two = try name_store.internTagLabel("Two");
+    const closed = try graph.newNode(.empty_tag_union);
+    const own_payload = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = a, .checked_name = a, .payloads = &.{} }}),
+        .ext = closed,
+    } });
+    const request_payload = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{
+            .{ .name = a, .checked_name = a, .payloads = &.{} },
+            .{ .name = b, .checked_name = b, .payloads = &.{} },
+        }),
+        .ext = closed,
+    } });
+    const own_shared = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+    const request_shared = try graph.newNode(.{ .primitive = .i64 });
+    const own_ret = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{
+            .name = one,
+            .checked_name = one,
+            .payloads = try graph.arena().dupe(NodeId, &.{ own_payload, own_shared }),
+        }}),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_tag_union) }),
+    } });
+    const request_ret = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{
+            .{
+                .name = one,
+                .checked_name = one,
+                .payloads = try graph.arena().dupe(NodeId, &.{ request_payload, request_shared }),
+            },
+            .{ .name = two, .checked_name = two, .payloads = &.{} },
+        }),
+        .ext = closed,
+    } });
+
+    var rows: ResultRowPairs = .{};
+    defer rows.deinit(gpa);
+    try std.testing.expect(try rows.collect(graph, own_ret, request_ret));
+    try rows.relateSharedComponents(graph);
+
+    // The two rows, and the payload rows that differ, stay apart.
+    try std.testing.expect(!graph.sameClass(own_ret, request_ret));
+    try std.testing.expect(!graph.sameClass(own_payload, request_payload));
+    try std.testing.expectEqual(@as(usize, 1), (try graph.tagRowNodes(own_payload)).tags.len);
+    // The other payload is related, and the open tail takes the other tag.
+    try std.testing.expect(graph.sameClass(own_shared, request_shared));
+    const own_tags = (try graph.tagRowNodes(own_ret)).tags;
+    try std.testing.expectEqual(@as(usize, 2), own_tags.len);
+    try std.testing.expectEqual(two, own_tags[1].name);
+    try std.testing.expect(try graph.tagRowIsClosed(own_ret));
+    // The own row is still narrower, now that it is closed.
+    try std.testing.expect(try requestResultIsWider(graph, own_ret, request_ret));
 }
 
 test "direct call request preserves generated-private return provenance" {
