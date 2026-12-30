@@ -18737,6 +18737,9 @@ test "a callable worker's body is a root context for inline productivity" {
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
     const ty = try program.types.add(.zst);
+    // `make` returns a type that holds a function, so SpecConstr decides its
+    // calls.
+    const func_ty = try program.types.add(.{ .func = .{ .args = .empty(), .ret = ty } });
     const tag_a = try program.names.internTagLabel("A");
 
     const built = try program.addExpr(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
@@ -18746,7 +18749,7 @@ test "a callable worker's body is a root context for inline productivity" {
         .args = .empty(),
         .captures = .empty(),
         .body = .{ .roc = built },
-        .ret = ty,
+        .ret = func_ty,
     });
     const make_call = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = make }, .args = .empty() } } });
     const middle = try program.addFn(.{
@@ -19001,6 +19004,9 @@ test "a known record entering a loop is productive only through the parts the lo
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
     const ty = try program.types.add(.zst);
+    // Every function's result can hold a function, so SpecConstr decides the
+    // calls to it.
+    const func_ty = try program.types.add(.{ .func = .{ .args = .empty(), .ret = ty } });
     const tag_a = try program.names.internTagLabel("A");
     const mode = try program.names.internRecordFieldLabel("mode");
     var next_symbol: u32 = 0;
@@ -19008,6 +19014,7 @@ test "a known record entering a loop is productive only through the parts the lo
     const Build = struct {
         program: *Ast.Program,
         ty: Type.TypeId,
+        ret_ty: Type.TypeId,
         tag_a: names.TagNameId,
         mode: names.RecordFieldNameId,
         next_symbol: *u32,
@@ -19035,7 +19042,7 @@ test "a known record entering a loop is productive only through the parts the lo
                 .args = try self.program.addTypedLocalSpan(typed[0..args.len]),
                 .captures = .empty(),
                 .body = .{ .roc = body },
-                .ret = self.ty,
+                .ret = self.ret_ty,
             });
         }
 
@@ -19066,7 +19073,7 @@ test "a known record entering a loop is productive only through the parts the lo
             } } });
         }
     };
-    const b: Build = .{ .program = &program, .ty = ty, .tag_a = tag_a, .mode = mode, .next_symbol = &next_symbol };
+    const b: Build = .{ .program = &program, .ty = ty, .ret_ty = func_ty, .tag_a = tag_a, .mode = mode, .next_symbol = &next_symbol };
 
     // A statement before each body keeps it from being a wrapper.
     const Guard = struct {
@@ -19225,12 +19232,16 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
         }
     };
 
+    // Each function also takes a function, so SpecConstr decides its calls.
+    const func_ty = try program.types.add(.{ .func = .{ .args = .empty(), .ret = unit_ty } });
+    const func_ref = try program.addExpr(.{ .ty = func_ty, .data = .{ .local = try program.addLocal(@fromBackingInt(@intCast(2000)), func_ty) } });
+    const leaf_func = try program.addLocal(@fromBackingInt(@intCast(2001)), func_ty);
     const leaf_arg = try program.addLocal(@fromBackingInt(@intCast(1)), pair_ty);
     var result_ty = unit_ty;
     var callee = try program.addFn(.{
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
-        .args = try program.addTypedLocalSpan(&.{.{ .local = leaf_arg, .ty = pair_ty }}),
+        .args = try program.addTypedLocalSpan(&.{ .{ .local = leaf_arg, .ty = pair_ty }, .{ .local = leaf_func, .ty = func_ty } }),
         .captures = Ast.Span(Ast.TypedLocal).empty(),
         .body = .{ .roc = try Matching.body(&program, leaf_arg, pair_ty, pair_name, unit_ty, unit_expr) },
         .ret = unit_ty,
@@ -19243,12 +19254,12 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
     for (0..9) |depth| {
         const first = try program.addExpr(.{ .ty = result_ty, .data = .{ .call_proc = .{
             .callee = .{ .lifted = callee },
-            .args = try program.addExprSpan(&.{pair_expr}),
+            .args = try program.addExprSpan(&.{ pair_expr, func_ref }),
             .captures = Ast.Span(Ast.CaptureOperand).empty(),
         } } });
         const second = try program.addExpr(.{ .ty = result_ty, .data = .{ .call_proc = .{
             .callee = .{ .lifted = callee },
-            .args = try program.addExprSpan(&.{pair_expr}),
+            .args = try program.addExprSpan(&.{ pair_expr, func_ref }),
             .captures = Ast.Span(Ast.CaptureOperand).empty(),
         } } });
         const wrapper_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ result_ty, result_ty }) });
@@ -19260,10 +19271,11 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
             @fromBackingInt(@intCast(@as(u32, @intCast(depth + 3)))),
             pair_ty,
         );
+        const func_arg = try program.addLocal(@fromBackingInt(@intCast(@as(u32, @intCast(depth + 2002)))), func_ty);
         callee = try program.addFn(.{
             .shapes = program.finishFnShapes(.{}),
             .symbol = @fromBackingInt(@intCast(@as(u32, @intCast(depth + 12)))),
-            .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = pair_ty }}),
+            .args = try program.addTypedLocalSpan(&.{ .{ .local = arg, .ty = pair_ty }, .{ .local = func_arg, .ty = func_ty } }),
             .captures = Ast.Span(Ast.TypedLocal).empty(),
             .body = .{ .roc = try Matching.body(&program, arg, pair_ty, pair_name, wrapper_ty, pair) },
             .ret = wrapper_ty,
@@ -19275,7 +19287,7 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
     // inline productivity queries read.
     const root_call = try program.addExpr(.{ .ty = result_ty, .data = .{ .call_proc = .{
         .callee = .{ .lifted = callee },
-        .args = try program.addExprSpan(&.{pair_expr}),
+        .args = try program.addExprSpan(&.{ pair_expr, func_ref }),
         .captures = Ast.Span(Ast.CaptureOperand).empty(),
     } } });
     const root_fn = try program.addFn(.{
@@ -19499,10 +19511,14 @@ test "a direct call inlines only where its surroundings consume the result it co
         .statements = try program.addStmtSpan(&.{try program.addStmt(.{ .expr = try program.addExpr(.{ .ty = unit_ty, .data = .unit }) })}),
         .final_expr = tag,
     } } });
+    // The callee takes a function, so SpecConstr decides its calls.
+    const func_ty = try program.types.add(.{ .func = .{ .args = .empty(), .ret = unit_ty } });
+    const func_param = try program.addLocal(@fromBackingInt(@intCast(10)), func_ty);
+    const func_ref = try program.addExpr(.{ .ty = func_ty, .data = .{ .local = try program.addLocal(@fromBackingInt(@intCast(11)), func_ty) } });
     const callee = try program.addFn(.{
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(1)),
-        .args = Ast.Span(Ast.TypedLocal).empty(),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = func_param, .ty = func_ty }}),
         .captures = Ast.Span(Ast.TypedLocal).empty(),
         .body = .{ .roc = callee_body },
         .ret = union_ty,
@@ -19511,7 +19527,7 @@ test "a direct call inlines only where its surroundings consume the result it co
         .ty = union_ty,
         .data = .{ .call_proc = .{
             .callee = .{ .lifted = callee },
-            .args = Ast.Span(Ast.ExprId).empty(),
+            .args = try program.addExprSpan(&.{func_ref}),
         } },
     });
     const discarding = try program.addFn(.{
@@ -19529,7 +19545,7 @@ test "a direct call inlines only where its surroundings consume the result it co
         .ty = union_ty,
         .data = .{ .call_proc = .{
             .callee = .{ .lifted = callee },
-            .args = Ast.Span(Ast.ExprId).empty(),
+            .args = try program.addExprSpan(&.{func_ref}),
         } },
     });
     const pattern = try program.addPat(.{ .ty = union_ty, .data = .{ .tag = .{
@@ -21052,7 +21068,9 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
     const tag_expr = try program.addExpr(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
 
     // Callee matches its argument after a preceding statement so it is not a
-    // wrapper. It also takes a function, so SpecConstr decides its calls.
+    // wrapper. That statement reads the function it also takes, by which
+    // SpecConstr decides its calls and which a call then keeps no longer than
+    // the body does.
     const func_local = try program.addLocal(@fromBackingInt(4), func_ty);
     const arg_local = try program.addLocal(@fromBackingInt(1), ty);
     const arg_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg_local } });
@@ -21066,7 +21084,7 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
         }),
     } } });
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .{ .block = .{
-        .statements = try program.addStmtSpan(&.{try program.addStmt(.{ .expr = unit_expr })}),
+        .statements = try program.addStmtSpan(&.{try program.addStmt(.{ .expr = try program.addExpr(.{ .ty = func_ty, .data = .{ .local = func_local } }) })}),
         .final_expr = match_expr,
     } } });
     const callee = try program.addFn(.{
@@ -21232,6 +21250,8 @@ fn localizationAllocatedBytesForTest(worker_count: usize) (Common.LowerError || 
     var program_usage = try ProgramProcedureUsage.collect(pass.allocator, pass.program);
     defer program_usage.deinit();
     try pass.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
+    if (builtin.mode == .debug) try program_usage.verifyFresh(pass.program);
+    pass.allocator.free(program_usage.takeFnUses(pass.program));
     const bytes = counting.allocated_bytes - bytes_before;
 
     // Every worker was localized into its root as a join point.
