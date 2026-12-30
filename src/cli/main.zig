@@ -14937,8 +14937,8 @@ test "only optimized builds prove uniqueness and drop string literal reference c
             const config = checkedRuntimeLoweringConfig(.linked_output, case.opt, strategy, RocTarget.detectNative());
             try std.testing.expectEqual(case.proves, config.target.prove_uniqueness);
             try std.testing.expectEqual(case.proves, lir.CheckedPipeline.LirPolicy.fromTarget(config.target).prove_uniqueness);
-            try std.testing.expectEqual(case.proves, config.target.immortal_string_literals);
-            try std.testing.expectEqual(case.proves, lir.CheckedPipeline.LirPolicy.fromTarget(config.target).immortal_string_literals);
+            try std.testing.expectEqual(case.proves, config.target.elide_uncounted_values);
+            try std.testing.expectEqual(case.proves, lir.CheckedPipeline.LirPolicy.fromTarget(config.target).elide_uncounted_values);
         }
     }
 }

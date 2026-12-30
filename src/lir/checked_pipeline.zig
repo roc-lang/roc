@@ -246,10 +246,12 @@ pub const TargetConfig = struct {
     /// checks, so optimized consumers enable them and the rest keep the
     /// checks and skip the analysis.
     prove_uniqueness: bool = false,
-    /// Drop the retains and releases of string literals, which are image
-    /// data. They only ever decide to do nothing at runtime, so optimized
-    /// consumers drop them and the rest keep them and skip the analysis.
-    immortal_string_literals: bool = false,
+    /// Drop the retains and releases of every value that has no reference count
+    /// to change, such as a string literal or a tag without a payload. They
+    /// only ever decide to do nothing at runtime, so optimized consumers drop
+    /// them and the rest drop only those of static data, which few programs
+    /// have to be analyzed for.
+    elide_uncounted_values: bool = false,
     /// Direct-call inlining scope for SpecConstr's value-aware clones.
     /// Optimized builds use `.all_calls`. Consulted only when `inline_mode`
     /// runs SpecConstr; `.wrappers_and_source_single_use` requires
@@ -1566,7 +1568,7 @@ pub const SolvedPolicy = struct {
 pub const LirPolicy = struct {
     specialize_arc_modes: bool,
     prove_uniqueness: bool,
-    immortal_string_literals: bool,
+    elide_uncounted_values: bool,
     consume_dead_boxes: bool,
     zero_dict_seed: bool,
     list_in_place_map: bool,
@@ -2528,7 +2530,7 @@ fn finishLoweredOutput(
     // After the certifier has checked ARC's ledger, so that what it verified
     // is the placement ARC produced.
     var immortal_scope = PassStepScope.begin(target.timing, .immortal_locals);
-    _ = try ImmortalLocals.elide(allocator, &lowered.lir_result.store, if (target.immortal_string_literals) .static_data_and_strings else .static_data);
+    _ = try ImmortalLocals.elide(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (target.elide_uncounted_values) .uncounted else .static_data);
     immortal_scope.end();
 
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);

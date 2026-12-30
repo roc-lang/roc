@@ -226,7 +226,7 @@ pub fn checkedRuntimeLoweringConfig(
             .reuse_boxes = optimizeLirForOpt(opt),
             .thread_confined_rc = optimizeLirForOpt(opt),
             .prove_uniqueness = optimizeLirForOpt(opt),
-            .immortal_string_literals = optimizeLirForOpt(opt),
+            .elide_uncounted_values = optimizeLirForOpt(opt),
         },
     };
 }

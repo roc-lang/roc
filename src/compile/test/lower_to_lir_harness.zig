@@ -1296,7 +1296,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .sink_pure = opts.optimized_lir,
         .tag_reachability = opts.optimized_lir,
         .thread_confined_rc = opts.optimized_lir,
-        .immortal_string_literals = opts.optimized_lir,
+        .elide_uncounted_values = opts.optimized_lir,
         .consume_dead_boxes = opts.consume_dead_boxes,
         .list_in_place_map = opts.list_in_place_map,
         .prove_ranges = opts.prove_ranges,

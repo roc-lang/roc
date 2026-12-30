@@ -1790,7 +1790,8 @@ fn applyCandidate(
         const body = try cloner.cloneStmt(branch);
         try new_locals.appendSlice(cloner.new_locals.items);
         const arm_facts = candidate.branch_facts.regions.get(branch).?; // branchesUseOnlyPayloads inventoried every variant's arm
-        store.getCFStmtPtr(join_stmt).join.body = try candidate.prefix.before(store, candidate.prefix.stmts.items.len, &arm_facts.reads, body, allocator);
+        const arm = try candidate.prefix.before(store, candidate.prefix.stmts.items.len, &arm_facts.reads, body, allocator);
+        store.getCFStmtPtr(join_stmt).join.body = arm;
         try dests.append(allocator, .{
             .payload_param = .of(payload_param),
             .join_id = join_id,

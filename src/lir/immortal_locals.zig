@@ -21,13 +21,16 @@
 //!
 //! A `str_literal` value is the same: one longer than a small string reads its
 //! backing in the image, and a shorter one is held inline with no count at
-//! all. Nearly every program holds one, so counting them means classifying the
-//! locals of nearly every program. `Literals` lets a consumer choose: an
-//! optimized build counts them, and the rest leave their retains and releases
+//! all. So is a tag, a record or a tuple built only from such values and from
+//! values of types that hold nothing refcounted, like the tag of a union whose
+//! other tags have payloads, and so is an empty list, which has no allocation.
+//! Nearly every program holds some of these, so finding them means classifying
+//! the locals of nearly every program. `Values` lets a consumer choose: an
+//! optimized build finds them, and the rest leave their retains and releases
 //! in place and skip the analysis for a program with no other image data.
 //!
-//! A local qualifies only when every write to it is a static-backed literal or
-//! a read of all or part of a local that qualifies, so a loop that carries a
+//! A local qualifies only when every write to it is such a value or a read of
+//! all or part of a local that qualifies, so a loop that carries a
 //! constant list in a join parameter releases it for free. A procedure's
 //! arguments never qualify: a call writes them. `writers` marks the
 //! writes that are not binders and classifies literals and copies; every other
@@ -38,6 +41,7 @@ const std = @import("std");
 const invariant = @import("base").invariant;
 const collections = @import("collections");
 const core = @import("lir_core");
+const layout_mod = @import("layout");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -46,12 +50,13 @@ const Allocator = std.mem.Allocator;
 const LocalId = LIR.LocalId;
 const Body = @import("body_clone.zig");
 
-/// Which literals count as image data.
-pub const Literals = enum {
-    /// `static_data` and `bytes_literal` literals, and type table reads.
+/// Which values count as image data.
+pub const Values = enum {
+    /// `static_data` and `bytes_literal` values, and type table reads.
     static_data,
-    /// Those and `str_literal` literals.
-    static_data_and_strings,
+    /// Every value with no reference count to change: those, `str_literal`
+    /// values, empty lists, and constructors with no counted operand.
+    uncounted,
 };
 
 /// Locals that hold image data on every path.
@@ -86,11 +91,12 @@ pub const ImmortalLocals = struct {
 /// local that is ruled out. Of the locals that remain, those a static-backed
 /// literal reaches through copies are immortal; any other can only copy a
 /// value no write ever supplies.
-pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals) Allocator.Error!ImmortalLocals {
+pub fn compute(allocator: Allocator, store: *const LirStore, layouts: *const layout_mod.Store, values: Values) Allocator.Error!ImmortalLocals {
     const count = store.localCount();
     var pass: Pass = .{
         .store = store,
-        .literals = literals,
+        .layouts = layouts,
+        .values = values,
         .static_written = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count),
         .copy_written = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count),
         .other_written = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count),
@@ -188,8 +194,10 @@ const CopyTargets = struct {
 
 const Pass = struct {
     store: *const LirStore,
-    literals: Literals,
-    /// Written at least once by a literal `Literals` counts as image data.
+    layouts: *const layout_mod.Store,
+    values: Values,
+    /// Written at least once by a value `Values` counts as image data, or by a
+    /// constructor whose counted operands are recorded as copies.
     static_written: std.DynamicBitSetUnmanaged,
     /// Written at least once by a read of another local.
     copy_written: std.DynamicBitSetUnmanaged,
@@ -225,6 +233,27 @@ const Pass = struct {
         try self.copies.append(allocator, .{ .source = @backingInt(source), .target = index });
     }
 
+    /// Record that a constructor writes `target` from `operands`. It holds
+    /// what they hold, so each counted one is a copy of a part.
+    fn markConstructor(self: *Pass, allocator: Allocator, target: LocalId, operands: anytype) Allocator.Error!void {
+        if (self.values == .static_data or !self.isInlineAggregate(target)) return self.markOther(target);
+        self.markStatic(target);
+        for (0..operands.len) |index| {
+            const operand = GuardedList.at(operands, index);
+            if (self.layouts.layoutContainsRefcounted(self.layouts.getLayout(self.store.getLocal(operand).layout_idx)))
+                try self.markCopy(allocator, target, operand);
+        }
+    }
+
+    /// Whether building a value into `local` allocates nothing and writes no
+    /// descriptor-sized buffer.
+    fn isInlineAggregate(self: *const Pass, local: LocalId) bool {
+        const data = self.store.getLocal(local);
+        if (data.dyn != null) return false;
+        const tag = self.layouts.getLayout(data.layout_idx).tag;
+        return tag == .struct_ or tag == .tag_union;
+    }
+
     /// Record every local this statement writes: a static-backed literal as a
     /// static write, a read of another local as a copy, and everything else as
     /// another write. The shared binder walk covers every statement that binds
@@ -236,9 +265,9 @@ const Pass = struct {
                 // Image data, refcount word zero.
                 .static_data, .bytes_literal => self.markStatic(s.target),
                 // Image data, or held inline with no count.
-                .str_literal => switch (self.literals) {
+                .str_literal => switch (self.values) {
                     .static_data => self.markOther(s.target),
-                    .static_data_and_strings => self.markStatic(s.target),
+                    .uncounted => self.markStatic(s.target),
                 },
                 .i64_literal,
                 .i128_literal,
@@ -255,6 +284,15 @@ const Pass = struct {
                 Body.visitStmtDefinitions(self.store, self, stmt_id),
             .set_local => |s| try self.markCopy(allocator, s.target, s.value),
             .assign_ref => |s| try self.markCopy(allocator, s.target, s.op.source),
+            .assign_struct => |s| try self.markConstructor(allocator, s.target, self.store.getLocalSpan(s.fields)),
+            .assign_tag => |s| if (s.payload) |payload|
+                try self.markConstructor(allocator, s.target, @as([]const LocalId, &.{payload}))
+            else
+                try self.markConstructor(allocator, s.target, @as([]const LocalId, &.{})),
+            .assign_list => |s| if (self.values == .uncounted and self.store.getLocalSpan(s.elems).len == 0)
+                self.markStatic(s.target)
+            else
+                self.markOther(s.target),
             inline .store_struct, .store_tag => |s| self.markOther(s.dest),
             // A join binds its parameters without giving them a value: the
             // statements that initialize them before each jump are their
@@ -269,9 +307,6 @@ const Pass = struct {
             .assign_call_erased,
             .assign_packed_erased_fn,
             .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
             .debug,
             .expect,
             .expect_err,
@@ -307,12 +342,12 @@ const Pass = struct {
 /// rather than a no-op worth eliding, and removing it would hide that.
 ///
 /// Returns how many statements were dropped.
-pub fn elide(gpa: Allocator, store: *LirStore, literals: Literals) Allocator.Error!usize {
-    if (!anyStaticLiteral(store, literals)) {
-        if (@import("builtin").mode == .debug) try verifyNothingToElide(gpa, store, literals);
+pub fn elide(gpa: Allocator, store: *LirStore, layouts: *const layout_mod.Store, values: Values) Allocator.Error!usize {
+    if (values == .static_data and !anyStaticLiteral(store)) {
+        if (@import("builtin").mode == .debug) try verifyNothingToElide(gpa, store, layouts);
         return 0;
     }
-    var immortal = try compute(gpa, store, literals);
+    var immortal = try compute(gpa, store, layouts, values);
     defer immortal.deinit(gpa);
 
     const count = store.cfStmtCount();
@@ -374,13 +409,12 @@ pub fn elide(gpa: Allocator, store: *LirStore, literals: Literals) Allocator.Err
     return drop_count;
 }
 
-/// Whether any procedure's shapes record a literal `literals` counts as image
-/// data; without one no local can be immortal.
-fn anyStaticLiteral(store: *const LirStore, literals: Literals) bool {
+/// Whether any procedure's shapes record a static-backed literal; without one
+/// no local counts as `Values.static_data`.
+fn anyStaticLiteral(store: *const LirStore) bool {
     for (0..store.procSpecCount()) |index| {
         const shapes = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(index))))).shapes;
         if (shapes.static_literal) return true;
-        if (literals == .static_data_and_strings and shapes.str_literal) return true;
     }
     return false;
 }
@@ -425,8 +459,8 @@ fn referenceCount(stmt: LIR.CFStmt) ?struct { LocalId, LIR.CFStmtId } {
 /// A store whose procedures record no static-backed literal must give elision
 /// nothing to drop. Statements no procedure reaches are left behind by earlier
 /// rewrites and are not part of the program, so only procedure bodies count.
-fn verifyNothingToElide(gpa: Allocator, store: *LirStore, literals: Literals) Allocator.Error!void {
-    var immortal = try compute(gpa, store, literals);
+fn verifyNothingToElide(gpa: Allocator, store: *LirStore, layouts: *const layout_mod.Store) Allocator.Error!void {
+    var immortal = try compute(gpa, store, layouts, .static_data);
     defer immortal.deinit(gpa);
     for (0..store.procSpecCount()) |index| {
         const body = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(index))))).body.get() orelse continue;
