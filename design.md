@@ -33026,7 +33026,10 @@ exactly as before these rules, when:
   position that is consumed in this same sense or that is a worker position of
   the next rule. Dismantle analysis may give that call an owned variant that
   takes the read, or forwards the unit to a variant that does (see "Mode
-  Specialization"), and that variant takes the unit its argument holds. So a
+  Specialization"), and that variant takes the unit its argument holds. What a
+  procedure returns owned meets a consumption in the same sense where some
+  caller consumes the call's result, or where another module may call the
+  procedure: a result every caller only reads takes nothing of the arguments. So a
   list wrapped in a record is appended to in place however many procedures only
   pass the record along before one of them appends. None of the borrows this
   rule follows is an item of a list or the payload of a box: those stay in their

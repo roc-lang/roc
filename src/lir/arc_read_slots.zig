@@ -70,6 +70,22 @@ pub fn fieldSlots(store: *const LirStore, layouts: *const layout_mod.Store, sour
     return if (count == 0) 0 else allSlots(count) << @intCast(first);
 }
 
+/// How many ownership slots `value` has of its own.
+fn slotCount(store: *const LirStore, layouts: *const layout_mod.Store, value: LIR.LocalId) u32 {
+    if (ProductFields.of(store, layouts, value)) |product| return product.slotCount();
+    const local = store.getLocal(value);
+    return if (local.dyn != null) 1 else layouts.ownershipSlotCount(local.layout_idx);
+}
+
+/// Whether the ownership slots of `value` are, one for one, those that
+/// `product` counts for its field `field_index`, which `value` was read out of
+/// or stored in. The shape of an open record counts one slot for a field whose
+/// value can be a record with several of its own: such a slot stands for the
+/// whole value, and says nothing about which slot of the value is meant.
+pub fn sharesSlots(store: *const LirStore, layouts: *const layout_mod.Store, product: LIR.LocalId, field_index: u32, value: LIR.LocalId) bool {
+    return @popCount(fieldSlots(store, layouts, product, field_index, value)) == slotCount(store, layouts, value);
+}
+
 /// Whether two locals of one procedure have the same ownership slots.
 pub fn sameSlots(store: *const LirStore, a: LIR.LocalId, b: LIR.LocalId) bool {
     const left = store.getLocal(a);

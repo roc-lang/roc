@@ -50,6 +50,7 @@ const Allocator = std.mem.Allocator;
 const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 const ProductFields = arc_dismantle.ProductFields;
+const SlotRange = arc_dismantle.SlotRange;
 
 /// A direct call given a record.
 pub const Call = struct {
@@ -405,16 +406,26 @@ const Pass = struct {
         return if (field == null or own[other.len] == field.?) .around else .apart;
     }
 
-    /// The record's slot where the part `local` names starts.
-    fn firstSlot(self: *const Pass, record: Record, local: LocalId) u32 {
+    /// The record's slots that hold the part `local` names.
+    fn slotsOf(self: *const Pass, record: Record, local: LocalId) SlotRange {
+        // The first slot of `local` that the part named so far starts at.
         var first: u32 = 0;
+        var count = self.slotCount(local);
         var cursor = local;
         while (self.places.get(cursor).?.len != record.place.len) {
             const read = self.readDefining(cursor).?;
-            if (read.op.kind == .field) first += ProductFields.of(self.store, self.layouts, read.op.source).?.slotBase(read.op.index);
+            if (read.op.kind == .field) {
+                const base = ProductFields.of(self.store, self.layouts, read.op.source).?.slotBase(read.op.index);
+                if (arc_read_slots.sharesSlots(self.store, self.layouts, read.op.source, read.op.index, cursor)) {
+                    first += base;
+                } else {
+                    first = base;
+                    count = @popCount(arc_read_slots.fieldSlots(self.store, self.layouts, read.op.source, read.op.index, cursor));
+                }
+            }
             cursor = read.op.source;
         }
-        return first;
+        return .{ .first = first, .count = count };
     }
 
     fn slotCount(self: *const Pass, local: LocalId) u32 {
@@ -423,15 +434,19 @@ const Pass = struct {
         return if (value.dyn != null) 1 else self.layouts.ownershipSlotCount(value.layout_idx);
     }
 
-    fn changesIn(self: *const Pass, record: Record, first: u32, local: LocalId) bool {
-        const count = self.slotCount(local);
-        return count != 0 and (record.changed >> @intCast(first)) & arc_read_slots.allSlots(count) != 0;
-    }
-
     /// Whether the callee can update some of the part of `record` that `local`
     /// names.
     fn changesPart(self: *const Pass, record: Record, local: LocalId) bool {
-        return self.changesIn(record, self.firstSlot(record, local), local);
+        return record.changed & self.slotsOf(record, local).mask() != 0;
+    }
+
+    /// Whether the callee can update some of what a read of `source`, or of its
+    /// field, gives `target`.
+    fn changesRead(self: *const Pass, record: Record, source: LocalId, field: ?u32, target: LocalId) bool {
+        const held = self.slotsOf(record, source);
+        const index = field orelse return record.changed & held.mask() != 0;
+        if (held.count != self.slotCount(source)) return record.changed & held.mask() != 0;
+        return (record.changed >> @intCast(held.first)) & arc_read_slots.fieldSlots(self.store, self.layouts, source, index, target) != 0;
     }
 
     /// The value whose representation alone `stmt` reads for a result that
@@ -489,8 +504,7 @@ const Pass = struct {
                 .around => return if (follows) .name else .record,
                 .within => {
                     if (!self.isRead(assign.target)) return .record;
-                    const base = if (field) |index| ProductFields.of(self.store, self.layouts, assign.op.source).?.slotBase(index) else 0;
-                    if (!self.changesIn(record, self.firstSlot(record, assign.op.source) + base, assign.target)) return .part;
+                    if (!self.changesRead(record, assign.op.source, field, assign.target)) return .part;
                     if (!follows) return .record;
                     if (ProductFields.of(self.store, self.layouts, assign.target) != null or self.isOnlyLookedAt(assign.target)) return .name;
                     try changed.append(self.allocator, .{ .arm = arm, .place = try self.placeOf(assign.target), .read = stmt_id });

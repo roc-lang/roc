@@ -6030,7 +6030,10 @@ const OperandPlaces = struct {
                         }
                     } else if (op.kind == .field and base != null and arc_read_slots.trackedSlotCount(solver.store, solver.layouts, local) != null) {
                         slots &= std.math.shl(u64, arc_read_slots.fieldSlots(solver.store, solver.layouts, local, op.index, stmt.assign_ref.target), base.?);
-                        base = base.? + arc_dismantle.ProductFields.of(solver.store, solver.layouts, local).?.slotBase(op.index);
+                        base = if (arc_read_slots.sharesSlots(solver.store, solver.layouts, local, op.index, stmt.assign_ref.target))
+                            base.? + arc_dismantle.ProductFields.of(solver.store, solver.layouts, local).?.slotBase(op.index)
+                        else
+                            null;
                     } else {
                         base = null;
                     }
@@ -6335,7 +6338,11 @@ const HandedBackParams = struct {
                         const fields = arc_dismantle.ProductFields.of(store, layouts, assign.op.source).?;
                         const slots = arc_read_slots.fieldSlots(store, layouts, assign.op.source, assign.op.index, assign.target) << first;
                         if (slots == 0) continue;
-                        try places.put(assign.target, .at(solver, assign.target, source.container, slots, @intCast(first + fields.slotBase(assign.op.index))));
+                        // Slots that the part does not share are taken together.
+                        try places.put(assign.target, if (arc_read_slots.sharesSlots(store, layouts, assign.op.source, assign.op.index, assign.target))
+                            .at(solver, assign.target, source.container, slots, @intCast(first + fields.slotBase(assign.op.index)))
+                        else
+                            .{ .container = source.container, .slots = slots, .product_first = null });
                         try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = slots });
                     },
                     .tag_payload_struct => {

@@ -880,13 +880,13 @@ const Pass = struct {
         const build = self.definition(origin.value) orelse return .nothing;
         if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.shareOf(payload, param, Use.everything) else .nothing;
         if (build.* != .assign_struct) return .nothing;
-        const product = if (self.localKind(origin.value) == .product) ProductFields.of(self.store, self.layouts, origin.value) else null;
+        const is_product = self.localKind(origin.value) == .product;
         const fields = self.store.getLocalSpan(build.assign_struct.fields);
         for (0..fields.len) |index| {
             const field = GuardedList.at(fields, index);
-            const within = if (product) |shape| within: {
+            const within = if (is_product) within: {
                 const slots = self.heldSlots(field) orelse 1;
-                const shown = (read >> @intCast(shape.slotBase(@intCast(index)))) & slots;
+                const shown = self.withinField(origin.value, @intCast(index), field, slots, read);
                 // Nothing the callee reads lies in this field.
                 if (shown == 0) continue;
                 break :within if (shown == slots) Use.everything else shown;
@@ -926,8 +926,8 @@ const Pass = struct {
                         const record = self.index[@backingInt(op.source)];
                         if (!origin.is_part and record != no_entry and self.entries.items[record].kind == .product and self.localKind(field) == .product) {
                             const slots = arc_read_slots.fieldSlots(self.store, self.layouts, op.source, op.index, origin.value);
-                            const kept = self.entries.items[record].use.read & slots;
-                            if (slots != 0) origin.is_part = !try self.isAll(field, kept >> @intCast(@ctz(slots)));
+                            const kept = self.withinField(op.source, op.index, field, self.heldSlots(field).?, self.entries.items[record].use.read);
+                            if (slots != 0) origin.is_part = !try self.isAll(field, kept);
                         }
                         break :source field;
                     },
@@ -1051,14 +1051,12 @@ const Pass = struct {
             var part = given;
             part.taker = @fromBackingInt(self.defs[@backingInt(given.record)]);
             if (is_product and build.* == .assign_struct) {
-                const product = ProductFields.of(self.store, self.layouts, given.record).?;
                 const fields = self.store.getLocalSpan(build.assign_struct.fields);
                 for (0..fields.len) |index| {
                     part.record = GuardedList.at(fields, index);
                     const slots = self.heldSlots(part.record) orelse continue;
-                    const first = product.slotBase(@intCast(index));
-                    part.taken = (given.taken >> @intCast(first)) & slots;
-                    part.changed = (given.changed >> @intCast(first)) & slots;
+                    part.taken = self.withinField(given.record, @intCast(index), part.record, slots, given.taken);
+                    part.changed = self.withinField(given.record, @intCast(index), part.record, slots, given.changed);
                     try self.addGiven(calls, part, if (part.changed == 0) 0 else Use.everything);
                 }
             } else if (!is_product and build.* == .assign_tag) if (build.assign_tag.payload) |payload| {
@@ -1082,6 +1080,16 @@ const Pass = struct {
             .plain, .opaque_rc, .list, .str, .dynamic => null,
             .unknown => unreachable, // layoutKind settles every kind it returns
         };
+    }
+
+    /// The slots in `slots`, those of the record `record`, that lie in its field
+    /// `index`, as slots of the field's value `value`, which holds `held`.
+    fn withinField(self: *const Pass, record: LocalId, index: u32, value: LocalId, held: u64, slots: u64) u64 {
+        const field = arc_read_slots.fieldSlots(self.store, self.layouts, record, index, value);
+        const within = slots & field;
+        if (within == 0) return 0;
+        if (!arc_read_slots.sharesSlots(self.store, self.layouts, record, index, value)) return held;
+        return within >> @intCast(@ctz(field));
     }
 
     /// How the slots of `call`'s argument at `position` lie in the callee's
@@ -1249,7 +1257,10 @@ const Pass = struct {
                 .local => if (!arc_read_slots.sameSlots(self.store, current, assign.op.source)) return false,
                 .field => {
                     const field = arc_read_slots.fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, current);
-                    slots <<= @intCast(@ctz(field));
+                    slots = if (arc_read_slots.sharesSlots(self.store, self.layouts, assign.op.source, assign.op.index, current))
+                        slots << @intCast(@ctz(field))
+                    else
+                        field;
                 },
                 .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return false,
             }

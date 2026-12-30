@@ -5428,22 +5428,25 @@ fn wholeUseReads(
     return if (passed) read_slots else null;
 }
 
-/// The slots of `value`, a product read out of a container, that `stmt` reads
-/// where it passes the value to a direct call, or null when it may read every
-/// slot, as for `wholeUseReads`.
+/// The slots of `read`'s binding, a product read out of a container, that `stmt`
+/// reads where it passes the value to a direct call, or null when it may read
+/// every slot, as for `wholeUseReads`. A binding whose slots are not those the
+/// container holds for it is read as a whole.
 fn partUseReads(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     solution: *const arc_solve.Solution,
     read_summary: *const arc_read_slots.Summary,
     owner: LIR.LirProcSpecId,
-    value: LIR.LocalId,
+    read: Read,
     stmt: LIR.CFStmtId,
 ) ?u64 {
     const node = store.getCFStmtImmediate(stmt);
     if (node.* != .assign_call) return null;
     const call = &node.assign_call;
-    if (arc_read_slots.trackedSlotCount(store, layouts, value) == null or solution.tailCallAt(owner, stmt) != null) return null;
+    const value = read.target;
+    const slot_count = arc_read_slots.trackedSlotCount(store, layouts, value) orelse return null;
+    if (solution.tailCallAt(owner, stmt) != null) return null;
     const args = store.getLocalSpan(call.args);
     var read_slots: u64 = 0;
     var passed = false;
@@ -5452,7 +5455,8 @@ fn partUseReads(
         read_slots |= read_summary.argReads(store, layouts, call, position) orelse return null;
         passed = true;
     }
-    return if (passed) read_slots else null;
+    if (!passed or (read_slots != 0 and slot_count != read.slots.count)) return null;
+    return read_slots;
 }
 
 /// The pieces in `mask` that hold a slot in `read_slots`, the slots of a value
@@ -5495,7 +5499,7 @@ const PartCalls = struct {
         // A borrowed alias copies the representation; its own uses observe
         // the pieces.
         if (node.* == .assign_ref and node.assign_ref.op.kind == .local and self.solution.isBorrowed(node.assign_ref.target)) return 0;
-        const slots = partUseReads(self.store, self.layouts, self.solution, self.read_summary, self.owner, read.target, stmt) orelse return bit;
+        const slots = partUseReads(self.store, self.layouts, self.solution, self.read_summary, self.owner, read, stmt) orelse return bit;
         return partObservation(slots, read.slots.first, self.pieces, bit);
     }
 
@@ -5536,7 +5540,8 @@ const CarriedParam = struct {
 };
 
 /// Where the slots of `local`, read out of `root` through some number of field
-/// reads, start in `root`, or null when a read on the way is no field read.
+/// reads, start in `root`, or null when a read on the way is no field read, or
+/// reads a field whose slots are not those of its value.
 fn slotsReadFrom(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
@@ -5550,7 +5555,11 @@ fn slotsReadFrom(
         const stmt = store.getCFStmtImmediate(@fromBackingInt(projected_stmt[@backingInt(cursor)].get() orelse return null));
         const op = stmt.assign_ref.op;
         switch (op.kind) {
-            .field => slot_base += (ProductFields.of(store, layouts, op.source) orelse return null).slotBase(op.index),
+            .field => {
+                const product = ProductFields.of(store, layouts, op.source) orelse return null;
+                if (!arc_read_slots.sharesSlots(store, layouts, op.source, op.index, cursor)) return null;
+                slot_base += product.slotBase(op.index);
+            },
             .local => {},
             .nominal, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret => return null,
         }
@@ -6809,7 +6818,7 @@ fn computeInto(
                             if (stmt.* == .assign_ref and stmt.assign_ref.op.source == named.items[next_named] and solution.namesValueOf(stmt.assign_ref.target, named.items[next_named])) {
                                 try named.append(gpa, stmt.assign_ref.target);
                             }
-                            const slots = partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(reader)), read.target, @fromBackingInt(mention)) orelse continue;
+                            const slots = partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(reader)), read, @fromBackingInt(mention)) orelse continue;
                             const first_bound = bounds.items.len;
                             try appendRunBounds(gpa, slots, &bounds);
                             for (bounds.items[first_bound..]) |*bound| bound.* += read.slots.first;

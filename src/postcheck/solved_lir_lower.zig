@@ -10749,7 +10749,7 @@ const Lowerer = struct {
         const origin = store.stmtOrigin(read.stmt);
         var reader = store.getCFStmt(read.stmt);
         const builds_struct = read.built_from.len != 0;
-        if (!builds_struct and reader.assign_ref.op.kind == .local) {
+        if (!builds_struct and reader == .assign_ref and reader.assign_ref.op.kind == .local) {
             const target = reader.assign_ref.target;
             self.replaceErasedOwner(target, component, self.erasedOwnerSource(target, read_op));
             reader.assign_ref.op = read_op;
@@ -10760,6 +10760,10 @@ const Lowerer = struct {
             // A component keeps its field index in every version sharing it.
             std.debug.assert(GuardedList.at(store.getLocalSpan(read.built_from), read_op.index) == component);
             store.replaceInLocalSpan(read.built_from, read_op.index, value);
+        } else if (reader == .set_local) {
+            // The write that ends a branch of a value join.
+            std.debug.assert(reader.set_local.value == component);
+            reader.set_local.value = value;
         } else {
             std.debug.assert(reader.assign_ref.op.source == component);
             reader.assign_ref.op = reader.assign_ref.op.withSource(value);
