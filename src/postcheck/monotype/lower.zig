@@ -11954,10 +11954,9 @@ const Builder = struct {
         const stored_evidence = try self.constFnEvidence(rootEvidence(template_ref, evidence));
         const evidence_digest = stored_evidence.digest;
         // Structural derivation selects methods by type inside the body, so
-        // the body depends on the caller's
-        // context exactly when a method of a body-declared type is visible:
-        // a registered one, or one a restored function's scope resolves on
-        // first use (`localProcContextId`).
+        // the body depends on the caller's context exactly when a method of a
+        // body-declared type is visible: a registered one, or one a restored
+        // function's scope resolves on first use (`localProcContextId`).
         const structural_lexical_dependent = template.target != .hosted and
             (source_ctx.visible_local_method_contexts != 0 or source_ctx.restored_local_proc_scope != null) and
             try specEvidenceContainsStructural(self.allocator, evidence);
