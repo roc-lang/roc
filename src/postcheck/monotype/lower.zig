@@ -24671,10 +24671,6 @@ const InstantiatingNodeMap = struct {
     }
 };
 
-/// The complete mutable state for one checked-type instantiation scope. Body
-/// lowering state remains on `BodyContext`; operations that only need a fresh
-/// type instantiation can swap this small state without constructing another
-/// body context.
 /// How an instantiation context instantiates a closed checked type.
 const ClosedTypeInstantiation = union(enum) {
     /// An unread leaf of the Monotype it denotes in the leaf scope the
@@ -24704,6 +24700,10 @@ const ClosedTypeMeasurement = struct {
     builds: *std.ArrayList(solve.ClosedTypeBuild),
 };
 
+/// The complete mutable state for one checked-type instantiation scope. Body
+/// lowering state remains on `BodyContext`; operations that only need a fresh
+/// type instantiation can swap this small state without constructing another
+/// body context.
 const TypeInstantiationContext = struct {
     const PooledMaps = struct {
         field_kind_map: collections.DenseMapUnmanaged(checked.CheckedTypeId, InstantiatedFieldKind) = .empty,
@@ -31394,12 +31394,12 @@ const BodyContext = struct {
         };
         if (occurrence == .owned) return try self.graph.ownedCheckedLeaf(scope, mono);
         const node = try self.graph.checkedLeaf(scope, mono);
-        try self.instantiation.node_map.put(checked_ty, .{ .node = node });
         // Every part of a closed type no representation evidence can attach
         // to is pure, read or not.
         if (self.instantiation.decl_scopes.items.len == 0 and try self.checkedTypeRepresentationFixed(checked_ty)) {
             try self.recordPureInstance(checked_ty, node);
         }
+        try self.instantiation.node_map.put(checked_ty, .{ .node = node });
         return node;
     }
 
@@ -79220,8 +79220,10 @@ test "issue 11362: allocation failure removes active checked instantiation marke
             defer checked_types.deinit(gpa);
             checked_types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
             checked_types.key_names = &name_store;
+            const variable = try checked_types.reserveSyntheticTypeRoot(gpa);
+            try checked_types.fillSyntheticTypeRoot(gpa, variable, .{ .flex = .{} });
             const recursive = try checked_types.reserveSyntheticTypeRoot(gpa);
-            try checked_types.fillSyntheticTypeRoot(gpa, recursive, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{recursive}) });
+            try checked_types.fillSyntheticTypeRoot(gpa, recursive, .{ .tuple = try gpa.dupe(checked.CheckedTypeId, &.{ recursive, variable }) });
             var program = Ast.Program.init(gpa);
             defer program.deinit();
             var lowering: TestLowering = undefined;

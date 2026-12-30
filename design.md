@@ -25197,11 +25197,11 @@ directly. The graph remembers, per lane, the Monotype each closed checked type
 denotes. One it does not know is measured: instantiated once, in a context
 with a leaf scope of its own where every known closed type is a leaf and every
 other closed type is built and recorded, then sealed together with everything
-recorded. A
-declaration from another module joins the measurement that reached it. A
-measurement seals only finished nodes, and a nominal without arguments has one
-backing cell per graph, so a declaration's own closed types are measured
-before the graph holds the placeholder for the instance they belong to.
+recorded. A declaration from another module joins the measurement that reached
+it. A measurement seals only finished nodes, and a nominal without arguments
+has one backing cell per graph, so a declaration's own closed types are
+measured before the graph holds the placeholder for the instance they belong
+to.
 
 A graph has one leaf scope its instantiation contexts share, so equal closed
 types are one cell in all of them and relating two of them costs nothing.
