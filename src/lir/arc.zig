@@ -20382,7 +20382,8 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
     //
     // A record, tag or list built between the alias and the call, as another
     // argument or the callee's capture record is, changes nothing unless it
-    // holds `list` itself.
+    // holds `list` itself. Then the alias retains. The record is never read,
+    // so it needs no unit of its own.
     const Between = enum { nothing, record, tag, list, record_holding_input };
     const Case = struct { between: Between, success_reads_input: bool };
     for ([_]Case{
@@ -20488,8 +20489,7 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
         }
         try testing.expectEqual(moves_input, outcome_call);
         try testing.expectEqual(base_proc_count + @intFromBool(moves_input), f.store.procSpecCount());
-        const retains: usize = if (moves_input) 0 else if (case.between == .record_holding_input) 2 else 1;
-        try testing.expectEqual(retains, f.countRc(input, .incref) + f.countRc(argument, .incref));
+        try testing.expectEqual(@as(usize, @intFromBool(!moves_input)), f.countRc(input, .incref) + f.countRc(argument, .incref));
     }
 }
 
