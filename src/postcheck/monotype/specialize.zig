@@ -2,8 +2,7 @@
 //!
 //! `SpecBuilder` is the single index that answers every specialization reuse
 //! question in the Monotype pass. A specialization's identity—its callable,
-//! the codec context its body resolves dispatch in, its
-//! exact dispatch evidence, and the closed monomorphic function type
+//! its exact dispatch evidence, and the closed monomorphic function type
 //! REQUESTED by the call site that reserved it—is written once at `reserve`
 //! and never rewritten. The checked source function type a call site
 //! instantiated the callable from is NOT part of that identity: the callable
@@ -18,7 +17,7 @@
 //! record through the request-shaped alias; it never widens the record
 //! (`design.md`'s one-way snapshot rule).
 //!
-//! Request, solved-view, and codec-type digests use the same equivalence as
+//! Request and solved-view digests use the same equivalence as
 //! `typeEql`; stored checked provenance never partitions these buckets.
 //! Lookup is a digest-keyed hash map with exact structural type equality as
 //! the collision authority, so reuse checks stay O(1) expected with zero
@@ -215,19 +214,17 @@ pub const SpecLookupAddress = struct {
     default_root: bool,
     default_root_module: [32]u8,
     evidence_digest: [32]u8,
-    codec_contract_digest: [32]u8,
     type_digest: [32]u8,
 
     /// Share the durable identity bucket between reservation and draft commit.
     /// Exact type and evidence equality remain the caller's collision checks.
     pub fn fromIdentity(identity: Ast.SpecIdentity) SpecLookupAddress {
-        return from(identity.callable, identity.evidence_digest, identity.codec_contract_digest, identity.request_fn_ty_digest);
+        return from(identity.callable, identity.evidence_digest, identity.request_fn_ty_digest);
     }
 
     fn from(
         callable: Ast.CallableIdentity,
         evidence_digest: Ast.EvidenceDigest,
-        codec_contract_digest: names.TypeDigest,
         type_digest: names.TypeDigest,
     ) SpecLookupAddress {
         var key: SpecLookupAddress = .{
@@ -240,7 +237,6 @@ pub const SpecLookupAddress = struct {
             .default_root = false,
             .default_root_module = @splat(0),
             .evidence_digest = evidence_digest.bytes,
-            .codec_contract_digest = codec_contract_digest.bytes,
             .type_digest = type_digest.bytes,
         };
         switch (callable) {
@@ -279,7 +275,7 @@ const SpecLookupAddressContext = struct {
         var hasher = std.hash.Wyhash.init(0);
         const scalars = [_]u32{ address.callable_kind, address.index_a, address.index_b, address.index_c, @intFromBool(address.default_root) };
         hasher.update(std.mem.asBytes(&scalars));
-        inline for (.{ "module_bytes", "owner_fn_digest", "default_root_module", "evidence_digest", "codec_contract_digest", "type_digest" }) |field| {
+        inline for (.{ "module_bytes", "owner_fn_digest", "default_root_module", "evidence_digest", "type_digest" }) |field| {
             hasher.update(@field(address, field)[0..8]);
         }
         return hasher.final();
@@ -362,7 +358,7 @@ pub const SpecBuilder = struct {
         fn_id: Ast.FnId,
     ) std.mem.Allocator.Error!ReserveResult {
         if (!evidenceDigestMatches(identity, evidence)) invariant("Monotype specialization evidence digest did not match its exact topology");
-        const address = SpecLookupAddress.from(identity.callable, identity.evidence_digest, identity.codec_contract_digest, identity.request_fn_ty_digest);
+        const address = SpecLookupAddress.from(identity.callable, identity.evidence_digest, identity.request_fn_ty_digest);
         if (try self.matchInBucket(self.lookup.get(address), identity, evidence)) |hit| {
             return .{
                 .spec = hit.local.spec,
@@ -424,7 +420,7 @@ pub const SpecBuilder = struct {
         evidence: EvidenceView,
     ) std.mem.Allocator.Error!?LookupResult {
         if (!evidenceDigestMatches(identity, evidence)) invariant("Monotype specialization lookup evidence digest did not match its exact topology");
-        const address = SpecLookupAddress.from(identity.callable, identity.evidence_digest, identity.codec_contract_digest, identity.request_fn_ty_digest);
+        const address = SpecLookupAddress.from(identity.callable, identity.evidence_digest, identity.request_fn_ty_digest);
         const entries = self.lookup.get(address);
         if (entries.isEmpty()) return null;
         if (self.counters != null) {
@@ -455,7 +451,6 @@ pub const SpecBuilder = struct {
         while (request_view.next()) |local_spec| {
             const record = self.recordPtr(local_spec);
             if (!self.localEvidenceEql(local_spec, evidence, known)) continue;
-            if (!try self.localCodecContractMatches(record.identity, identity)) continue;
             if (!try self.localViewMatches(record.identity.request_fn_ty, record.identity.request_fn_ty_digest, identity)) continue;
             return localResult(local_spec, record, record.identity.request_fn_ty);
         }
@@ -464,7 +459,6 @@ pub const SpecBuilder = struct {
             const record = self.recordPtr(local_spec);
             if (record.status != .ready) continue;
             if (!self.localEvidenceEql(local_spec, evidence, known)) continue;
-            if (!try self.localCodecContractMatches(record.identity, identity)) continue;
             if (!try self.localViewMatches(record.solved_fn_ty, record.solved_fn_ty_digest, identity)) continue;
             return localResult(local_spec, record, record.solved_fn_ty);
         }
@@ -478,30 +472,6 @@ pub const SpecBuilder = struct {
             return self.local_evidence.items[raw] == index;
         }
         return evidenceEql(self.localEvidence(local_spec), evidence);
-    }
-
-    fn localCodecContractMatches(
-        self: *SpecBuilder,
-        left: Ast.SpecIdentity,
-        right: Ast.SpecIdentity,
-    ) std.mem.Allocator.Error!bool {
-        if (!codecContractHeaderEql(left.codec_contract, right.codec_contract)) return false;
-        if (left.codec_contract == null) return true;
-        const left_contract = left.codec_contract.?;
-        const right_contract = right.codec_contract.?;
-        if (!digestEql(left_contract.constructor_ty_digest, right_contract.constructor_ty_digest)) return false;
-        if (!digestEql(left_contract.shape_ty_digest, right_contract.shape_ty_digest)) return false;
-        if (left_contract.shape_ty != right_contract.shape_ty) {
-            self.countExactTypeCheck();
-            if (!try self.types.typeEql(self.names, left_contract.shape_ty, right_contract.shape_ty)) return false;
-        }
-        if (left_contract.constructor_ty == right_contract.constructor_ty) return true;
-        self.countExactTypeCheck();
-        return try self.types.typeEql(
-            self.names,
-            left_contract.constructor_ty,
-            right_contract.constructor_ty,
-        );
     }
 
     fn localViewMatches(
@@ -550,7 +520,7 @@ pub const SpecBuilder = struct {
         record.solved_fn_ty_digest = solved_fn_ty_digest;
         record.status = .ready;
         if (!digestEql(solved_fn_ty_digest, record.identity.request_fn_ty_digest)) {
-            try self.appendAliasEntry(record.identity.callable, record.identity.evidence_digest, record.identity.codec_contract_digest, solved_fn_ty_digest, spec);
+            try self.appendAliasEntry(record.identity.callable, record.identity.evidence_digest, solved_fn_ty_digest, spec);
         }
     }
 
@@ -561,11 +531,10 @@ pub const SpecBuilder = struct {
         self: *SpecBuilder,
         callable: Ast.CallableIdentity,
         evidence_digest: Ast.EvidenceDigest,
-        codec_contract_digest: names.TypeDigest,
         type_digest: names.TypeDigest,
         spec: Ast.SpecId,
     ) std.mem.Allocator.Error!void {
-        const address = SpecLookupAddress.from(callable, evidence_digest, codec_contract_digest, type_digest);
+        const address = SpecLookupAddress.from(callable, evidence_digest, type_digest);
         var existing = self.lookup.get(address);
         while (existing.next()) |entry_spec| if (entry_spec == spec) return;
         try self.lookup.append(self.allocator, address, spec);
@@ -697,7 +666,7 @@ pub const SpecBuilder = struct {
     }
 
     fn recordReachableAt(self: *const SpecBuilder, spec: Ast.SpecId, record: Ast.SpecRecord, digest: names.TypeDigest) bool {
-        const address = SpecLookupAddress.from(record.identity.callable, record.identity.evidence_digest, record.identity.codec_contract_digest, digest);
+        const address = SpecLookupAddress.from(record.identity.callable, record.identity.evidence_digest, digest);
         var entries = self.lookup.get(address);
         while (entries.next()) |entry_spec| if (entry_spec == spec) return true;
         return false;
@@ -705,8 +674,8 @@ pub const SpecBuilder = struct {
 
     fn addressInRecordHistory(record: Ast.SpecRecord, address: SpecLookupAddress) bool {
         const callable = record.identity.callable;
-        if (std.meta.eql(address, SpecLookupAddress.from(callable, record.identity.evidence_digest, record.identity.codec_contract_digest, record.identity.request_fn_ty_digest))) return true;
-        if (record.status == .ready and std.meta.eql(address, SpecLookupAddress.from(callable, record.identity.evidence_digest, record.identity.codec_contract_digest, record.solved_fn_ty_digest))) return true;
+        if (std.meta.eql(address, SpecLookupAddress.from(callable, record.identity.evidence_digest, record.identity.request_fn_ty_digest))) return true;
+        if (record.status == .ready and std.meta.eql(address, SpecLookupAddress.from(callable, record.identity.evidence_digest, record.solved_fn_ty_digest))) return true;
         return false;
     }
 };
@@ -724,21 +693,8 @@ fn localResult(spec: Ast.SpecId, record: *const Ast.SpecRecord, match_ty: Type.T
 fn identityEql(left: Ast.SpecIdentity, right: Ast.SpecIdentity) bool {
     return std.meta.eql(left.callable, right.callable) and
         std.meta.eql(left.evidence_digest, right.evidence_digest) and
-        digestEql(left.codec_contract_digest, right.codec_contract_digest) and
-        std.meta.eql(left.codec_contract, right.codec_contract) and
         digestEql(left.request_fn_ty_digest, right.request_fn_ty_digest) and
         left.request_fn_ty == right.request_fn_ty;
-}
-
-fn codecContractHeaderEql(
-    left: ?Ast.CodecContractIdentity,
-    right: ?Ast.CodecContractIdentity,
-) bool {
-    if ((left == null) != (right == null)) return false;
-    if (left == null) return true;
-    return std.meta.eql(left.?.module, right.?.module) and
-        left.?.derivation == right.?.derivation and
-        left.?.kind == right.?.kind;
 }
 
 fn digestEql(left: names.TypeDigest, right: names.TypeDigest) bool {
@@ -1055,57 +1011,6 @@ test "monotype spec builder uses exact type equality after digest match" {
     builder.validateLookupIntegrity();
 }
 
-test "monotype spec builder uses exact codec contract equality after digest match" {
-    var name_store = names.NameStore.init(std.testing.allocator);
-    defer name_store.deinit();
-
-    var type_store = Type.Store.init(std.testing.allocator);
-    defer type_store.deinit();
-
-    const request_ty = try type_store.add(.zst);
-    const first_grounding_ty = try type_store.add(.{ .primitive = .str });
-    const second_grounding_ty = try type_store.add(.{ .primitive = .u64 });
-    const forced_contract_digest = digestWithFirstByte(9);
-    const forced_grounding_digest = digestWithFirstByte(10);
-
-    var first_identity = testSpecIdentity(request_ty, digestWithFirstByte(2));
-    first_identity.codec_contract_digest = forced_contract_digest;
-    first_identity.codec_contract = .{
-        .module = moduleDigestWithFirstByte(3),
-        .derivation = @fromBackingInt(@intCast(4)),
-        .kind = .encoder,
-        .constructor_ty_digest = forced_grounding_digest,
-        .constructor_ty = first_grounding_ty,
-        .shape_ty_digest = forced_grounding_digest,
-        .shape_ty = first_grounding_ty,
-    };
-    var second_identity = first_identity;
-    second_identity.codec_contract.?.constructor_ty = second_grounding_ty;
-    var third_identity = first_identity;
-    third_identity.codec_contract.?.shape_ty = second_grounding_ty;
-
-    var records = Ast.ProgramList(Ast.SpecRecord, "specs").empty;
-    defer records.deinit(std.testing.allocator);
-
-    var builder = SpecBuilder.init(std.testing.allocator, &name_store, &type_store, &records);
-    defer builder.deinit();
-
-    const first = try builder.reserve(first_identity, testEvidenceView(), @fromBackingInt(@intCast(1)));
-    const second = try builder.reserve(second_identity, testEvidenceView(), @fromBackingInt(@intCast(2)));
-    const third = try builder.reserve(third_identity, testEvidenceView(), @fromBackingInt(@intCast(4)));
-    const repeated_first = try builder.reserve(first_identity, testEvidenceView(), @fromBackingInt(@intCast(3)));
-
-    try std.testing.expect(first.created);
-    try std.testing.expect(second.created);
-    try std.testing.expect(third.created);
-    try std.testing.expect(first.spec != third.spec);
-    try std.testing.expect(!repeated_first.created);
-    try std.testing.expect(first.spec != second.spec);
-    try std.testing.expectEqual(first.spec, repeated_first.spec);
-    try std.testing.expectEqual(@as(usize, 3), builder.records.len());
-    builder.validateLookupIntegrity();
-}
-
 test "monotype spec builder validator catches a hand-corrupted identity" {
     if (comptime !identity_shadow_enabled) return error.SkipZigTest;
 
@@ -1200,8 +1105,6 @@ fn testSpecIdentityWithModuleAndEvidence(
             .template = 1,
         } },
         .evidence_digest = Ast.fnEvidenceDigest(evidence.entries, evidence.frames, evidence.head),
-        .codec_contract_digest = .{},
-        .codec_contract = null,
         .request_fn_ty_digest = request_digest,
         .request_fn_ty = request_fn_ty,
     };

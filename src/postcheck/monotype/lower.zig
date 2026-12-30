@@ -4626,22 +4626,6 @@ fn optionalTypeDigestEql(left: ?names.TypeDigest, right: ?names.TypeDigest) bool
     return right == null;
 }
 
-/// Draft specialization identity of a codec-anchored request. The anchored
-/// contract supplies the body's checker-proven codec edges, and static
-/// dispatch for one request type has exactly one resolution, so every contract
-/// that prepared a call at an equal request type supplies equal edges. The
-/// request type, evidence, and lexical context therefore identify the
-/// specialization; which contract or derivation boundary supplied the edges
-/// does not, and only codec kind separates anchored requests.
-fn draftCodecContractSpecializationEql(
-    left: ?DraftCodecContractContext,
-    right: ?DraftCodecContractContext,
-) bool {
-    if ((left == null) != (right == null)) return false;
-    if (left == null) return true;
-    return left.?.anchor.kind == right.?.anchor.kind;
-}
-
 fn evidenceChainRequiresLocalContext(allocator: Allocator, evidence: EvidenceChain) Allocator.Error!bool {
     var frame = evidence;
     while (true) {
@@ -5534,7 +5518,6 @@ const PendingSpecJob = struct {
     fn_ty: Type.TypeId,
     evidence: []const SpecEvidence,
     subst: ?SealedSubstitution,
-    codec_contract: ?SealedCodecContractContext,
     /// Why the body is lowered. The coordinator restates it when it hands the
     /// job to a lane, since an upgrade may arrive while the job is queued.
     demand: Demand = .evaluation,
@@ -6567,20 +6550,6 @@ const DraftGeneratedHelperDefEntry = union(enum) {
         };
     }
 };
-
-fn codecContractIdentityDigest(contract: ?Ast.CodecContractIdentity) names.TypeDigest {
-    const actual = contract orelse return .{};
-    var hasher = TypeDigestHasher.init();
-    hasher.update("roc.monotype.codec_contract.v4");
-    hasher.update(&actual.module.bytes);
-    var integer: [4]u8 = undefined;
-    std.mem.writeInt(u32, &integer, @backingInt(actual.derivation), .little);
-    hasher.update(&integer);
-    hasher.update(&.{@backingInt(actual.kind)});
-    hasher.update(&actual.constructor_ty_digest.bytes);
-    hasher.update(&actual.shape_ty_digest.bytes);
-    return .{ .bytes = hasher.finalResult() };
-}
 
 /// A nominal identity paired with the name domain that owns it.
 const QualifiedTypeDef = struct {
@@ -7686,25 +7655,6 @@ const Builder = struct {
 
     fn specializationTypeDigest(self: *Builder, ty: Type.TypeId) names.TypeDigest {
         return self.specializationTypeDigestIn(&self.program.types, &self.program.names, ty);
-    }
-
-    fn codecContractIdentity(
-        self: *Builder,
-        contract: ?SealedCodecContractContext,
-    ) ?Ast.CodecContractIdentity {
-        const actual = contract orelse return null;
-        return .{
-            .module = .{ .bytes = actual.anchor.view.key.bytes },
-            .derivation = actual.anchor.derivation,
-            .kind = switch (actual.anchor.kind) {
-                .parser => .parser,
-                .encoder => .encoder,
-            },
-            .constructor_ty_digest = self.specializationTypeDigest(actual.constructor_ty),
-            .constructor_ty = actual.constructor_ty,
-            .shape_ty_digest = self.specializationTypeDigest(actual.shape_ty),
-            .shape_ty = actual.shape_ty,
-        };
     }
 
     fn commitInterfaceSummaries(self: *Builder, entries: []const InterfaceSummaryEntry, committed_types: *CommittedGraphTypes) Allocator.Error!void {
@@ -9879,7 +9829,6 @@ const Builder = struct {
         precomputed_request_digest: ?names.TypeDigest,
         retained_topology: ?EvidenceChain,
         body_scheduling: TemplateBodyScheduling,
-        codec_contract: ?SealedCodecContractContext,
         demand: Demand,
     ) Allocator.Error!Ast.DefId {
         var lookup_timing_scope = ProcedureTimingScope.begin(self.timing, .lookup_reservation);
@@ -9915,7 +9864,6 @@ const Builder = struct {
         const spec_identity = self.templateSpecIdentity(
             template_ref,
             evidence_digest,
-            self.codecContractIdentity(codec_contract),
             fn_ty,
             request_digest,
         );
@@ -9967,7 +9915,6 @@ const Builder = struct {
                                 job.evidence,
                                 job.subst,
                                 null,
-                                job.codec_contract,
                             );
                             return existing.def;
                         },
@@ -10048,7 +9995,6 @@ const Builder = struct {
                 identity_evidence,
                 lower_fn_ty,
                 request_digest,
-                self.codecContractIdentity(codec_contract),
                 fn_id,
                 switch (body_scheduling) {
                     .immediate => .lowering,
@@ -10090,7 +10036,6 @@ const Builder = struct {
                     .fn_ty = lower_fn_ty,
                     .evidence = spec_evidence,
                     .subst = subst,
-                    .codec_contract = codec_contract,
                     .demand = demand,
                 };
                 resolution_profile.enter(.discovery_dispatch);
@@ -10130,7 +10075,6 @@ const Builder = struct {
             spec_evidence,
             subst,
             retained_topology,
-            codec_contract,
         );
         return reservation.def;
     }
@@ -10295,7 +10239,6 @@ const Builder = struct {
         spec_evidence: []const SpecEvidence,
         subst: ?SealedSubstitution,
         retained_topology: ?EvidenceChain,
-        codec_contract: ?SealedCodecContractContext,
     ) Allocator.Error!void {
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = view.templates.get(template_ref.template);
@@ -10387,7 +10330,6 @@ const Builder = struct {
             spec_evidence,
             subst,
             retained_topology,
-            codec_contract,
         );
         const draft_end = draft.end(self);
         const sealed = try self.sealActiveBodyDraft(
@@ -11025,7 +10967,6 @@ const Builder = struct {
     /// request and substitution types, evidence, and demand.
     fn adoptEarlySpecJob(self: *Builder, early: *EarlySpecJobs, job: PendingSpecJob, slot: usize) Allocator.Error!?*EarlySpecJob {
         if (early.by_key.count() == 0) return null;
-        if (job.codec_contract != null) return null;
         const subst = job.subst orelse return null;
         const key: EarlySpecKey = .{
             .template_ref = job.template_ref,
@@ -11125,7 +11066,7 @@ const Builder = struct {
     ) Allocator.Error!?*EarlySpecJob {
         const body_draft = &shard.body_draft;
         const spec = &body_draft.sealed_template_specs.items[spec_index];
-        if (spec.state != .deferred or spec.requires_local or spec.local_context_dependent or spec.codec_contract != null) return null;
+        if (spec.state != .deferred or spec.requires_local or spec.local_context_dependent) return null;
         const evidence = spec.evidence orelse return null;
         for (evidence) |entry| if (!specEvidenceSelfContained(entry)) return null;
         const view = self.moduleForDigest(names.procTemplateModuleDigest(spec.template_ref));
@@ -11221,7 +11162,6 @@ const Builder = struct {
                     .fn_ty = request_fn_ty,
                     .evidence = spec_evidence,
                     .subst = request_subst,
-                    .codec_contract = null,
                     .demand = demand,
                 },
                 .view = view,
@@ -11502,7 +11442,6 @@ const Builder = struct {
                 job.evidence,
                 job.subst,
                 null,
-                job.codec_contract,
             );
             self.acceptSpecDispatch(job.dispatch_index);
             return;
@@ -11677,7 +11616,6 @@ const Builder = struct {
             job.evidence,
             job.subst,
             null,
-            job.codec_contract,
         );
         const final_end = final_guard.end(self);
         try self.finalizeBodyDraftGraph(graph, &body_draft, final_guard, final_end);
@@ -11836,7 +11774,6 @@ const Builder = struct {
         spec_evidence: []const SpecEvidence,
         subst: ?SealedSubstitution,
         retained_topology: ?EvidenceChain,
-        codec_contract: ?SealedCodecContractContext,
     ) Allocator.Error!PendingTemplateBody {
         var graph_setup_timing_scope = ProcedureTimingScope.begin(self.timing, .body_graph_setup);
         defer graph_setup_timing_scope.end();
@@ -11875,27 +11812,12 @@ const Builder = struct {
         const graph_fn_ty = try body_ctx.importRequestType(lower_fn_ty);
 
         const root_node = try body_ctx.relateCheckedFunctionToRequest(template.checked_fn_root, graph_fn_ty);
-        const draft_codec_contract: ?DraftCodecContractContext = if (codec_contract) |contract| .{
-            .anchor = contract.anchor,
-            .constructor_node = try body_ctx.activeNodeFromType(
-                try body_ctx.importRequestType(contract.constructor_ty),
-            ),
-            .shape_node = try body_ctx.activeNodeFromType(try body_ctx.importRequestType(contract.shape_ty)),
-        } else null;
-        if (draft_codec_contract) |contract| {
-            try body_ctx.instantiateCodecContractAtCall(
-                contract.anchor,
-                contract.constructor_node,
-                contract.shape_node,
-            );
-        }
         self.active_template_root = .{
             .graph = graph,
             .family = DraftTemplateFamilyAddress.init(template_ref, source_fn_key),
             .evidence = body_ctx.evidence.vector,
             .subst = body_ctx.evidence.subst,
             .request_fn_node = root_node,
-            .codec_contract = draft_codec_contract,
             .fn_id = reservation.fn_id,
             .reserved_fn_ty = fn_template.mono_fn_ty,
         };
@@ -11971,15 +11893,9 @@ const Builder = struct {
         raw_request_fn_node: NodeId,
         partial_edge: EdgeEvidence,
         request_edge: DraftRequestEdge,
-        codec_contract_selection: CodecContractSelection,
     ) Allocator.Error!DraftFnSlot {
         self.count("template_requests");
         const request_fn_node = try source_ctx.graph.functionRequestRoot(raw_request_fn_node);
-        const codec_contract: ?DraftCodecContractContext = switch (codec_contract_selection) {
-            .inherit => source_ctx.activeCodecContractContext(),
-            .independent => null,
-            .anchored => |anchor| source_ctx.activeCodecContractContextForAnchor(anchor),
-        };
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = view.templates.get(template_ref.template);
         // The template's own type, whichever module requests it first: a
@@ -12011,11 +11927,7 @@ const Builder = struct {
         if (self.active_template_root) |active_root| {
             if (active_root.graph == source_ctx.graph and
                 active_root.family.sameRecursiveCallable(family) and
-                (try specEvidenceVectorEql(self.allocator, active_root.evidence, evidence)) and
-                draftCodecContractSpecializationEql(
-                    active_root.codec_contract,
-                    codec_contract,
-                ))
+                (try specEvidenceVectorEql(self.allocator, active_root.evidence, evidence)))
             {
                 const exact_interface = (try source_ctx.graph.sameFunctionInterface(
                     active_root.request_fn_node,
@@ -12050,8 +11962,7 @@ const Builder = struct {
         // first use (`localProcContextId`).
         const structural_lexical_dependent = template.target != .hosted and
             (source_ctx.visible_local_method_contexts != 0 or source_ctx.restored_local_proc_scope != null) and
-            (try specEvidenceContainsStructural(self.allocator, evidence) or
-                (codec_contract != null and source_ctx.activeCodecContractContainsLocalTarget()));
+            try specEvidenceContainsStructural(self.allocator, evidence);
         const lexical_context_key: ?names.TypeDigest = if (structural_lexical_dependent)
             try source_ctx.templateLexicalContextKey()
         else
@@ -12104,7 +12015,6 @@ const Builder = struct {
                         const spec = &source_ctx.draft.template_specs.items[raw_spec];
                         // Cheapest comparisons first; all four are pure.
                         if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                         if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
                         if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
                         const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
@@ -12135,7 +12045,6 @@ const Builder = struct {
                         if (seen.found_existing) continue;
                         const spec = &source_ctx.draft.template_specs.items[raw_spec];
                         if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                         if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
                         if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
                         const exact_interface = (try source_ctx.graph.sameFunctionInterface(
@@ -12178,7 +12087,6 @@ const Builder = struct {
                         // root; exact interface, evidence, and lexical context prove
                         // that they refer to the same active specialization.
                         if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                         if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
                         if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
                         const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
@@ -12302,7 +12210,6 @@ const Builder = struct {
             .lexical_owner = lexical_owner,
             .lexical = lexical,
             .lexical_context_key = lexical_context_key,
-            .codec_contract = codec_contract,
             .fn_id = fn_id,
             .demand = source_ctx.draft.currentDemand(),
         });
@@ -12356,39 +12263,25 @@ const Builder = struct {
             try relateFunctionRequestInterface(source_ctx.graph, root_node, request_fn_node);
             break :blk root_node;
         } else try relateRootToRequest(source_ctx.graph, view, template.checked_fn_root, root_node, request_fn_node);
-        if (codec_contract) |contract| {
-            try body_ctx.instantiateCodecContractAtCall(
-                contract.anchor,
-                contract.constructor_node,
-                contract.shape_node,
-            );
-        }
         if (!local_context_dependent) {
             // A deferred body lowers in its own specialization, so only an
-            // open interface needs the template's relations applied here. A
-            // codec contract instantiated into this body above is part of
-            // those relations' input, so they run in this body.
+            // open interface needs the template's relations applied here.
             if (!try templateInterfaceIsClosed(view, &template) and templateHasInterfaceRelations(view, &template)) {
-                if (codec_contract == null) {
-                    // The relations are the checked root's, so a request at a
-                    // wider result row asks about them at the root's own.
-                    const interface_request = if (specialized_node == root_node) request_fn_node else try source_ctx.graph.newNode(.{ .func = .{
-                        .args = try source_ctx.graph.arena().dupe(NodeId, (try source_ctx.graph.functionNodes(request_fn_node)).args),
-                        .ret = (try source_ctx.graph.functionNodes(root_node)).ret,
-                    } });
-                    if (try source_ctx.applyTemplateInterfaceRelations(
-                        template_ref,
-                        view,
-                        template,
-                        stored_evidence,
-                        edge,
-                        interface_request,
-                        &source_ctx.draft.interface_replay,
-                    )) |expansion| try source_ctx.runInterfaceRelationFrames(.{ .expansion = expansion });
-                } else {
-                    try body_ctx.instantiateTemplateDispatchRelations(template, null);
-                    try body_ctx.applyCheckedTemplateInterfaceRelations(template, root_node);
-                }
+                // The relations are the checked root's, so a request at a
+                // wider result row asks about them at the root's own.
+                const interface_request = if (specialized_node == root_node) request_fn_node else try source_ctx.graph.newNode(.{ .func = .{
+                    .args = try source_ctx.graph.arena().dupe(NodeId, (try source_ctx.graph.functionNodes(request_fn_node)).args),
+                    .ret = (try source_ctx.graph.functionNodes(root_node)).ret,
+                } });
+                if (try source_ctx.applyTemplateInterfaceRelations(
+                    template_ref,
+                    view,
+                    template,
+                    stored_evidence,
+                    edge,
+                    interface_request,
+                    &source_ctx.draft.interface_replay,
+                )) |expansion| try source_ctx.runInterfaceRelationFrames(.{ .expansion = expansion });
             }
             return .{ .local = .{ .draft = fn_id } };
         }
@@ -12574,13 +12467,6 @@ const Builder = struct {
         try constrainDeferredTemplateTypeArguments(source_ctx.graph, root_node, public_request);
         const specialized_node = try functionAtRequestResult(source_ctx.graph, view, template.checked_fn_root, root_node, spec.request_fn_node, .construction);
         try relateConstructionFunctionRequestInterface(source_ctx.graph, specialized_node, spec.request_fn_node);
-        if (spec.codec_contract) |contract| {
-            try body_ctx.instantiateCodecContractAtCall(
-                contract.anchor,
-                contract.constructor_node,
-                contract.shape_node,
-            );
-        }
         try body_ctx.instantiateTemplateDispatchRelations(template, null);
         try body_ctx.applyCheckedTemplateInterfaceRelations(template, root_node);
         body_ctx.owner_context_fn_key = spec.source_fn_key;
@@ -12699,7 +12585,6 @@ const Builder = struct {
         evidence: StoredConstFnEvidence,
         request_fn_ty: Type.TypeId,
         request_fn_ty_digest: names.TypeDigest,
-        codec_contract: ?Ast.CodecContractIdentity,
         fn_id: Ast.FnId,
         status: Ast.SpecStatus,
     ) Allocator.Error!Ast.SpecId {
@@ -12708,7 +12593,6 @@ const Builder = struct {
             self.templateSpecIdentity(
                 template_ref,
                 evidence_digest,
-                codec_contract,
                 request_fn_ty,
                 request_fn_ty_digest,
             ),
@@ -12725,14 +12609,13 @@ const Builder = struct {
         evidence: StoredConstFnEvidence,
         program_span: ?specialize.ProgramEvidenceSpan,
         capture_abi_digest: names.TypeDigest,
-        codec_contract: ?Ast.CodecContractIdentity,
         request_fn_ty: Type.TypeId,
         request_fn_ty_digest: names.TypeDigest,
         fn_id: Ast.FnId,
     ) Allocator.Error!Ast.SpecId {
         const evidence_digest = evidence.digest;
         return try self.addSpecRecord(
-            self.nestedSpecIdentity(nested, evidence_digest, capture_abi_digest, codec_contract, request_fn_ty, request_fn_ty_digest),
+            self.nestedSpecIdentity(nested, evidence_digest, capture_abi_digest, request_fn_ty, request_fn_ty_digest),
             evidence,
             program_span,
             fn_id,
@@ -13745,7 +13628,6 @@ const Builder = struct {
         self: *Builder,
         template_ref: names.ProcTemplate,
         evidence_digest: Ast.EvidenceDigest,
-        codec_contract: ?Ast.CodecContractIdentity,
         request_fn_ty: Type.TypeId,
         request_fn_ty_digest: names.TypeDigest,
     ) Ast.SpecIdentity {
@@ -13757,8 +13639,6 @@ const Builder = struct {
                 .template = @backingInt(template_ref.template),
             } },
             .evidence_digest = evidence_digest,
-            .codec_contract_digest = codecContractIdentityDigest(codec_contract),
-            .codec_contract = codec_contract,
             .request_fn_ty_digest = request_fn_ty_digest,
             .request_fn_ty = request_fn_ty,
         };
@@ -13769,7 +13649,6 @@ const Builder = struct {
         nested: Ast.NestedFn,
         evidence_digest: Ast.EvidenceDigest,
         capture_abi_digest: names.TypeDigest,
-        codec_contract: ?Ast.CodecContractIdentity,
         request_fn_ty: Type.TypeId,
         request_fn_ty_digest: names.TypeDigest,
     ) Ast.SpecIdentity {
@@ -13788,8 +13667,6 @@ const Builder = struct {
                 .default_root_module = nested.default_root,
             } },
             .evidence_digest = evidence_digest,
-            .codec_contract_digest = codecContractIdentityDigest(codec_contract),
-            .codec_contract = codec_contract,
             .request_fn_ty_digest = request_fn_ty_digest,
             .request_fn_ty = request_fn_ty,
         };
@@ -14694,7 +14571,6 @@ const Builder = struct {
         requested_evidence: EvidenceChain,
         owned_scope: ?checked.DispatchScopeId,
         recursive_reference: bool,
-        codec_contract_selection: CodecContractSelection,
     ) Allocator.Error!DraftFnTarget {
         var draft = switch (try self.beginDraftNested(
             source_ctx,
@@ -14708,7 +14584,6 @@ const Builder = struct {
             requested_evidence,
             owned_scope,
             recursive_reference,
-            codec_contract_selection,
         )) {
             .hit => |target| return target,
             .lowering => |lowering| lowering,
@@ -14738,7 +14613,6 @@ const Builder = struct {
         unresolved_evidence: EvidenceChain,
         owned_scope: ?checked.DispatchScopeId,
         recursive_reference: bool,
-        codec_contract_selection: CodecContractSelection,
     ) Allocator.Error!DraftNestedBegin {
         self.count("nested_requests");
         // A nested procedure body lowers in this draft, under whatever demand
@@ -14749,11 +14623,6 @@ const Builder = struct {
         }
         const request_fn_node = try source_ctx.graph.functionRequestRoot(raw_request_fn_node);
         const requested_evidence = try source_ctx.resolveOwnScopeCallableEvidence(nested, unresolved_evidence, request_fn_node);
-        const codec_contract: ?DraftCodecContractContext = switch (codec_contract_selection) {
-            .inherit => source_ctx.activeCodecContractContext(),
-            .independent => null,
-            .anchored => |anchor| source_ctx.activeCodecContractContextForAnchor(anchor),
-        };
         const family = DraftNestedFamilyAddress.init(nested, source_fn_key);
         self.countBodyDiagnostic("nested_lookup_probes");
         const family_exists = source_ctx.draft.nested_spec_families.contains(family);
@@ -14796,7 +14665,6 @@ const Builder = struct {
                     self.countBodyDiagnostic("nested_lookup_probes");
                     const spec = &source_ctx.draft.nested_specs.items[raw_spec];
                     if (!try evidenceChainEql(self.allocator, spec.evidence, requested_evidence)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                     if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
                     if (!std.meta.eql(spec.lexical_owner, source_ctx.draft.current_owner)) continue;
                     if (!nestedSpecReusableAt(source_ctx.draft, spec, request_owner)) continue;
@@ -14818,7 +14686,6 @@ const Builder = struct {
                         if (spec.state != .lowered) continue;
                         if (spec.request_fn_ty != .none) continue;
                         if (!try evidenceChainEql(self.allocator, spec.evidence, requested_evidence)) continue;
-                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                         if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
                         if (!std.meta.eql(spec.lexical_owner, source_ctx.draft.current_owner)) continue;
                         if (!nestedSpecReusableAt(source_ctx.draft, spec, request_owner)) continue;
@@ -14851,7 +14718,6 @@ const Builder = struct {
                             const spec = &source_ctx.draft.nested_specs.items[raw_spec];
                             if (spec.request_fn_ty != .none) continue;
                             if (!try evidenceChainEql(self.allocator, spec.evidence, requested_evidence)) continue;
-                            if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                             if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
                             if (!std.meta.eql(spec.lexical_owner, source_ctx.draft.current_owner)) continue;
                             if (!nestedSpecReusableAt(source_ctx.draft, spec, request_owner)) continue;
@@ -14910,7 +14776,6 @@ const Builder = struct {
                 if (!try evidenceChainEql(self.allocator, spec.evidence, requested_evidence)) continue;
                 if (!substitutionsShareClasses(source_ctx.graph, spec.evidence.subst, requested_evidence.subst)) continue;
                 if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
-                if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                 if (!try recursiveRequestJoins(source_ctx.graph, spec.request_fn_node, request_fn_node)) continue;
                 if (!selection.add(raw_spec, false)) {
                     Common.invariant("checked recursive nested reference matched more than one in-progress specialization on its ownership chain");
@@ -14931,7 +14796,6 @@ const Builder = struct {
                 if (!try evidenceChainEql(self.allocator, spec.evidence, requested_evidence)) continue;
                 if (!substitutionsShareClasses(source_ctx.graph, spec.evidence.subst, requested_evidence.subst)) continue;
                 if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
-                if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                 if (!source_ctx.draft.ownerDescendsFromDraftFn(request_owner, spec.fn_id)) continue;
                 if (!try recursiveRequestJoins(source_ctx.graph, spec.request_fn_node, request_fn_node)) continue;
                 const raw_spec: u32 = @intCast(raw_spec_usize);
@@ -15016,7 +14880,6 @@ const Builder = struct {
             .demand_start = @intCast(source_ctx.draft.runtime_value_demands.items.len),
             .demand_frame_floor = source_ctx.runtime_demand_guard_frames,
             .capture_entry_guards = try source_ctx.graph.arena().dupe(NodeId, capture_entry_guards),
-            .codec_contract = codec_contract,
             .lexical_owner = source_ctx.draft.current_owner,
             .requires_local = try evidenceChainRequiresLocalContext(self.allocator, requested_evidence),
             .local_context_dependent = try evidenceChainRequiresLocalContext(self.allocator, requested_evidence),
@@ -15057,18 +14920,11 @@ const Builder = struct {
         nested_ctx.* = try source_ctx.nestedInstantiationContext(source_fn_key, requested_evidence, &.{});
         nested_ctx.in_deferred_body = true;
         errdefer nested_ctx.deinit();
-        if (codec_contract) |contract| {
-            try nested_ctx.instantiateCodecContractAtCall(
-                contract.anchor,
-                contract.constructor_node,
-                contract.shape_node,
-            );
-        }
         // A request whose class already holds this function's pure instance
         // under the nested evidence is the nested body's instance itself:
         // instantiating the checked function afresh and relating it to the
         // request would add nothing to the request's class.
-        const reuses_request = owned_scope == null and codec_contract == null and
+        const reuses_request = owned_scope == null and
             !try nested_ctx.graph.containsGeneratedPrivate(request_fn_node) and
             nested_ctx.holdsPureInstance(source_fn_ty, request_fn_node);
         const root_node = if (reuses_request) blk: {
@@ -15280,22 +15136,6 @@ const Builder = struct {
     fn draftSpecIdentityEql(self: *Builder, left: Ast.SpecIdentity, right: Ast.SpecIdentity) Allocator.Error!bool {
         if (!std.meta.eql(left.callable, right.callable)) return false;
         if (!std.meta.eql(left.evidence_digest, right.evidence_digest)) return false;
-        if (!std.mem.eql(u8, left.codec_contract_digest.bytes[0..], right.codec_contract_digest.bytes[0..])) return false;
-        if ((left.codec_contract == null) != (right.codec_contract == null)) return false;
-        if (left.codec_contract) |left_contract| {
-            const right_contract = right.codec_contract.?;
-            if (!std.meta.eql(left_contract.module, right_contract.module) or
-                left_contract.derivation != right_contract.derivation or
-                left_contract.kind != right_contract.kind or
-                !std.meta.eql(left_contract.constructor_ty_digest, right_contract.constructor_ty_digest) or
-                !std.meta.eql(left_contract.shape_ty_digest, right_contract.shape_ty_digest) or
-                !try self.program.types.typeEql(&self.program.names, left_contract.shape_ty, right_contract.shape_ty) or
-                !try self.program.types.typeEql(
-                    &self.program.names,
-                    left_contract.constructor_ty,
-                    right_contract.constructor_ty,
-                )) return false;
-        }
         if (!std.mem.eql(u8, left.request_fn_ty_digest.bytes[0..], right.request_fn_ty_digest.bytes[0..])) return false;
         return try self.program.types.typeEql(&self.program.names, left.request_fn_ty, right.request_fn_ty);
     }
@@ -16125,7 +15965,6 @@ const Builder = struct {
         const right_spec = &body_draft.template_specs.items[right_index];
         if (!std.meta.eql(left_spec.template_ref, right_spec.template_ref)) return false;
         if (!optionalTypeDigestEql(left_spec.lexical_context_key, right_spec.lexical_context_key)) return false;
-        if (!draftCodecContractSpecializationEql(left_spec.codec_contract, right_spec.codec_contract)) return false;
         if (!try specEvidenceVectorEql(self.allocator, left_spec.evidence, right_spec.evidence)) return false;
         return try sealer.sealNode(left_spec.request_fn_node) == try sealer.sealNode(right_spec.request_fn_node);
     }
@@ -16216,7 +16055,6 @@ const Builder = struct {
         coordinator_fn_ty: Type.TypeId,
         coordinator_subst: SealedSubstitution,
         body_scheduling: TemplateBodyScheduling,
-        codec_contract: ?SealedCodecContractContext,
         demand: Demand,
     ) Allocator.Error!ResolvedTemplateSpec {
         const evidence = if (@TypeOf(spec.evidence) == ?[]const SpecEvidence)
@@ -16230,7 +16068,7 @@ const Builder = struct {
         // identity is its template, its evidence, and its types alone, is
         // shaped by demand.
         const shaped: ?ShapedRequest = if (!spec.value_used and !spec.requires_local and
-            !spec.local_context_dependent and codec_contract == null)
+            !spec.local_context_dependent)
             try self.demandShapedRequest(&self.program.types, &self.program.names, spec.template_ref, coordinator_fn_ty, coordinator_subst)
         else
             null;
@@ -16242,7 +16080,6 @@ const Builder = struct {
         const identity = self.templateSpecIdentity(
             spec.template_ref,
             draft_fn.source.evidence_digest,
-            self.codecContractIdentity(codec_contract),
             request_fn_ty,
             request_digest,
         );
@@ -16268,7 +16105,6 @@ const Builder = struct {
                 request_digest,
                 null,
                 body_scheduling,
-                codec_contract,
                 demand,
             );
             break :blk .{ .local = self.defFnId(def) };
@@ -16408,7 +16244,6 @@ const Builder = struct {
         coordinator_fn_ty: Type.TypeId,
         coordinator_subst: SealedSubstitution,
         body_scheduling: TemplateBodyScheduling,
-        codec_contract: ?SealedCodecContractContext,
         demand: Demand,
     ) Allocator.Error!void {
         if (spec_index >= body_draft.sealed_template_specs.items.len) {
@@ -16423,7 +16258,6 @@ const Builder = struct {
             coordinator_fn_ty,
             coordinator_subst,
             body_scheduling,
-            codec_contract,
             demand,
         );
         body_draft.sealed_template_specs.items[spec_index].resolved_slot = resolved.slot;
@@ -16457,25 +16291,6 @@ const Builder = struct {
             const draft_fn_ty = spec.request_fn_ty;
             const coordinator_fn_ty = try committed_types.commitType(draft_fn_ty);
             const coordinator_subst = try self.commitSealedSubstitution(committed_types, spec.subst);
-            const codec_contract: ?SealedCodecContractContext = if (spec.codec_contract) |contract| blk: {
-                var anchor = contract.anchor;
-                if (anchor.forwarded.refs.len != 0 or anchor.forwarded.evidence.len != 0) {
-                    const arena = self.evidence_arena.allocator();
-                    const vector = try arena.create(ForwardedCodecVector);
-                    vector.* = .{
-                        .refs = try arena.dupe(u32, anchor.forwarded.refs),
-                        .evidence = try arena.dupe(SpecEvidence, anchor.forwarded.evidence),
-                    };
-                    anchor.forwarded = vector;
-                }
-                break :blk .{
-                    .anchor = anchor,
-                    .constructor_ty = try committed_types.commitType(
-                        contract.constructor_ty,
-                    ),
-                    .shape_ty = try committed_types.commitType(contract.shape_ty),
-                };
-            } else null;
             // Seal-time requests are symbolic: they reserve the callee's id
             // for call-site patching and queue the body for the wave drain.
             try self.resolveSealedTemplateSpecAtType(
@@ -16485,7 +16300,6 @@ const Builder = struct {
                 coordinator_fn_ty,
                 coordinator_subst,
                 .queued,
-                codec_contract,
                 demand,
             );
             switch (body_draft.sealed_template_specs.items[spec_index].resolved_slot.?) {
@@ -16583,28 +16397,6 @@ const Builder = struct {
         defer self.allocator.free(solved_fn_tys);
         for (body_draft.sealed_template_specs.items) |*spec| {
             spec.committed_request_fn_ty = .some(try committed_types.commitType(spec.request_fn_ty));
-            spec.committed_codec_contract = if (spec.codec_contract) |contract|
-                .of(self.codecContractIdentity(.{
-                    .anchor = contract.anchor,
-                    .constructor_ty = try committed_types.commitType(
-                        contract.constructor_ty,
-                    ),
-                    .shape_ty = try committed_types.commitType(contract.shape_ty),
-                }))
-            else
-                .none;
-        }
-        for (body_draft.sealed_nested_specs.items) |*spec| {
-            spec.sealed_codec_contract = if (spec.codec_contract) |contract|
-                self.codecContractIdentity(.{
-                    .anchor = contract.anchor,
-                    .constructor_ty = try committed_types.commitType(
-                        contract.constructor_ty,
-                    ),
-                    .shape_ty = try committed_types.commitType(contract.shape_ty),
-                })
-            else
-                null;
         }
 
         // These sealed tables no longer change during commit. Index their
@@ -16659,7 +16451,6 @@ const Builder = struct {
                     identity = self.templateSpecIdentity(
                         spec.template_ref,
                         sealed_template.evidence_digest,
-                        spec.committed_codec_contract.get(),
                         request_fn_ty,
                         request_digest,
                     );
@@ -16675,7 +16466,6 @@ const Builder = struct {
                             spec.nested,
                             sealed_template.evidence_digest,
                             spec.capture_abi_digest,
-                            spec.sealed_codec_contract,
                             fn_ty,
                             solved_digest,
                         );
@@ -16937,11 +16727,6 @@ const Builder = struct {
                 .source_fn_key = spec.source_fn_key,
                 .request_fn_ty = request_ty,
                 .evidence = if (spec.local_context_dependent and spec.state == .lowered) null else spec.evidence,
-                .codec_contract = if (spec.codec_contract) |contract| .{
-                    .anchor = contract.anchor,
-                    .constructor_ty = try sealer.sealNode(contract.constructor_node),
-                    .shape_ty = try sealer.sealNode(contract.shape_node),
-                } else null,
                 .requires_local = spec.requires_local,
                 .local_context_dependent = spec.local_context_dependent,
                 .lexical_owner = spec.lexical_owner,
@@ -16967,11 +16752,6 @@ const Builder = struct {
                     sealer,
                     spec.capture_entry_guards,
                 ),
-                .codec_contract = if (spec.codec_contract) |contract| .{
-                    .anchor = contract.anchor,
-                    .constructor_ty = try sealer.sealNode(contract.constructor_node),
-                    .shape_ty = try sealer.sealNode(contract.shape_node),
-                } else null,
                 .lexical_owner = spec.lexical_owner,
                 .requires_local = spec.requires_local,
                 .local_context_dependent = spec.local_context_dependent,
@@ -17267,7 +17047,6 @@ const Builder = struct {
             const identity = self.templateSpecIdentity(
                 spec.template_ref,
                 fn_template.evidence_digest,
-                spec.committed_codec_contract.get(),
                 request_fn_ty,
                 request_digest,
             );
@@ -17292,7 +17071,6 @@ const Builder = struct {
                 evidence,
                 request_fn_ty,
                 request_digest,
-                spec.committed_codec_contract.get(),
                 fn_id,
                 .lowering,
             );
@@ -17327,7 +17105,7 @@ const Builder = struct {
             var view = specializationEvidenceView(evidence);
             view.program_span = program_span;
             if (try self.spec_store.findLocal(
-                self.nestedSpecIdentity(spec.nested, fn_template.evidence_digest, capture_abi_digest, spec.sealed_codec_contract, fn_ty, digest),
+                self.nestedSpecIdentity(spec.nested, fn_template.evidence_digest, capture_abi_digest, fn_ty, digest),
                 view,
             )) |_| continue;
             const spec_id = try self.addNestedSpecRecord(
@@ -17335,7 +17113,6 @@ const Builder = struct {
                 evidence,
                 program_span,
                 capture_abi_digest,
-                spec.sealed_codec_contract,
                 fn_ty,
                 digest,
                 fn_id,
@@ -18718,7 +18495,6 @@ const ActiveTemplateRoot = struct {
     evidence: []const SpecEvidence,
     subst: SpecSubstitution,
     request_fn_node: NodeId,
-    codec_contract: ?DraftCodecContractContext,
     fn_id: Ast.FnId,
     /// Immutable reservation signature supplied by the job. Workers never
     /// read the coordinator's mutable function row for recursive references.
@@ -19002,7 +18778,6 @@ const DraftTemplateSpec = struct {
     lexical_owner: ?DraftOwner = null,
     lexical: ?DraftCodecLexicalContext = null,
     lexical_context_key: ?names.TypeDigest = null,
-    codec_contract: ?DraftCodecContractContext = null,
     fn_id: DraftFnId,
     /// Top-level body definition for an eagerly lowered context-free template.
     /// Lexically dependent procedures remain in `nested_defs` instead.
@@ -19037,7 +18812,6 @@ const SealedTemplateSpec = struct {
     evidence: ?[]const SpecEvidence,
     /// The request's substitution sealed in the shard's store epoch.
     subst: SealedSubstitution,
-    codec_contract: ?SealedCodecContractContext,
     requires_local: bool,
     local_context_dependent: bool,
     lexical_owner: ?DraftOwner,
@@ -19045,7 +18819,6 @@ const SealedTemplateSpec = struct {
     def_id: collections.OptionalId(DraftDefId),
     resolved_slot: ?Ast.FnSlot,
     committed_request_fn_ty: OptionalTypeId = .none,
-    committed_codec_contract: Ast.OptionalCodecContractIdentity = .none,
     demand: Demand = .evaluation,
     /// Whether the resolved specialization is this request shaped by its
     /// template's demand, so every call to it is demand-shaped.
@@ -19437,52 +19210,10 @@ const CodecKind = enum {
     encoder,
 };
 
-/// Whether a callee needs the enclosing generated-codec contract to lower
-/// intrinsics such as `ParseTagUnionSpec.parse`. Ordinary calls inherit their
-/// lexical contract; format methods using ordinary values and writer arguments
-/// specialize only by their own interface and evidence.
-const CodecContractSelection = union(enum) {
-    inherit,
-    independent,
-    anchored: CheckedCodecContractAnchor,
-};
-
-/// Durable checker-owned grounding for a codec method body. The selected call
-/// links that procedure's checked callable type to the complete generated-codec
-/// contract that justified calling it.
-const CheckedCodecContractAnchor = struct {
+/// The generated-codec contract a prepared format call belongs to.
+const CheckedCodecContractRef = struct {
     view: ModuleView,
     derivation: static_dispatch.GeneratedCodecDerivationId,
-    call_index: u32,
-    kind: CodecKind,
-    /// The forwarded evidence the contract was instantiated with. It adds
-    /// nothing to the anchor's identity: each forwarded call's subject is part
-    /// of the boundary shape type, and its format, state and error types are
-    /// parts of the constructor type, both of which the identity holds. A type
-    /// has one method of a name (a body-local type's identity includes the
-    /// enclosing variables its methods read, design.md "Body-Local Type
-    /// Context"), and structural derivations at one type are equivalent
-    /// contracts (`codec_identity`), so equal types select equal evidence.
-    forwarded: *const ForwardedCodecVector = &no_forwarded_codec_calls,
-};
-
-/// Graph-local specialization context for a procedure body reached from a
-/// generated codec call. The constructor and public shape carry the complete
-/// producer-authored contract component bindings, including components that
-/// the grounding format call's own type does not mention. The public shape
-/// retains its nominal boundary when the constructor uses the body shape.
-const DraftCodecContractContext = struct {
-    anchor: CheckedCodecContractAnchor,
-    constructor_node: NodeId,
-    shape_node: NodeId,
-};
-
-/// Durable form of `DraftCodecContractContext` used after the requesting
-/// graph's single sealing boundary and by queued specialization jobs.
-const SealedCodecContractContext = struct {
-    anchor: CheckedCodecContractAnchor,
-    constructor_ty: Type.TypeId,
-    shape_ty: Type.TypeId,
 };
 
 const CodecContractBoundary = struct {
@@ -19528,9 +19259,6 @@ const ActiveCodecContract = struct {
     calls_start: usize,
     calls_len: usize,
     method_call_slots: []CodecMethodCallSlot,
-    grounding_call_index: ?u32,
-    constructor_node: NodeId,
-    shape_node: NodeId,
 };
 
 /// Graph-native snapshot of an already-instantiated checker contract. Deferred
@@ -19544,9 +19272,6 @@ const RetainedCodecContract = struct {
     forwarded: *const ForwardedCodecVector,
     calls: []const InstantiatedGeneratedCodecCall,
     method_call_slots: []const CodecMethodCallSlot,
-    grounding_call_index: ?u32,
-    constructor_node: NodeId,
-    shape_node: NodeId,
 
     fn deinit(self: RetainedCodecContract, allocator: Allocator) void {
         allocator.free(self.calls);
@@ -20629,7 +20354,6 @@ const DraftNestedSpec = struct {
     demand_end: u32 = 0,
     demand_frame_floor: RuntimeDemandGuardFrameStack = .{},
     capture_entry_guards: []const NodeId,
-    codec_contract: ?DraftCodecContractContext = null,
     lexical_owner: DraftOwner,
     requires_local: bool,
     local_context_dependent: bool,
@@ -20657,8 +20381,6 @@ const SealedNestedSpec = struct {
     source_fn_key: names.TypeDigest,
     request_fn_ty: Type.TypeId,
     capture_abi_digest: names.TypeDigest,
-    codec_contract: ?SealedCodecContractContext,
-    sealed_codec_contract: ?Ast.CodecContractIdentity = null,
     lexical_owner: DraftOwner,
     requires_local: bool,
     local_context_dependent: bool,
@@ -22382,16 +22104,6 @@ const BodyDraftStore = struct {
                 .checked_error => {},
                 .ty => |ty| try tys.append(allocator, ty),
             };
-            if (spec.codec_contract) |contract| {
-                try tys.append(allocator, contract.constructor_ty);
-                try tys.append(allocator, contract.shape_ty);
-            }
-        }
-        for (self.sealed_nested_specs.items) |spec| {
-            if (spec.codec_contract) |contract| {
-                try tys.append(allocator, contract.constructor_ty);
-                try tys.append(allocator, contract.shape_ty);
-            }
         }
         for (self.static_data_requests.items) |request| {
             try tys.append(allocator, request.ty.committedSealed());
@@ -29441,25 +29153,6 @@ const BodyContext = struct {
         self.frozen_field_defaults = parent.frozen_field_defaults;
     }
 
-    fn inheritActiveCodecContract(self: *BodyContext, parent: *const BodyContext) Allocator.Error!void {
-        const active = parent.active_codec_contract orelse return;
-        const calls = parent.activeCodecCalls();
-        try self.instantiated_codec_calls.appendSlice(self.allocator, calls);
-        self.active_codec_contract = .{
-            .view = active.view,
-            .derivation = active.derivation,
-            .kind = active.kind,
-            .evidence = active.evidence,
-            .forwarded = active.forwarded,
-            .calls_start = 0,
-            .calls_len = calls.len,
-            .method_call_slots = try self.graph.arena().dupe(CodecMethodCallSlot, active.method_call_slots),
-            .grounding_call_index = active.grounding_call_index,
-            .constructor_node = active.constructor_node,
-            .shape_node = active.shape_node,
-        };
-    }
-
     const CallableBodyDemandScope = struct {
         ctx: *BodyContext,
         previous_frames: RuntimeDemandGuardFrameStack,
@@ -29835,7 +29528,6 @@ const BodyContext = struct {
         };
         errdefer out.deinit();
         out.inheritFrozenEmissionContext(self);
-        try out.inheritActiveCodecContract(self);
         if (self.loop_contexts.items.len != 0) {
             try out.loop_contexts.appendSlice(out.allocator, self.loop_contexts.items);
         }
@@ -35514,7 +35206,6 @@ const BodyContext = struct {
                     nested_evidence.chain,
                     nested_evidence.owned_scope,
                     false,
-                    .inherit,
                 )) {
                     .hit => |target| return self.finishNestedFnValue(task, target),
                     .lowering => |lowering| task.draft = lowering,
@@ -42178,7 +41869,6 @@ const BodyContext = struct {
                 callable_node,
                 edge,
                 .instantiation,
-                .inherit,
             );
             const draft_spec: ?u32 = switch (created.local) {
                 .draft => |draft_fn| self.draft.template_spec_by_fn.get(draft_fn) orelse
@@ -43683,7 +43373,6 @@ const BodyContext = struct {
                         request_fn_node,
                         try self.evidenceForUseSiteAtNode(record.lookupExpr(), request_fn_node),
                         record.recursive_reference,
-                        .inherit,
                     );
                     const fn_node = try self.draftFnSlotTypeNode(.{ .local = fn_id });
                     return loweredExprStep(try self.addExprWithTypeCell(
@@ -50639,7 +50328,6 @@ const BodyContext = struct {
                     request_fn_node,
                     try self.evidenceForUseSiteAtNode(record.expr, request_fn_node),
                     record.recursive_reference,
-                    .inherit,
                 ) },
             .top_level_proc,
             .imported_proc,
@@ -50833,7 +50521,6 @@ const BodyContext = struct {
             request_fn_node,
             edge,
             if (recursive_reference) .recursive_reference else .instantiation,
-            .inherit,
         );
     }
 
@@ -50847,7 +50534,6 @@ const BodyContext = struct {
         request_fn_node: NodeId,
         edge: EdgeEvidence,
         recursive_reference: bool,
-        codec_contract_selection: CodecContractSelection,
     ) Allocator.Error!DraftFnTarget {
         const context = self.validateLocalProcContext(
             context_id,
@@ -50919,7 +50605,6 @@ const BodyContext = struct {
             requested_evidence,
             local.dispatch_scope,
             recursive_reference,
-            codec_contract_selection,
         );
     }
 
@@ -51637,7 +51322,6 @@ const BodyContext = struct {
                     request_fn_node,
                     try self.evidenceForUseSiteAtNode(record.lookupExpr(), request_fn_node),
                     record.recursive_reference,
-                    .inherit,
                 );
                 const fn_node = try self.draftFnSlotTypeNode(.{ .local = fn_id });
                 break :blk try self.addExprWithTypeCell(
@@ -52001,7 +51685,6 @@ const BodyContext = struct {
                     expected_node,
                     try self.evidenceForUseSiteAtNode(record.lookupExpr(), expected_node),
                     record.recursive_reference,
-                    .inherit,
                 );
                 const fn_node = try self.draftFnSlotTypeNode(.{ .local = fn_id });
                 return try self.addExprWithTypeCell(
@@ -52261,11 +51944,7 @@ const BodyContext = struct {
             );
             if (active_root.graph == self.graph and
                 active_root.family.sameRecursiveCallable(family) and
-                (try specEvidenceVectorEql(self.allocator, active_root.evidence, spec.evidence)) and
-                draftCodecContractSpecializationEql(
-                    active_root.codec_contract,
-                    spec.codec_contract,
-                ))
+                (try specEvidenceVectorEql(self.allocator, active_root.evidence, spec.evidence)))
             {
                 return current_node;
             }
@@ -54022,7 +53701,6 @@ const BodyContext = struct {
                     fn_ctx.evidence,
                     null,
                     false,
-                    .inherit,
                 );
             },
             .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => blk: {
@@ -54043,7 +53721,6 @@ const BodyContext = struct {
                     request_fn_node,
                     .{ .subst = subst, .vector = retained_evidence.vector },
                     .instantiation,
-                    .inherit,
                 ));
             },
         };
@@ -54135,7 +53812,6 @@ const BodyContext = struct {
                     fn_ctx.evidence,
                     null,
                     false,
-                    .inherit,
                 );
             },
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("stored capturing function did not reference a checked lambda"),
@@ -56648,7 +56324,6 @@ const BodyContext = struct {
             nested_evidence.chain,
             nested_evidence.owned_scope,
             false,
-            .inherit,
         );
     }
 
@@ -61587,11 +61262,10 @@ const BodyContext = struct {
         request_fn_node: NodeId,
         contract: ?EvidenceContract,
     ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(
+        return try self.methodTargetCalleeAtNodeWithEvidence(
             raw_lookup,
             request_fn_node,
             if (contract) |checked_contract| .{ .checked = checked_contract } else .derive,
-            .inherit,
         );
     }
 
@@ -61600,49 +61274,6 @@ const BodyContext = struct {
         raw_lookup: MethodLookup,
         request_fn_node: NodeId,
         evidence_source: TargetEvidenceSource,
-    ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(
-            raw_lookup,
-            request_fn_node,
-            evidence_source,
-            .inherit,
-        );
-    }
-
-    fn methodTargetCalleeAtNodeForCodec(
-        self: *BodyContext,
-        raw_lookup: MethodLookup,
-        request_fn_node: NodeId,
-        evidence_source: TargetEvidenceSource,
-        codec_contract_anchor: CheckedCodecContractAnchor,
-    ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(
-            raw_lookup,
-            request_fn_node,
-            evidence_source,
-            .{ .anchored = codec_contract_anchor },
-        );
-    }
-
-    /// Format methods with ordinary values and callable arguments need no
-    /// enclosing codec contract. Generated writer arguments retain their own
-    /// prepared calls; the method's checked callable and evidence fully
-    /// determine its specialization.
-    fn methodTargetCalleeAtNodeForFormat(
-        self: *BodyContext,
-        lookup: MethodLookup,
-        request_fn_node: NodeId,
-        evidence_source: TargetEvidenceSource,
-    ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(lookup, request_fn_node, evidence_source, .independent);
-    }
-
-    fn methodTargetCalleeAtNodeInner(
-        self: *BodyContext,
-        raw_lookup: MethodLookup,
-        request_fn_node: NodeId,
-        evidence_source: TargetEvidenceSource,
-        codec_contract_selection: CodecContractSelection,
     ) Allocator.Error!DraftFnSlot {
         const lookup = try self.withLocalProcContext(raw_lookup);
         const source_fn_ty = lookup.target.callable_ty;
@@ -61682,7 +61313,6 @@ const BodyContext = struct {
                     request_fn_node,
                     edge,
                     .instantiation,
-                    codec_contract_selection,
                 );
             },
             .local_proc => |local| blk: {
@@ -61707,7 +61337,6 @@ const BodyContext = struct {
                     request_fn_node,
                     edge,
                     false,
-                    codec_contract_selection,
                 ) };
             },
             .callable_binding => |binding| blk: {
@@ -61855,7 +61484,6 @@ const BodyContext = struct {
                     request_fn_node,
                     edge,
                     .instantiation,
-                    .inherit,
                 );
             },
             .local_proc => |local| blk: {
@@ -61882,7 +61510,6 @@ const BodyContext = struct {
                     request_fn_node,
                     edge,
                     false,
-                    .inherit,
                 ) };
             },
             .callable_binding => |binding| blk: {
@@ -65169,8 +64796,8 @@ const BodyContext = struct {
             kind,
             .format,
             exact.method_name,
-            exact.anchor.view.key.bytes,
-            exact.anchor.derivation,
+            exact.contract.view.key.bytes,
+            exact.contract.derivation,
             exact.method_role,
         );
     }
@@ -65387,30 +65014,6 @@ const BodyContext = struct {
         );
     }
 
-    fn instantiateCodecContractAtCall(
-        self: *BodyContext,
-        anchor: CheckedCodecContractAnchor,
-        constructor_node: NodeId,
-        shape_node: NodeId,
-    ) Allocator.Error!void {
-        if (@backingInt(anchor.derivation) >= anchor.view.static_dispatch_plans.generated_codec_derivations.items().len) {
-            Common.invariant("checked codec call anchor referenced a missing derivation");
-        }
-        const derivation = anchor.view.static_dispatch_plans.generated_codec_derivations.items()[@backingInt(anchor.derivation)];
-        if (anchor.call_index >= derivation.calls.len) {
-            Common.invariant("checked codec call anchor referenced a missing generated call");
-        }
-        var active = try self.instantiateCheckedCodecContract(
-            anchor.view,
-            anchor.derivation,
-            anchor.kind,
-            .{ .callable_node = constructor_node, .shape_node = shape_node },
-            anchor.forwarded,
-        );
-        active.grounding_call_index = anchor.call_index;
-        self.active_codec_contract = active;
-    }
-
     fn bindCheckedCodecContractType(
         self: *BodyContext,
         contract_ctx: *BodyContext,
@@ -65566,9 +65169,6 @@ const BodyContext = struct {
                 .calls_start = calls_start,
                 .calls_len = cached.calls.len,
                 .method_call_slots = try self.graph.arena().dupe(CodecMethodCallSlot, cached.method_call_slots),
-                .grounding_call_index = null,
-                .constructor_node = boundary.callable_node,
-                .shape_node = boundary.shape_node,
             };
         }
 
@@ -65640,9 +65240,6 @@ const BodyContext = struct {
             .calls_start = calls_start,
             .calls_len = self.instantiated_codec_calls.items.len - calls_start,
             .method_call_slots = method_call_slots,
-            .grounding_call_index = null,
-            .constructor_node = boundary.callable_node,
-            .shape_node = boundary.shape_node,
         };
     }
 
@@ -65825,54 +65422,6 @@ const BodyContext = struct {
         return slots[0..len];
     }
 
-    fn activeCodecContractContainsLocalTarget(self: *const BodyContext) bool {
-        for (self.activeCodecCalls()) |call| switch (call.resolution) {
-            .structural => {},
-            .forwarded => |evidence| if (specEvidenceSelectsLocalProc(evidence)) return true,
-            .callable => |node_id| switch (call.view.static_dispatch_plans.evidenceNode(node_id).target.kind) {
-                .local_proc => return true,
-                .procedure, .structural, .callable_binding => {},
-            },
-        };
-        return false;
-    }
-
-    fn activeCodecContractContext(self: *BodyContext) ?DraftCodecContractContext {
-        const active = self.active_codec_contract orelse return null;
-        const grounding_index = active.grounding_call_index orelse return null;
-        for (self.activeCodecCalls()) |call| {
-            if (call.call_index != grounding_index) continue;
-            return .{
-                .anchor = .{
-                    .view = active.view,
-                    .derivation = active.derivation,
-                    .call_index = grounding_index,
-                    .kind = active.kind,
-                    .forwarded = active.forwarded,
-                },
-                .constructor_node = active.constructor_node,
-                .shape_node = active.shape_node,
-            };
-        }
-        Common.invariant("active generated codec contract lost its grounding call");
-    }
-
-    fn activeCodecContractContextForAnchor(
-        self: *BodyContext,
-        anchor: CheckedCodecContractAnchor,
-    ) DraftCodecContractContext {
-        const active = self.active_codec_contract orelse
-            Common.invariant("generated codec call specialization had no active contract");
-        if (!moduleBytesEqual(active.view.key.bytes, anchor.view.key.bytes) or
-            active.derivation != anchor.derivation or
-            active.kind != anchor.kind or
-            anchor.call_index >= active.calls_len)
-        {
-            Common.invariant("generated codec call anchor disagreed with its active contract");
-        }
-        return .{ .anchor = anchor, .constructor_node = active.constructor_node, .shape_node = active.shape_node };
-    }
-
     fn retainActiveCodecContract(self: *BodyContext) Allocator.Error!RetainedCodecContract {
         const active = self.active_codec_contract orelse
             Common.invariant("generated codec intrinsic was deferred outside a generated codec contract");
@@ -65887,9 +65436,6 @@ const BodyContext = struct {
             .forwarded = active.forwarded,
             .calls = calls,
             .method_call_slots = method_call_slots,
-            .grounding_call_index = active.grounding_call_index,
-            .constructor_node = active.constructor_node,
-            .shape_node = active.shape_node,
         };
     }
 
@@ -65910,9 +65456,6 @@ const BodyContext = struct {
             .calls_start = 0,
             .calls_len = retained.calls.len,
             .method_call_slots = try self.graph.arena().dupe(CodecMethodCallSlot, retained.method_call_slots),
-            .grounding_call_index = retained.grounding_call_index,
-            .constructor_node = retained.constructor_node,
-            .shape_node = retained.shape_node,
         };
     }
 
@@ -66000,7 +65543,7 @@ const BodyContext = struct {
         self: *BodyContext,
         active: ActiveCodecContract,
     ) void {
-        if (@import("builtin").mode != .debug or active.grounding_call_index != null) return;
+        if (@import("builtin").mode != .debug) return;
         if (active.calls_start > self.instantiated_codec_calls.items.len or
             active.calls_len > self.instantiated_codec_calls.items.len - active.calls_start)
         {
@@ -66080,7 +65623,7 @@ const BodyContext = struct {
         dict_key_route: static_dispatch.DictKeyRoute,
         callable_node: NodeId,
         evidence_source: TargetEvidenceSource,
-        anchor: CheckedCodecContractAnchor,
+        contract: CheckedCodecContractRef,
     };
 
     fn generatedCodecTargetEvidenceSource(call: InstantiatedGeneratedCodecCall) TargetEvidenceSource {
@@ -66123,7 +65666,7 @@ const BodyContext = struct {
             .dict_key_route = call.checked.dict_key_route,
             .callable_node = call.callable_node,
             .evidence_source = generatedCodecTargetEvidenceSource(call),
-            .anchor = blk: {
+            .contract = blk: {
                 const active = self.active_codec_contract orelse
                     Common.invariant("generated codec call had no active checker contract");
                 if (!moduleBytesEqual(active.view.key.bytes, call.view.key.bytes)) {
@@ -66132,9 +65675,6 @@ const BodyContext = struct {
                 break :blk .{
                     .view = active.view,
                     .derivation = active.derivation,
-                    .call_index = call.call_index,
-                    .kind = active.kind,
-                    .forwarded = active.forwarded,
                 };
             },
         };
@@ -66249,18 +65789,7 @@ const BodyContext = struct {
 
         const target_node = checked_call.callable_node;
         try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
-        const callee = try self.methodTargetCalleeAtNodeForCodec(
-            lookup,
-            target_node,
-            generatedCodecTargetEvidenceSource(checked_call),
-            .{
-                .view = active.view,
-                .derivation = active.derivation,
-                .call_index = checked_call.call_index,
-                .kind = active.kind,
-                .forwarded = active.forwarded,
-            },
-        );
+        const callee = try self.methodTargetCalleeAtNodeWithEvidence(lookup, target_node, generatedCodecTargetEvidenceSource(checked_call));
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = kind,
@@ -66391,14 +65920,13 @@ const BodyContext = struct {
         }, .body_lowering);
         const target_node = checked_call.callable_node;
         try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
-        const callee = try self.methodTargetCalleeAtNodeInner(
+        const callee = try self.methodTargetCalleeAtNodeWithEvidence(
             lookup,
             target_node,
             switch (target.nested) {
                 .resolved => |resolved| .{ .materialized_contract = resolved },
                 .synthesize => .derive,
             },
-            .independent,
         );
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
@@ -66428,16 +65956,16 @@ const BodyContext = struct {
         shape_node: NodeId,
         exact: anytype,
     ) Allocator.Error!void {
-        const callee = try self.methodTargetCalleeAtNodeForFormat(exact.lookup, exact.callable_node, exact.evidence_source);
+        const callee = try self.methodTargetCalleeAtNodeWithEvidence(exact.lookup, exact.callable_node, exact.evidence_source);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = kind,
             .method_name = exact.method_name,
             .method_role = exact.method_role,
             .subject_bearing = exact.subject_bearing,
-            .contract_module_view = exact.anchor.view,
-            .contract_view = exact.anchor.view.key.bytes,
-            .contract_derivation = exact.anchor.derivation,
+            .contract_module_view = exact.contract.view,
+            .contract_view = exact.contract.view.key.bytes,
+            .contract_derivation = exact.contract.derivation,
             .checked_subject_ty = exact.checked_subject_ty,
             .dict_key_route = exact.dict_key_route,
             .shape_node = shape_node,
@@ -66768,16 +66296,16 @@ const BodyContext = struct {
             &.{ encoding_node, fields_node, state_node },
             result_node,
         );
-        const callee = try self.methodTargetCalleeAtNodeForFormat(lookup, request_node, exact.evidence_source);
+        const callee = try self.methodTargetCalleeAtNodeWithEvidence(lookup, request_node, exact.evidence_source);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = .parser,
             .method_name = exact.method_name,
             .method_role = exact.method_role,
             .subject_bearing = exact.subject_bearing,
-            .contract_module_view = exact.anchor.view,
-            .contract_view = exact.anchor.view.key.bytes,
-            .contract_derivation = exact.anchor.derivation,
+            .contract_module_view = exact.contract.view,
+            .contract_view = exact.contract.view.key.bytes,
+            .contract_derivation = exact.contract.derivation,
             .checked_subject_ty = exact.checked_subject_ty,
             .dict_key_route = exact.dict_key_route,
             .shape_node = shape_node,
@@ -66851,16 +66379,16 @@ const BodyContext = struct {
             &.{ encoding_node, private_spec, state_node },
             target.ret,
         );
-        const callee = try self.methodTargetCalleeAtNodeForCodec(lookup, request_node, exact.evidence_source, exact.anchor);
+        const callee = try self.methodTargetCalleeAtNodeWithEvidence(lookup, request_node, exact.evidence_source);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = .parser,
             .method_name = exact.method_name,
             .method_role = exact.method_role,
             .subject_bearing = exact.subject_bearing,
-            .contract_module_view = exact.anchor.view,
-            .contract_view = exact.anchor.view.key.bytes,
-            .contract_derivation = exact.anchor.derivation,
+            .contract_module_view = exact.contract.view,
+            .contract_view = exact.contract.view.key.bytes,
+            .contract_derivation = exact.contract.derivation,
             .checked_subject_ty = exact.checked_subject_ty,
             .dict_key_route = exact.dict_key_route,
             .shape_node = shape_node,
@@ -68439,14 +67967,13 @@ const BodyContext = struct {
             .substitution = if (target.substitution) |substitution| .{ .carried = substitution } else null,
             .local_proc_context = target.local_proc_context,
         };
-        const callee = try self.methodTargetCalleeAtNodeInner(
+        const callee = try self.methodTargetCalleeAtNodeWithEvidence(
             lookup,
             callable_node,
             switch (target.nested) {
                 .resolved => |resolved| .{ .materialized_contract = resolved },
                 .synthesize => .derive,
             },
-            .independent,
         );
         try self.planComparisonMethod(boundary_index, node, callee, lookup);
         added_method_call.* = true;
@@ -74601,8 +74128,6 @@ test "queued specialization skips a body claimed immediately before dispatch" {
             const identity = Ast.SpecIdentity{
                 .callable = .{ .generated = @fromBackingInt(@intCast(@as(u32, @intCast(dispatch_index)))) },
                 .evidence_digest = .{},
-                .codec_contract_digest = .{},
-                .codec_contract = null,
                 .request_fn_ty_digest = .{},
                 .request_fn_ty = ty_,
             };
@@ -74635,7 +74160,6 @@ test "queued specialization skips a body claimed immediately before dispatch" {
                 .fn_ty = ty_,
                 .evidence = &.{},
                 .subst = null,
-                .codec_contract = null,
             };
         }
     }.make;

@@ -294,28 +294,6 @@ pub const EvidenceDigest = extern struct {
     bytes: [32]u8 = @as([32]u8, @splat(0)),
 };
 
-/// The structural codec derivation whose checked call contract identifies a
-/// specialization context.
-pub const CodecContractKind = enum(u8) {
-    parser,
-    encoder,
-};
-
-/// Collision-authoritative specialization context for a procedure whose body
-/// is lowered beneath one exact checker-generated codec contract boundary.
-pub const CodecContractIdentity = struct {
-    module: names.CheckedModuleDigest,
-    derivation: static_dispatch.GeneratedCodecDerivationId,
-    kind: CodecContractKind,
-    constructor_ty_digest: names.TypeDigest,
-    constructor_ty: Type.TypeId,
-    shape_ty_digest: names.TypeDigest,
-    shape_ty: Type.TypeId,
-};
-
-/// An optional `CodecContractIdentity` at its own size.
-pub const OptionalCodecContractIdentity = collections.OptionalStruct(CodecContractIdentity, "constructor_ty");
-
 /// Function template plus source and monomorphic type identities.
 /// What `FnTemplate.provided_low_level` records about a template's checked
 /// provided low-level operation.
@@ -462,11 +440,6 @@ pub const CallableIdentity = union(enum(u8)) {
 pub const SpecIdentity = struct {
     callable: CallableIdentity,
     evidence_digest: EvidenceDigest,
-    /// Exact lowering-only context required by generated codec method bodies.
-    /// Zero for ordinary specializations.
-    codec_contract_digest: names.TypeDigest,
-    /// Exact collision authority for `codec_contract_digest`.
-    codec_contract: ?CodecContractIdentity,
     /// Cached typeEql digest; checked provenance stays on request_fn_ty.
     request_fn_ty_digest: names.TypeDigest,
     request_fn_ty: Type.TypeId,
@@ -483,7 +456,7 @@ pub const SpecIdentity = struct {
 /// computes the same key as one that names the backing type.
 pub fn specIdentityKey(identity: SpecIdentity) names.TypeDigest {
     var hasher = TypeDigestHasher.init();
-    hasher.update("roc.monotype.spec-key.v4");
+    hasher.update("roc.monotype.spec-key.v5");
     switch (identity.callable) {
         .proc_template => |template| {
             hasher.update("proc_template");
@@ -515,7 +488,6 @@ pub fn specIdentityKey(identity: SpecIdentity) names.TypeDigest {
         },
     }
     hasher.update(&identity.evidence_digest.bytes);
-    hasher.update(&identity.codec_contract_digest.bytes);
     hasher.update(&identity.request_fn_ty_digest.bytes);
     return .{ .bytes = hasher.finalResult() };
 }
@@ -2185,9 +2157,6 @@ pub const ProgramView = struct {
 
         for (self.specs) |spec| {
             if (!self.typeRefInBounds(spec.identity.request_fn_ty)) return .spec_type_out_of_bounds;
-            if (spec.identity.codec_contract) |contract| {
-                if (!self.typeRefInBounds(contract.constructor_ty) or !self.typeRefInBounds(contract.shape_ty)) return .spec_type_out_of_bounds;
-            }
             if (!self.typeRefInBounds(spec.solved_fn_ty)) return .spec_type_out_of_bounds;
         }
         for (self.fns) |fn_| {
@@ -3379,8 +3348,6 @@ test "monotype program view exposes read-only side arrays" {
         .identity = .{
             .callable = .{ .proc_template = .{ .module = .{}, .proc_base = 0, .template = 0 } },
             .evidence_digest = fnEvidenceDigest(.{}, &.{}, null),
-            .codec_contract_digest = .{},
-            .codec_contract = null,
             .request_fn_ty_digest = .{},
             .request_fn_ty = unit_ty,
         },
