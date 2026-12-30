@@ -31293,6 +31293,10 @@ what it was read out of between a read and the build keeps the build. A pure
 definition nothing reads is then deleted, and its own operands are followed in
 turn, as in "Unread Join-Parameter Pruning".
 
+A local whose definition the pass drops leaves its procedure's frame as well.
+ARC keeps a row for every frame local and LLVM code generation a stack slot, so
+a name nothing defines would still cost both.
+
 #### Reads At Their Uses
 
 A field read is either a look at the field or takes the field out of its record,

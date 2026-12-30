@@ -63,6 +63,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         .deleted = .init(allocator),
         .parts = .init(allocator),
         .unread = .init(allocator),
+        .undefined_locals = .init(allocator),
         .own_reads = .init(allocator, store, layouts),
     };
     defer pass.deinit();
@@ -125,6 +126,8 @@ const Pass = struct {
     handed_on: std.ArrayList(CFStmtId) = .empty,
     /// How often each value only such a write may have read is still read.
     unread: collections.DenseMap(LocalId, u32),
+    /// The current procedure's locals whose one definition was dropped.
+    undefined_locals: collections.DenseMap(LocalId, void),
     operands: std.ArrayList(LocalId) = .empty,
 
     fn deinit(self: *Pass) void {
@@ -143,6 +146,7 @@ const Pass = struct {
         self.parts.deinit();
         self.handed_on.deinit(self.allocator);
         self.unread.deinit();
+        self.undefined_locals.deinit();
         self.operands.deinit(self.allocator);
     }
 
@@ -165,6 +169,7 @@ const Pass = struct {
         self.sources.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
         self.handed_on.clearRetainingCapacity();
+        self.undefined_locals.clearRetainingCapacity();
         self.has_parts = false;
         try self.nameWholeCopies(proc_id);
         try self.defineParams(proc_id);
@@ -182,6 +187,22 @@ const Pass = struct {
         try self.rewrite(proc_id);
         try self.forwardSnapshots(proc_id);
         try self.readAtUses(proc_id);
+        try self.dropFrameLocals(proc_id);
+    }
+
+    /// Take the locals nothing defines or reads any more out of the
+    /// procedure's frame, where each would cost ARC a row and code generation
+    /// a stack slot.
+    fn dropFrameLocals(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
+        if (self.undefined_locals.count() == 0) return;
+        self.operands.clearRetainingCapacity();
+        const frame = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).frame_locals);
+        for (0..frame.len) |index| {
+            const local = GuardedList.at(frame, index);
+            if (!self.undefined_locals.contains(local)) try self.operands.append(self.allocator, local);
+        }
+        const span = try self.store.addLocalSpan(self.operands.items);
+        self.store.getProcSpecPtr(proc_id).frame_locals = span;
     }
 
     /// Let each use of what was read out of a record for a call read it itself
@@ -591,7 +612,14 @@ const Pass = struct {
         const store = self.store;
         if (self.deleted.count() == 0) return;
         for (self.stmts.items) |stmt_id| {
-            if (self.deleted.contains(stmt_id)) continue;
+            if (self.deleted.contains(stmt_id)) {
+                // A dropped move into a join parameter leaves what gives the
+                // parameter its value. Any other local a dropped statement
+                // writes has no other definition.
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* != .set_local) try self.undefined_locals.put(BodyClone.writtenLocal(stmt.*).?, {});
+                continue;
+            }
             try self.rewriteReads(stmt_id);
             BodyClone.redirectSuccessors(store, stmt_id, self, kept);
         }
@@ -750,6 +778,15 @@ test "every read of a value goes by its first name" {
     const start = program.bodyOf(caller);
     try program.expectField(start, part, s, 1);
     try std.testing.expectEqual(part, program.argument(try program.first(start, .assign_call), 0));
+    // The other names have no definition left, and no place in the frame.
+    var kept: [4]bool = @splat(false);
+    const frame = program.store.getLocalSpan(program.store.getProcSpecImmediate(caller).frame_locals);
+    for (0..frame.len) |index| {
+        for ([_]LocalId{ part, result, w, named }, &kept) |local, *is_kept| {
+            if (GuardedList.at(frame, index) == local) is_kept.* = true;
+        }
+    }
+    try std.testing.expectEqual([_]bool{ true, true, false, false }, kept);
 }
 
 test "a record built of every field of another is that record" {
