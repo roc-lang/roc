@@ -1354,7 +1354,7 @@ fn inlinePlanDecision(source: []const u8, fn_name: []const u8) TestError!bool {
     const spec_usage = try postcheck.LambdaSolved.Instances.procedureUsage(allocator, &solved, procedure_usage.items);
     defer allocator.free(spec_usage);
 
-    var inline_plan = try postcheck.SolvedInline.analyze(allocator, .wrappers, spec_usage, procedure_usage.calls, &solved);
+    var inline_plan = try postcheck.SolvedInline.analyze(allocator, .wrappers, spec_usage, &solved);
     defer inline_plan.deinit();
     const plan = inline_plan.view();
 

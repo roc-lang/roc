@@ -189,7 +189,6 @@ pub fn analyze(
         .wrappers => try InlineAnalyzer.run(allocator, procedure_usage, solved, .program),
     };
     errdefer plan.deinit();
-    if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v[0] == '0') return plan;
     plan.whole_program = true;
     plan.contexts = try SolvedCrossing.run(allocator, solved, plan.kinds, procedure_usage);
     return plan;

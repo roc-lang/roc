@@ -12312,14 +12312,6 @@ const Cloner = struct {
     /// worker's body whose callee builds the worker's source function, also
     /// always inline; any other call inlines only when inlining is productive.
     fn admitsDirectInline(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!DirectInlineAdmission {
-        const r = try self.admitsDirectInlineX(expr_id, callee, call);
-        if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v.len > 1) {
-            @import("std").debug.print("ADMIT {s} free={} fn={d} expr={d} worker={} loop={d} depth={d} in={d}\n", .{ @tagName(r), try self.crossingSession().signatureIsCallableFree(callee), @backingInt(callee), @backingInt(expr_id), self.worker_source_fn != null, self.loop_stack.items.len, self.inline_stack.items.len, if (self.inline_stack.items.len > 0) @backingInt(self.inline_stack.items[self.inline_stack.items.len - 1].fn_id) else 0 });
-        };
-        return r;
-    }
-
-    fn admitsDirectInlineX(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!DirectInlineAdmission {
         // A prefix function holds statements that read no gainable slot;
         // inlining it would copy them again.
         if (self.pass.prefix_fns.contains(callee)) return .residual;
@@ -12332,9 +12324,7 @@ const Cloner = struct {
         }
         if (!self.inline_direct_requires_productivity) return .required;
         const index = self.crossingIndex();
-        const experiment = @import("base").dev_diagnostics.get(.crossing_experiment);
-        const free = (experiment == null or experiment.?[0] != '0') and try self.crossingSession().signatureIsCallableFree(callee);
-        if (!(free and experiment != null and experiment.?[0] == '2') and index.isWrapper(callee)) return .required;
+        if (index.isWrapper(callee)) return .required;
         // A callable worker's recursion stays in the worker: a residual call
         // that builds the worker's source would put the source beside the
         // worker in one lambda set, while the inlined construction
@@ -12410,8 +12400,7 @@ const Cloner = struct {
         for (frames, self.inline_stack.items[boundary..]) |*frame, active| frame.* = .{ .fn_id = active.fn_id, .call_expr = active.call_expr };
 
         const root_fn = self.crossing_root_fn;
-        const main_policy = if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| v[0] == '0' else false;
-        const scope: InlineCrossing.Scope = if (!main_policy and try session.signatureIsCallableFree(callee)) .callable else .every;
+        const scope: InlineCrossing.Scope = if (try session.signatureIsCallableFree(callee)) .callable else .every;
         var result_seed: ResultSeed = .{ .cloner = self, .callee = callee, .call = call };
         if (try session.resultCrosses(result_seed.oracle(), scope, root_fn, frames, expr_id)) return .inline_required;
 
