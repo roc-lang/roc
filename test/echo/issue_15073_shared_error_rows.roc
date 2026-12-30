@@ -1,10 +1,10 @@
 # Functions that use `?` on a `Try` argument share the argument's error row
 # with their own, and the caller's row already names the errors they add.
 context : Str -> Try(Str, _)
-context = |name| if name == "none" Err(NoContext) else Ok(name)
+context = |name| if (name == "none") Err(NoContext) else Ok(name)
 
 evaluate : Str -> Try(Str, _)
-evaluate = |ctx| if ctx == "bad" Err(BadSpec) else Ok(ctx)
+evaluate = |ctx| if (ctx == "bad") Err(BadSpec) else Ok(ctx)
 
 both = |name| {
 	found = context(name)
@@ -17,7 +17,7 @@ both = |name| {
 
 # An ordinary call to a function that contains a local function.
 host : Str -> Try({}, [NoHost])
-host = |name| if name == "h" Err(NoHost) else Ok({})
+host = |name| if (name == "h") Err(NoHost) else Ok({})
 
 check : Try(Str, _), Str -> Try({}, _)
 check = |loaded, ctx| {
@@ -50,7 +50,7 @@ stored = {
 Runner := { tag : Str }.{
 	check_with = |r, loaded, ctx| {
 		_ = loaded?
-		if ctx == r.tag Err(Failed(ctx)) else Ok({})
+		if (ctx == r.tag) Err(Failed(ctx)) else Ok({})
 	}
 	run_with = |r, loaded, prepared| {
 		ctx = prepared?
@@ -61,7 +61,7 @@ Runner := { tag : Str }.{
 	first_err = |_, a, b| {
 		value = b?
 		_ = a?
-		if value == "h" Err(NoContext) else Ok({})
+		if (value == "h") Err(NoContext) else Ok({})
 	}
 }
 
@@ -75,7 +75,7 @@ report! = |label, result| match result {
 }
 
 main! = |args| {
-	suffix = if args.len() > 50 "x" else ""
+	suffix = if (args.len() > 50) "x" else ""
 	runner : Runner
 	runner = { tag: "h" }
 	for base in ["good", "none", "bad", "h"] {
