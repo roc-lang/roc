@@ -18386,6 +18386,9 @@ fn checkSpecConstrCommitAllocationFailure(allocator: Allocator) (Allocator.Error
     var executor: ReverseSpecConstrExecutor = .{ .worker_count = 2 };
     var metrics: ParallelMetrics = .{};
     pass.options = .{ .executor = executor.executor(), .metrics_out = &metrics };
+    var pending: std.ArrayList(Ast.FnId) = .empty;
+    defer pending.deinit(allocator);
+    try pass.reachFn(fixture.fn_id, &pending);
     try pass.runIndependentPhase(.unused_loop_results, program.fnCount());
     try std.testing.expectEqual(@as(u64, 1), metrics.bodies_committed);
 }
@@ -21002,6 +21005,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .body = .{ .roc = caller_body },
         .ret = u8_ty,
     });
+    try addRootForTest(&program, caller);
     program.next_symbol = 13;
 
     // Wrapper classification and direct-inline admission keep both
@@ -21412,6 +21416,23 @@ test "moving a body that keeps its reference to a recursive pair keeps the pair 
     try movedBodyReachForTest(true);
 }
 
+/// Declare `fn_id` a root, as a program's entry point is.
+fn addRootForTest(program: *Ast.Program, fn_id: Ast.FnId) Allocator.Error!void {
+    try program.addRoot(.{
+        .fn_id = fn_id,
+        .request = .{
+            .order = @intCast(program.rootsView().len),
+            .module_idx = 0,
+            .kind = .dev_expr,
+            .source = undefined, // SpecConstr never reads a root's checked source.
+            .checked_type = undefined, // SpecConstr never reads a root's checked type.
+            .abi = .roc,
+            .exposure = .private,
+        },
+        .owner = .first,
+    });
+}
+
 const CallableSpecializationForTest = struct {
     /// Expression rows SpecConstr added.
     added_exprs: usize,
@@ -21423,12 +21444,13 @@ const CallableSpecializationForTest = struct {
 
 /// Run SpecConstr over a program whose one higher-order function, `go`, is
 /// specialized for the callable its root passes it, beside `untouched_count`
-/// pairs of functions with nothing to specialize.
+/// pairs of functions with nothing to specialize, which are roots too or which
+/// nothing reaches, as `untouched` says.
 ///
 /// `go(stream)` is `{ (stream.0)(); go(stream) }`, and the root is
 /// `go((step, {}))`. Each untouched pair is `outer(x) = inner()`, where
 /// `inner() = x` captures `x`; no value in either has a callable in its type.
-fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error{TestExpectedEqual})!CallableSpecializationForTest {
+fn specializeCallableForTest(untouched_count: usize, untouched: enum { roots, unreached }) (Common.LowerError || error{TestExpectedEqual})!CallableSpecializationForTest {
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
@@ -21444,6 +21466,11 @@ fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error
         fn symbol(self: @This()) Common.Symbol {
             defer self.next_symbol.* += 1;
             return @fromBackingInt(self.next_symbol.*);
+        }
+
+        /// Start the body of `id`, whose expressions are all added next.
+        fn begin(self: @This(), id: Ast.FnId) void {
+            _ = self.program.beginFnShapes(id);
         }
 
         fn define(self: @This(), id: Ast.FnId, args: []const Ast.TypedLocal, captures: []const Ast.TypedLocal, body: Ast.ExprId) Allocator.Error!void {
@@ -21463,9 +21490,11 @@ fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error
     const go = try program.reserveFnSlot();
     const root = try program.reserveFnSlot();
 
+    build.begin(step);
     try build.define(step, &.{}, &.{}, try program.addExpr(.{ .ty = ty, .data = .unit }));
     program.setFnIdentity(step, .{ .root_identity = names.TypeDigest{} });
 
+    build.begin(go);
     const stream = try program.addLocal(build.symbol(), stream_ty);
     const step_callee = try program.addExpr(.{ .ty = fn_ty, .data = .{ .tuple_access = .{
         .tuple = try program.addExpr(.{ .ty = stream_ty, .data = .{ .local = stream } }),
@@ -21482,6 +21511,7 @@ fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error
         .final_expr = go_again,
     } } }));
 
+    build.begin(root);
     const step_ref = try program.addExpr(.{ .ty = fn_ty, .data = .{ .fn_ref = .{ .fn_id = step, .captures = .empty() } } });
     const state = try program.addExpr(.{ .ty = ty, .data = .unit });
     const built_stream = try program.addExpr(.{ .ty = stream_ty, .data = .{ .tuple = try program.addExprSpan(&.{ step_ref, state }) } });
@@ -21489,13 +21519,16 @@ fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error
         .callee = .{ .lifted = go },
         .args = try program.addExprSpan(&.{built_stream}),
     } } }));
+    try addRootForTest(&program, root);
 
     for (0..untouched_count) |index| {
         const binder: check.CheckedBodies.BinderId = @fromBackingInt(@intCast(index + 1));
         const x = try program.addLocalWithBinder(build.symbol(), ty, binder);
         const inner = try program.reserveFnSlot();
         const outer = try program.reserveFnSlot();
+        build.begin(inner);
         try build.define(inner, &.{}, &.{.{ .local = x, .ty = ty }}, try program.addExpr(.{ .ty = ty, .data = .{ .local = x } }));
+        build.begin(outer);
         try build.define(outer, &.{.{ .local = x, .ty = ty }}, &.{}, try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
             .callee = .{ .lifted = inner },
             .args = .empty(),
@@ -21504,6 +21537,10 @@ fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error
                 .value = try program.addExpr(.{ .ty = ty, .data = .{ .local = x } }),
             }}),
         } } }));
+        switch (untouched) {
+            .roots => try addRootForTest(&program, outer),
+            .unreached => {},
+        }
     }
     program.next_symbol = next_symbol;
 
@@ -21550,24 +21587,24 @@ fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error
 // the program, so each expression SpecConstr adds belongs to some function's
 // final body.
 test "issue 13974: callable specialization adds no expression that no function body reaches" {
-    const result = try specializeCallableForTest(0);
+    const result = try specializeCallableForTest(0, .roots);
     try std.testing.expectEqual(@as(usize, 0), result.dead_added_exprs);
 }
 
 // repro for https://github.com/roc-lang/roc/issues/13974
-// SpecConstr emits only the bodies it rewrites for callable specialization, so
-// functions with no callable to specialize add nothing to what it emits.
-test "issue 13974: functions with nothing to specialize add no SpecConstr expressions" {
-    const alone = try specializeCallableForTest(0);
-    const beside_untouched = try specializeCallableForTest(8);
+// SpecConstr rewrites only the bodies its output reaches, so a function
+// nothing reaches adds nothing to what it emits.
+test "issue 13974: functions nothing reaches add no SpecConstr expressions" {
+    const alone = try specializeCallableForTest(0, .unreached);
+    const beside_untouched = try specializeCallableForTest(8, .unreached);
     try std.testing.expectEqual(alone.added_exprs, beside_untouched.added_exprs);
 }
 
 // repro for https://github.com/roc-lang/roc/issues/13974
-// Capture recomputation after SpecConstr covers only the functions SpecConstr
-// rewrote, so a capturing function it left alone gets no new capture slots.
-test "issue 13974: capture recomputation leaves functions SpecConstr did not rewrite alone" {
-    const alone = try specializeCallableForTest(0);
-    const beside_untouched = try specializeCallableForTest(8);
+// Capture recomputation after SpecConstr adds slots only for a function whose
+// captures changed, so capturing functions that kept theirs get no new slots.
+test "issue 13974: capture recomputation adds no slots for functions that kept their captures" {
+    const alone = try specializeCallableForTest(0, .roots);
+    const beside_untouched = try specializeCallableForTest(8, .roots);
     try std.testing.expectEqual(alone.added_typed_locals, beside_untouched.added_typed_locals);
 }
