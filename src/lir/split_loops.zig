@@ -665,6 +665,8 @@ const Region = struct {
             try self.entry_targets.put(edge.jump, to);
             try self.links.append(self.arena, .{ .declaration = 0, .from = null, .to = to });
         }
+        // Nothing enters the loop, so it has no states to split it by.
+        if (self.copies.items.len == 0) return .rejected;
         var visits = collections.DenseMap(CFStmtId, void).init(self.arena);
         while (self.unexplored.pop()) |start| {
             try self.exploreFrom(start, &visits);
