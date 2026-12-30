@@ -29,10 +29,7 @@ CONFLICTING TAG - issue_11097_wrapped_try_overlap.md:7:1:7:4
 			(reflow " ")
 			(reflow "tag")
 			(reflow " ")
-			(reflow "comes from two places with different")
-			(reflow " ")
-			(reflow "payloads")
-			(reflow "."))
+			(reflow "comes from two places with different payloads."))
 		(document
 			(source-region (file "issue_11097_wrapped_try_overlap.md") (start 7 1) (end 7 4) (annotation error) (line-text "use = run(|_| Err(PersistFailed(Foo)))"))
 			(line-break)

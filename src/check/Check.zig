@@ -386,6 +386,13 @@ pending_record_updates: std.ArrayList(PendingRecordUpdate) = .empty,
 /// whose kind is still flex at a boundary that does not own its rank is
 /// retained for the scope that does (see `judgeRecordDestructBinds`).
 pending_record_destructs: std.ArrayList(PendingRecordDestruct) = .empty,
+/// The conflicts already reported for rows that opening a nominal
+/// application's backing builds, so uses of one written application report its
+/// conflict once (see `validateSettledNominalBackings`).
+reported_nominal_conflicts: std.AutoHashMapUnmanaged(NominalRowConflict, void) = .empty,
+/// Each record pattern's `..rest` binder, and the record pattern it belongs to
+/// (see `patternTakingFieldFromRest`).
+record_rest_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Pattern.Idx) = .empty,
 /// The pending fields whose payload can be instantiated before the
 /// kind is known, indexed by the source binder, not its solved class.
 pending_destruct_schemes: collections.DenseMapUnmanaged(Var, PendingDestructScheme) = .empty,
@@ -708,6 +715,10 @@ settled_static_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, void)
 waiting_obligations: std.AutoHashMapUnmanaged(WaitingObligationKey, WaitingObligationContext) = .empty,
 /// Whether the running drain is the numeric-default pass.
 draining_numeric_default_pass: bool = false,
+/// Whether the literal defaulting rounds running are a generalization
+/// boundary's, after which a use of the definition can still decide what its
+/// scheme quantifies, rather than the module's final ones.
+defaulting_boundary_literals: bool = false,
 /// Advances whenever a waiting obligation's context can change: a group frame
 /// is pushed or popped, or a top-level def's checking status changes. It
 /// starts at one so a fresh obligation's zero never matches.
@@ -1267,6 +1278,9 @@ local_pattern_candidate_depths: collections.DenseMapUnmanaged(CIR.Pattern.Idx, u
 /// candidate is promoted only when each of these is a top-level binding or a
 /// promoted candidate itself.
 local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .empty,
+/// Each lookup of a local function in its own body that shares the function's
+/// type (the binding-group recursion rule).
+recursive_local_lookups: std.ArrayListUnmanaged(RecursiveLocalLookup) = .empty,
 /// Local function bindings promoted to procedures after solving, in
 /// declaration order. Publication consumes this slice.
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
@@ -1281,12 +1295,14 @@ promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx
 contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
 /// `contextual_dispatch_fn_vars`: each edge's introducing expression,
-/// each lookup that instantiated a scheme requirement it resolves, and each
-/// lookup in `scheme_supplied_references`.
+/// each lookup that instantiated a scheme requirement it resolves, each
+/// lookup in `scheme_supplied_references`, and each of
+/// `recursive_local_lookups` whose function's scheme has a requirement.
 contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// The in-flight references that take a requirement of their target from the
 /// scheme of the definition or local function around them
-/// (`shareAcrossReference`).
+/// (`shareAcrossReference`), or a top-level function's own from its scheme
+/// (`shareInFlightRequirements`).
 scheme_supplied_references: std.ArrayListUnmanaged(InFlightReference.Use) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
@@ -2176,6 +2192,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .instantiated_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
+    .reported_nominal_conflicts = .keyed,
+    .record_rest_binders = .keyed,
     .pending_destruct_schemes = .keyed,
     .pending_default_seen = .keyed,
     .predeclaring_annotation = .lexical,
@@ -2268,6 +2286,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .settled_static_dispatch_constraint_fns = .keyed,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
+    .defaulting_boundary_literals = .lexical,
     .waiting_context_epoch = .keyed,
     .waiting_trigger_log = .keyed,
     .waiting_trigger_generation = .keyed,
@@ -2383,6 +2402,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .module_type_decls = .keyed,
     .local_pattern_candidate_depths = .keyed,
     .local_procedure_outer_refs = .settled,
+    .recursive_local_lookups = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
     .contextual_dispatch_fn_vars = .keyed,
@@ -4443,9 +4463,18 @@ const HoistDeferredRoot = union(enum) {
     pattern_validation: HoistDeferredPatternValidation,
 };
 
+const RecursiveLocalLookup = struct {
+    function: CIR.Pattern.Idx,
+    expr: CIR.Expr.Idx,
+};
+
 const LocalProcedureOuterRef = struct {
     candidate: CIR.Pattern.Idx,
     referenced: CIR.Pattern.Idx,
+    /// `referenced` is a function around `candidate` whose type was still
+    /// being inferred, so the reference shares that type's variables instead
+    /// of instantiating them.
+    shares_type: bool = false,
 };
 
 /// A binding whose annotation introduced `rigid`, a context variable of the
@@ -5199,7 +5228,12 @@ const FinalCodecDispatchConstraint = struct {
     owner: DeferredDispatchObligationOwner,
 };
 
-const CodecConstraintPhase = enum { final, boundary };
+const CodecConstraintPhase = enum {
+    final,
+    boundary,
+    /// Each use of the definition validates its own copy, and nothing else can.
+    use,
+};
 
 /// A generated codec relation parked for validation: which phase validates
 /// it, and its record in `Check.final_codec_dispatch_constraints`.
@@ -5985,8 +6019,13 @@ fn noteLocalLookupForLocalProcedures(self: *Self, pattern: CIR.Pattern.Idx) Allo
     if (self.patternIsTopLevel(pattern)) return;
     const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
     if (depth >= stack.len) return;
+    const in_own_body = stack[depth] == pattern and !self.predeclared_local_annotations.contains(pattern);
     for (stack[depth..]) |candidate| {
-        try self.local_procedure_outer_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
+        try self.local_procedure_outer_refs.append(self.gpa, .{
+            .candidate = candidate,
+            .referenced = pattern,
+            .shares_type = in_own_body and candidate != pattern,
+        });
     }
 }
 
@@ -6090,6 +6129,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
+    try self.markCandidatesNeedingEnclosingRequirements(&.{ self.local_procedure_outer_refs.items, dispatch_refs.items });
 
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
@@ -6144,19 +6184,143 @@ fn isRejectedLocalMethod(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
 fn appendLocalProcedureDispatchRefs(self: *Self, dispatch_refs: *std.ArrayListUnmanaged(LocalProcedureOuterRef)) Allocator.Error!void {
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        var frames: ?CandidateFrames = null;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
-            current = self.dispatchDerivationParent(fn_var);
-        }
-        const site = frames orelse continue;
-        const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
-        if (depth >= site.len) continue;
-        for (self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
-            try dispatch_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
+        const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
+        if (outer_candidates.len == 0) continue;
+        const in_own_body = try self.dispatchSharesLocalType(outer_candidates, pattern);
+        for (outer_candidates) |candidate| {
+            try dispatch_refs.append(self.gpa, .{
+                .candidate = candidate,
+                .referenced = pattern,
+                .shares_type = in_own_body and candidate != pattern,
+            });
         }
     }
+}
+
+/// The candidates enclosing the outermost site of a dispatch's lineage that
+/// are inside the scope `pattern` is bound in, outermost first.
+fn dispatchCandidatesInside(self: *const Self, constraint_fn_var: Var, pattern: CIR.Pattern.Idx) []const CIR.Pattern.Idx {
+    var frames: ?CandidateFrames = null;
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
+        current = self.dispatchDerivationParent(fn_var);
+    }
+    const site = frames orelse return &.{};
+    const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
+    if (depth >= site.len) return &.{};
+    return self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len];
+}
+
+/// Whether a dispatch that selects the local function `pattern` is in the
+/// function's own body and shares its type. A predeclared scheme is
+/// instantiated there instead.
+fn dispatchSharesLocalType(self: *Self, outer_candidates: []const CIR.Pattern.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    if (outer_candidates.len == 0 or outer_candidates[0] != pattern) return false;
+    const decl = (try self.localDeclForPattern(pattern)).?; // a dispatch selects only a declared method
+    const annotation = self.cir.store.statementFieldsIn(.source, decl, .s_decl).anno orelse return true;
+    return !self.predeclared_slots.contains(annotation);
+}
+
+/// Mark contextual each candidate that refers to a function around it whose
+/// scheme requires something the candidate's own type does not state. In
+///
+/// ```roc
+/// label = |n| {
+///     is_big = |m| m > 1.U64 and label(m - 1) == "small"
+///     if is_big(n) "big" else "small"
+/// }
+/// ```
+///
+/// `is_big : U64 -> Bool` compares text of the type each use of `label`
+/// chooses, which only `label`'s scheme states (design.md "Requirements Of A
+/// Recursive Group").
+fn markCandidatesNeedingEnclosingRequirements(self: *Self, ref_lists: []const []const LocalProcedureOuterRef) Allocator.Error!void {
+    var decided: std.AutoHashMapUnmanaged(LocalProcedureOuterRef, void) = .empty;
+    defer decided.deinit(self.gpa);
+    var required: std.ArrayListUnmanaged(Var) = .empty;
+    defer required.deinit(self.gpa);
+    var function: ?CIR.Pattern.Idx = null;
+    var has_explicit = false;
+    for (ref_lists) |refs| for (refs) |outer| {
+        if (!outer.shares_type) continue;
+        const candidate = self.local_procedure_candidates.getPtr(outer.candidate) orelse continue;
+        if (candidate.contextual) continue;
+        if ((try decided.getOrPut(self.gpa, outer)).found_existing) continue;
+        if (function != outer.referenced) {
+            function = outer.referenced;
+            required.clearRetainingCapacity();
+            has_explicit = self.finishedSchemeSuppliesRelation(outer.referenced);
+            try self.appendConstrainedVars(ModuleEnv.varFrom(outer.referenced), &required);
+        }
+        if (has_explicit) {
+            candidate.contextual = true;
+            continue;
+        }
+        if (required.items.len == 0) continue;
+        var interface = self.reach_marks.acquire();
+        defer self.reach_marks.release(&interface);
+        try self.collectReachableVars(ModuleEnv.varFrom(outer.candidate), &interface);
+        for (required.items) |var_| {
+            if (interface.contains(var_)) continue;
+            candidate.contextual = true;
+            break;
+        }
+    };
+}
+
+/// Append the undetermined variables with constraints that `var_` reaches.
+fn appendConstrainedVars(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectReachableVars(var_, &reached);
+    var iter = reached.constKeyIterator();
+    while (iter.next()) |reached_var| {
+        const resolved = self.types.resolveVar(reached_var);
+        const constraints = switch (resolved.desc.content) {
+            .flex => |flex| flex.constraints,
+            .rigid => |rigid| rigid.constraints,
+            .alias, .structure, .field_presence, .err => continue,
+        };
+        if (constraints.len() != 0) try out.append(self.gpa, resolved.var_);
+    }
+}
+
+/// Whether each use of the function bound to `pattern` supplies a relation its
+/// finished scheme states apart from its type, such as a structural codec's. A
+/// use only validates a validation-only relation.
+fn finishedSchemeSuppliesRelation(self: *const Self, pattern: CIR.Pattern.Idx) bool {
+    for (self.cir.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
+        if (requirement.validation_only == 0) return true;
+    }
+    return false;
+}
+
+/// Whether each use of the function bound to `pattern`, whose scheme is
+/// finished, supplies something its definition requires. A reference that
+/// shares the scheme's type passes that on, so nothing that evaluates the
+/// reference is closed.
+fn finishedSchemeTakesRequirements(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    return self.finishedSchemeSuppliesRelation(pattern) or try self.reachesConstrainedVar(ModuleEnv.varFrom(pattern));
+}
+
+/// `finishedSchemeTakesRequirements` for the scheme rooted at `root_var` while
+/// its module is being checked.
+fn schemeTakesRequirements(self: *Self, root_var: Var) Allocator.Error!bool {
+    if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| {
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (requirement.isPublishedWithScheme() and !requirement.validation_only) return true;
+        }
+    }
+    return self.reachesConstrainedVar(root_var);
+}
+
+/// Whether `var_` reaches an undetermined variable with constraints.
+fn reachesConstrainedVar(self: *Self, var_: Var) Allocator.Error!bool {
+    var constrained: std.ArrayListUnmanaged(Var) = .empty;
+    defer constrained.deinit(self.gpa);
+    try self.appendConstrainedVars(var_, &constrained);
+    return constrained.items.len != 0;
 }
 
 /// The local type context depth of a type with no variable but platform
@@ -7253,8 +7417,24 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
+        if (self.promoted_local_procedure_patterns.contains(pattern)) {
+            const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
+            if (!try self.dispatchSharesLocalType(outer_candidates, pattern)) continue;
+            if (!try self.finishedSchemeTakesRequirements(pattern)) continue;
+        }
         try self.markContextualDispatch(instantiation.constraint_fn_var);
+    }
+    {
+        // The lookups of one function are mostly adjacent.
+        var function: ?CIR.Pattern.Idx = null;
+        var takes_requirements = false;
+        for (self.recursive_local_lookups.items) |lookup| {
+            if (function != lookup.function) {
+                function = lookup.function;
+                takes_requirements = try self.finishedSchemeTakesRequirements(lookup.function);
+            }
+            if (takes_requirements) try self.contextual_dispatch_exprs.put(self.gpa, lookup.expr, {});
+        }
     }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
         if (requirement.validation_only != 0) continue;
@@ -12076,7 +12256,14 @@ fn validateSettledNominalBackings(
                     // A conflict another settled row already reported, as the
                     // row a constructor opened from this same application,
                     // is reported once.
-                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) {
+                    const written: NominalRowConflict = .{
+                        .decl = decl_idx,
+                        .label = conflict.name,
+                        .argument = self.getRegionAt(conflict.inner.part_var),
+                    };
+                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_) and
+                        !(try self.reported_nominal_conflicts.getOrPut(self.gpa, written)).found_existing)
+                    {
                         try self.reportRowUnionConflict(row, conflict, entry.origin, env);
                     }
                 } else continue;
@@ -12289,6 +12476,14 @@ fn nominalBackingExtension(
     return range;
 }
 
+/// A label a declaration's backing and the argument written at `argument` both
+/// give one row.
+const NominalRowConflict = struct {
+    decl: types_mod.NominalDecl.Idx,
+    label: Ident.Idx,
+    argument: Region,
+};
+
 /// Two occurrences of one label along a row's extension chain that cannot be
 /// the same field or tag.
 const RowLabelConflict = struct {
@@ -12309,17 +12504,7 @@ const RowLabelOccurrence = struct {
     },
 };
 
-/// design.md "Row Union Normalization". A label repeated along the extension
-/// chain from `row` names one field or tag. Relate every repeated occurrence
-/// to the next one out, then rewrite each row part holding an outer copy to
-/// omit it. Inner parts can be shared by other types (a callback's own error
-/// row, for example) and keep their labels; omitting an outer copy preserves
-/// the row's meaning. Occurrences whose relation fails, or would make an
-/// acyclic row anonymously recursive, conflict. Relations can bind other
-/// tails and expose further repeats, so the chain is rescanned until none
-/// remain; each pass removes at least one label. The repeated pairs of a pass
-/// relate together or not at all, so a conflicting pair is returned for the
-/// caller to report with nothing related.
+/// Storage `normalizeRowUnion` scans a row's extension chain with.
 const RowUnionScratch = struct {
     parts: std.ArrayListUnmanaged(Var) = .empty,
     part_labels: std.ArrayListUnmanaged(Content) = .empty,
@@ -12354,6 +12539,20 @@ const RowUnionScratch = struct {
     }
 };
 
+/// design.md "Row Union Normalization". A record row names each field once, so
+/// a field repeated along the extension chain from `row` conflicts, and
+/// nothing is related or rewritten.
+///
+/// A tag repeated along the chain names one tag. Relate every repeated
+/// occurrence to the next one out, then rewrite each row part holding an outer
+/// copy to omit it. Inner parts can be shared by other types (a callback's own
+/// error row, for example) and keep their labels; omitting an outer copy
+/// preserves the row's meaning. Occurrences whose relation fails, or would
+/// make an acyclic row anonymously recursive, conflict. Relations can bind
+/// other tails and expose further repeats, so the chain is rescanned until
+/// none remain; each pass removes at least one label. The repeated pairs of a
+/// pass relate together or not at all, so a conflicting pair is returned for
+/// the caller to report with nothing related.
 fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabelConflict {
     std.debug.assert(self.probe_depth == 0 and !self.types.probeOpen());
     var scratch = self.row_union_scratch;
@@ -12425,6 +12624,7 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
             try pairs.append(self.gpa, .{ .name = label.name, .outer = outer.value, .inner = label.occurrence });
         }
         if (pairs.items.len == 0) return null;
+        if (row_kind.? == .fields) return pairs.items[0];
 
         // Pairs relate in order. The first whose relation fails, or makes an
         // acyclic row anonymously recursive, is the row's conflict. The whole
@@ -12447,7 +12647,6 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
         // Pairs run outermost first, so an occurrence's own clearing is known
         // before the next one in reads it.
         for (pairs.items) |pair| {
-            if (pair.inner.payload != .tag) continue;
             const outer_pattern_only = self.rowLabelPatternOnly(pair.outer) and !isListedRowLabel(unmarked.items, pair.outer.part, pair.outer.index);
             if (!outer_pattern_only and self.rowLabelPatternOnly(pair.inner)) try unmarked.append(self.gpa, pair.inner);
         }
@@ -12475,61 +12674,26 @@ fn firstRowLabelConflict(self: *Self, row: Var, pairs: []const RowLabelConflict)
 }
 
 fn probeRepeatedRowLabel(self: *Self, probe: *Probe, outer: RowLabelOccurrence, inner: RowLabelOccurrence) Allocator.Error!bool {
-    switch (outer.payload) {
-        .tag => |outer_args| {
-            const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
-            for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
-            }
-        },
-        .field => |outer_presence| {
-            const outer_value, const outer_kind = rowFieldAxes(outer_presence);
-            const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!(try self.probeRelate(probe, outer_value, inner_value, .{})).isEstablished()) return false;
-            if (outer_kind != null or inner_kind != null) {
-                const outer_kind_var = outer_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                const inner_kind_var = inner_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                if (!(try self.probeRelate(probe, outer_kind_var, inner_kind_var, .{})).isEstablished()) return false;
-            }
-        },
+    const outer_args = outer.payload.tag;
+    const inner_args = inner.payload.tag;
+    if (outer_args.len() != inner_args.len()) return false;
+    for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
+        if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
     }
     return true;
 }
 
-/// A field's value type and, unless it is required, its kind variable.
-fn rowFieldAxes(presence: types_mod.RecordField.Presence) struct { Var, ?Var } {
-    return switch (presence.decode()) {
-        .required => |value| .{ value, null },
-        .unknown => |unknown| .{ unknown.var_, unknown.presence },
-    };
-}
-
-/// Relate a repeated label occurrence to the one outside it, exactly: tag
-/// payloads are equal, and a field's value types and kinds are equal.
-/// `firstRowLabelConflict` has already probed the pair, so this relation
-/// succeeds.
+/// Relate a repeated tag occurrence to the one outside it, exactly: their
+/// payloads are equal. `firstRowLabelConflict` has already probed the pair, so
+/// this relation succeeds.
 fn relateRepeatedRowLabel(self: *Self, outer: RowLabelOccurrence, inner: RowLabelOccurrence, env: *Env) Allocator.Error!bool {
-    switch (outer.payload) {
-        .tag => |outer_args| {
-            const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
-            for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!try self.relateRepeatedRowLabelAxis(outer_arg, inner_arg, env)) return false;
-            }
-            return true;
-        },
-        .field => |outer_presence| {
-            const outer_value, const outer_kind = rowFieldAxes(outer_presence);
-            const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!try self.relateRepeatedRowLabelAxis(outer_value, inner_value, env)) return false;
-            if (outer_kind == null and inner_kind == null) return true;
-            const region = self.getRegionAt(outer_value);
-            const outer_kind_var = outer_kind orelse try self.freshFromContent(.{ .field_presence = .required }, env, region);
-            const inner_kind_var = inner_kind orelse try self.freshFromContent(.{ .field_presence = .required }, env, region);
-            return try self.relateRepeatedRowLabelAxis(outer_kind_var, inner_kind_var, env);
-        },
+    const outer_args = outer.payload.tag;
+    const inner_args = inner.payload.tag;
+    if (outer_args.len() != inner_args.len()) return false;
+    for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
+        if (!try self.relateRepeatedRowLabelAxis(outer_arg, inner_arg, env)) return false;
     }
+    return true;
 }
 
 /// One axis of `relateRepeatedRowLabel`.
@@ -12573,19 +12737,7 @@ fn omitRowLabels(self: *Self, part_var: Var, part: u32, omitted: []const RowLabe
             const range = try self.types.appendTags(kept.items);
             try self.types.setVarContent(resolved.var_, .{ .structure = .{ .tag_union = .{ .tags = range, .ext = tag_union.ext } } });
         },
-        .record => |record| {
-            const fields = self.types.getRecordFieldsSlice(record.fields);
-            if (omitted_count == fields.len) return self.redirectEmptiedRowPart(resolved.var_, record.ext);
-            var kept: std.ArrayListUnmanaged(types_mod.RecordField) = .empty;
-            defer kept.deinit(self.gpa);
-            for (fields.items(.name), fields.items(.presence), 0..) |name, presence, index| {
-                if (isListedRowLabel(omitted, part, index)) continue;
-                try kept.append(self.gpa, .{ .name = name, .presence = presence });
-            }
-            const range = try self.types.appendRecordFields(kept.items);
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .record = .{ .fields = range, .ext = record.ext } } });
-        },
-        .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // the row scan collects only tag-union and record parts and rescans if any part's content changed
+        .record, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // only a tag row's labels are omitted, and the row is scanned again if any part's content changed
     }
 }
 
@@ -12651,8 +12803,21 @@ fn normalizeReportedDuplicateRow(self: *Self, value: ?Var, env: *Env) Allocator.
 }
 
 /// Normalize `row` during inference. Conflicting occurrences are reported at
-/// `value`, when known, and the row becomes `err`.
+/// `value`, when known, and the row becomes `err`. A relation names a nominal
+/// application as its row when the backing it opened for the application holds
+/// the conflict (`Scratch.repeatedLabelRow`), and the application becomes `err`.
 fn normalizeRowUnionOrReport(self: *Self, row: Var, value: ?Var, env: *Env) Allocator.Error!void {
+    if (self.types.resolveThroughAliases(row).desc.content.unwrapNominalType() != null) {
+        const already_reported: collections.DenseMapUnmanaged(Var, void) = .empty;
+        var invalid: std.ArrayListUnmanaged(Var) = .empty;
+        defer invalid.deinit(self.gpa);
+        const application = self.types.resolveThroughAliases(row).var_;
+        try self.validateSettledNominalBackings(env, &.{.{ .application = application, .origin = value orelse application }}, &already_reported, &invalid);
+        // The opening the relation made and this one have the same rows.
+        std.debug.assert(invalid.items.len != 0);
+        for (invalid.items) |var_| try self.types.setVarContent(var_, .err);
+        return;
+    }
     if (try self.normalizeRowUnion(row, env)) |conflict| {
         try self.reportRowUnionConflict(row, conflict, value, env);
         try self.types.setVarContent(row, .err);
@@ -36390,6 +36555,7 @@ fn stepPatternCheck(
                         _ = try self.unify(destruct_var, field_pattern_var, env);
                         try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
+                        try self.record_rest_binders.put(self.gpa, destruct.kind.Rest, pattern_idx);
                     },
                 }
             }
@@ -39172,6 +39338,8 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     @backingInt(expr_idx),
                     pat_var,
                 );
+                try self.recursive_local_lookups.append(self.gpa, .{ .function = lookup.pattern_idx, .expr = expr_idx });
+                try self.noteHoistInFlightLookupDependency(expr_idx);
                 break :blk;
             }
 
@@ -39865,7 +40033,49 @@ const RecordUpdateCheck = struct {
     field_index: u32 = 0,
     field_kind_var: Var = undefined,
     record_being_updated_name: ?Ident.Idx = null,
+    /// Whether the update names a field the base's own pattern took out.
+    names_taken_field: bool = false,
 };
+
+/// The record pattern whose `..rest` binder `record` reads, when that pattern
+/// takes the field `name` out of the record it matches.
+fn patternTakingFieldFromRest(self: *const Self, record: CIR.Expr.Idx, name: Ident.Idx) ?CIR.Pattern.Idx {
+    const pattern = self.record_rest_binders.get(self.localLookupPattern(record) orelse return null) orelse return null;
+    const destructs = self.cir.store.patternView(pattern).record_destructure.get(.destructs);
+    for (self.cir.store.sliceRecordDestructs(destructs)) |destruct_idx| {
+        const destruct = self.cir.store.getRecordDestruct(destruct_idx);
+        switch (destruct.kind) {
+            .Required, .SubPattern => if (destruct.label.eql(name)) return pattern,
+            .Rest => {},
+        }
+    }
+    return null;
+}
+
+/// A record pattern's rest never holds a field the pattern takes out
+/// (design.md "Row Union Normalization"). Report a use of such a field on the
+/// rest binder itself where it is written, and say whether it was one. Every
+/// other way a rest could gain the field makes the matched record's row repeat
+/// it, which is reported as the row's conflict.
+fn reportFieldTakenFromRest(
+    self: *Self,
+    record: CIR.Expr.Idx,
+    field_name: Ident.Idx,
+    field_region: Region,
+    use: problem.RestFieldTaken.Use,
+) Allocator.Error!bool {
+    const pattern = self.patternTakingFieldFromRest(record, field_name) orelse return false;
+    _ = try self.problems.appendProblem(.{
+        .rest_field_taken = .{
+            .field_name = field_name,
+            .field_region = field_region,
+            .rest_name = self.getExprPatternIdent(record) orelse unreachable, // `patternTakingFieldFromRest` found a lookup of a rest binder, which is a name
+            .pattern_region = self.cir.store.getPatternRegion(pattern),
+            .use = use,
+        },
+    });
+    return true;
+}
 
 fn recordUpdateFieldContext(
     self: *Self,
@@ -39906,6 +40116,12 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
         },
         .field => field_relation: {
             const field = self.cir.store.getRecordField(fields[state.field_index]);
+            const update_field_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(fields[state.field_index]));
+            if (try self.reportFieldTakenFromRest(record_being_updated_expr, field.name, update_field_region, .update)) {
+                state.names_taken_field = true;
+                state.field_index += 1;
+                break :field_relation;
+            }
             // An erroneous field value has no value to write into the base
             // row; relating it would write its error into the base's type.
             // The update is retired below.
@@ -39985,6 +40201,11 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
         const field = self.cir.store.getUnsetField(field_idx);
         const field_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(field_idx));
 
+        if (try self.reportFieldTakenFromRest(record_being_updated_expr, field.name, field_region, .update)) {
+            state.names_taken_field = true;
+            continue;
+        }
+
         const field_var = try self.fresh(env, expr_region);
         const presence_var = try self.fresh(env, expr_region);
         try self.optional_field_accesses.append(self.gpa, .{
@@ -40011,6 +40232,12 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
             .record_region = self.cir.store.getExprRegion(record_being_updated_expr),
             .record_name = state.record_being_updated_name,
         } });
+    }
+
+    if (state.names_taken_field) {
+        try self.markErroneous(expr_var);
+        try self.markErroneousValueExpr(frame.expr_idx);
+        return .done;
     }
 
     // An update with an erroneous base or field value is retired: it
@@ -42562,6 +42789,13 @@ fn resumeFieldAccessCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck
         const access_var = ModuleEnv.varFrom(access_idx);
         const access_region = self.cir.store.getFieldAccessSegmentRegion(access_idx);
         try self.setVarRank(access_var, env);
+
+        if (i == 0 and try self.reportFieldTakenFromRest(field_access.receiver, access.name, access_region, .access)) {
+            try self.markErroneous(expr_var);
+            try self.markErroneousValueExpr(expr_idx);
+            access_failed = true;
+            break;
+        }
 
         // Every segment's var is the FIELD's value type—for `.?` segments
         // too, so chains keep accessing the underlying value. The
@@ -46125,9 +46359,12 @@ fn postponeExhaustiveness(self: *Self, site: PostponedExhaustiveness.Site, env: 
 /// at its rank or deeper before it generalizes, after its pending method
 /// choices are made; a site whose rows a still-pending choice decides at an
 /// enclosing rank stays for that rank's boundary. The module's final pass
-/// judges every site that remains.
-fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!void {
+/// judges every site that remains. Returns whether it judged any site: a
+/// judgment closes the rows its patterns cover, which hands the relations
+/// those rows held to the values they are about.
+fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!bool {
     std.debug.assert(judgment == .boundary or judgment == .module_end);
+    var judged_any = false;
     var index: usize = 0;
     while (index < self.postponed_exhaustiveness.items.len) {
         const postponed = self.postponed_exhaustiveness.items[index];
@@ -46135,6 +46372,7 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
             index += 1;
             continue;
         }
+        judged_any = true;
         const enclosing_lambdas = self.postponed_exhaustiveness_lambdas.items[postponed.lambdas.start..][0..postponed.lambdas.len];
         const verdict = switch (postponed.site) {
             .match => |match_expr| try self.judgeMatchExhaustiveness(match_expr, enclosing_lambdas, env, judgment),
@@ -46148,6 +46386,7 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
         }
     }
     if (judgment == .module_end) std.debug.assert(self.postponed_exhaustiveness.items.len == 0);
+    return judged_any;
 }
 
 /// The display name of the non-exhaustive nominal type whose unlisted tags
@@ -50935,13 +51174,12 @@ fn pendingAccessJudgmentCounts(self: *const Self) PendingAccessJudgmentCounts {
 }
 
 /// The judgments every value generalization boundary runs before it
-/// generalizes: field kinds, then the tuple accesses whose results it owns,
-/// then the exhaustiveness of the matches and destructures that waited for
-/// its method choices.
+/// generalizes: field kinds, then the tuple accesses whose results it owns.
+/// The matches and destructures that waited for its method choices were
+/// judged earlier, by its literal defaulting (`judgePostponedExhaustivenessAtBoundary`).
 fn judgePendingAccessesAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.judgeFieldKindsAtBoundary(env);
     try self.judgeTupleAccessesAtBoundary(env);
-    try self.judgePostponedExhaustiveness(.boundary, env);
 }
 
 fn judgeRecordUpdates(self: *Self, env: *Env) std.mem.Allocator.Error!void {
@@ -52642,7 +52880,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // matches and destructures that waited for one are judged against the
     // settled types, and the rows they close are closed before any method on
     // a plain tag union is decided below.
-    try self.judgePostponedExhaustiveness(.module_end, env);
+    _ = try self.judgePostponedExhaustiveness(.module_end, env);
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
@@ -53046,6 +53284,10 @@ const LiteralDefaultUniverse = union(enum) {
 /// consume-or-re-defer contract (see `anyDeferredDispatchReceiverResolved`)
 /// and its semantic dispatch-cycle detection.
 fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUniverse) std.mem.Allocator.Error!void {
+    const defaulting_boundary_before = self.defaulting_boundary_literals;
+    self.defaulting_boundary_literals = universe == .boundary;
+    defer self.defaulting_boundary_literals = defaulting_boundary_before;
+
     // Round zero: semantic judgments immediately before this boundary can
     // ground a deferred receiver without adding an ordinary constraint. Let
     // every such relation propagate through its callable signature before we
@@ -53905,7 +54147,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     self.type_schemes.items[scheme_idx].dispatch_requirements.shrinkRetainingCapacity(write);
 }
 
-test "row union normalization relates repeated labels and omits outer copies" {
+test "row union normalization relates repeated tags and rejects repeated fields" {
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("RowUnion", "1.U64");
     defer test_env.deinit();
@@ -53916,7 +54158,8 @@ test "row union normalization relates repeated labels and omits outer copies" {
     const a = try test_env.module_env.insertIdent(Ident.for_text("a"));
     const b = try test_env.module_env.insertIdent(Ident.for_text("b"));
 
-    // A record part whose only field repeats further out denotes its extension.
+    // A field repeated along a record row conflicts, and its occurrences stay
+    // unrelated.
     {
         const outer_value = try store.fresh();
         const inner_value = try store.fresh();
@@ -53931,9 +54174,10 @@ test "row union normalization relates repeated labels and omits outer copies" {
             .fields = try store.appendRecordFields(&.{.{ .name = a, .presence = .required(outer_value) }}),
             .ext = inner,
         } } });
-        try std.testing.expectEqual(@as(?RowLabelConflict, null), try checker.normalizeRowUnion(row, &env));
-        try std.testing.expectEqual(store.resolveVar(outer_value).var_, store.resolveVar(inner_value).var_);
-        try std.testing.expectEqual(store.resolveVar(inner).var_, store.resolveVar(row).var_);
+        const conflict = (try checker.normalizeRowUnion(row, &env)) orelse return error.TestExpectedConflict;
+        try std.testing.expect(conflict.name.eql(a));
+        try std.testing.expect(!store.sameClass(outer_value, inner_value));
+        try std.testing.expect(!store.sameClass(row, inner));
     }
 
     // A tag part keeps its other tags; the shared inner part is unchanged.
@@ -55156,18 +55400,28 @@ fn activateSchemeDeferredCodecConstraints(
 /// activates the relation, and a boundary outside that one has it already.
 fn activateSchemeDeferredCodecConstraint(self: *Self, requirement: *SchemeDispatchRequirement, reach: enum { outward, within_scheme }, env: *Env) Allocator.Error!void {
     const parked = !requirement.pristine_codec_is_scheme_only and
-        self.parkedCodecPhase(requirement.constraint.fn_var) == .final;
+        switch (self.parkedCodecPhase(requirement.constraint.fn_var) orelse .boundary) {
+            .final, .use => true,
+            .boundary => false,
+        };
     const hands_outward = reach == .outward and hasEnclosingDefinition(env.rank());
     if (parked or (requirement.pristine_codec_is_scheme_only and hands_outward)) {
         if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
             // A relation still parked for finalization that reaches this
             // scheme's quantified variables is a template too: validating it
             // in place would rewrite variables its uses already copied.
+            const awaits_use = if (parked)
+                try self.codecShapeAwaitsUse(requirement.*)
+            else
+                try self.codecInputsAwaitUse(requirement.constraint);
             if (parked) {
                 requirement.pristine_codec_is_scheme_only = true;
-                requirement.validates_final_instance = true;
+                requirement.validates_final_instance = !awaits_use;
+                // A private instance of it would never learn the type a use
+                // chooses.
+                if (awaits_use) self.final_codec_dispatch_constraint_fns.getPtr(requirement.constraint.fn_var).?.phase = .use;
             }
-            if (hands_outward and (parked or !try self.codecInputsAwaitUse(requirement.constraint))) {
+            if (hands_outward and !awaits_use) {
                 try self.copyRelationToEnclosingScope(requirement.*, env);
             }
         } else if (hands_outward and try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
@@ -55390,6 +55644,12 @@ fn recordInFlightLookup(
         .expr = .some(expr_idx),
         .use = .{ .value = expr_idx },
     });
+    try self.noteHoistInFlightLookupDependency(expr_idx);
+}
+
+/// An expression is closed only if no lookup in it takes a requirement from
+/// the scheme around it, which is known once every scheme is.
+fn noteHoistInFlightLookupDependency(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
     if (self.hoist_frames.items.len == 0 or !self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
     const proof: HoistPromotionDependencyId = @fromBackingInt(@intCast(self.hoist_promotion_dependencies.items.len));
     try self.hoist_promotion_dependencies.append(self.gpa, .{ .proof = .{ .in_flight_lookup = expr_idx } });
@@ -55691,7 +55951,23 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         };
         if (reference.user.get() != target or reference.binding != .none or self.predeclaredSchemeVar(target) != null) break;
         if (!self.scheme_owner_defs.contains(reference.owner.get() orelse break)) break;
-    } else return;
+    } else {
+        // Each passes on what its definition's own scheme requires.
+        var function: ?CIR.Def.Idx = null;
+        var takes_requirements = false;
+        for (references) |reference| {
+            const target = switch (reference.target) {
+                .def => |def_idx| def_idx,
+                .local => continue, // an annotated function, which each use instantiates
+            };
+            if (function != target) {
+                function = target;
+                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(self.cir.store.getDef(target).expr));
+            }
+            if (takes_requirements) try self.scheme_supplied_references.append(self.gpa, reference.use);
+        }
+        return;
+    }
 
     var sharing: RequirementSharing = .{ .references = references };
     defer sharing.deinit(self.gpa);
@@ -56828,6 +57104,51 @@ fn codecInputsAreSettledAtBoundary(
     return true;
 }
 
+/// Whether the value or format of a parked codec relation has a type
+/// inference left open and its definition quantifies. A tag row still open is
+/// not one: a derived codec closes it (`closeTagRowsForDerivation`).
+fn codecShapeAwaitsUse(self: *Self, requirement: SchemeDispatchRequirement) Allocator.Error!bool {
+    if (self.encoderForConstraintEncodingVar(requirement.constraint)) |format| {
+        if (self.varAwaitsUse(format)) return true;
+    }
+    const receiver = requirement.constraint.openRowValue() orelse requirement.receiver_var;
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
+    if (requirement.constraint.fn_name.eql(self.cir.idents.parser_for)) {
+        var pending: std.ArrayListUnmanaged(DerivedParseQuery) = .empty;
+        defer pending.deinit(self.gpa);
+        try pending.append(self.gpa, .{ .shape = receiver });
+        while (pending.pop()) |query| {
+            if (try self.expandDerivedParseQuery(query, &pending, &expanded) != .unresolved) continue;
+            switch (query) {
+                .shape, .field => |var_| if (self.varAwaitsUse(var_)) return true,
+                .record_ext, .tag_ext, .flat, .nominal_shape, .nominal_field, .dict_key => {},
+            }
+        }
+        return false;
+    }
+    var pending: std.ArrayListUnmanaged(DerivedEncodeQuery) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.append(self.gpa, .{ .shape = receiver });
+    while (pending.pop()) |query| {
+        if (try self.expandDerivedEncodeQuery(query, &pending, &expanded) != .unresolved) continue;
+        switch (query) {
+            .shape => |var_| if (self.varAwaitsUse(var_)) return true,
+            .record_field => |var_| {
+                const written = if (try self.missingTryInfoForVar(var_)) |info| info.ok_var else var_;
+                if (self.varAwaitsUse(written)) return true;
+            },
+            .record_ext, .tag_ext, .flat, .nominal_shape, .dict_key => {},
+        }
+    }
+    return false;
+}
+
+fn varAwaitsUse(self: *const Self, var_: Var) bool {
+    const resolved = self.types.resolveThroughAliases(var_);
+    return resolved.desc.content == .flex and resolved.desc.rank == .generalized;
+}
+
 /// Add every variable the inputs of the generated codec relation `constraint`
 /// reach to `inputs`: the arguments of its factory and of the function the
 /// factory returns. Returns false when the relation's shape is still open, so
@@ -57494,6 +57815,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
     }
+    try self.judgePostponedExhaustivenessAtBoundary(env);
     try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
 
     // A codec validated there, or a dispatch a default grounded, can select a
@@ -57501,6 +57823,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // and copies the literal into this boundary's pool.
     while (try self.boundaryHasLiteralCandidate(env, defaulted)) {
         defaulted = try self.defaultBoundaryPoolLiterals(roots, env, defaulted);
+        try self.judgePostponedExhaustivenessAtBoundary(env);
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
     }
 }
@@ -57533,6 +57856,21 @@ fn defaultBoundaryPoolLiterals(
     const end = env.var_pool.getVarsForRank(rank).len;
     try self.runLiteralDefaultingRounds(env, .{ .boundary = .{ .rank = rank, .start = start, .end = end } });
     return end;
+}
+
+/// Judge the matches and destructures that waited for this boundary's method
+/// choices (design.md "Exhaustiveness Waits For Pending Method Choices"), once
+/// literal defaulting has made the last of those choices. A judgment closes
+/// the rows its patterns cover, which hands each relation a closed row held
+/// to the value it is about (`entry == entry` on a row a choice decided).
+/// That is this boundary's own work, so it comes before the epilogue that
+/// decides what that work queued: a requirement it leaves on a variable this
+/// boundary quantifies then generalizes with the scheme, rather than being
+/// decided after it, against a scheme that no longer owns that variable.
+fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+    if (!try self.judgePostponedExhaustiveness(.boundary, env)) return;
+    try self.checkStaticDispatchConstraints(env, false);
+    try self.checkAllConstraints(env);
 }
 
 /// The boundary defaulting pass's shared epilogue: drive the grounded
@@ -65435,6 +65773,7 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
         if (self.settled_static_dispatch_constraint_fns.contains(pending.constraint.fn_var)) continue;
         // A boundary that rejected the relation reported it there.
         if (self.staticDispatchConstraintIsInactive(pending.constraint)) continue;
+        if (self.parkedCodecPhase(pending.constraint.fn_var) == .use) continue;
         const relation = if (self.schemeDefersGeneratedCodecConstraint(pending.constraint.fn_var))
             try self.finalCodecRelationInstance(pending, env)
         else
@@ -69425,16 +69764,19 @@ fn satisfyDerivedCodecForShape(
                 try self.scratch_deferred_static_dispatch_constraints.append(deferred);
                 return .redeferred;
             }
-            if (!anonymous) {
-                try self.scratch_scheme_owned_codec_fns.append(self.gpa, constraint.fn_var);
-                try self.settleUndeterminedDerivedCodec(deferred, constraint, env);
-            } else if (try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
+            if (anonymous and try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
                 // Nothing further will arrive to close the row, so the
                 // fields it has are the fields it gets.
                 if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
                 try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+            } else if (self.defaulting_boundary_literals) {
+                // The boundary's scheme captures the relation, for each use
+                // to decide at its own types.
+                try self.scratch_deferred_static_dispatch_constraints.append(deferred);
+                return .redeferred;
             } else {
-                try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
+                try self.scratch_scheme_owned_codec_fns.append(self.gpa, constraint.fn_var);
+                try self.settleUndeterminedDerivedCodec(deferred, constraint, env);
             }
         },
         .unsupported => return .unsupported,
