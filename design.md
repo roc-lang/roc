@@ -29058,7 +29058,10 @@ temporary copied into the parameter; the parameters are in scope only in the
 body, so that argument cannot read them. The join a `match` or `if` declares for its own result is a consumer in the
 same sense while its branches are lowered, so a `match` or `if` that ends one
 of those branches jumps to it directly; a branch that is itself a branch never
-adds a join that only forwards the result outward. A `match`, `if`, initialized-payload
+adds a join that only forwards the result outward. A loop delivers its result the same
+way: each `break` jumps to the loop's consumer, and a form that ends the loop's
+body sees that jump as its continuation, so none of them declares a join around
+what follows the loop. A `match`, `if`, initialized-payload
 switch, callable dispatch, value-position join, or inlined body holding a
 `return` whose continuation is the `ret` of its result local declares no join
 either: each branch writes the result local and returns it, exactly as an early
@@ -30171,6 +30174,13 @@ initial values, and continue values. LIR lowering turns loop state into LIR
 joins and jumps. Lifted join points are already explicit control edges, so LIR
 lowering maps them directly to LIR `join`/`jump` with the same parameter order
 and types rather than rebuilding or copying their continuation.
+
+Lowering enters a join's body only by jumps that name the join: no statement's
+successor is the body, and no two joins share one. A pass may therefore read
+everything a join parameter can hold from the writes before those jumps, and may
+define a local at the start of the body for every read below it. Debug builds
+check this on every lowered program, before the first LIR pass
+(`verifyJoinBodies` in `src/lir/checked_pipeline.zig`).
 
 Logical Lambda Mono has no `call_value` node. A call through a finite lambda set is
 lowered to a match over the generated callable tag union; each branch makes a

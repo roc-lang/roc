@@ -208,8 +208,9 @@ check! = |w, input| {
 			lookup!("absent", of(other), Err(KeyNotFound))
 		}
 	}
-	# The Dict stays alive until here, so no lookup above releases it.
-	if dict.len() != expected_len {
+	# The Dict stays alive until here, so no lookup above releases it. Its
+	# length is known by now, so only reading its entries needs it.
+	if dict.to_list().len() != expected_len {
 		crash "${name} Dict changed size during lookups"
 	}
 }

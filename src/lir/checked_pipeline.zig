@@ -37,6 +37,7 @@ const DebugPrint = @import("debug_print.zig");
 const PassDump = @import("pass_dump.zig");
 const LIR = core.LIR;
 const CheckedArithmetic = core.CheckedArithmetic;
+const BodyClone = @import("body_clone.zig");
 const LirImage = @import("lir_image.zig");
 const LirProgram = core.Program;
 const postcheck = @import("postcheck");
@@ -2313,6 +2314,7 @@ fn finishLoweredOutput(
     frozen: *?LirProgram.FrozenStaticData,
 ) LowerResourceError!LoweredProgram {
     verifyArithmeticBoundary(&lowered.lir_result.store);
+    try verifyJoinBodies(&lowered.lir_result.store, allocator);
     PassDump.beginRun();
     PassDump.program(&lowered.lir_result, "lowered");
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
@@ -2668,6 +2670,47 @@ fn verifyArithmeticBoundary(store: *const core.LirStore) void {
             checkedPipelineInvariant("source-policy arithmetic operation reached LIR");
         }
     }
+}
+
+/// A join's body is entered only by jumps to the join. A pass that decides
+/// something from the jumps, or defines something where the body starts, holds
+/// for every entry only because no statement leads straight into a body and no
+/// two joins share one.
+fn verifyJoinBodies(store: *const core.LirStore, allocator: Allocator) Allocator.Error!void {
+    if (builtin.mode != .debug) return;
+    var stmts = std.ArrayList(LIR.CFStmtId).empty;
+    defer stmts.deinit(allocator);
+    var reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, store.getCFStmts().len);
+    defer reached.deinit(allocator);
+    var work = std.ArrayList(LIR.CFStmtId).empty;
+    defer work.deinit(allocator);
+    for (store.getProcSpecs()) |proc| if (proc.body.get()) |body| try work.append(allocator, body);
+    while (work.pop()) |stmt| {
+        if (reached.isSet(@backingInt(stmt))) continue;
+        reached.set(@backingInt(stmt));
+        try stmts.append(allocator, stmt);
+        try BodyClone.appendSuccessors(store, &work, stmt, allocator);
+    }
+
+    const Bodies = struct {
+        entered_by_jump: std.DynamicBitSetUnmanaged,
+
+        fn visit(self: *const @This(), successor: LIR.CFStmtId) Allocator.Error!void {
+            if (self.entered_by_jump.isSet(@backingInt(successor))) {
+                checkedPipelineInvariant("lowering led straight into a join's body instead of jumping to the join");
+            }
+        }
+    };
+    var bodies: Bodies = .{ .entered_by_jump = try std.DynamicBitSetUnmanaged.initEmpty(allocator, reached.capacity()) };
+    defer bodies.entered_by_jump.deinit(allocator);
+    for (stmts.items) |id| {
+        const stmt = store.getCFStmt(id);
+        if (stmt != .join) continue;
+        const body = @backingInt(stmt.join.body);
+        if (bodies.entered_by_jump.isSet(body)) checkedPipelineInvariant("lowering gave two joins one body");
+        bodies.entered_by_jump.set(body);
+    }
+    for (stmts.items) |id| try BodyClone.forEachFlowSuccessor(store, store.getCFStmt(id), &bodies, Bodies.visit);
 }
 
 fn verifyCheckedBoundary(modules: CheckedModuleSet, target: TargetConfig) Allocator.Error!void {
