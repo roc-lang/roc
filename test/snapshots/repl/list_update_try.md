@@ -17,5 +17,24 @@ type=repl
 » strings
 ~~~
 # OUTPUT
+Ok([[1, 2], [9, 4]])
+---
+Err(OutOfBounds)
+---
+Err(TooSmall)
+---
+Err(OutOfBounds)
+---
+Ok([1, 20])
+---
+Ok([1, 20])
+---
+Err(OutOfBounds)
+---
+assigned `strings`
+---
+Err(NotEmpty)
+---
+["a heap-allocated string long enough to not be stored inline"]
 # PROBLEMS
 NIL
