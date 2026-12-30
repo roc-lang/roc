@@ -31897,9 +31897,9 @@ generates constraints per statement:
   that updates a list one of its variants captures has the same shape. No path
   to the consume pays more retains than the borrow would cost it: the borrow
   retains the lender at the consume on every path, where the owned parameter
-  retains at most the one value the path wrote. When a pinning member is read after the consume, the check sees
-  a shared allocation whatever the borrows do, and nothing is demanded. A
-  demand moves its readers out of the lender's place, so these demands, with
+  retains at most the one value the path wrote. When a pinning member is read
+  after the consume, the check sees a shared allocation whatever the borrows
+  do, and nothing is demanded. A demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
   lender that is already owned and never reach a parameter signature.
   Every post-ARC statement therefore contains

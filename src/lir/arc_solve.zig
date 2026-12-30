@@ -5325,7 +5325,7 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
 /// lender's place, so the demands are settled to a fixpoint. Returns whether
 /// any was demanded.
 fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
-    if (solver.component_borrow.count() == 0 and solver.join_param.count() == 0) return false;
+    if (!anyDetachableBorrow(solver, binding)) return false;
     const allocator = solver.allocator;
     var sites = std.ArrayList(CheckedConsume).empty;
     defer sites.deinit(allocator);
@@ -5529,6 +5529,20 @@ fn detachRoot(solver: *const Solver, binding: *const BindingResult, member: u32,
 fn detachableMerge(solver: *const Solver, binding: *const BindingResult, local: u32) bool {
     return solver.join_param.isSet(local) and binding.borrowed.isSet(local) and
         !solver.demand[local] and !paramIsBorrowed(solver, local) and !isDynamicView(solver, local);
+}
+
+/// Whether any borrow could be detached from a lender, which every other
+/// step of `demandMutationCrossingBorrows` depends on.
+fn anyDetachableBorrow(solver: *const Solver, binding: *const BindingResult) bool {
+    var components = solver.component_borrow.iterator(.{});
+    while (components.next()) |component| {
+        if (binding.borrowed.isSet(component) and !solver.demand[component]) return true;
+    }
+    var merges = solver.join_param.iterator(.{});
+    while (merges.next()) |merge| {
+        if (detachableMerge(solver, binding, @intCast(merge))) return true;
+    }
+    return false;
 }
 
 /// Demands the detachable borrow `root`. A component retains itself. A join
