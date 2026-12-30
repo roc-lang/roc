@@ -6702,6 +6702,8 @@ fn computeInto(
                 else
                     continue;
                 if (candidate.reads.items.len == 0) {
+                    // Only a record has fields to give up beside others.
+                    if (ProductFields.of(store, layouts, local) == null) continue;
                     const moves = for (candidate.whole_uses.items) |stmt| {
                         if (wholeMoveSite(store, solution, &analysis, operand_benefits, local, entry.view, stmt) != null) break true;
                     } else false;
