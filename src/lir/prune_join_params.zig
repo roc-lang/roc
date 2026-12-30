@@ -1,4 +1,5 @@
-//! Removes join parameters that no statement reads.
+//! Removes join parameters that no statement reads, and those that always hold
+//! the value their join was entered with.
 //!
 //! Lowering carries every `var` an `if` or `match` reassigns out of the
 //! construct as a join parameter, whether or not anything reads the variable
@@ -34,6 +35,16 @@
 //! dynamic local's metadata (`DynMetadata.noteBeforeArc`), which also keeps a
 //! definition. A procedure argument that is also a join parameter is defined by
 //! the call as well as by its writes, so it is never removed either.
+//!
+//! A loop also carries what no pass around it changes: inlining a helper that
+//! calls itself makes a parameter of each of its arguments, and a back edge
+//! hands on most of them as they are. Once nothing is left to prune, a
+//! parameter with one write that stores anything but the parameter itself,
+//! placed in the straight line that enters the join, becomes an alias of the
+//! written value, bound in front of the join. What the loop does with it is
+//! then done with a value the rest of the procedure can see, rather than with
+//! one the loop took over: a pass that prepares a loop's lists on entry does
+//! not copy a list the code after the loop still reads.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -53,6 +64,9 @@ const LocalSet = collections.DenseMap(LocalId, void);
 /// One `set_local`, chained to the next write of its target.
 const Write = struct { stmt: CFStmtId, next: collections.OptionalU32 };
 
+/// The last statement moved in front of `join`.
+const Entry = struct { last: CFStmtId, join: CFStmtId };
+
 /// Prune one procedure with task-local scratch; rewritten LIR stays in the store.
 /// `guarded_reads` holds the static data slots whose reads can fail (see
 /// `ProcPasses.runSegmentTimed`); a read of one is never deleted.
@@ -70,6 +84,14 @@ const Pass = struct {
     reads: collections.DenseMap(LocalId, u32),
     /// Parameters of any reachable join.
     params: LocalSet,
+    /// Parameters of more than one of them.
+    shared_params: LocalSet,
+    /// Statements that enter a join from the aliases moved in front of it.
+    entries: std.ArrayList(Entry) = .empty,
+    /// `bindSteady`'s work: the entering line's statements, and the writes on
+    /// it that become aliases.
+    line: std.ArrayList(CFStmtId) = .empty,
+    steady: collections.DenseMap(CFStmtId, void),
     /// Locals read somewhere other than an operand position, or defined by
     /// something other than a join binding or a `set_local`.
     pinned: LocalSet,
@@ -105,6 +127,8 @@ const Pass = struct {
             .guarded_reads = guarded_reads,
             .reads = collections.DenseMap(LocalId, u32).init(allocator),
             .params = LocalSet.init(allocator),
+            .shared_params = LocalSet.init(allocator),
+            .steady = collections.DenseMap(CFStmtId, void).init(allocator),
             .pinned = LocalSet.init(allocator),
             .observed = LocalSet.init(allocator),
             .defs = collections.DenseMap(LocalId, collections.OptionalId(CFStmtId)).init(allocator),
@@ -122,6 +146,10 @@ const Pass = struct {
         self.stmts.deinit(self.allocator);
         self.reads.deinit();
         self.params.deinit();
+        self.shared_params.deinit();
+        self.entries.deinit(self.allocator);
+        self.line.deinit(self.allocator);
+        self.steady.deinit();
         self.pinned.deinit();
         self.observed.deinit();
         self.metadata.deinit(self.allocator);
@@ -141,6 +169,7 @@ const Pass = struct {
         self.stmts.clearRetainingCapacity();
         self.reads.clearRetainingCapacity();
         self.params.clearRetainingCapacity();
+        self.shared_params.clearRetainingCapacity();
         self.pinned.clearRetainingCapacity();
         self.observed.clearRetainingCapacity();
         self.metadata.clearRetainingCapacity();
@@ -171,7 +200,7 @@ const Pass = struct {
                     const params = store.getLocalSpan(join.params);
                     for (0..params.len) |index| {
                         const param = GuardedList.at(params, index);
-                        try self.params.put(param, {});
+                        if ((try self.params.getOrPut(param)).found_existing) try self.shared_params.put(param, {});
                     }
                     const extra = store.stmtRowOrDefault(join.extra);
                     try self.pinSpan(extra.retained);
@@ -237,7 +266,7 @@ const Pass = struct {
         while (params.next()) |entry| {
             if ((self.reads.get(entry.key_ptr.*) orelse 0) == 0) try self.qualify(entry.key_ptr.*);
         }
-        if (self.qualified.items.len == 0 and self.dead.items.len == 0) return false;
+        if (self.qualified.items.len == 0 and self.dead.items.len == 0) return self.bindSteady(body);
 
         for (self.dead.items) |def_id| try self.deleted.put(def_id, pureNext(store.getCFStmt(def_id)).?);
         try self.pruneQualified();
@@ -252,6 +281,118 @@ const Pass = struct {
         }
         store.getProcSpecPtr(self.proc_id).body = .some(resolve(self, body));
         return true;
+    }
+
+    /// Turn each parameter that always holds the value its join was entered
+    /// with into an alias of that value in front of the join. Report whether
+    /// there was one.
+    fn bindSteady(self: *Pass, body: CFStmtId) Allocator.Error!bool {
+        const store = self.store;
+        self.entries.clearRetainingCapacity();
+        for (self.stmts.items) |stmt_id| {
+            if (store.getCFStmtImmediate(stmt_id).* == .join) try self.bindSteadyParams(stmt_id);
+        }
+        if (self.entries.items.len == 0) return false;
+        for (self.stmts.items) |stmt_id| {
+            if (!self.deleted.contains(stmt_id) or store.getCFStmtImmediate(stmt_id).* == .join) BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
+        }
+        for (self.entries.items) |entry| BodyClone.linearNextPtr(store.getCFStmtPtr(entry.last)).?.* = entry.join;
+        store.getProcSpecPtr(self.proc_id).body = .some(resolve(self, body));
+        return true;
+    }
+
+    fn bindSteadyParams(self: *Pass, join_stmt: CFStmtId) Allocator.Error!void {
+        const store = self.store;
+        const join = store.getCFStmtImmediate(join_stmt).join;
+        self.steady.clearRetainingCapacity();
+        const params = store.getLocalSpan(join.params);
+        for (0..params.len) |index| {
+            if (self.entryWrite(GuardedList.at(params, index))) |write| try self.steady.put(write, {});
+        }
+        if (self.steady.count() == 0) return;
+
+        // The line that enters the join: pure definitions, and writes of this
+        // join's parameters.
+        self.line.clearRetainingCapacity();
+        var bound: usize = 0;
+        var cursor = join.remainder;
+        while (true) {
+            const stmt = store.getCFStmt(cursor);
+            var own = ReadsParam{ .params = params };
+            BodyClone.forEachStmtRead(store, stmt, &own, ReadsParam.visit);
+            if (own.found) break;
+            const next = if (stmt == .set_local and own.has(stmt.set_local.target)) stmt.set_local.next else pureNext(stmt) orelse break;
+            try self.line.append(self.allocator, cursor);
+            if (self.steady.contains(cursor)) bound = self.line.items.len;
+            cursor = next;
+        }
+        if (bound == 0) return;
+
+        self.pruned.clearRetainingCapacity();
+        const rest = BodyClone.linearNextPtr(store.getCFStmtPtr(self.line.items[bound - 1])).?.*;
+        var first: ?CFStmtId = null;
+        var moved: ?CFStmtId = null;
+        var kept: ?CFStmtId = null;
+        for (self.line.items[0..bound]) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt == .set_local and !self.steady.contains(stmt_id)) {
+                if (kept) |before| BodyClone.linearNextPtr(store.getCFStmtPtr(before)).?.* = stmt_id else store.getCFStmtPtr(join_stmt).join.remainder = stmt_id;
+                kept = stmt_id;
+                continue;
+            }
+            if (stmt == .set_local) {
+                const write = stmt.set_local;
+                try self.replaceWithAlias(stmt_id, write.target, write.value, write.next);
+                try self.deleteOwnWrites(write.target, stmt_id);
+                try self.pruned.put(write.target, {});
+            }
+            if (moved) |before| BodyClone.linearNextPtr(store.getCFStmtPtr(before)).?.* = stmt_id else first = stmt_id;
+            moved = stmt_id;
+        }
+        if (kept) |before| BodyClone.linearNextPtr(store.getCFStmtPtr(before)).?.* = rest else store.getCFStmtPtr(join_stmt).join.remainder = rest;
+        try self.pruneJoinParams(join_stmt, join.params);
+        try self.deleted.put(join_stmt, first.?);
+        try self.entries.append(self.allocator, .{ .last = moved.?, .join = join_stmt });
+    }
+
+    fn replaceWithAlias(self: *Pass, stmt_id: CFStmtId, target: LocalId, source: LocalId, next: CFStmtId) Allocator.Error!void {
+        try self.store.replaceCFStmt(stmt_id, .{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(source), .next = next } }, self.store.stmtOrigin(stmt_id));
+    }
+
+    /// The only write of `param` that can change it, where nothing else gives
+    /// it a value.
+    fn entryWrite(self: *Pass, param: LocalId) ?CFStmtId {
+        if (self.pinned.contains(param) or self.metadata.contains(param) or self.shared_params.contains(param)) return null;
+        var found: ?CFStmtId = null;
+        var cursor = self.first_write.get(param);
+        while (cursor) |index| : (cursor = self.writes.items[index].next.get()) {
+            const write = self.writes.items[index].stmt;
+            if (self.aliases(self.store.getCFStmtImmediate(write).set_local.value, param)) continue;
+            if (found != null) return null;
+            found = write;
+        }
+        return found;
+    }
+
+    /// Whether `local` names `param`'s value.
+    fn aliases(self: *Pass, local: LocalId, param: LocalId) bool {
+        var current = local;
+        while (current != param) {
+            const def = (self.defs.get(current) orelse return false).get() orelse return false;
+            const stmt = self.store.getCFStmtImmediate(def);
+            if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local or stmt.assign_ref.extra != .none) return false;
+            current = stmt.assign_ref.op.source;
+        }
+        return true;
+    }
+
+    /// Delete every write of `param` but `kept`.
+    fn deleteOwnWrites(self: *Pass, param: LocalId, kept: CFStmtId) Allocator.Error!void {
+        var cursor = self.first_write.get(param);
+        while (cursor) |index| : (cursor = self.writes.items[index].next.get()) {
+            const write = self.writes.items[index].stmt;
+            if (write != kept) try self.deleted.put(write, self.store.getCFStmtImmediate(write).set_local.next);
+        }
     }
 
     /// Collect every pure definition nothing live reads, withdrawing its own
@@ -356,6 +497,23 @@ const Pass = struct {
 
     fn pinDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
         try self.pinned.put(local, {});
+    }
+};
+
+/// Whether a statement reads one of `params`.
+const ReadsParam = struct {
+    params: @typeInfo(@TypeOf(LirStore.getLocalSpan)).@"fn".return_type.?,
+    found: bool = false,
+
+    fn has(self: *const ReadsParam, local: LocalId) bool {
+        for (0..self.params.len) |index| {
+            if (GuardedList.at(self.params, index) == local) return true;
+        }
+        return false;
+    }
+
+    fn visit(self: *ReadsParam, local: LocalId) void {
+        if (self.has(local)) self.found = true;
     }
 };
 

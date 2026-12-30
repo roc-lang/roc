@@ -14054,7 +14054,12 @@ the constant edges, and every literal edge is redirected around it. So in
 `match appended { Ok(grown) => grown, Err(Full) => $list }`, the `Ok` edge
 reaches its arm directly and `$list` is dead across the append on that path.
 An edge carrying a union the procedure computes, such as a call's result,
-keeps the join as lowered.
+stops the literal edges from fusing only where the union can hold no
+refcounted data, as in an `and` or `or` of comparisons: no arm then receives
+a value whose producer another arm's reads could force to copy, and the join
+stays as lowered. Where it can, as when inlining a helper that builds
+`Ok($list.append(x))` on one path and returns another call's result on the
+next, the join stays for the computed edge and the literal edges go around it.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union

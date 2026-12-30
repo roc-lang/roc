@@ -52,6 +52,10 @@
 //! splits the value, so its outgoing transfers establish fresh metadata instead
 //! of forwarding a uniqueness observation made before that split.
 //!
+//! A loop parameter qualifies only where a changed list comes back around to
+//! it. A parameter every pass hands on as it is, with a change only on the way
+//! out of the loop, stays as lowered.
+//!
 //! Element overwrites on a carried list thread an owned flag beside the
 //! limit. A flag of one states that the list is the only reference to the
 //! items in its window: nothing else holds its allocation, if it has one.
@@ -1568,6 +1572,7 @@ const Pass = struct {
             threads_owned = true;
         }
         if (rewrite_site_count == 0) return false;
+        if (!try self.changesAroundLoop(scan, edge_index, &carriers, list_param)) return false;
 
         // A chain parameter that is also a procedure argument (the loop of a
         // tail-recursive procedure) is entered by jumps that write nothing:
@@ -1702,6 +1707,32 @@ const Pass = struct {
         // Qualified: thread the slack.
         try self.apply(scan, &chain_defs, &chain_params, argument_entries.items, threads_owned, loop_stmt, list_param, max_join_id, new_locals);
         return true;
+    }
+
+    /// Whether some operation that changes the list carried from `list_param`
+    /// has a result that comes back around to `list_param`. Where none does,
+    /// every pass sees the list the loop was entered with, and the changes
+    /// happen at most once each, on the way out. Metadata threaded through
+    /// such a loop would save nothing, and the entry's ownership transfer
+    /// would copy a list that the exits still read under its outside name.
+    fn changesAroundLoop(
+        self: *Pass,
+        scan: *const Scan,
+        edge_index: *const EdgeIndex,
+        carriers: *const collections.DenseMap(LocalId, void),
+        list_param: LocalId,
+    ) ResourceError!bool {
+        var changed = collections.DenseMap(LocalId, void).init(self.allocator);
+        defer changed.deinit();
+        for (scan.edges.items) |edge| {
+            switch (edge.kind) {
+                .append_call, .range_append, .le_bytes_append, .reserve_op, .set_op, .refresh_op, .unsafe_append, .write_in_place => {},
+                .param_write, .alias, .transfer => continue,
+            }
+            if (!carriers.contains(edge.source) or changed.contains(edge.target)) continue;
+            _ = try edge_index.closure(self.allocator, scan.edges.items, edge.target, &changed);
+        }
+        return changed.contains(list_param);
     }
 
     /// A jump that enters a loop whose parameter is a procedure argument

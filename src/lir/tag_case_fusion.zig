@@ -111,6 +111,8 @@ const Candidate = struct {
     /// or the union join's body when nothing wraps it.
     match_start: LIR.CFStmtId,
     complete: bool,
+    /// The only edge the union join would be kept for.
+    sole_edge: ?SoleEdge,
 
     fn deinit(self: *Candidate, allocator: Allocator) void {
         self.builds.deinit(allocator);
@@ -119,6 +121,53 @@ const Candidate = struct {
         self.union_locals.deinit(allocator);
         self.wrappers.deinit(allocator);
     }
+};
+
+/// An edge into the union join that carries a union no constructor on it
+/// decides, where every other edge is redirected around the join. The match
+/// then follows the edge directly, so whoever reads the call that produced the
+/// union sees which statement decides its result.
+const SoleEdge = struct {
+    /// The statement that gives the parameter its value.
+    producer: LIR.CFStmtId,
+    jump: LIR.CFStmtId,
+
+    fn find(
+        store: *LirStore,
+        predecessors: *const collections.DenseMap(LIR.CFStmtId, u32),
+        remainder: LIR.CFStmtId,
+        jumps: []const LIR.CFStmtId,
+        builds: []const BuildSite,
+        param: LIR.LocalId,
+        analysis: *body_clone.AnalysisScratch,
+    ) ResourceError!?SoleEdge {
+        const jump = for (jumps) |jump| {
+            for (builds) |build| {
+                if (build.edge_jump == jump) break;
+            } else break jump;
+        } else return null;
+        if ((predecessors.get(jump) orelse 0) != 1) return null;
+        var walk = try body_clone.ReachableStmts.initWithScratch(store, remainder, analysis);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            var stmt = store.getCFStmt(stmt_id);
+            const next = body_clone.linearNextPtr(&stmt) orelse continue;
+            if (next.* != jump) continue;
+            var defines = Defines{ .local = param };
+            body_clone.forEachStmtDef(store, stmt, &defines, Defines.visit);
+            return if (defines.found) .{ .producer = stmt_id, .jump = jump } else null;
+        }
+        return null;
+    }
+
+    const Defines = struct {
+        local: LIR.LocalId,
+        found: bool = false,
+
+        fn visit(self: *Defines, local: LIR.LocalId) void {
+            if (local == self.local) self.found = true;
+        }
+    };
 };
 
 const VariantDest = struct {
@@ -412,6 +461,9 @@ fn runProcWithStats(
             if (!candidate.shared_wrappers) {
                 for (candidate.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
                 for (candidate.builds.items) |build| try changes.append(allocator, .{ .stmt = build.stmt, .old = store.getCFStmt(build.stmt) });
+                if (candidate.sole_edge) |edge| {
+                    for ([_]LIR.CFStmtId{ edge.producer, edge.jump }) |stmt| try changes.append(allocator, .{ .stmt = stmt, .old = store.getCFStmt(stmt) });
+                }
             }
             for (changes.items) |change| try mutated.put(change.stmt, {});
             if (candidate.shared_wrappers) {
@@ -729,6 +781,11 @@ const Discovery = struct {
     /// inventoried. Statements a rewrite leaves unreachable may keep their
     /// target here, which only sends that join on to the full inventory.
     tag_targets: collections.DenseMap(LIR.LocalId, void),
+    /// How many jumps enter each join. A join of a refcounted union that one
+    /// jump enters takes its match to that jump, whatever produces the union.
+    /// A count from before a rewrite only sends a join on to the full
+    /// inventory, or leaves it for the next round.
+    entries: collections.DenseMap(LIR.JoinPointId, u32),
     /// After the first round, the joins whose verdict the previous round's
     /// rewrites may have changed. Every other join this round meets was
     /// decided by an earlier round, on the statements it still reaches.
@@ -758,17 +815,19 @@ const Discovery = struct {
         stats.discovery_walks += 1;
         var tag_targets = collections.DenseMap(LIR.LocalId, void).init(allocator);
         errdefer tag_targets.deinit();
+        var entries = collections.DenseMap(LIR.JoinPointId, u32).init(allocator);
+        errdefer entries.deinit();
         var stale: ?collections.DenseMap(LIR.CFStmtId, void) = null;
         errdefer if (stale) |*joins| joins.deinit();
         if (mutated) |rewritten| {
             stale = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
-            try scanRewrittenProc(store, body, rewritten, &tag_targets, &stale.?, allocator);
+            try scanRewrittenProc(store, body, rewritten, &tag_targets, &entries, &stale.?, allocator);
         } else {
             var targets_walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
             defer targets_walk.deinit();
             while (try targets_walk.next()) |stmt_id| {
                 const stmt = store.getCFStmtImmediate(stmt_id);
-                if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+                try noteProducer(stmt, &tag_targets, &entries);
             }
         }
         var walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
@@ -781,6 +840,7 @@ const Discovery = struct {
             .allocator = allocator,
             .analysis = analysis,
             .tag_targets = tag_targets,
+            .entries = entries,
             .stale = stale,
             .first_new_stmt = store.cfStmtCount(),
             .walk = walk,
@@ -796,6 +856,7 @@ const Discovery = struct {
         self.walk.deinit();
         if (self.stale) |*joins| joins.deinit();
         self.tag_targets.deinit();
+        self.entries.deinit();
     }
 
     /// Continue the walk after `candidate`'s join was rewritten, creating
@@ -844,7 +905,8 @@ const Discovery = struct {
             const param = GuardedList.at(params, 0);
             const param_layout = layouts.getLayout(store.getLocal(param).layout_idx);
             if (param_layout.tag != .tag_union) continue;
-            if (!tag_targets.contains(param)) continue;
+            const counted = layouts.layoutContainsRefcounted(param_layout);
+            if (!tag_targets.contains(param) and !(counted and self.entries.get(join.id) == 1)) continue;
 
             var wrappers = std.ArrayList(LIR.CFStmtId).empty;
             var keep_wrappers = false;
@@ -926,15 +988,15 @@ const Discovery = struct {
             var keep_variants = false;
             defer if (!keep_variants) variants.deinit();
             var consistent_payloads = true;
-            var jump_count: usize = 0;
             // Edges that carry a constant read from static data. Whether a
             // constant is built in place or read from static data is a
             // representation choice compile-time evaluation makes, and it
             // must not decide whether the literal edges beside it fuse: such
             // an edge keeps the union join, still matching, and every literal
-            // edge is redirected around it. An edge carrying a value the
-            // procedure computes keeps the join as lowered.
+            // edge is redirected around it.
             var constant_edges: usize = 0;
+            var jumps = std.ArrayList(LIR.CFStmtId).empty;
+            defer jumps.deinit(allocator);
             predecessors.clearRetainingCapacity();
             successors.clearRetainingCapacity();
             var remainder_walk = try body_clone.ReachableStmts.initWithScratch(store, join.remainder, analysis);
@@ -946,7 +1008,7 @@ const Discovery = struct {
                 try body_clone.appendSuccessors(store, successors, stmt_id, self.allocator);
                 for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
                 const stmt = store.getCFStmtImmediate(stmt_id);
-                if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
+                if (stmt.* == .jump and stmt.jump.target == join.id) try jumps.append(allocator, stmt_id);
                 if (constantEdge(store, stmt.*, param, join.id)) {
                     constant_edges += 1;
                     continue;
@@ -973,7 +1035,14 @@ const Discovery = struct {
                     }
                 } else consistent_payloads = false;
             }
-            if (builds.items.len == 0 or builds.items.len + constant_edges != jump_count) {
+            // Any other edge carries a union the procedure computes, such as a
+            // call's result. The join stays for it, and redirecting the
+            // literal edges around the join frees what only another arm reads
+            // from staying live across their producers. That matters where the
+            // union can hold refcounted data; an `and` or `or` of comparisons
+            // keeps its join as lowered.
+            const computed_edges = builds.items.len + constant_edges != jumps.items.len;
+            if ((builds.items.len == 0 and jumps.items.len != 1) or (computed_edges and !counted)) {
                 builds.deinit(allocator);
                 union_locals.deinit(allocator);
                 continue;
@@ -1008,12 +1077,21 @@ const Discovery = struct {
                 union_locals.deinit(allocator);
                 continue;
             }
-            const known_edges_cover = classifyJoinTagUses(store, layouts, &body_facts, matched_value, match_stmt, &variants, stats) orelse {
+            const known_edges_cover = if (builds.items.len == 0) false else classifyJoinTagUses(store, layouts, &body_facts, matched_value, match_stmt, &variants, stats) orelse {
                 builds.deinit(allocator);
                 union_locals.deinit(allocator);
                 continue;
             };
-            const complete = known_edges_cover and !shared_edge and constant_edges == 0;
+            const complete = known_edges_cover and !shared_edge and !computed_edges and constant_edges == 0;
+            const sole_edge = if (!complete and !shared_edge and jumps.items.len == builds.items.len + 1)
+                try SoleEdge.find(store, predecessors, join.remainder, jumps.items, builds.items, param, analysis)
+            else
+                null;
+            if (builds.items.len == 0 and sole_edge == null) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
             const shared_wrappers = wrappers.items.len != 0 and
                 try hasExternalWrapperEntry(store, try self.graph.get(), join_stmt, join.body, wrappers.items, stats, allocator);
             keep_wrappers = true;
@@ -1032,11 +1110,24 @@ const Discovery = struct {
                 .shared_wrappers = shared_wrappers,
                 .match_start = match_start,
                 .complete = complete,
+                .sole_edge = sole_edge,
             };
         }
         return null;
     }
 };
+
+/// Note the local a statement writes a tag to, or the join it jumps to.
+fn noteProducer(
+    stmt: *const LIR.CFStmt,
+    tag_targets: *collections.DenseMap(LIR.LocalId, void),
+    entries: *collections.DenseMap(LIR.JoinPointId, u32),
+) ResourceError!void {
+    if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+    if (stmt.* != .jump) return;
+    const entry = try entries.getOrPut(stmt.jump.target);
+    entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+}
 
 /// Walk the procedure once after a round that rewrote the statements in
 /// `mutated`: record every local a statement writes a tag to, and every join
@@ -1048,6 +1139,7 @@ fn scanRewrittenProc(
     body: LIR.CFStmtId,
     mutated: *const collections.DenseMap(LIR.CFStmtId, void),
     tag_targets: *collections.DenseMap(LIR.LocalId, void),
+    entries: *collections.DenseMap(LIR.JoinPointId, u32),
     stale: *collections.DenseMap(LIR.CFStmtId, void),
     allocator: Allocator,
 ) ResourceError!void {
@@ -1067,7 +1159,7 @@ fn scanRewrittenProc(
             if (entry.found_existing) continue;
             entry.value_ptr.* = false;
             const stmt = store.getCFStmtImmediate(frame.stmt);
-            if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+            try noteProducer(stmt, tag_targets, entries);
             try stack.append(allocator, .{ .stmt = frame.stmt, .finished = true });
             successors.clearRetainingCapacity();
             try body_clone.appendSuccessors(store, &successors, frame.stmt, allocator);
@@ -1657,8 +1749,22 @@ fn applyCandidate(
 
     // A complete fusion removes the original tag join. A partial fusion keeps
     // an exact copy for producer edges that were not literal constructors in
-    // this procedure; known edges have already been redirected around it.
-    var replacement = if (candidate.complete)
+    // this procedure; known edges have already been redirected around it. A
+    // single other edge takes the match itself.
+    if (candidate.sole_edge) |edge| {
+        // Nothing binds the parameter as one any more, so a write of it is
+        // its definition.
+        if (store.getCFStmtImmediate(edge.producer).* == .set_local) {
+            const write = store.getCFStmt(edge.producer).set_local;
+            try store.replaceCFStmt(edge.producer, .{ .assign_ref = .{
+                .target = write.target,
+                .op = LIR.RefOp.local(write.value),
+                .next = write.next,
+            } }, fusionOrigin(store.stmtOrigin(edge.producer)));
+        }
+        try store.replaceCFStmt(edge.jump, store.getCFStmt(candidate.match_start), store.stmtOrigin(candidate.match_start));
+    }
+    var replacement = if (candidate.complete or candidate.sole_edge != null)
         join.remainder
     else blk: {
         var kept = join;
@@ -3441,6 +3547,8 @@ const OpaqueEdge = enum {
     moved_constant,
     /// Received by the procedure.
     computed,
+    /// Received by the procedure, in a union that can hold refcounted data.
+    computed_counted,
 };
 
 /// What fusion leaves of a join: how often it is declared, how many edges
@@ -3455,7 +3563,7 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
     var layouts = try layout_mod.Store.init(testing.allocator, .u64);
     defer layouts.deinit();
 
-    const tag_layout = try layouts.putTagUnion(&.{ .zst, .zst });
+    const tag_layout = try layouts.putTagUnion(&.{ .zst, if (opaque_edge == .computed_counted) .str else .zst });
     const param = try store.addLocal(.{ .layout_idx = tag_layout });
     const disc = try store.addLocal(.{ .layout_idx = .u16 });
     const selector = try store.addLocal(.{ .layout_idx = .bool });
@@ -3516,7 +3624,7 @@ fn fuseBesideOpaqueEdge(opaque_edge: OpaqueEdge) Allocator.Error!OpaqueEdgeShape
                 .next = jump_opaque,
             } }, .test_fixture),
         } }, .test_fixture),
-        .computed => try store.addCFStmt(.{ .assign_ref = .{
+        .computed, .computed_counted => try store.addCFStmt(.{ .assign_ref = .{
             .target = param,
             .op = .local(received),
             .next = jump_opaque,
@@ -3569,9 +3677,16 @@ test "tag case fusion redirects a literal edge around a join that a constant edg
     );
 }
 
-test "tag case fusion keeps a join that an edge carrying a computed union enters" {
+test "tag case fusion keeps a join of payload-free unions that an edge carrying a computed union enters" {
     try std.testing.expectEqual(
         OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 1, .jumps_to_union_join = 2 },
         try fuseBesideOpaqueEdge(.computed),
+    );
+}
+
+test "tag case fusion redirects a literal edge around a computed edge where the union can hold refcounted data" {
+    try std.testing.expectEqual(
+        OpaqueEdgeShape{ .union_joins = 1, .tag_builds = 0, .jumps_to_union_join = 1 },
+        try fuseBesideOpaqueEdge(.computed_counted),
     );
 }
