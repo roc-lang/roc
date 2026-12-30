@@ -407,7 +407,8 @@ const InlineAnalyzer = struct {
     }
 
     const BodyShape = enum {
-        /// No escaping return, break, or continue.
+        /// No escaping break or continue. A `return` delivers the call's
+        /// result (`Plan.returns`), so it does not leave the inlined body.
         closed,
         /// The body can transfer control out of itself.
         open,
@@ -429,11 +430,9 @@ const InlineAnalyzer = struct {
             children.clearRetainingCapacity();
             switch (item.child) {
                 .stmt => |stmt_id| switch (self.solved.lifted.getStmt(stmt_id)) {
-                    .return_ => return .open,
-                    .let_, .expr, .expect, .dbg, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
+                    .return_, .let_, .expr, .expect, .dbg, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
                 },
                 .expr => |expr_id| switch (self.solved.lifted.getExpr(expr_id).data) {
-                    .return_ => return .open,
                     .break_, .continue_ => if (depth == 0) return .open else try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
                     .loop_ => |loop| {
                         const initial_values = self.solved.lifted.exprSpan(loop.initial_values);
@@ -492,6 +491,7 @@ const InlineAnalyzer = struct {
                     .block,
                     .join_point,
                     .jump,
+                    .return_,
                     .if_initialized_payload,
                     .try_sequence,
                     .try_record_sequence,

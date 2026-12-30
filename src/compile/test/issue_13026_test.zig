@@ -296,10 +296,22 @@ test "issue 13026: splitting is deterministic across schedules" {
 }
 
 test "issue 13026: a split first made inside a rejected loop attempt outlives the attempt" {
-    // The loop's first attempt assumes `$mode` stays `A`, so both calls copy
-    // the helper's body and split it; the reassignment then rejects the
+    // One of the modes holds a function, so SpecConstr follows `$mode` through
+    // the loop. The loop's first attempt assumes it stays `A`, so both calls
+    // copy the helper's body and split it; the reassignment then rejects the
     // attempt, and the retry reads the split body.
-    const app = combined_helper ++
+    const app =
+        \\helper : [A, B, C(U64 -> U64)], U64 -> U64
+        \\helper = |mode, n| {
+        \\
+    ++ loop_prefix ++
+        \\    match mode {
+        \\        A => $acc + 1
+        \\        B => $acc + 2
+        \\        C(finish) => finish($acc)
+        \\    }
+        \\}
+        \\
         \\main! = |args| {
         \\    n = args.len()
         \\    var $mode = A
@@ -307,7 +319,7 @@ test "issue 13026: a split first made inside a rejected loop attempt outlives th
         \\    var $k = 0
         \\    while $k < n {
         \\        $total = $total + helper($mode, n + $k) + helper($mode, n + $k + 1)
-        \\        $mode = if $total % 2 == 0 B else C
+        \\        $mode = if $total % 2 == 0 B else C(|acc| acc + 3)
         \\        $k = $k + 1
         \\    }
         \\    echo!($total.to_str())

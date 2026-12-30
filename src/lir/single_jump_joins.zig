@@ -1,4 +1,5 @@
-//! Put the body of a join that one jump enters where that jump is.
+//! Put the body of a join that one jump enters where that jump is, and drop a
+//! join that none enters.
 //!
 //! A join exists so that several paths can meet. One that a single jump enters
 //! only separates two halves of a straight line, and hides from later passes
@@ -17,6 +18,12 @@
 //! declaration, for a match in the body of a join that several jumps enter and
 //! that is no loop: fusing such a join copies its arms, and the join in
 //! question is what keeps the rest of the procedure out of them.
+//!
+//! Folding a match drops the arms its value rules out, and with them the only
+//! jumps to the joins those arms led to. Such a join's body never runs, but a
+//! pass that reads every write of a local would still count the ones in it, so
+//! its declaration becomes its remainder. What the body jumps to and writes
+//! is counted for no other join.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -39,7 +46,7 @@ pub const Followers = struct {
     join_params: *body_clone.JoinParamIndex,
 };
 
-/// Inline every such join of `proc_id`. Returns whether anything changed. No
+/// Inline or drop every such join of `proc_id`. Returns whether anything changed. No
 /// statement or local is created: the rewrite replaces statements in place.
 pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, followers: ?Followers, allocator: Allocator) Allocator.Error!bool {
     const body = store.getProcSpecImmediate(proc_id).body.get() orelse return false;
@@ -57,8 +64,8 @@ const Join = struct {
     /// How many jump statements enter the join, and the last one seen.
     jumps: u32 = 0,
     jump: collections.OptionalId(CFStmtId) = .none,
-    /// Whether the walk is still inside the join's body.
-    body_open: bool = true,
+    /// Whether the walk has left the join's remainder for its body.
+    in_body: bool = false,
     /// Whether a jump inside the body enters the join again.
     loops: bool = false,
 };
@@ -111,12 +118,12 @@ const Pass = struct {
         self.preds.deinit();
     }
 
-    /// Walk the procedure once, each join's body before its remainder. A jump
-    /// lies in the scope of its join's declaration, so no statement that jumps
-    /// to a join is reached before the join itself, and one reached while the
-    /// body is open is in the body.
+    /// Walk the procedure once, each join's remainder before its body, and the
+    /// body only when a jump enters it. A jump lies in the scope of its join's
+    /// declaration, so no statement that jumps to a join is reached before the
+    /// join itself, and one first reached after the remainder is in the body.
     fn collect(self: *Pass, body: CFStmtId) Allocator.Error!void {
-        const Step = union(enum) { visit: CFStmtId, close_body: JoinPointId };
+        const Step = union(enum) { visit: CFStmtId, enter_body: JoinPointId };
         var work = std.ArrayList(Step).empty;
         defer work.deinit(self.allocator);
         var successors = std.ArrayList(CFStmtId).empty;
@@ -126,8 +133,12 @@ const Pass = struct {
         while (work.pop()) |step| {
             const stmt_id = switch (step) {
                 .visit => |id| id,
-                .close_body => |id| {
-                    self.joins.getPtr(id).?.body_open = false;
+                .enter_body => |id| {
+                    const join = self.joins.getPtr(id).?;
+                    if (join.jumps == 0) continue;
+                    join.in_body = true;
+                    const join_body = self.store.getCFStmtImmediate(join.stmt).join.body;
+                    if (try self.arrive(join_body)) try work.append(self.allocator, .{ .visit = join_body });
                     continue;
                 },
             };
@@ -137,16 +148,15 @@ const Pass = struct {
                 const join = stmt.join;
                 try self.joins.put(join.id, .{ .stmt = stmt_id });
                 try self.join_order.append(self.allocator, join.id);
+                try work.append(self.allocator, .{ .enter_body = join.id });
                 if (try self.arrive(join.remainder)) try work.append(self.allocator, .{ .visit = join.remainder });
-                try work.append(self.allocator, .{ .close_body = join.id });
-                if (try self.arrive(join.body)) try work.append(self.allocator, .{ .visit = join.body });
                 continue;
             }
             if (stmt.* == .jump) {
                 const target = self.joins.getPtr(stmt.jump.target).?;
                 target.jumps += 1;
                 target.jump = .some(stmt_id);
-                if (target.body_open) target.loops = true;
+                if (target.in_body) target.loops = true;
                 continue;
             }
             successors.clearRetainingCapacity();
@@ -174,7 +184,8 @@ const Pass = struct {
 
     fn anyCandidate(self: *const Pass) bool {
         for (self.join_order.items) |id| {
-            if (self.isCandidate(self.joins.get(id).?)) return true;
+            const join = self.joins.get(id).?;
+            if (join.jumps == 0 or self.isCandidate(join)) return true;
         }
         return false;
     }
@@ -227,7 +238,7 @@ const Pass = struct {
                 const facts = self.joins.get(join.id).?;
                 var inside = item.place;
                 if (facts.jumps > 1 and !facts.loops) inside.shared = true;
-                if (self.preds.get(join.body).? == 1) try work.append(self.allocator, .{ .stmt = join.body, .place = inside });
+                if (facts.jumps != 0 and self.preds.get(join.body).? == 1) try work.append(self.allocator, .{ .stmt = join.body, .place = inside });
                 if (self.preds.get(join.remainder).? == 1) try work.append(self.allocator, .{ .stmt = join.remainder, .place = item.place });
                 continue;
             }
@@ -248,8 +259,18 @@ const Pass = struct {
         // its place, which may itself be replaced.
         var replaced = collections.DenseMap(CFStmtId, CFStmtId).init(self.allocator);
         defer replaced.deinit();
+        var dropped = std.ArrayList(CFStmtId).empty;
+        defer dropped.deinit(self.allocator);
         for (self.join_order.items) |id| {
             const join = self.joins.get(id).?;
+            if (join.jumps == 0) {
+                const declaration = self.store.getCFStmtImmediate(join.stmt).join;
+                if (self.preds.get(declaration.remainder).? != 1) continue;
+                try replaced.put(join.stmt, declaration.remainder);
+                try dropped.append(self.allocator, declaration.body);
+                if (followers) |follow| follow.join_params.forget(self.store, id);
+                continue;
+            }
             if (!self.isCandidate(join)) continue;
             const jump = join.jump.get().?;
             const declaration = self.store.getCFStmtImmediate(join.stmt).join;
@@ -264,6 +285,7 @@ const Pass = struct {
             if (followers) |follow| follow.join_params.forget(self.store, id);
         }
         if (replaced.count() == 0) return false;
+        if (followers) |follow| try self.forgetJoinsIn(dropped.items, follow.join_params);
         // A statement that takes another's place is never one that is
         // replaced, so each still holds its own contents when it is copied.
         var entries = replaced.iterator();
@@ -274,6 +296,23 @@ const Pass = struct {
             if (followers) |follow| try follow.changed.put(entry.key_ptr.*, {});
         }
         return true;
+    }
+
+    /// Forget the joins that only the bodies of dropped joins declare.
+    fn forgetJoinsIn(self: *const Pass, bodies: []const CFStmtId, join_params: *body_clone.JoinParamIndex) Allocator.Error!void {
+        if (bodies.len == 0) return;
+        var seen = collections.DenseMap(CFStmtId, void).init(self.allocator);
+        defer seen.deinit();
+        var work = std.ArrayList(CFStmtId).empty;
+        defer work.deinit(self.allocator);
+        try work.appendSlice(self.allocator, bodies);
+        while (work.pop()) |stmt_id| {
+            // The walk reached the statements the rest of the procedure has.
+            if (self.preds.contains(stmt_id) or (try seen.getOrPut(stmt_id)).found_existing) continue;
+            const stmt = self.store.getCFStmtImmediate(stmt_id);
+            if (stmt.* == .join) join_params.forget(self.store, stmt.join.id);
+            try body_clone.appendSuccessors(self.store, &work, stmt_id, self.allocator);
+        }
     }
 
     /// Whether the declaration and one plain write are all that define each
@@ -333,6 +372,8 @@ const TestShape = enum {
     out_of_loop,
     /// `join match [m] { if m { ret m } else { n := m; jump outer } } in if arg { m := arg; jump match } else { m := arg; jump match }`.
     out_of_arm,
+    /// `join inner [m] { n := m; jump outer } in n := arg; jump outer`.
+    unentered,
 };
 
 const TestResult = struct { joins: usize, jumps: usize, returned: bool };
@@ -357,14 +398,19 @@ fn testInline(shape: TestShape) Allocator.Error!TestResult {
             } }, .test_fixture);
         }
     }.add;
-    const forward = if (shape != .chain) try pass_on(&store, n, if (shape == .out_of_arm) m else arg, outer_id) else try store.addCFStmt(.{ .join = .{
+    const forward = if (shape == .unentered) try store.addCFStmt(.{ .join = .{
+        .id = inner_id,
+        .params = try store.addLocalSpan(&.{m}),
+        .body = try pass_on(&store, n, m, outer_id),
+        .remainder = try pass_on(&store, n, arg, outer_id),
+    } }, .test_fixture) else if (shape != .chain) try pass_on(&store, n, if (shape == .out_of_arm) m else arg, outer_id) else try store.addCFStmt(.{ .join = .{
         .id = inner_id,
         .params = try store.addLocalSpan(&.{m}),
         .body = try pass_on(&store, n, m, outer_id),
         .remainder = try pass_on(&store, m, arg, inner_id),
     } }, .test_fixture);
     const remainder = switch (shape) {
-        .chain => forward,
+        .chain, .unentered => forward,
         .two_jumps => try store.addCFStmt(.{ .switch_stmt = .{
             .cond = arg,
             .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = try pass_on(&store, n, arg, outer_id) }}),
@@ -437,4 +483,8 @@ test "what follows a loop with one exit stands at that exit" {
 
 test "a join that a jump in an arm of a shared match enters stays outside the arm" {
     try testing.expectEqual(TestResult{ .joins = 2, .jumps = 3, .returned = true }, try testInline(.out_of_arm));
+}
+
+test "a join that nothing enters goes away, and what its body jumps to is entered once" {
+    try testing.expectEqual(TestResult{ .joins = 0, .jumps = 0, .returned = true }, try testInline(.unentered));
 }

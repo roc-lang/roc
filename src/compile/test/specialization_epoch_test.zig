@@ -333,9 +333,17 @@ test "LIR pass workers deterministically rewrite recursive aggregate loops" {
         \\    $values
         \\}
         \\
+        \\# Reads a record that both branches build, and holds no loop and no match,
+        \\# so scalarization is the first phase to change it.
+        \\weigh : U64, U64 -> U64
+        \\weigh = |low, high| {
+        \\    pair = if low < high { low, high: high + 1 } else { low: high, high: low }
+        \\    pair.low * pair.high + pair.low
+        \\}
+        \\
         \\main! = |args| {
         \\    n = args.len()
-        \\    echo!(Str.inspect((walk(n, { sum: 0, count: 0 }), walk_again(n, 0), build(n))))
+        \\    echo!(Str.inspect((walk(n, { sum: 0, count: 0 }), walk_again(n, 0), build(n), weigh(n, n))))
         \\    Ok({})
         \\}
     }, .{}, &.{ .trmc, .scalarize, .loop_append });

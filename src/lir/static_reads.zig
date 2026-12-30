@@ -621,6 +621,9 @@ const Pass = struct {
         defer new_locals.deinit(allocator);
         var seen = collections.DenseMap(CFStmtId, void).init(allocator);
         defer seen.deinit();
+        // The statement that gives each datum built here its value.
+        var built = collections.DenseMap(LocalId, CFStmtId).init(allocator);
+        defer built.deinit();
         var pending = std.ArrayList(LocalId).empty;
         defer pending.deinit(allocator);
         for (writes) |write| {
@@ -671,16 +674,40 @@ const Pass = struct {
             .static => {
                 const source = self.sources.get(local).?;
                 if ((try seen.getOrPut(source)).found_existing) continue;
-                try self.buildDatum(source, &new_locals, allocator);
+                try self.buildDatum(source, &built, &new_locals, allocator);
             },
         };
+        if (built.count() != 0) try self.buildTagsInParams(proc, writes, &built, allocator);
         if (new_locals.items.len == 0) return;
         try body_clone.addFrameLocals(self.store, self.layouts, proc, new_locals.items, allocator);
     }
 
+    /// Have each tag in `built` that is only handed to a join parameter define
+    /// that parameter itself, as lowering has every tag it hands to a join.
+    /// Tag-case fusion reads an edge's variant from the statement that defines
+    /// the parameter.
+    fn buildTagsInParams(self: *Pass, proc: LIR.LirProcSpecId, writes: []const CFStmtId, built: *const collections.DenseMap(LocalId, CFStmtId), allocator: Allocator) Allocator.Error!void {
+        var counted: ?body_clone.ReadCounts = null;
+        defer if (counted) |*reads| reads.deinit();
+        for (writes) |write| {
+            const set = self.store.getCFStmtImmediate(write).set_local;
+            if (set.mode != .initialize_join_param) continue;
+            const build = built.get(set.value) orelse continue;
+            var stmt = self.store.getCFStmtImmediate(build).*;
+            if (stmt != .assign_tag or stmt.assign_tag.next != write) continue;
+            if (self.store.getLocal(set.target).layout_idx != self.store.getLocal(set.value).layout_idx) continue;
+            if (counted == null) counted = try body_clone.countReachableReadsWithAllocator(self.store, self.store.getProcSpecImmediate(proc).body.get().?, allocator);
+            if (counted.?.get(set.value) != 1) continue;
+            stmt.assign_tag.target = set.target;
+            stmt.assign_tag.next = set.next;
+            try self.replace(build, stmt);
+        }
+    }
+
     /// Replace the statement that reads a static struct or tag with one that
     /// builds it from its parts, when the initializer states any of them.
-    fn buildDatum(self: *Pass, source: CFStmtId, new_locals: *std.ArrayList(LocalId), allocator: Allocator) Allocator.Error!void {
+    /// `built` receives the statement that builds the whole.
+    fn buildDatum(self: *Pass, source: CFStmtId, built: *collections.DenseMap(LocalId, CFStmtId), new_locals: *std.ArrayList(LocalId), allocator: Allocator) Allocator.Error!void {
         const Part = struct { node: NodeId, target: LocalId, read: LIR.CFStmt };
         const read = self.store.getCFStmtImmediate(source).*;
         const target = body_clone.definedTarget(read).?;
@@ -755,8 +782,11 @@ const Pass = struct {
         for (builds.items, 0..) |build, index| {
             var stmt = build;
             body_clone.setLinearNext(&stmt, following);
-            if (index + 1 == builds.items.len and reads.items.len == 0) return self.replace(source, stmt);
-            following = try self.store.addCFStmt(stmt, origin);
+            const last = index + 1 == builds.items.len and reads.items.len == 0;
+            if (last) try self.replace(source, stmt) else following = try self.store.addCFStmt(stmt, origin);
+            // The whole is the first part taken up.
+            if (index == 0) try built.put(target, if (last) source else following);
+            if (last) return;
         }
         var index = reads.items.len;
         while (index > 0) {
@@ -1093,4 +1123,57 @@ test "a static datum handed to a join parameter read by parts is built from its 
 test "a static datum handed to a join parameter used whole stays the datum" {
     const counts = try testStaticJoinState(.whole);
     try testing.expectEqual(0, counts.structs + counts.tags + counts.empty_lists + counts.numbers + counts.field_reads);
+}
+
+test "a static tag handed to a join parameter that is matched is built in the parameter" {
+    const allocator = testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const option = try layouts.putTagUnion(&.{ try layouts.ensureZstLayout(), .u64 });
+
+    const seven = try store.addLocal(.{ .layout_idx = .u64 });
+    const built = try store.addLocal(.{ .layout_idx = option });
+    var next = try store.addCFStmt(.{ .ret = .{ .value = built } }, .test_fixture);
+    next = try store.addCFStmt(.{ .assign_tag = .{ .target = built, .variant_index = 1, .discriminant = 1, .payload = seven, .next = next } }, .test_fixture);
+    next = try store.addCFStmt(.{ .assign_literal = .{ .target = seven, .value = .{ .i64_literal = .{ .value = 7, .layout_idx = .u64 } }, .next = next } }, .test_fixture);
+    const initializer = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(next),
+        .ret_layout = option,
+        .is_static_initializer = true,
+    }, .none);
+
+    const datum = try store.addLocal(.{ .layout_idx = option });
+    const param = try store.addLocal(.{ .layout_idx = option });
+    const read = try store.addLocal(.{ .layout_idx = .u32 });
+    const join: LIR.JoinPointId = @fromBackingInt(1);
+    var body = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    body = try store.addCFStmt(.{ .assign_ref = .{ .target = read, .op = .discriminant(param), .next = body } }, .test_fixture);
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
+    var entry = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = datum, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = datum, .value = .{ .static_data = .{ .id = @fromBackingInt(0) } }, .next = entry } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = .empty(),
+        .body = .some(try store.addCFStmt(.{ .join = .{ .id = join, .params = try store.addLocalSpan(&.{param}), .body = body, .remainder = entry } }, .test_fixture)),
+        .frame_locals = try store.addLocalSpan(&.{ datum, param, read }),
+        .ret_layout = .u32,
+    }, .none);
+
+    var shapes = try Shapes.compute(allocator, &store, &layouts, &.{.{ .initializer = .some(initializer), .layout_idx = option }});
+    defer shapes.deinit(allocator);
+    try runProc(&store, &layouts, &shapes, proc, allocator);
+
+    // The payload's literal, then the tag in the parameter, then the jump.
+    const payload = store.getCFStmt(entry);
+    try testing.expectEqual(7, payload.assign_literal.value.i64_literal.value);
+    const tag = store.getCFStmt(payload.assign_literal.next).assign_tag;
+    try testing.expectEqual(param, tag.target);
+    try testing.expectEqual(payload.assign_literal.target, tag.payload.?);
+    try testing.expectEqual(jump, tag.next);
 }

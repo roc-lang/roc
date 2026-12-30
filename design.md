@@ -13675,8 +13675,9 @@ the nested single-use body remains a procedure; a non-inlined owner establishes
 a single procedure-body boundary. Each emitted inline body binds its own LIR
 locals; two specializations can read the same lifted binder at different
 callable representations. Only its explicit arguments and captures import
-values from the caller. Bodies with procedure-relative returns or
-loop control not owned by a loop inside the body remain procedures. A
+values from the caller. A `return` in the body delivers the call's result, as
+it does for a source-single-use body (below). Bodies with loop control not
+owned by a loop inside the body remain procedures. A
 cycle of direct calls among closed candidate bodies (a strongly connected
 component of that call graph, or a body that calls itself) is kept from
 inlining without bound, decided before lowering: leaving one member a
@@ -14242,16 +14243,18 @@ one leave, and fusion leaves one for each variant a single edge builds. The
 tag-case fusion phase therefore first puts the body of each such join where
 its jump is (`src/lir/single_jump_joins.zig`): the declaration becomes the
 join's remainder, the jump becomes its body, and the write that initialized a
-parameter becomes that parameter's definition. After fusion it does so again,
-and fusion then decides the joins from which a changed statement is reachable,
-until neither changes anything. Known-tag folding, which runs next, can leave
-one jump to a join that several entered, so when it does all of this runs
-again. The join must have no parameter that may be uninitialized or has a
-second write, and each statement involved must be reached in exactly one way.
-The jump must also be in the same arm as the declaration, for a match in the
-body of a join that several jumps enter and that is no loop: fusion copies
-such an arm, and the join declared outside it is what keeps the rest of the
-procedure from being copied too.
+parameter becomes that parameter's definition. A join that no jump enters,
+which folding a match leaves when it drops the arm that led to one, becomes
+its remainder, so that what its body writes and jumps to counts for nothing.
+After fusion it does so again, and fusion then decides the joins from which a
+changed statement is reachable, until neither changes anything. Known-tag
+folding, which runs next, can leave one jump to a join that several entered,
+so when it does all of this runs again. The join must have no parameter that
+may be uninitialized or has a second write, and each statement involved must
+be reached in exactly one way. The jump must also be in the same arm as the
+declaration, for a match in the body of a join that several jumps enter and
+that is no loop: fusion copies such an arm, and the join declared outside it
+is what keeps the rest of the procedure from being copied too.
 
 A procedure may also list its joins in `LirProcSpec.join_points`, and a body
 that list names is part of the program. These phases bring the list up to date
