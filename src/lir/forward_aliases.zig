@@ -53,7 +53,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
     defer pass.deinit();
     for (0..store.procSpecCount()) |proc_index| {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
-        const body = BodyClone.rewritableProcBody(store, proc_id) orelse continue;
+        const body = BodyClone.editableProcBody(store, proc_id) orelse continue;
         try pass.runProc(proc_id, body, &scratch);
     }
 }

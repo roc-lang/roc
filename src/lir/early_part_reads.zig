@@ -46,7 +46,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
     var pass: ?Pass = null;
     defer if (pass) |*current| current.deinit();
     for (calls) |call| {
-        if (call.taken == 0 or BodyClone.rewritableProcBody(store, call.proc) == null) continue;
+        if (call.taken == 0 or BodyClone.editableProcBody(store, call.proc) == null) continue;
         const assign = store.getCFStmtImmediate(call.call).assign_call;
         const result_switch = try arc_solve.findResultSwitch(allocator, store, layouts, assign.target, assign.next, .absent) orelse continue;
         if (pass) |*current| if (current.proc != call.proc) {

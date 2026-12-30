@@ -965,6 +965,13 @@ pub fn rewritableProcBody(store: *const LirStore, proc_id: LIR.LirProcSpecId) ?C
     return proc.body.get();
 }
 
+/// The body of a proc whose statements a pass may change without changing what
+/// it takes or returns, or null when it has none of its own.
+pub fn editableProcBody(store: *const LirStore, proc_id: LIR.LirProcSpecId) ?CFStmtId {
+    const proc = store.getProcSpecImmediate(proc_id);
+    return if (proc.hosted.get() == null) proc.body.get() else null;
+}
+
 /// Every statement reachable from a proc body, visited exactly once. Shared
 /// join targets are reached through whichever predecessor arrives first.
 pub const ReachableStmts = struct {
