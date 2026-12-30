@@ -625,9 +625,10 @@ test "a record knows which of its slots are which parameters'" {
     defer records.deinit();
     try records.collect(&program.store, &program.layouts, &stmts, params, &counted);
 
-    // One list of the first parameter, nothing, and the whole second one.
+    // One list of the first parameter, nothing, and the whole second one. It
+    // lacks the first parameter's other list, so it is not made of the two.
     try std.testing.expect(records.isRecord(swapped));
-    try std.testing.expectEqual(0b11, records.madeOf(swapped));
+    try std.testing.expectEqual(0, records.madeOf(swapped));
     const parts = records.partsOf(swapped);
     try std.testing.expectEqual(2, parts.len);
     for (parts) |part| {

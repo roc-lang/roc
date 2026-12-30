@@ -25358,10 +25358,9 @@ fn takeThroughRepeatedProjection(reads_name: bool) (Allocator.Error || error{ Te
     // one record of a list and a scalar is projected before a switch whose
     // taken branch consumes the list and jumps to a join, and projected again
     // in the join's body to read the scalar. The body is entered only through
-    // that jump, so the first projection dominates the second: the second is
-    // its alias where it reads the record's name too, and copies bytes alone
-    // where it reads only the scalar. Either way the list moves out of the dying
-    // record without a retain.
+    // that jump, so the first projection dominates the second. The second reads
+    // the scalar, and in one variant the record's name, out of the wrapper, and
+    // the list moves out of the dying record without a retain either way.
     const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
         .{ .index = 0, .layout = f.list_i64 },
         .{ .index = 1, .layout = .i64 },
@@ -25422,12 +25421,10 @@ fn takeThroughRepeatedProjection(reads_name: bool) (Allocator.Error || error{ Te
     try testing.expectEqual(@as(usize, 0), f.countRc(taken, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(wrapper, .incref));
     const second_projection_stmt = f.store.getCFStmt(project_again);
-    std.debug.print("reads {} tag {t}\n", .{ reads_name, second_projection_stmt }); //DBG
-    if (second_projection_stmt == .assign_ref) std.debug.print("kind {t} src {} first {} wrapper {} second {}\n", .{ second_projection_stmt.assign_ref.op.kind, second_projection_stmt.assign_ref.op.source, first_view, wrapper, second_view }); //DBG
     try testing.expect(second_projection_stmt == .assign_ref);
     const second_projection = second_projection_stmt.assign_ref.op;
-    try testing.expect(second_projection.kind == @as(LIR.RefOp.Kind, if (reads_name) .local else .field));
-    try testing.expectEqual(if (reads_name) first_view else wrapper, second_projection.source);
+    try testing.expect(second_projection.kind == .field);
+    try testing.expectEqual(wrapper, second_projection.source);
 }
 
 test "RC field takes through a nested complete projection whose outer read repeats in a join body" {

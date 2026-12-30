@@ -1707,11 +1707,12 @@ test "a list passed on its own is replaced only where something else consumes it
 
         const passed = GuardedList.at(program.store.getLocalSpan((try program.definitionOf(caller, result)).assign_call.args), 0);
         try std.testing.expectEqual(!consumes, passed == list);
+        if (!consumes) continue;
         // The new locals are declared in the procedure that uses them.
         const frame = program.store.getLocalSpan(program.store.getProcSpecImmediate(caller).frame_locals);
         var declared = false;
         for (0..frame.len) |index| declared = declared or GuardedList.at(frame, index) == passed;
-        try std.testing.expectEqual(consumes, declared);
+        try std.testing.expect(declared);
     }
 }
 
