@@ -104,51 +104,90 @@ const Select = struct {
     single: bool,
 };
 
+/// What is done with the values at a node.
 const Use = union(enum) {
-    /// The value is also at `to`.
-    copy: NodeId,
-    /// The value's field is at `to`.
-    field: struct { select: Select, to: NodeId },
-    /// The payload of the value's tag is at `to`: the whole payload, or one
+    /// A field of each value is read.
+    field: Select,
+    /// The payload of each value's tag is read: the whole payload, or one
     /// field of it.
-    payload: struct { discriminant: collections.OptionalU32, field: ?Select, to: NodeId },
-    /// Every item of the value is at `to`.
-    item: NodeId,
-    /// Word `index` of the type table at this address is at `to`.
-    word: struct { index: u32, to: NodeId },
-    /// The value is called with the argument block `args`.
-    call: struct { args: OptionalNode, result: OptionalNode },
-    /// Every value the frozen value at this address names is at `image`.
-    image: NodeId,
-    /// The runtime runs an operation this descriptor guides on the parts of
-    /// the values at `describes`, calling the overrides it reaches.
-    describes: NodeId,
-    /// Every part of the value is called (`Node.part_call`).
+    payload: struct { discriminant: collections.OptionalU32, field: ?Select },
+    /// Every item of each value is read.
+    item,
+    /// This word of the type table at each address is read.
+    word: u32,
+    /// Each value is called.
+    call,
+    /// The runtime runs an operation each value, a descriptor, guides, calling
+    /// the overrides it reaches.
+    describe,
+    /// `call`, for every part of each value.
     call_parts,
-    /// Word `index` of the type table at every part of the value is at `to`
-    /// (`Solver.part_words`).
-    word_parts: struct { index: u32, to: NodeId },
-    /// Every part of the value describes the values at `Node.part_described`.
+    /// `word`, for every part of each value.
+    word_parts: u32,
+    /// `describe`, for every part of each value.
     describe_parts,
+};
+
+/// A use of a node's values, which every such use of the node shares: each of
+/// them meets each value, so meeting at one pair of nodes loses nothing, and
+/// costs each use and each value one edge instead of one for each pair.
+const SharedUse = struct {
+    use: Use,
+    /// Everything read, everything the calls return, or everything the
+    /// descriptors describe.
+    at: NodeId,
+    /// The argument blocks of the calls.
+    args: OptionalNode,
 };
 
 const Node = struct {
     shapes: std.ArrayList(ShapeId) = .empty,
-    uses: std.ArrayList(Use) = .empty,
-    /// How many of `shapes` every use has been applied to, or is about to be
-    /// (`Solver.to_apply`).
+    /// A bit for each shape, set for those in `shapes`, once there are more of
+    /// those than `few_shapes`.
+    members: []u64 = &.{},
+    /// Something is done with this node's values, so they are gathered here.
+    /// Until then, `sources` says where they are.
+    wanted: bool = false,
+    /// Until this node is wanted, the nodes whose values are here too.
+    sources: std.ArrayList(NodeId) = .empty,
+    /// The wanted nodes this node's values are passed on to.
+    copies: std.ArrayList(NodeId) = .empty,
+    uses: std.ArrayList(SharedUse) = .empty,
+    /// How many of `shapes` every copy and use has been applied to, or is
+    /// about to be (`Solver.to_apply`).
     applied: u32 = 0,
     /// The one `part` shape naming this node.
     part: ?ShapeId = null,
-    /// Where the calls of an unknown part of this node's values meet the
-    /// parts: every call's arguments are at `args`, and every part's result is
-    /// at `result`. Each call can call each part, so meeting here loses
-    /// nothing, and costs each call and each part one edge rather than one for
-    /// each pair of them.
-    part_call: ?struct { args: NodeId, result: NodeId } = null,
-    /// Where the values an unknown part of this node's values describes meet
-    /// the parts.
-    part_described: OptionalNode = .none,
+
+    /// How many shapes are looked through one by one.
+    const few_shapes = 8;
+
+    fn holds(self: *const Node, shape: ShapeId) bool {
+        const bit = @backingInt(shape);
+        if (self.shapes.items.len <= few_shapes) return std.mem.findScalar(ShapeId, self.shapes.items, shape) != null;
+        return bit / 64 < self.members.len and self.members[bit / 64] >> @intCast(bit % 64) & 1 != 0;
+    }
+
+    /// Hold `shape`, which this node does not. `shape_count` is how many
+    /// shapes there are.
+    fn add(self: *Node, arena: Allocator, shape: ShapeId, shape_count: usize) Allocator.Error!void {
+        try self.shapes.append(arena, shape);
+        const count = self.shapes.items.len;
+        if (count <= few_shapes) return;
+        const bit = @backingInt(shape);
+        if (bit / 64 >= self.members.len) {
+            const members = try arena.alloc(u64, shape_count / 64 * 3 / 2 + 1);
+            @memcpy(members[0..self.members.len], self.members);
+            @memset(members[self.members.len..], 0);
+            arena.free(self.members);
+            self.members = members;
+        }
+        if (count > few_shapes + 1) {
+            self.members[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+        } else for (self.shapes.items) |held| {
+            self.members[@backingInt(held) / 64] |= @as(u64, 1) << @intCast(@backingInt(held) % 64);
+        }
+    }
 };
 
 const Edge = struct { from: NodeId, to: NodeId };
@@ -173,16 +212,23 @@ const Solver = struct {
     frozen: *LirProgram.FrozenStaticData,
 
     nodes: std.ArrayList(Node) = .empty,
+    /// The node each node was merged into (`collapse`), or itself.
+    leaders: std.ArrayList(NodeId) = .empty,
     shapes: std.ArrayList(Shape) = .empty,
-    held: std.AutoHashMapUnmanaged(struct { node: NodeId, shape: ShapeId }, void) = .empty,
     copies: std.AutoHashMapUnmanaged(Edge, void) = .empty,
-    /// The node of word `index` of an unknown part of each node's values.
-    part_words: std.AutoHashMapUnmanaged(struct { node: NodeId, index: u32 }, NodeId) = .empty,
-    /// Nodes holding shapes no use has been applied to.
+    /// Where each use is in its node's `uses`.
+    use_at: std.AutoHashMapUnmanaged(struct { node: NodeId, use: Use }, u32) = .empty,
+    /// Nodes holding shapes no copy or use has been applied to.
     pending: std.ArrayList(NodeId) = .empty,
-    /// Uses to apply to the first `shapes` shapes of their nodes, which were
-    /// applied before the use was added.
-    to_apply: std.ArrayList(struct { node: NodeId, use: u32, shapes: u32 }) = .empty,
+    /// Copies and uses to apply to the first `shapes` shapes of their nodes,
+    /// which were applied before the copy or use was added.
+    to_apply: std.ArrayList(struct { node: NodeId, added: union(enum) { copy: NodeId, use: u32 }, shapes: u32 }) = .empty,
+    /// How many shapes copies passed on since the last `collapse`.
+    passed_on: usize = 0,
+    /// Nodes `want` is yet to ask the sources of.
+    to_want: std.ArrayList(NodeId) = .empty,
+    /// Nodes `collapse` found to hold the same values.
+    to_merge: std.ArrayList(Edge) = .empty,
 
     local_nodes: collections.OptionalIndexColumn(NodeId),
     result_nodes: collections.OptionalIndexColumn(NodeId),
@@ -196,15 +242,18 @@ const Solver = struct {
     indexed: std.DynamicBitSetUnmanaged,
     /// The node of the values each constant descriptor describes.
     described: collections.OptionalIndexColumn(NodeId),
-    /// Which frozen constants' values each node holds (`Use.image`).
-    imaged: std.AutoHashMapUnmanaged(struct { constant: ConstantId, image: NodeId }, void) = .empty,
+    /// The node of every value each constant names, as far as its pointers
+    /// lead.
+    images: collections.OptionalIndexColumn(NodeId),
     /// The export of each static data slot frozen data defines.
     slot_exports: collections.OptionalIndexColumn(ConstantId),
 
-    /// Captures of constant callables whose values are yet to be read, and
-    /// static data slots whose nodes are yet to be filled: constants nest as
-    /// deeply as the program writes them.
+    /// Pointers in constants whose values `image` is yet to hold, constant
+    /// descriptors whose own pointers are yet to be followed, and static data
+    /// slots whose nodes are yet to be filled: constants nest as deeply as the
+    /// program writes them.
     to_image: std.ArrayList(struct { image: NodeId, relocation: LirProgram.StaticDataRelocation }) = .empty,
+    to_describe: std.ArrayList(ConstantId) = .empty,
     to_fill: std.ArrayList(StaticId) = .empty,
 
     entered: std.DynamicBitSetUnmanaged,
@@ -232,6 +281,7 @@ const Solver = struct {
             .slot_exports = try .initFilled(arena, slots),
             .indexed = try .initEmpty(arena, frozen.exports.len),
             .described = try .initFilled(arena, frozen.exports.len),
+            .images = try .initFilled(arena, frozen.exports.len),
             .entered = try .initEmpty(arena, store.procSpecCount()),
             .visited = try .initEmpty(arena, store.cfStmtCount()),
         };
@@ -242,7 +292,7 @@ const Solver = struct {
         self.host = try self.addNode();
         self.host_part = try self.partShape(self.host);
         const held_by_host = try self.nodeOf(self.host_part);
-        try self.addUse(held_by_host, .{ .call = .{ .args = .some(held_by_host), .result = .some(self.host) } });
+        try self.callValues(held_by_host, held_by_host, self.host);
         return self;
     }
 
@@ -257,16 +307,21 @@ const Solver = struct {
             try self.addCopy(try self.nodeOf(try self.addressShape(.{ .constant = @fromBackingInt(@intCast(index)), .offset = item.symbol_offset })), self.host);
         }
         while (true) {
-            if (self.to_apply.pop()) |added| {
-                const node = &self.nodes.items[@backingInt(added.node)];
-                const use = node.uses.items[added.use];
-                for (0..added.shapes) |index| {
-                    try self.apply(added.node, use, self.nodes.items[@backingInt(added.node)].shapes.items[index]);
+            if (self.to_apply.pop()) |entry| {
+                // A merged node's copies and uses were queued for its leader.
+                if (self.find(entry.node) != entry.node) continue;
+                switch (entry.added) {
+                    .copy => |to| try self.passOn(entry.node, to, 0, entry.shapes),
+                    .use => |use| try self.applyUse(entry.node, use, 0, entry.shapes),
                 }
+            } else if (self.passed_on / 8 > self.nodes.items.len + self.copies.count()) {
+                try self.collapse();
             } else if (self.pending.pop()) |node| {
-                try self.settle(node);
+                if (self.find(node) == node) try self.settle(node);
             } else if (self.to_image.pop()) |captured| {
                 try self.holdImage(captured.image, captured.relocation);
+            } else if (self.to_describe.pop()) |constant| {
+                try self.describeNested(constant);
             } else if (self.to_fill.pop()) |slot| {
                 try self.fillSlot(slot);
             } else if (self.to_walk.pop()) |proc| {
@@ -280,7 +335,19 @@ const Solver = struct {
     fn addNode(self: *Solver) Allocator.Error!NodeId {
         const id: NodeId = @fromBackingInt(@intCast(self.nodes.items.len));
         try self.nodes.append(self.arena, .{});
+        try self.leaders.append(self.arena, id);
         return id;
+    }
+
+    /// The node `node` was merged into, or itself.
+    fn find(self: *Solver, node: NodeId) NodeId {
+        const leaders = self.leaders.items;
+        var at = node;
+        while (leaders[@backingInt(at)] != at) {
+            leaders[@backingInt(at)] = leaders[@backingInt(leaders[@backingInt(at)])];
+            at = leaders[@backingInt(at)];
+        }
+        return at;
     }
 
     fn nodeOf(self: *Solver, shape: ShapeId) Allocator.Error!NodeId {
@@ -295,91 +362,144 @@ const Solver = struct {
         return id;
     }
 
-    fn hold(self: *Solver, node: NodeId, shape: ShapeId) Allocator.Error!void {
-        if ((try self.held.getOrPut(self.arena, .{ .node = node, .shape = shape })).found_existing) return;
+    fn hold(self: *Solver, to: NodeId, shape: ShapeId) Allocator.Error!void {
+        const node = self.find(to);
         const entry = &self.nodes.items[@backingInt(node)];
+        if (entry.holds(shape)) return;
         if (entry.applied == entry.shapes.items.len) try self.pending.append(self.arena, node);
-        try entry.shapes.append(self.arena, shape);
+        try entry.add(self.arena, shape, self.shapes.items.len);
     }
 
-    fn addCopy(self: *Solver, from: NodeId, to: NodeId) Allocator.Error!void {
+    /// Everything at `source` is also at `target`.
+    fn addCopy(self: *Solver, source: NodeId, target: NodeId) Allocator.Error!void {
+        const from = self.find(source);
+        const to = self.find(target);
         if (from == to) return;
         if ((try self.copies.getOrPut(self.arena, .{ .from = from, .to = to })).found_existing) return;
-        try self.addUse(from, .{ .copy = to });
+        const entry = &self.nodes.items[@backingInt(to)];
+        if (!entry.wanted) return entry.sources.append(self.arena, from);
+        try self.want(from);
+        try self.passTo(from, to);
     }
 
-    fn addUse(self: *Solver, node: NodeId, use: Use) Allocator.Error!void {
+    /// `from` passes what it holds, and everything it comes to hold, on to
+    /// `to`.
+    fn passTo(self: *Solver, from: NodeId, to: NodeId) Allocator.Error!void {
+        const entry = &self.nodes.items[@backingInt(from)];
+        try entry.copies.append(self.arena, to);
+        if (entry.applied > 0) try self.to_apply.append(self.arena, .{ .node = from, .added = .{ .copy = to }, .shapes = entry.applied });
+    }
+
+    /// Gather the values of `node`, and of every node they come from.
+    fn want(self: *Solver, node: NodeId) Allocator.Error!void {
+        if (self.nodes.items[@backingInt(node)].wanted) return;
+        self.nodes.items[@backingInt(node)].wanted = true;
+        try self.to_want.append(self.arena, node);
+        while (self.to_want.pop()) |to| {
+            const sources = self.nodes.items[@backingInt(to)].sources;
+            self.nodes.items[@backingInt(to)].sources = .empty;
+            for (sources.items) |source| {
+                const from = self.find(source);
+                if (from == to) continue;
+                try self.passTo(from, to);
+                const entry = &self.nodes.items[@backingInt(from)];
+                if (entry.wanted) continue;
+                entry.wanted = true;
+                try self.to_want.append(self.arena, from);
+            }
+        }
+    }
+
+    /// Use the values at `source` as `use` says.
+    fn useValues(self: *Solver, source: NodeId, use: Use) Allocator.Error!SharedUse {
+        const node = self.find(source);
+        try self.want(node);
+        const found = try self.use_at.getOrPut(self.arena, .{ .node = node, .use = use });
+        if (found.found_existing) return self.nodes.items[@backingInt(node)].uses.items[found.value_ptr.*];
+        const shared: SharedUse = .{
+            .use = use,
+            .at = try self.addNode(),
+            .args = if (use == .call or use == .call_parts) .some(try self.addNode()) else .none,
+        };
         const entry = &self.nodes.items[@backingInt(node)];
         const index: u32 = @intCast(entry.uses.items.len);
-        try entry.uses.append(self.arena, use);
-        if (entry.applied > 0) try self.to_apply.append(self.arena, .{ .node = node, .use = index, .shapes = entry.applied });
+        found.value_ptr.* = index;
+        try entry.uses.append(self.arena, shared);
+        if (entry.applied > 0) try self.to_apply.append(self.arena, .{ .node = node, .added = .{ .use = index }, .shapes = entry.applied });
+        // The field of a one-field product is the product.
+        if (use == .field and use.field.single) try self.addCopy(node, shared.at);
+        return shared;
+    }
+
+    /// What reading the values at `source` as `use` says gives is at `to`.
+    fn readValues(self: *Solver, source: NodeId, use: Use, to: NodeId) Allocator.Error!void {
+        try self.addCopy((try self.useValues(source, use)).at, to);
+    }
+
+    /// The values at `callee` are called with the argument blocks at `args`,
+    /// and what they return is at `result`.
+    fn callValues(self: *Solver, callee: NodeId, args: ?NodeId, result: ?NodeId) Allocator.Error!void {
+        const call = try self.useValues(callee, .call);
+        if (args) |from| try self.addCopy(from, call.args.get().?);
+        if (result) |to| try self.addCopy(call.at, to);
     }
 
     /// The shape standing for any part of the values at `node`.
-    fn partShape(self: *Solver, node: NodeId) Allocator.Error!ShapeId {
+    fn partShape(self: *Solver, of: NodeId) Allocator.Error!ShapeId {
+        const node = self.find(of);
         if (self.nodes.items[@backingInt(node)].part) |existing| return existing;
         const shape = try self.addShape(.{ .part = node });
         self.nodes.items[@backingInt(node)].part = shape;
         return shape;
     }
 
-    /// Call every part of the values at `node` with what is at `args`.
-    fn callParts(self: *Solver, node: NodeId, args: OptionalNode, result: OptionalNode) Allocator.Error!void {
-        const index = @backingInt(node);
-        if (self.nodes.items[index].part_call == null) {
-            const args_node = try self.addNode();
-            const result_node = try self.addNode();
-            self.nodes.items[index].part_call = .{ .args = args_node, .result = result_node };
-            try self.addUse(node, .call_parts);
-        }
-        const call = self.nodes.items[index].part_call.?;
-        if (args.get()) |from| try self.addCopy(from, call.args);
-        if (result.get()) |to| try self.addCopy(call.result, to);
-    }
-
-    /// Word `index` of the type table at any part of the values at `node` is
-    /// at `to`.
-    fn readPartWords(self: *Solver, node: NodeId, index: u32, to: NodeId) Allocator.Error!void {
-        const entry = try self.part_words.getOrPut(self.arena, .{ .node = node, .index = index });
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try self.addNode();
-            try self.addUse(node, .{ .word_parts = .{ .index = index, .to = entry.value_ptr.* } });
-        }
-        try self.addCopy(entry.value_ptr.*, to);
-    }
-
-    /// Every part of the values at `node` describes the values at `operands`.
-    fn describeParts(self: *Solver, node: NodeId, operands: NodeId) Allocator.Error!void {
-        const described = self.nodes.items[@backingInt(node)].part_described.get() orelse described: {
-            const added = try self.addNode();
-            self.nodes.items[@backingInt(node)].part_described = .some(added);
-            try self.addUse(node, .describe_parts);
-            break :described added;
-        };
-        try self.addCopy(operands, described);
-    }
-
-    /// Apply every use of `node` to the shapes that reached it since it last
-    /// settled. A use added while a shape is applied is applied to it later
+    /// Apply every copy and use of `node` to the shapes that reached it since
+    /// it last settled. A copy or use added meanwhile is applied to them later
     /// (`to_apply`).
     fn settle(self: *Solver, node: NodeId) Allocator.Error!void {
+        const index = @backingInt(node);
         while (true) {
-            const entry = &self.nodes.items[@backingInt(node)];
-            if (entry.applied == entry.shapes.items.len) return;
-            const shape = entry.shapes.items[entry.applied];
-            entry.applied += 1;
+            const entry = &self.nodes.items[index];
+            const start = entry.applied;
+            const end: u32 = @intCast(entry.shapes.items.len);
+            if (start == end) return;
+            entry.applied = end;
+            const copy_count = entry.copies.items.len;
             const use_count = entry.uses.items.len;
-            for (0..use_count) |index| {
-                try self.apply(node, self.nodes.items[@backingInt(node)].uses.items[index], shape);
-            }
+            for (0..copy_count) |at| try self.passOn(node, self.nodes.items[index].copies.items[at], start, end);
+            for (0..use_count) |at| try self.applyUse(node, at, start, end);
         }
     }
 
-    fn apply(self: *Solver, node: NodeId, use: Use, shape_id: ShapeId) Allocator.Error!void {
+    /// `target` holds the shapes `start..end` of `node`.
+    fn passOn(self: *Solver, node: NodeId, target: NodeId, start: u32, end: u32) Allocator.Error!void {
+        const to = self.find(target);
+        if (to == node) return;
+        self.passed_on += end - start;
+        for (start..end) |index| try self.hold(to, self.nodes.items[@backingInt(node)].shapes.items[index]);
+    }
+
+    /// Apply a use of `node` to its shapes `start..end`.
+    fn applyUse(self: *Solver, node: NodeId, use_index: usize, start: u32, end: u32) Allocator.Error!void {
+        const shared = self.nodes.items[@backingInt(node)].uses.items[use_index];
+        for (start..end) |index| try self.apply(shared, self.nodes.items[@backingInt(node)].shapes.items[index]);
+    }
+
+    fn apply(self: *Solver, shared: SharedUse, shape_id: ShapeId) Allocator.Error!void {
         const shape = self.shapes.items[@backingInt(shape_id)];
-        switch (use) {
-            .copy => |to| try self.hold(to, shape_id),
-            .field => |read| try self.applyField(read.select, read.to, shape_id),
+        const at = shared.at;
+        switch (shared.use) {
+            .field => |select| switch (shape) {
+                .product => |fields| if (select.index.get()) |index| {
+                    if (index < fields.len) {
+                        if (fields[index].get()) |field| try self.addCopy(field, at);
+                    }
+                } else for (fields) |field| {
+                    if (field.get()) |part| try self.addCopy(part, at);
+                },
+                .part => try self.hold(at, shape_id),
+                .tag, .list, .callable, .constant => {},
+            },
             .payload => |read| switch (shape) {
                 .tag => |tag| {
                     const payload = tag.payload.get() orelse return;
@@ -387,94 +507,186 @@ const Solver = struct {
                         if (read.discriminant.get()) |wanted| if (made != wanted) return;
                     }
                     if (read.field) |select| {
-                        try self.addUse(payload, .{ .field = .{ .select = select, .to = read.to } });
-                    } else try self.addCopy(payload, read.to);
+                        try self.readValues(payload, .{ .field = select }, at);
+                    } else try self.addCopy(payload, at);
                 },
-                .part => try self.hold(read.to, shape_id),
+                .part => try self.hold(at, shape_id),
                 .product, .list, .callable, .constant => {},
             },
-            .item => |to| switch (shape) {
-                .list => |items| try self.addCopy(items, to),
-                .part => try self.hold(to, shape_id),
+            .item => switch (shape) {
+                .list => |items| try self.addCopy(items, at),
+                .part => try self.hold(at, shape_id),
                 .product, .tag, .callable, .constant => {},
             },
-            .word => |read| switch (shape) {
-                .constant => |address| {
-                    const offset = address.offset + LIR.tableEntryOffset(read.index, self.pointerSize());
-                    if (try self.relocationAt(.{ .constant = address.constant, .offset = offset })) |relocation| try self.holdTarget(read.to, relocation);
-                },
-                .part => |held| try self.readPartWords(held, read.index, read.to),
+            .word => |index| switch (shape) {
+                .constant => |address| try self.holdWord(address, index, at),
+                .part => |held| try self.readValues(held, .{ .word_parts = index }, at),
                 .product, .tag, .list, .callable => {},
             },
-            .call => |call| switch (shape) {
-                .callable => |callable| try self.enterCallable(callable.proc, callable.capture, call.args, call.result),
-                .part => |held| try self.callParts(held, call.args, call.result),
+            .call => switch (shape) {
+                .callable => |callable| try self.enterCallable(callable.proc, callable.capture.get(), shared.args.get(), at),
+                .part => |held| try self.usePart(shared, .call_parts, held),
                 .product, .tag, .list, .constant => {},
             },
-            .image => |image| switch (shape) {
-                .constant => |address| {
-                    if ((try self.imaged.getOrPut(self.arena, .{ .constant = address.constant, .image = image })).found_existing) return;
-                    for (self.constantExport(address.constant).relocations) |relocation| try self.holdImage(image, relocation);
-                },
-                .product, .tag, .list, .callable, .part => {},
-            },
-            .describes => |operands| switch (shape) {
-                .constant => |address| try self.describe(address.constant, operands),
-                .part => |held| try self.describeParts(held, operands),
+            .describe => switch (shape) {
+                .constant => |address| try self.addCopy(at, try self.describedNode(address.constant)),
+                .part => |held| try self.usePart(shared, .describe_parts, held),
                 .product, .tag, .list, .callable => {},
             },
-            .call_parts => {
-                const call = self.nodes.items[@backingInt(node)].part_call.?;
-                switch (shape) {
-                    .callable => |callable| try self.enterCallable(callable.proc, callable.capture, .some(call.args), .some(call.result)),
-                    .product => |fields| for (fields) |field| {
-                        if (field.get()) |part| try self.callParts(part, .some(call.args), .some(call.result));
-                    },
-                    .tag => |tag| if (tag.payload.get()) |payload| try self.callParts(payload, .some(call.args), .some(call.result)),
-                    .list => |items| try self.callParts(items, .some(call.args), .some(call.result)),
-                    .part => |held| try self.callParts(held, .some(call.args), .some(call.result)),
-                    .constant => {},
-                }
-            },
-            .word_parts => |read| switch (shape) {
-                .constant => try self.apply(node, .{ .word = .{ .index = read.index, .to = read.to } }, shape_id),
+            .call_parts, .word_parts, .describe_parts => switch (shape) {
                 .product => |fields| for (fields) |field| {
-                    if (field.get()) |part| try self.readPartWords(part, read.index, read.to);
+                    if (field.get()) |part| try self.usePart(shared, shared.use, part);
                 },
-                .tag => |tag| if (tag.payload.get()) |payload| try self.readPartWords(payload, read.index, read.to),
-                .list => |items| try self.readPartWords(items, read.index, read.to),
-                .part => |held| try self.readPartWords(held, read.index, read.to),
-                .callable => {},
-            },
-            .describe_parts => {
-                const operands = self.nodes.items[@backingInt(node)].part_described.get().?;
-                switch (shape) {
-                    .constant => |address| try self.describe(address.constant, operands),
-                    .product => |fields| for (fields) |field| {
-                        if (field.get()) |part| try self.describeParts(part, operands);
-                    },
-                    .tag => |tag| if (tag.payload.get()) |payload| try self.describeParts(payload, operands),
-                    .list => |items| try self.describeParts(items, operands),
-                    .part => |held| try self.describeParts(held, operands),
-                    .callable => {},
-                }
+                .tag => |tag| if (tag.payload.get()) |payload| try self.usePart(shared, shared.use, payload),
+                .list => |items| try self.usePart(shared, shared.use, items),
+                .part => |held| try self.usePart(shared, shared.use, held),
+                .callable => |callable| if (shared.use == .call_parts) try self.enterCallable(callable.proc, callable.capture.get(), shared.args.get(), at),
+                .constant => |address| if (shared.use == .word_parts) {
+                    try self.holdWord(address, shared.use.word_parts, at);
+                } else if (shared.use == .describe_parts) try self.addCopy(at, try self.describedNode(address.constant)),
             },
         }
     }
 
-    fn applyField(self: *Solver, select: Select, to: NodeId, shape_id: ShapeId) Allocator.Error!void {
-        if (select.single) try self.hold(to, shape_id);
-        switch (self.shapes.items[@backingInt(shape_id)]) {
-            .product => |fields| if (select.index.get()) |index| {
-                if (index < fields.len) {
-                    if (fields[index].get()) |field| try self.addCopy(field, to);
+    /// The use `shared` of a value is the use `use` of the values at `part`.
+    fn usePart(self: *Solver, shared: SharedUse, use: Use, part: NodeId) Allocator.Error!void {
+        const inner = try self.useValues(part, use);
+        if (use == .describe_parts) return self.addCopy(shared.at, inner.at);
+        try self.addCopy(inner.at, shared.at);
+        if (shared.args.get()) |args| try self.addCopy(args, inner.args.get().?);
+    }
+
+    // -- Merging --
+
+    /// Merge the nodes of every cycle of copies. They hold the same values,
+    /// and passing each value around the cycle would cost more than everything
+    /// else here: whatever the host or an unknown function value can pass
+    /// around reaches all of them. It runs whenever copies have passed on eight
+    /// shapes for each node and copy there is to look at, which takes about as
+    /// long as looking at them, so it never costs much more than they do.
+    fn collapse(self: *Solver) Allocator.Error!void {
+        self.passed_on = 0;
+        const count = self.nodes.items.len;
+        // Tarjan's algorithm, with its stack of calls in `path`.
+        const order = try self.arena.alloc(u32, count);
+        defer self.arena.free(order);
+        @memset(order, 0);
+        const low = try self.arena.alloc(u32, count);
+        defer self.arena.free(low);
+        var open: std.DynamicBitSetUnmanaged = try .initEmpty(self.arena, count);
+        defer open.deinit(self.arena);
+        const Step = struct { node: NodeId, next: u32 };
+        var path: std.ArrayList(Step) = .empty;
+        defer path.deinit(self.arena);
+        var stack: std.ArrayList(NodeId) = .empty;
+        defer stack.deinit(self.arena);
+        var reached: u32 = 0;
+        for (0..count) |first| {
+            if (order[first] != 0 or self.leaders.items[first] != @as(NodeId, @fromBackingInt(@intCast(first)))) continue;
+            try path.append(self.arena, .{ .node = @fromBackingInt(@intCast(first)), .next = 0 });
+            while (path.items.len > 0) {
+                const step = &path.items[path.items.len - 1];
+                const node = @backingInt(step.node);
+                if (step.next == 0) {
+                    reached += 1;
+                    order[node] = reached;
+                    low[node] = reached;
+                    open.set(node);
+                    try stack.append(self.arena, step.node);
                 }
-            } else for (fields) |field| {
-                if (field.get()) |part| try self.addCopy(part, to);
-            },
-            .part => try self.hold(to, shape_id),
-            .tag, .list, .callable, .constant => {},
+                const copies = self.nodes.items[node].copies.items;
+                if (step.next < copies.len) {
+                    const to = self.find(copies[step.next]);
+                    step.next += 1;
+                    if (order[@backingInt(to)] == 0) {
+                        try path.append(self.arena, .{ .node = to, .next = 0 });
+                    } else if (open.isSet(@backingInt(to))) low[node] = @min(low[node], order[@backingInt(to)]);
+                    continue;
+                }
+                const done = step.node;
+                _ = path.pop();
+                if (path.items.len > 0) {
+                    const parent = @backingInt(path.items[path.items.len - 1].node);
+                    low[parent] = @min(low[parent], low[node]);
+                }
+                if (low[node] != order[node]) continue;
+                while (true) {
+                    const member = stack.pop().?;
+                    open.unset(@backingInt(member));
+                    if (member == done) break;
+                    try self.to_merge.append(self.arena, .{ .from = member, .to = done });
+                }
+            }
         }
+        if (self.to_merge.items.len == 0) return;
+        while (self.to_merge.pop()) |same| try self.merge(same.from, same.to);
+        // Copies between merged nodes name their leaders from here on.
+        self.copies.clearRetainingCapacity();
+        for (self.nodes.items, 0..) |*entry, index| {
+            const from: NodeId = @fromBackingInt(@intCast(index));
+            if (self.leaders.items[index] != from) continue;
+            if (!entry.wanted) {
+                var count_kept: usize = 0;
+                for (entry.sources.items) |source| {
+                    const origin = self.find(source);
+                    if (origin == from) continue;
+                    if ((try self.copies.getOrPut(self.arena, .{ .from = origin, .to = from })).found_existing) continue;
+                    entry.sources.items[count_kept] = origin;
+                    count_kept += 1;
+                }
+                entry.sources.shrinkRetainingCapacity(count_kept);
+            }
+            var kept: usize = 0;
+            for (entry.copies.items) |target| {
+                const to = self.find(target);
+                if (to == from) continue;
+                if ((try self.copies.getOrPut(self.arena, .{ .from = from, .to = to })).found_existing) continue;
+                entry.copies.items[kept] = to;
+                kept += 1;
+            }
+            entry.copies.shrinkRetainingCapacity(kept);
+        }
+    }
+
+    /// `first` and `second` hold the same values, so one of them stands for
+    /// both, and so do the nodes their shared uses meet at.
+    fn merge(self: *Solver, first: NodeId, second: NodeId) Allocator.Error!void {
+        const a = self.find(first);
+        const b = self.find(second);
+        if (a == b) return;
+        if (self.nodes.items[@backingInt(a)].wanted) try self.want(b);
+        if (self.nodes.items[@backingInt(b)].wanted) try self.want(a);
+        const a_entry = self.nodes.items[@backingInt(a)];
+        const b_entry = self.nodes.items[@backingInt(b)];
+        const a_larger = a_entry.copies.items.len + a_entry.uses.items.len >= b_entry.copies.items.len + b_entry.uses.items.len;
+        const leader = if (a_larger) a else b;
+        const merged = if (a_larger) b else a;
+        const from = if (a_larger) b_entry else a_entry;
+        self.leaders.items[@backingInt(merged)] = leader;
+        self.nodes.items[@backingInt(merged)] = .{};
+        const into = &self.nodes.items[@backingInt(leader)];
+        if (into.part == null) into.part = from.part;
+        try into.sources.appendSlice(self.arena, from.sources.items);
+        for (from.copies.items) |to| {
+            if ((try self.copies.getOrPut(self.arena, .{ .from = leader, .to = to })).found_existing) continue;
+            try into.copies.append(self.arena, to);
+            if (into.applied > 0) try self.to_apply.append(self.arena, .{ .node = leader, .added = .{ .copy = to }, .shapes = into.applied });
+        }
+        for (from.uses.items) |shared| {
+            _ = self.use_at.remove(.{ .node = merged, .use = shared.use });
+            const found = try self.use_at.getOrPut(self.arena, .{ .node = leader, .use = shared.use });
+            if (found.found_existing) {
+                const existing = into.uses.items[found.value_ptr.*];
+                try self.to_merge.append(self.arena, .{ .from = shared.at, .to = existing.at });
+                if (shared.args.get()) |args| try self.to_merge.append(self.arena, .{ .from = args, .to = existing.args.get().? });
+                continue;
+            }
+            const index: u32 = @intCast(into.uses.items.len);
+            found.value_ptr.* = index;
+            try into.uses.append(self.arena, shared);
+            if (into.applied > 0) try self.to_apply.append(self.arena, .{ .node = leader, .added = .{ .use = index }, .shapes = into.applied });
+        }
+        for (from.shapes.items) |shape| try self.hold(leader, shape);
     }
 
     // -- Constants --
@@ -488,13 +700,24 @@ const Solver = struct {
     }
 
     fn holdTarget(self: *Solver, to: NodeId, relocation: LirProgram.StaticDataRelocation) Allocator.Error!void {
+        try self.hold(to, try self.targetShape(relocation) orelse return);
+    }
+
+    /// The shape of the value `relocation` points at.
+    fn targetShape(self: *Solver, relocation: LirProgram.StaticDataRelocation) Allocator.Error!?ShapeId {
         const constant = switch (relocation.target) {
             .data_symbol => |id| id,
-            .named => return,
+            .named => return null,
         };
         const base_offset = self.constantExport(constant).symbol_offset;
         const offset: u64 = @intCast(@as(i64, base_offset) + relocation.addend);
-        try self.hold(to, try self.addressShape(.{ .constant = constant, .offset = offset }));
+        return try self.addressShape(.{ .constant = constant, .offset = offset });
+    }
+
+    /// Word `index` of the type table at `address` is at `to`.
+    fn holdWord(self: *Solver, address: Address, index: u32, to: NodeId) Allocator.Error!void {
+        const offset = address.offset + LIR.tableEntryOffset(index, self.pointerSize());
+        if (try self.relocationAt(.{ .constant = address.constant, .offset = offset })) |relocation| try self.holdTarget(to, relocation);
     }
 
     /// The pointer stored at `address`, or null when the word there is none.
@@ -534,28 +757,47 @@ const Solver = struct {
         return shape;
     }
 
-    /// `image` holds the value whose bytes hold `relocation`, and every value
-    /// it names, as far as the relocation leads.
+    /// `image` holds the value `relocation` points at, and every value that one
+    /// names.
     fn holdImage(self: *Solver, image: NodeId, relocation: LirProgram.StaticDataRelocation) Allocator.Error!void {
-        const target = try self.addNode();
-        try self.holdTarget(target, relocation);
-        try self.addCopy(target, image);
-        try self.addUse(target, .{ .image = image });
+        const target = try self.targetShape(relocation) orelse return;
+        try self.hold(image, target);
+        const shape = self.shapes.items[@backingInt(target)];
+        if (shape == .constant) try self.addCopy(try self.imageNode(shape.constant.constant), image);
     }
 
-    /// The runtime walks `constant`, a descriptor, over the values at
-    /// `operands`, and the descriptors it names over their parts.
-    fn describe(self: *Solver, constant: ConstantId, operands: NodeId) Allocator.Error!void {
-        if (self.described.get(@backingInt(constant))) |existing| return self.addCopy(operands, existing);
+    /// The node of every value `constant` names, as far as its pointers lead.
+    fn imageNode(self: *Solver, constant: ConstantId) Allocator.Error!NodeId {
+        const index = @backingInt(constant);
+        if (self.images.get(index)) |existing| return existing;
+        const image = try self.addNode();
+        self.images.set(index, image);
+        for (self.constantExport(constant).relocations) |relocation| try self.to_image.append(self.arena, .{ .image = image, .relocation = relocation });
+        return image;
+    }
+
+    /// The node of the values the runtime walks `constant`, a descriptor, over.
+    fn describedNode(self: *Solver, constant: ConstantId) Allocator.Error!NodeId {
+        const index = @backingInt(constant);
+        if (self.described.get(index)) |existing| return existing;
         const described = try self.addNode();
-        self.described.set(@backingInt(constant), described);
-        try self.addCopy(operands, described);
+        self.described.set(index, described);
+        try self.to_describe.append(self.arena, constant);
+        return described;
+    }
+
+    /// The runtime calls the overrides `constant` names on parts of the values
+    /// it describes, and walks the descriptors it names over those parts.
+    fn describeNested(self: *Solver, constant: ConstantId) Allocator.Error!void {
+        const described = self.described.get(@backingInt(constant)).?;
         const args = try self.nodeOf(try self.partShape(described));
         for (self.constantExport(constant).relocations) |relocation| {
-            const target = try self.addNode();
-            try self.holdTarget(target, relocation);
-            try self.addUse(target, .{ .call = .{ .args = .some(args), .result = .none } });
-            try self.addUse(target, .{ .describes = described });
+            const target = try self.targetShape(relocation) orelse continue;
+            switch (self.shapes.items[@backingInt(target)]) {
+                .callable => |callable| try self.enterCallable(callable.proc, callable.capture.get(), args, null),
+                .constant => |nested| try self.addCopy(described, try self.describedNode(nested.constant)),
+                .product, .tag, .list, .part => uncalledInvariant("a pointer in a constant points at a value"),
+            }
         }
     }
 
@@ -838,20 +1080,20 @@ const Solver = struct {
     }
 
     /// Enter the worker of a called function value.
-    fn enterCallable(self: *Solver, proc: ProcId, capture: OptionalNode, args: OptionalNode, result_node: OptionalNode) Allocator.Error!void {
+    fn enterCallable(self: *Solver, proc: ProcId, capture: ?NodeId, args: ?NodeId, result_node: ?NodeId) Allocator.Error!void {
         const spec = self.store.getProcSpecImmediate(proc).*;
         if (spec.abi != .erased_record) uncalledInvariant("a function value's worker has another ABI");
         try self.enter(proc);
         const capture_param = spec.erased_capture_arg.get() orelse uncalledInvariant("a function value's worker takes no captures");
         const reuse_param = spec.erased_reuse_arg.get();
-        if (capture.get()) |from| if (try self.localNode(capture_param)) |to| try self.addCopy(from, to);
+        if (capture) |from| if (try self.localNode(capture_param)) |to| try self.addCopy(from, to);
         const params = self.store.getLocalSpan(spec.args);
-        if (args.get()) |from| for (0..params.len) |index| {
+        if (args) |from| for (0..params.len) |index| {
             const param = GuardedList.at(params, index);
             if (param == capture_param or (reuse_param != null and param == reuse_param.?)) continue;
             if (try self.localNode(param)) |to| try self.addCopy(from, to);
         };
-        if (result_node.get()) |to| if (try self.resultNode(proc)) |from| try self.addCopy(from, to);
+        if (result_node) |to| if (try self.resultNode(proc)) |from| try self.addCopy(from, to);
     }
 
     fn walkProc(self: *Solver, proc: ProcId) Allocator.Error!void {
@@ -933,9 +1175,9 @@ const Solver = struct {
                 switch (s.op.kind) {
                     .local, .nominal, .list_reinterpret => try self.addCopy(source, to),
                     .discriminant => {},
-                    .field => try self.addUse(source, .{ .field = .{ .select = self.fieldOf(s.op.source, s.op.index), .to = to } }),
-                    .tag_payload => try self.addUse(source, .{ .payload = .{ .discriminant = .some(s.op.tag_discriminant), .field = self.payloadField(s.op.source, s.op), .to = to } }),
-                    .tag_payload_struct => try self.addUse(source, .{ .payload = .{ .discriminant = .some(s.op.tag_discriminant), .field = null, .to = to } }),
+                    .field => try self.readValues(source, .{ .field = self.fieldOf(s.op.source, s.op.index) }, to),
+                    .tag_payload => try self.readValues(source, .{ .payload = .{ .discriminant = .some(s.op.tag_discriminant), .field = self.payloadField(s.op.source, s.op) } }, to),
+                    .tag_payload_struct => try self.readValues(source, .{ .payload = .{ .discriminant = .some(s.op.tag_discriminant), .field = null } }, to),
                 }
             },
             .set_local => |s| try self.copyLocal(s.value, s.target),
@@ -1020,7 +1262,7 @@ const Solver = struct {
         if (held == 0) return;
         if (same_value_ops.contains(s.op)) return self.copyLocal(GuardedList.at(args, 0), s.target);
         if (item_ops.contains(s.op)) {
-            if (try self.localNode(GuardedList.at(args, 0))) |list| try self.addUse(list, .{ .item = to });
+            if (try self.localNode(GuardedList.at(args, 0))) |list| try self.readValues(list, .item, to);
             return;
         }
         if (add_item_ops.contains(s.op) or set_item_ops.contains(s.op)) {
@@ -1101,7 +1343,7 @@ const Solver = struct {
                 const closure = try self.localNode(call.closure) orelse uncalledInvariant("a called value's layout holds no function value");
                 const args = if (call.args) |record| try self.localNode(record) else null;
                 const result_node = if (target) |local| try self.localNode(local) else null;
-                return self.addUse(closure, .{ .call = .{ .args = .of(args), .result = .of(result_node) } });
+                return self.callValues(closure, args, result_node);
             },
             .closure => |closure| return self.holdCallable(target orelse uncalledInvariant("a packing has no target"), closure.proc, closure.capture),
             .frame_alloc, .erased_slot => return,
@@ -1111,16 +1353,16 @@ const Solver = struct {
         const to = try self.localNode(to_local) orelse return;
         switch (op) {
             .table_entry => |entry| if (try self.localNode(entry.table)) |table| {
-                try self.addUse(table, .{ .word = .{ .index = entry.index, .to = to } });
+                try self.readValues(table, .{ .word = entry.index }, to);
             },
             .copy => |copy| try self.copyLocal(copy.src, to_local),
             .field_addr => |field| if (try self.localNode(field.base)) |source| {
-                try self.addUse(source, .{ .field = .{ .select = dynField(field.field_index), .to = to } });
+                try self.readValues(source, .{ .field = dynField(field.field_index) }, to);
             },
-            .list_item_addr => |item| if (try self.localNode(item.list)) |list| try self.addUse(list, .{ .item = to }),
+            .list_item_addr => |item| if (try self.localNode(item.list)) |list| try self.readValues(list, .item, to),
             .box_payload_addr => |payload| try self.copyLocal(payload.box, to_local),
             .tag_payload_addr => |payload| if (try self.localNode(payload.base)) |source| {
-                try self.addUse(source, .{ .payload = .{ .discriminant = .none, .field = .{ .index = .some(payload.payload_index), .single = true }, .to = to } });
+                try self.readValues(source, .{ .payload = .{ .discriminant = .none, .field = .{ .index = .some(payload.payload_index), .single = true } } }, to);
             },
             .record => |record| try self.holdProduct(to, self.store.getLocalSpan(record.fields)),
             .record_update => |update| {
@@ -1146,7 +1388,10 @@ const Solver = struct {
 
     fn readDescribed(self: *Solver, desc: LocalId, operands: []const LocalId) Allocator.Error!void {
         const descriptor = try self.localNode(desc) orelse uncalledInvariant("a descriptor is not an address");
-        try self.addUse(descriptor, .{ .describes = try self.joinLocals(operands) orelse try self.addNode() });
+        const described = (try self.useValues(descriptor, .describe)).at;
+        for (operands) |operand| {
+            if (try self.localNode(operand)) |node| try self.addCopy(node, described);
+        }
     }
 };
 
