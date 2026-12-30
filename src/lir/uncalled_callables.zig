@@ -73,7 +73,9 @@ const ShapeId = enum(u32) { _ };
 const Shape = union(enum) {
     /// A record, tuple, argument block or payload of several values, one node
     /// per field in semantic order; a field that can hold no function value
-    /// has none. A product of one field is that field's shape (`Width`).
+    /// has none. A product of one field is that field's value everywhere,
+    /// because an argument block of one argument is passed as the argument,
+    /// and either side of an erased call may be the one that knows it.
     product: []const OptionalNode,
     /// A tag. Its discriminant is absent when a type table chooses it.
     tag: struct { discriminant: collections.OptionalU32, payload: OptionalNode },
@@ -90,24 +92,12 @@ const Shape = union(enum) {
 
 const Address = struct { constant: ConstantId, offset: u64 };
 
-/// How many fields the product a read selects from has, as far as the reader
-/// knows. A product of one field is the field itself everywhere, because an
-/// argument block of one argument is passed as the argument, and either side
-/// of an erased call may be the one that knows it.
-const Width = enum {
-    one,
-    many,
-    unknown,
-
-    fn of(count: usize) Width {
-        return if (count == 1) .one else .many;
-    }
-};
-
 const Select = struct {
     /// Absent when a type table chooses the field.
     index: collections.OptionalU32,
-    width: Width,
+    /// The product read may have one field, so its value may be the field
+    /// itself (`Shape.product`).
+    single: bool,
 };
 
 const Use = union(enum) {
@@ -164,15 +154,24 @@ const Solver = struct {
     result_nodes: collections.OptionalIndexColumn(NodeId),
     slot_nodes: collections.OptionalIndexColumn(NodeId),
     /// Whether a value of each layout can hold a function value.
-    layout_holds: []Holds,
+    holding: std.DynamicBitSetUnmanaged = .{},
     /// The shape at each address of a frozen constant that a relocation names.
     address_shapes: std.AutoHashMapUnmanaged(Address, ShapeId) = .empty,
+    /// The relocation at each address of the constants in `indexed`.
+    relocation_at: std.AutoHashMapUnmanaged(Address, u32) = .empty,
+    indexed: std.DynamicBitSetUnmanaged,
     /// The whole-value node of the operands of each constant descriptor.
     described: std.AutoHashMapUnmanaged(ConstantId, NodeId) = .empty,
     /// Which frozen constants each whole-value node holds the parts of.
     imaged: std.AutoHashMapUnmanaged(struct { constant: ConstantId, whole: NodeId }, void) = .empty,
     /// The export of each static data slot frozen data defines.
     slot_exports: collections.OptionalIndexColumn(ConstantId),
+
+    /// Captures of constant callables whose values are yet to be read, and
+    /// static data slots whose nodes are yet to be filled: constants nest as
+    /// deeply as the program writes them.
+    to_image: std.ArrayList(struct { whole: NodeId, relocation: LirProgram.StaticDataRelocation }) = .empty,
+    to_fill: std.ArrayList(StaticId) = .empty,
 
     entered: std.DynamicBitSetUnmanaged,
     to_walk: std.ArrayList(ProcId) = .empty,
@@ -182,13 +181,9 @@ const Solver = struct {
     host: NodeId = undefined,
     host_part: ShapeId = undefined,
 
-    const Holds = enum(u8) { unknown, computing, no, yes };
-
     fn init(arena: Allocator, result: *LirProgram.Result, frozen: *LirProgram.FrozenStaticData) Allocator.Error!Solver {
         const store = &result.store;
         const slots = result.static_data_values.items.len;
-        const layout_holds = try arena.alloc(Holds, result.layouts.layoutCount());
-        @memset(layout_holds, .unknown);
         var self: Solver = .{
             .arena = arena,
             .result = result,
@@ -198,11 +193,12 @@ const Solver = struct {
             .local_nodes = try .initFilled(arena, store.localCount()),
             .result_nodes = try .initFilled(arena, store.procSpecCount()),
             .slot_nodes = try .initFilled(arena, slots),
-            .layout_holds = layout_holds,
             .slot_exports = try .initFilled(arena, slots),
+            .indexed = try .initEmpty(arena, frozen.exports.len),
             .entered = try .initEmpty(arena, store.procSpecCount()),
             .visited = try .initEmpty(arena, store.cfStmtCount()),
         };
+        try self.findHoldingLayouts();
         for (frozen.exports, 0..) |item, index| {
             if (item.value_id) |id| self.slot_exports.set(@backingInt(id), @fromBackingInt(@intCast(index)));
         }
@@ -225,6 +221,10 @@ const Solver = struct {
         while (true) {
             if (self.pending.pop()) |node| {
                 try self.settle(node);
+            } else if (self.to_image.pop()) |captured| {
+                try self.holdImage(captured.whole, captured.relocation);
+            } else if (self.to_fill.pop()) |slot| {
+                try self.fillSlot(slot);
             } else if (self.to_walk.pop()) |proc| {
                 try self.walkProc(proc);
             } else break;
@@ -325,9 +325,7 @@ const Solver = struct {
             .word => |read| switch (shape) {
                 .constant => |address| {
                     const offset = address.offset + LIR.tableEntryOffset(read.index, self.pointerSize());
-                    for (self.constantExport(address.constant).relocations) |relocation| {
-                        if (relocation.offset == offset) try self.holdTarget(read.to, relocation);
-                    }
+                    if (try self.relocationAt(.{ .constant = address.constant, .offset = offset })) |relocation| try self.holdTarget(read.to, relocation);
                 },
                 .part => |whole| try self.useWhole(whole, use),
                 .product, .tag, .list, .callable => {},
@@ -363,8 +361,7 @@ const Solver = struct {
     }
 
     fn applyField(self: *Solver, select: Select, to: NodeId, shape_id: ShapeId) Allocator.Error!void {
-        if (select.width != .many) try self.hold(to, shape_id);
-        if (select.width == .one) return;
+        if (select.single) try self.hold(to, shape_id);
         switch (self.shapes.items[@backingInt(shape_id)]) {
             .product => |fields| if (select.index.get()) |index| {
                 if (index < fields.len) {
@@ -398,38 +395,41 @@ const Solver = struct {
         try self.hold(to, try self.addressShape(.{ .constant = constant, .offset = offset }));
     }
 
+    /// The pointer stored at `address`, or null when the word there is none.
+    fn relocationAt(self: *Solver, address: Address) Allocator.Error!?LirProgram.StaticDataRelocation {
+        const relocations = self.constantExport(address.constant).relocations;
+        if (!self.indexed.isSet(@backingInt(address.constant))) {
+            self.indexed.set(@backingInt(address.constant));
+            for (relocations, 0..) |relocation, index| {
+                try self.relocation_at.put(self.arena, .{ .constant = address.constant, .offset = relocation.offset }, @intCast(index));
+            }
+        }
+        return relocations[self.relocation_at.get(address) orelse return null];
+    }
+
     /// The shape of the value whose representation is `address`: the callable
     /// whose function pointer is there, or the address itself.
     fn addressShape(self: *Solver, address: Address) Allocator.Error!ShapeId {
         if (self.address_shapes.get(address)) |existing| return existing;
-        const item = self.constantExport(address.constant);
-        for (item.relocations) |relocation| {
-            if (relocation.offset != address.offset) continue;
-            const proc = relocation.procedure.get() orelse continue;
-            const capture_offset = relocation.callable_capture_offset.get() orelse
-                uncalledInvariant("a constant callable names no capture offset");
-            // The bytes do not say which capture each word is of. A callable
-            // can capture itself, so its shape is recorded before its
-            // captures are read.
-            const start = address.offset + capture_offset;
-            const captures = try self.addWholeNode();
-            const capture = try self.nodeOf(try self.addShape(.{ .part = captures }));
-            const shape = try self.addShape(.{ .callable = .{ .proc = proc, .capture = .some(capture) } });
+        const pointer = try self.relocationAt(address);
+        const proc = (if (pointer) |relocation| relocation.procedure.get() else null) orelse {
+            const shape = try self.addShape(.{ .constant = address });
             try self.address_shapes.put(self.arena, address, shape);
-            for (item.relocations) |captured| {
-                if (captured.offset >= start) try self.holdImage(captures, captured);
-            }
             return shape;
-        }
-        const shape = try self.addShape(.{ .constant = address });
+        };
+        const capture_offset = pointer.?.callable_capture_offset.get() orelse
+            uncalledInvariant("a constant callable names no capture offset");
+        // The bytes do not say which capture each word is of. A callable can
+        // capture itself, so its shape is recorded before its captures are
+        // read.
+        const captures = try self.addWholeNode();
+        const capture = try self.nodeOf(try self.addShape(.{ .part = captures }));
+        const shape = try self.addShape(.{ .callable = .{ .proc = proc, .capture = .some(capture) } });
         try self.address_shapes.put(self.arena, address, shape);
-        return shape;
-    }
-
-    fn holdWord(self: *Solver, node: NodeId, item: *const LirProgram.StaticDataExport, offset: u64) Allocator.Error!void {
-        for (item.relocations) |relocation| {
-            if (relocation.offset == offset) try self.holdTarget(node, relocation);
+        for (self.constantExport(address.constant).relocations) |captured| {
+            if (captured.offset >= address.offset + capture_offset) try self.to_image.append(self.arena, .{ .whole = captures, .relocation = captured });
         }
+        return shape;
     }
 
     /// `whole` holds every part of the value whose bytes hold `relocation`,
@@ -464,12 +464,20 @@ const Solver = struct {
         if (self.slot_nodes.get(index)) |existing| return existing;
         const node = try self.addNode();
         self.slot_nodes.set(index, node);
+        try self.to_fill.append(self.arena, id);
+        return node;
+    }
+
+    fn fillSlot(self: *Solver, id: StaticId) Allocator.Error!void {
+        const index = @backingInt(id);
+        const node = self.slot_nodes.get(index).?;
         const value = self.result.static_data_values.items[index];
         if (self.slot_exports.get(index)) |constant| {
             const item = self.constantExport(constant);
             switch (self.layouts.getLayout(value.layout_idx).tag) {
                 // The slot's bytes are one pointer, the value itself.
-                .erased_callable, .scalar => try self.holdWord(node, item, item.symbol_offset),
+                .erased_callable, .scalar => if (try self.relocationAt(.{ .constant = constant, .offset = item.symbol_offset })) |relocation|
+                    try self.holdTarget(node, relocation),
                 else => {
                     const whole = try self.addWholeNode();
                     for (item.relocations) |relocation| try self.holdImage(whole, relocation);
@@ -483,18 +491,12 @@ const Solver = struct {
             const children = parts.children;
             switch (parts.kind) {
                 .word => {},
-                .product => try self.holdProduct(node, StaticId, children),
+                .product => try self.holdProduct(node, @as([]const StaticId, children)),
                 .box => try self.addCopy(try self.slotNode(children[0]), node),
-                .list => {
-                    const items = try self.addNode();
-                    for (children) |child| {
-                        if (try self.partNode(child)) |part| try self.addCopy(part, items);
-                    }
-                    try self.hold(node, try self.addShape(.{ .list = items }));
-                },
+                .list => try self.holdList(node, @as([]const StaticId, children)),
                 .tag => |discriminant| {
                     const payload = try self.addNode();
-                    try self.holdProduct(payload, StaticId, children);
+                    try self.holdProduct(payload, @as([]const StaticId, children));
                     try self.hold(node, try self.addShape(.{ .tag = .{ .discriminant = .some(discriminant), .payload = .some(payload) } }));
                 },
                 .callable => |callable| try self.hold(node, try self.addShape(.{ .callable = .{
@@ -509,50 +511,85 @@ const Solver = struct {
         } else if (value.stored == null) {
             uncalledInvariant("a static data slot has no producer");
         }
-        return node;
     }
 
     // -- Values --
 
-    fn layoutHolds(self: *Solver, idx: layout_mod.Idx) bool {
-        const index = @backingInt(idx);
-        switch (self.layout_holds[index]) {
-            .yes => return true,
-            // A layout that contains itself holds what its other parts hold.
-            .no, .computing => return false,
-            .unknown => {},
+    /// Which layouts' values can hold a function value: the ones that are
+    /// function values, addresses or dynamic values, and every layout with
+    /// such a part. Layouts contain each other, so the answer spreads from
+    /// parts to the layouts they are parts of.
+    fn findHoldingLayouts(self: *Solver) Allocator.Error!void {
+        const count = self.layouts.layoutCount();
+        self.holding = try .initEmpty(self.arena, count);
+        // The layouts each layout is a part of, as chains of `parents`.
+        const Parent = struct { layout: layout_mod.Idx, next: collections.OptionalU32 };
+        var parents: std.ArrayList(Parent) = .empty;
+        const first_parent = try self.arena.alloc(collections.OptionalU32, count);
+        @memset(first_parent, .none);
+        var found: std.ArrayList(layout_mod.Idx) = .empty;
+        for (0..count) |index| {
+            const idx: layout_mod.Idx = @fromBackingInt(@intCast(index));
+            const value = self.layouts.getLayout(idx);
+            const parts: Parts = switch (value.tag) {
+                .erased_callable, .dynamic, .closure, .ptr => .itself,
+                // An opaque pointer is a type table word, a descriptor, or a
+                // capture record.
+                .scalar => if (idx == .opaque_ptr) .itself else .none,
+                .zst, .hole, .list_of_zst, .box_of_zst => .none,
+                .list, .box => .{ .one = value.getIdx() },
+                .struct_ => .{ .fields = value.getStruct().idx },
+                .tag_union => .{ .variants = self.layouts.getTagUnionVariants(self.layouts.getTagUnionData(value.getTagUnion().idx)) },
+            };
+            if (parts == .itself) {
+                self.holding.set(index);
+                try found.append(self.arena, idx);
+                continue;
+            }
+            const part_count: usize = switch (parts) {
+                .itself, .none => 0,
+                .one => 1,
+                .fields => |struct_idx| self.layouts.getStructData(struct_idx).getFields().count,
+                .variants => |variants| variants.len,
+            };
+            for (0..part_count) |position| {
+                const part = switch (parts) {
+                    .itself, .none => unreachable, // these have no parts to visit
+                    .one => |only| only,
+                    .fields => |struct_idx| field: {
+                        if (self.layouts.getStructFieldIsPadding(struct_idx, @intCast(position))) continue;
+                        break :field self.layouts.getStructFieldLayout(struct_idx, @intCast(position));
+                    },
+                    .variants => |variants| variants.get(@intCast(position)).payload_layout,
+                };
+                const chain = &first_parent[@backingInt(part)];
+                const link: u32 = @intCast(parents.items.len);
+                try parents.append(self.arena, .{ .layout = idx, .next = chain.* });
+                chain.* = .some(link);
+            }
         }
-        // An opaque pointer is a type table word, a descriptor, or a capture
-        // record.
-        if (idx == .opaque_ptr) {
-            self.layout_holds[index] = .yes;
-            return true;
+        while (found.pop()) |part| {
+            var link = first_parent[@backingInt(part)];
+            while (link.get()) |at| {
+                const parent = parents.items[at];
+                link = parent.next;
+                if (self.holding.isSet(@backingInt(parent.layout))) continue;
+                self.holding.set(@backingInt(parent.layout));
+                try found.append(self.arena, parent.layout);
+            }
         }
-        self.layout_holds[index] = .computing;
-        const value = self.layouts.getLayout(idx);
-        const holds = switch (value.tag) {
-            .erased_callable, .dynamic, .closure, .ptr => true,
-            .scalar, .zst, .hole, .list_of_zst, .box_of_zst => false,
-            .list, .box => self.layoutHolds(value.getIdx()),
-            .struct_ => holds: {
-                const struct_idx = value.getStruct().idx;
-                const count = self.layouts.getStructData(struct_idx).getFields().count;
-                for (0..count) |position| {
-                    if (self.layouts.getStructFieldIsPadding(struct_idx, @intCast(position))) continue;
-                    if (self.layoutHolds(self.layouts.getStructFieldLayout(struct_idx, @intCast(position)))) break :holds true;
-                }
-                break :holds false;
-            },
-            .tag_union => holds: {
-                const variants = self.layouts.getTagUnionVariants(self.layouts.getTagUnionData(value.getTagUnion().idx));
-                for (0..variants.len) |position| {
-                    if (self.layoutHolds(variants.get(@intCast(position)).payload_layout)) break :holds true;
-                }
-                break :holds false;
-            },
-        };
-        self.layout_holds[index] = if (holds) .yes else .no;
-        return holds;
+    }
+
+    const Parts = union(enum) {
+        none,
+        itself,
+        one: layout_mod.Idx,
+        fields: layout_mod.StructIdx,
+        variants: layout_mod.TagUnionVariant.SafeMultiList.Slice,
+    };
+
+    fn layoutHolds(self: *const Solver, idx: layout_mod.Idx) bool {
+        return self.holding.isSet(@backingInt(idx));
     }
 
     /// The node of `local`, or null when it can hold no function value.
@@ -583,82 +620,98 @@ const Solver = struct {
         return node;
     }
 
-    fn holdProduct(self: *Solver, node: NodeId, comptime Part: type, parts: []const Part) Allocator.Error!void {
+    fn partAt(parts: anytype, index: usize) switch (@TypeOf(parts)) {
+        []const StaticId => StaticId,
+        else => LocalId,
+    } {
+        return switch (@TypeOf(parts)) {
+            []const StaticId, []const LocalId => parts[index],
+            else => GuardedList.at(parts, index),
+        };
+    }
+
+    /// `node` holds a product of `parts`, which are locals or slots.
+    fn holdProduct(self: *Solver, node: NodeId, parts: anytype) Allocator.Error!void {
         if (parts.len == 1) {
-            if (try self.partNode(parts[0])) |part| try self.addCopy(part, node);
+            if (try self.partNode(partAt(parts, 0))) |part| try self.addCopy(part, node);
             return;
         }
         const fields = try self.arena.alloc(OptionalNode, parts.len);
         var any = false;
-        for (parts, fields) |part, *field| {
-            field.* = .of(try self.partNode(part));
+        for (fields, 0..) |*field, index| {
+            field.* = .of(try self.partNode(partAt(parts, index)));
             any = any or field.get() != null;
         }
         if (any) try self.hold(node, try self.addShape(.{ .product = fields }));
     }
 
-    fn spanLocals(self: *Solver, span: LIR.LocalSpan) Allocator.Error![]LocalId {
-        const borrowed = self.store.getLocalSpan(span);
-        const locals = try self.arena.alloc(LocalId, borrowed.len);
-        for (locals, 0..) |*local, index| local.* = GuardedList.at(borrowed, index);
-        return locals;
-    }
-
-    fn holdList(self: *Solver, node: NodeId, locals: []const LocalId) Allocator.Error!void {
+    /// `node` holds a list with `parts`, which are locals or slots, among its
+    /// items.
+    fn holdList(self: *Solver, node: NodeId, parts: anytype) Allocator.Error!void {
         const items = try self.addNode();
-        for (locals) |item| {
-            if (try self.localNode(item)) |part| try self.addCopy(part, items);
+        for (0..parts.len) |index| {
+            if (try self.partNode(partAt(parts, index))) |part| try self.addCopy(part, items);
         }
         try self.hold(node, try self.addShape(.{ .list = items }));
     }
 
-    /// `node` holds some part of the values `locals` hold.
-    fn holdParts(self: *Solver, node: NodeId, locals: []const LocalId) Allocator.Error!void {
-        const whole = try self.wholeOf(locals) orelse return;
-        try self.hold(node, try self.addShape(.{ .part = whole }));
+    /// `node` holds a list with `item` among its items.
+    fn holdItem(self: *Solver, node: NodeId, item: LocalId) Allocator.Error!void {
+        const items = try self.localNode(item) orelse return;
+        try self.hold(node, try self.addShape(.{ .list = items }));
     }
 
-    fn wholeOf(self: *Solver, locals: []const LocalId) Allocator.Error!?NodeId {
-        var whole: ?NodeId = null;
-        for (locals) |local| {
-            const node = try self.localNode(local) orelse continue;
-            if (whole == null) whole = try self.addWholeNode();
-            try self.addCopy(node, whole.?);
+    /// The values of `parts`, which are locals, are in the whole-value node
+    /// `whole`, made when the first of them can hold a function value.
+    fn addToWhole(self: *Solver, whole: *?NodeId, parts: anytype) Allocator.Error!void {
+        for (0..parts.len) |index| {
+            const node = try self.localNode(partAt(parts, index)) orelse continue;
+            if (whole.* == null) whole.* = try self.addWholeNode();
+            try self.addCopy(node, whole.*.?);
         }
-        return whole;
     }
 
-    fn structWidth(self: *const Solver, idx: layout_mod.Idx) Width {
+    /// `node` holds some part of the values in `whole`.
+    fn holdPart(self: *Solver, node: NodeId, whole: ?NodeId) Allocator.Error!void {
+        try self.hold(node, try self.addShape(.{ .part = whole orelse return }));
+    }
+
+    /// How many fields hold values in the struct layout `idx`, or null when it
+    /// is no struct.
+    fn structFieldCount(self: *const Solver, idx: layout_mod.Idx) ?usize {
         const value = self.layouts.getLayout(idx);
-        if (value.tag != .struct_) return .unknown;
+        if (value.tag != .struct_) return null;
         const struct_idx = value.getStruct().idx;
         const count = self.layouts.getStructData(struct_idx).getFields().count;
         var fields: usize = 0;
         for (0..count) |position| {
             if (!self.layouts.getStructFieldIsPadding(struct_idx, @intCast(position))) fields += 1;
         }
-        return .of(fields);
+        return fields;
+    }
+
+    /// Whether a value of layout `idx` read as a product may have one field.
+    fn maybeSingle(self: *const Solver, idx: layout_mod.Idx) bool {
+        const fields = self.structFieldCount(idx) orelse return true;
+        return fields == 1;
     }
 
     /// How a read of field `index` of `source` selects its field.
     fn fieldOf(self: *Solver, source: LocalId, index: u32) Select {
         const local = self.store.getLocal(source);
-        if (local.dyn == null) return .{ .index = .some(index), .width = self.structWidth(local.layout_idx) };
-        const product = self.store.optionalStmtRow(local.product) orelse return .{ .index = .some(index), .width = .unknown };
+        if (local.dyn == null) return .{ .index = .some(index), .single = self.maybeSingle(local.layout_idx) };
+        const product = self.store.optionalStmtRow(local.product) orelse return .{ .index = .some(index), .single = true };
         // An open row's fields are at the positions its descriptor gives
         // them, and its last field is the rest of the record.
-        if (!product.positions.isEmpty()) return .{ .index = .none, .width = .unknown };
-        return .{ .index = .some(index), .width = .of(product.layouts.len) };
+        if (!product.positions.isEmpty()) return .{ .index = .none, .single = true };
+        return .{ .index = .some(index), .single = product.layouts.len == 1 };
     }
 
     fn payloadField(self: *Solver, source: LocalId, op: LIR.RefOp) Select {
-        const local = self.store.getLocal(source);
-        const value = self.layouts.getLayout(local.layout_idx);
-        const width: Width = if (value.tag != .tag_union) .unknown else width: {
-            const variants = self.layouts.getTagUnionVariants(self.layouts.getTagUnionData(value.getTagUnion().idx));
-            break :width self.structWidth(variants.get(op.variant_index).payload_layout);
-        };
-        return .{ .index = .some(op.index), .width = width };
+        const value = self.layouts.getLayout(self.store.localLayout(source));
+        if (value.tag != .tag_union) return .{ .index = .some(op.index), .single = true };
+        const variants = self.layouts.getTagUnionVariants(self.layouts.getTagUnionData(value.getTagUnion().idx));
+        return .{ .index = .some(op.index), .single = self.maybeSingle(variants.get(op.variant_index).payload_layout) };
     }
 
     // -- Procedures --
@@ -671,8 +724,9 @@ const Solver = struct {
 
     fn enterFromHost(self: *Solver, proc: ProcId) Allocator.Error!void {
         try self.enter(proc);
-        for (try self.spanLocals(self.store.getProcSpecImmediate(proc).args)) |param| {
-            if (try self.localNode(param)) |node| try self.hold(node, self.host_part);
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
+        for (0..params.len) |index| {
+            if (try self.localNode(GuardedList.at(params, index))) |node| try self.hold(node, self.host_part);
         }
         if (try self.resultNode(proc)) |node| try self.addCopy(node, self.host);
     }
@@ -685,7 +739,9 @@ const Solver = struct {
         const capture_param = spec.erased_capture_arg.get() orelse uncalledInvariant("a function value's worker takes no captures");
         const reuse_param = spec.erased_reuse_arg.get();
         if (capture.get()) |from| if (try self.localNode(capture_param)) |to| try self.addCopy(from, to);
-        if (args.get()) |from| for (try self.spanLocals(spec.args)) |param| {
+        const params = self.store.getLocalSpan(spec.args);
+        if (args.get()) |from| for (0..params.len) |index| {
+            const param = GuardedList.at(params, index);
             if (param == capture_param or (reuse_param != null and param == reuse_param.?)) continue;
             if (try self.localNode(param)) |to| try self.addCopy(from, to);
         };
@@ -697,8 +753,9 @@ const Solver = struct {
         const returned = try self.resultNode(proc);
         const body = spec.body.get() orelse {
             // The host's own code, or another object's.
-            for (try self.spanLocals(spec.args)) |param| {
-                if (try self.localNode(param)) |node| try self.addCopy(node, self.host);
+            const params = self.store.getLocalSpan(spec.args);
+            for (0..params.len) |index| {
+                if (try self.localNode(GuardedList.at(params, index))) |node| try self.addCopy(node, self.host);
             }
             if (returned) |node| try self.hold(node, self.host_part);
             return;
@@ -745,10 +802,10 @@ const Solver = struct {
             },
             .assign_call => |s| {
                 try self.enter(s.proc);
-                const params = try self.spanLocals(self.store.getProcSpecImmediate(s.proc).args);
-                const args = try self.spanLocals(s.args);
+                const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(s.proc).args);
+                const args = self.store.getLocalSpan(s.args);
                 if (params.len != args.len) uncalledInvariant("a call and its procedure have different argument counts");
-                for (args, params) |arg, param| try self.copyLocal(arg, param);
+                for (0..args.len) |index| try self.copyLocal(GuardedList.at(args, index), GuardedList.at(params, index));
                 const to = try self.localNode(s.target) orelse return;
                 if (try self.resultNode(s.proc)) |from| try self.addCopy(from, to);
             },
@@ -758,18 +815,18 @@ const Solver = struct {
                 try self.holdCallable(s.target, data.proc, data.capture.get());
             },
             .assign_low_level => |s| try self.readLowLevel(s),
-            .assign_list => |s| if (try self.localNode(s.target)) |node| try self.holdList(node, try self.spanLocals(s.elems)),
+            .assign_list => |s| if (try self.localNode(s.target)) |node| try self.holdList(node, self.store.getLocalSpan(s.elems)),
             .assign_struct => |s| if (try self.localNode(s.target)) |node| {
-                const fields = try self.spanLocals(s.fields);
-                if (self.store.getLocal(s.target).dyn == null) switch (self.structWidth(self.store.localLayout(s.target))) {
-                    .one => if (fields.len != 1) uncalledInvariant("a struct is built from another number of fields than its layout has"),
-                    .many => if (fields.len == 1) uncalledInvariant("a struct is built from another number of fields than its layout has"),
-                    .unknown => {},
-                };
-                try self.holdProduct(node, LocalId, fields);
+                const fields = self.store.getLocalSpan(s.fields);
+                if (self.store.getLocal(s.target).dyn == null) {
+                    if (self.structFieldCount(self.store.localLayout(s.target))) |count| {
+                        if (count != fields.len) uncalledInvariant("a struct is built from another number of fields than its layout has");
+                    }
+                }
+                try self.holdProduct(node, fields);
             },
             .assign_tag => |s| if (try self.localNode(s.target)) |node| try self.holdTag(node, s.discriminant, s.payload),
-            .store_struct => |s| if (try self.localNode(s.dest)) |node| try self.holdProduct(node, LocalId, try self.spanLocals(s.fields)),
+            .store_struct => |s| if (try self.localNode(s.dest)) |node| try self.holdProduct(node, self.store.getLocalSpan(s.fields)),
             .store_tag => |s| if (try self.localNode(s.dest)) |node| try self.holdTag(node, s.discriminant, s.payload),
             .dyn => |s| try self.readDyn(s.target, self.store.stmtRow(s.data)),
             .ret => |s| if (returned) |to| {
@@ -808,30 +865,30 @@ const Solver = struct {
     }
 
     fn readLowLevel(self: *Solver, s: @FieldType(LIR.CFStmt, "assign_low_level")) Allocator.Error!void {
-        const args = try self.spanLocals(s.args);
+        const args = self.store.getLocalSpan(s.args);
         if (s.op.rcEffect().args_stored_into != 0) uncalledInvariant("a body stores through an address before TRMC");
         const to = try self.localNode(s.target) orelse return;
         switch (s.op) {
             // A box and its payload are one value: boxing a function value is
             // the function value, and the runtime boxes a recursive field's
             // slot without a statement saying so.
-            .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update => try self.copyLocal(args[0], s.target),
+            .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update => try self.copyLocal(GuardedList.at(args, 0), s.target),
             // The first operand addresses the capture record.
-            .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take => try self.copyLocal(args[0], s.target),
+            .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take => try self.copyLocal(GuardedList.at(args, 0), s.target),
             .list_get_unsafe, .list_move_out_unsafe, .list_map_extract_unsafe => {
-                if (try self.localNode(args[0])) |list| try self.addUse(list, .{ .item = to });
+                if (try self.localNode(GuardedList.at(args, 0))) |list| try self.addUse(list, .{ .item = to });
             },
             .list_append_unsafe, .list_prepend => {
-                try self.copyLocal(args[0], s.target);
-                try self.holdList(to, args[1..2]);
+                try self.copyLocal(GuardedList.at(args, 0), s.target);
+                try self.holdItem(to, GuardedList.at(args, 1));
             },
             .list_set, .list_set_in_place_unsafe, .list_map_write_unsafe => {
-                try self.copyLocal(args[0], s.target);
-                try self.holdList(to, args[2..3]);
+                try self.copyLocal(GuardedList.at(args, 0), s.target);
+                try self.holdItem(to, GuardedList.at(args, 2));
             },
             .list_concat, .list_append_sublist => {
-                try self.copyLocal(args[0], s.target);
-                try self.copyLocal(args[1], s.target);
+                try self.copyLocal(GuardedList.at(args, 0), s.target);
+                try self.copyLocal(GuardedList.at(args, 1), s.target);
             },
             .list_drop_at,
             .list_sublist,
@@ -848,10 +905,14 @@ const Solver = struct {
             .list_map_prepare_reuse,
             .list_map_cast_unsafe,
             .list_set_len_unsafe,
-            => try self.copyLocal(args[0], s.target),
+            => try self.copyLocal(GuardedList.at(args, 0), s.target),
             .list_with_capacity => {},
             // Any other operation's result holds some part of its operands.
-            else => try self.holdParts(to, args),
+            else => {
+                var whole: ?NodeId = null;
+                try self.addToWhole(&whole, args);
+                try self.holdPart(to, whole);
+            },
         }
     }
 
@@ -861,7 +922,7 @@ const Solver = struct {
                 .immediate => |value| .some(value),
                 .local => .none,
             },
-            .width = .unknown,
+            .single = true,
         };
     }
 
@@ -893,22 +954,28 @@ const Solver = struct {
             .list_item_addr => |item| if (try self.localNode(item.list)) |list| try self.addUse(list, .{ .item = to }),
             .box_payload_addr => |payload| try self.copyLocal(payload.box, to_local),
             .tag_payload_addr => |payload| if (try self.localNode(payload.base)) |source| {
-                try self.addUse(source, .{ .payload = .{ .discriminant = .none, .field = .{ .index = .some(payload.payload_index), .width = .unknown }, .to = to } });
+                try self.addUse(source, .{ .payload = .{ .discriminant = .none, .field = .{ .index = .some(payload.payload_index), .single = true }, .to = to } });
             },
-            .record => |record| try self.holdProduct(to, LocalId, try self.spanLocals(record.fields)),
+            .record => |record| try self.holdProduct(to, self.store.getLocalSpan(record.fields)),
             .record_update => |update| {
-                const values = try self.spanLocals(update.values);
-                try self.holdParts(to, try std.mem.concat(self.arena, LocalId, &.{ &.{update.base}, values }));
+                var whole: ?NodeId = null;
+                try self.addToWhole(&whole, @as([]const LocalId, &.{update.base}));
+                try self.addToWhole(&whole, self.store.getLocalSpan(update.values));
+                try self.holdPart(to, whole);
             },
             .tag => |tag| {
                 const payload = try self.addNode();
-                try self.holdProduct(payload, LocalId, try self.spanLocals(tag.payloads));
+                try self.holdProduct(payload, self.store.getLocalSpan(tag.payloads));
                 try self.hold(to, try self.addShape(.{ .tag = .{ .discriminant = .none, .payload = .some(payload) } }));
             },
-            .list => |list| try self.holdList(to, try self.spanLocals(list.elems)),
+            .list => |list| try self.holdList(to, self.store.getLocalSpan(list.elems)),
             .box => |box| try self.copyLocal(box.payload, to_local),
             .view => |view| try self.copyLocal(view.address, to_local),
-            .adapt => |adapt| try self.holdParts(to, &.{adapt.src}),
+            .adapt => |adapt| {
+                var whole: ?NodeId = null;
+                try self.addToWhole(&whole, @as([]const LocalId, &.{adapt.src}));
+                try self.holdPart(to, whole);
+            },
             .tag_discriminant => {},
             .eq, .hash, .inspect, .call_erased, .closure, .frame_alloc, .erased_slot => unreachable, // handled above
         }
@@ -916,7 +983,9 @@ const Solver = struct {
 
     fn readDescribed(self: *Solver, desc: LocalId, operands: []const LocalId) Allocator.Error!void {
         const descriptor = try self.localNode(desc) orelse uncalledInvariant("a descriptor is not an address");
-        try self.addUse(descriptor, .{ .describes = try self.wholeOf(operands) orelse try self.addWholeNode() });
+        var whole: ?NodeId = null;
+        try self.addToWhole(&whole, operands);
+        try self.addUse(descriptor, .{ .describes = whole orelse try self.addWholeNode() });
     }
 };
 
