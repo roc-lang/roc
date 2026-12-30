@@ -39,6 +39,7 @@ const early_part_reads = @import("early_part_reads.zig");
 const outcome_rereads = @import("outcome_rereads.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
 
+const DynOps = core.DynOps;
 const LIR = core.LIR;
 const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
@@ -105,10 +106,11 @@ const Edge = struct {
         /// The source is returned, and the target is a call's result, which
         /// the caller changes only after the procedure is done with it.
         returned,
-        /// One of the two is a tag union and the other its payload. The union
-        /// reads and takes its payload where it is built, and is read and
-        /// taken where the payload is read out of it; a change to either
-        /// changes these slots of the source.
+        /// One of the two is a tag union or a dynamic value, and the other its
+        /// payload or a component of it. The one that holds the other reads
+        /// and takes it where it is built, and is read and taken where the
+        /// other is read out of it; a change to either changes these slots of
+        /// the source.
         payload: u64,
     },
 
@@ -139,6 +141,9 @@ const Kind = enum(u8) {
     full_tag,
     /// A product of at most 64 ownership slots.
     product,
+    /// A value whose type its procedure knows only by descriptor, held in one
+    /// slot.
+    dynamic,
     unknown,
 };
 
@@ -316,7 +321,7 @@ const Pass = struct {
 
     fn localKind(self: *Pass, local: LocalId) Kind {
         const value = self.store.getLocal(local);
-        if (value.product == .none) return if (value.dyn != null) .opaque_rc else self.layoutKind(value.layout_idx);
+        if (value.product == .none) return if (value.dyn != null) .dynamic else self.layoutKind(value.layout_idx);
         return if (arc_read_slots.trackedSlotCount(self.store, self.layouts, local) != null) .product else .opaque_rc;
     }
 
@@ -327,7 +332,7 @@ const Pass = struct {
         const kind = self.localKind(local);
         const slot_count: u32 = switch (kind) {
             .plain, .opaque_rc => return null,
-            .list, .str, .tag, .full_tag => 1,
+            .list, .str, .tag, .full_tag, .dynamic => 1,
             .product => ProductFields.of(self.store, self.layouts, local).?.slotCount(),
             .unknown => unreachable, // layoutKind settles every kind it returns
         };
@@ -363,7 +368,7 @@ const Pass = struct {
     }
 
     /// Follow what changes `payload`, stored in or read out of the tag union
-    /// `tag`, in the direction of the value.
+    /// or dynamic value `tag`, in the direction of the value.
     fn followPayload(self: *Pass, tag: LocalId, payload: LocalId, direction: enum { stored, read }) Allocator.Error!void {
         const from, const into = switch (direction) {
             .stored => .{ payload, tag },
@@ -517,7 +522,7 @@ const Pass = struct {
                     switch (self.entries.items[entry].kind) {
                         .product => try self.calls.append(self.allocator, noted),
                         .tag, .full_tag => try self.tag_calls.append(self.allocator, noted),
-                        .list, .str => {},
+                        .list, .str, .dynamic => {},
                         .plain, .opaque_rc, .unknown => unreachable, // `entryOf` follows none of these
                     }
                     if (position >= params.len) {
@@ -526,7 +531,7 @@ const Pass = struct {
                     }
                     const slots: ?ParamSlots = if (self.entries.items[entry].kind == .product)
                         ParamSlots.of(store, self.layouts, assign, position)
-                    else if (arc_read_slots.sameSlots(store, arg, GuardedList.at(params, position)))
+                    else if (arc_read_slots.sameSlots(store, arg, GuardedList.at(params, position)) or self.localKind(GuardedList.at(params, position)) == .dynamic)
                         .same
                     else
                         null;
@@ -587,6 +592,7 @@ const Pass = struct {
                 } else try self.keep(ret.value);
             },
             .assign_tag => |assign| if (assign.payload) |payload| try self.followPayload(assign.target, payload, .stored),
+            .dyn => |dyn_stmt| try self.noteDyn(dyn_stmt.target, store.stmtRow(dyn_stmt.data)),
             .join => |join| {
                 const extra = store.stmtRowOrDefault(join.extra);
                 try self.takeSpan(extra.retained);
@@ -603,7 +609,6 @@ const Pass = struct {
             .debug,
             .expect,
             .expect_err,
-            .dyn,
             .runtime_error,
             .comptime_exhaustiveness_failed,
             .incref,
@@ -618,6 +623,38 @@ const Pass = struct {
             .crash,
             => try BodyClone.tryForEachStmtRead(store, stmt.*, self, Pass.take),
         }
+    }
+
+    /// What a dynamic operation does with its operands.
+    fn noteDyn(self: *Pass, defined: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
+        const store = self.store;
+        const operands = DynOps.Operands.of(op);
+        switch (DynOps.ownership(op)) {
+            .none, .borrow_operands => try operands.each(store, self, Pass.observe),
+            .count_component, .call_erased => try operands.each(store, self, Pass.take),
+            .alias => |source| try self.alias(defined.?, source),
+            .borrow_component => |source| if (op == .list_item_addr or self.localKind(defined.?) == .plain) {
+                try self.observe(source);
+            } else {
+                try self.followPayload(source, defined.?, .read);
+            },
+            .construct => switch (op) {
+                .record => |record| try self.followStored(defined.?, record.fields),
+                .record_update => |update| {
+                    try self.followPayload(defined.?, update.base, .stored);
+                    try self.followStored(defined.?, update.values);
+                },
+                .tag => |tag| try self.followStored(defined.?, tag.payloads),
+                .list, .box, .closure => try operands.each(store, self, Pass.take),
+                .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .count_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only these operations construct a value
+            },
+        }
+    }
+
+    /// Follow what changes each of `values`, stored in the value `target`.
+    fn followStored(self: *Pass, target: LocalId, values: LIR.LocalSpan) Allocator.Error!void {
+        const locals = self.store.getLocalSpan(values);
+        for (0..locals.len) |position| try self.followPayload(target, GuardedList.at(locals, position), .stored);
     }
 
     /// Whether `op` answers for a list that holds no allocation as well as for
@@ -1008,7 +1045,7 @@ const Pass = struct {
     fn emptyDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
         switch (self.localKind(local)) {
             .list, .str, .tag => {},
-            .plain, .opaque_rc, .full_tag, .product => return,
+            .plain, .opaque_rc, .full_tag, .product, .dynamic => return,
             .unknown => unreachable, // layoutKind settles every kind it returns
         }
         const entry = &self.entries.items[self.index[@backingInt(local)]];
@@ -1165,7 +1202,7 @@ const Pass = struct {
                 try self.define(.{ .assign_struct = .{ .target = rebuilt, .fields = try store.addLocalSpan(fields.items), .next = undefined } });
                 return rebuilt;
             },
-            .plain, .opaque_rc, .full_tag => return null,
+            .plain, .opaque_rc, .full_tag, .dynamic => return null,
             .unknown => unreachable, // layoutKind settles every kind it returns
         }
     }
@@ -1199,7 +1236,7 @@ const Pass = struct {
     fn emptyFor(self: *Pass, field_layout: layout_mod.Idx, uses: Use) bool {
         return switch (self.layoutKind(field_layout)) {
             .list, .str, .tag => uses.read | uses.measured == 0,
-            .plain, .opaque_rc, .full_tag, .product => false,
+            .plain, .opaque_rc, .full_tag, .product, .dynamic => false,
             .unknown => unreachable, // layoutKind settles every kind it returns
         };
     }
@@ -1301,7 +1338,7 @@ const Pass = struct {
                     const nested = ProductFields{ .store = self.store, .layouts = self.layouts, .layout_idx = field.layout, .shape = null };
                     if (self.hasStrippable(nested, stored)) return true;
                 },
-                .plain, .opaque_rc, .full_tag => {},
+                .plain, .opaque_rc, .full_tag, .dynamic => {},
                 .unknown => unreachable, // layoutKind settles every kind it returns
             }
         }
