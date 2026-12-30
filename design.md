@@ -32078,9 +32078,10 @@ generates constraints per statement:
   release in place of the lender's, and the lender's unit reaches the check
   unshared, so the mutation happens in place instead of copying the whole
   allocation. A demanded join parameter owns what each path into its join
-  writes, and the demand passes to the join parameters, single-unit
-  aggregates and pure aliases those values are read through, stopping at an
-  owned lender and at a parameter its signature borrows. So in
+  writes, and the demand passes along the ownership-flow edges to every value
+  written into it and whatever those take their units from, so none is left
+  borrowing from the parameter's own previous value. It stops at a parameter
+  its procedure's signature borrows, which outlives the join. So in
   `kept = if c Kept({ old: xs }) else Nothing` followed by an append to `xs`
   and a `match kept`, only the `Kept` path retains `xs`, and the append copies
   on that path alone. A closure chosen by an `if` and called with an argument

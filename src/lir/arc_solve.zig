@@ -1579,7 +1579,7 @@ pub fn solveWithOptions(
                     // A demanded slice result makes its slice consume the
                     // list, so any demand can add checked parameters.
                     try solveCheckedParams(&solver);
-                    if (!try demandMutationCrossingBorrows(&solver, &binding_updates, &binding)) break :settle;
+                    if (!try demandMutationCrossingBorrows(&solver, &param_graph, &binding_updates, &binding)) break :settle;
                 }
                 try demandOwnedJoinParams(&solver, &binding, &changed);
             }
@@ -5340,7 +5340,7 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
 /// Demands only flip false to true and every demanded local leaves its
 /// lender's place, so the demands are settled to a fixpoint. Returns whether
 /// any was demanded.
-fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
+fn demandMutationCrossingBorrows(solver: *Solver, graph: *const ParamModeGraph, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
     if (!anyDetachableBorrow(solver, binding)) return false;
     const allocator = solver.allocator;
     var sites = std.ArrayList(CheckedConsume).empty;
@@ -5448,7 +5448,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
                 if (solver.demand[entry.root]) continue;
                 const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(entry.member)));
                 if (!try order.?.usesAfter(@backingInt(site.stmt), local)) continue;
-                try demandDetached(solver, binding, entry.root, &demanded);
+                try demandDetached(solver, graph, entry.root, &demanded);
             }
         }
         if (demanded.items.len == 0) return any;
@@ -5561,43 +5561,25 @@ fn anyDetachableBorrow(solver: *const Solver, binding: *const BindingResult) boo
     return false;
 }
 
-/// Demands the detachable borrow `root`. A component retains itself. A join
-/// parameter takes the unit of each value written into it, so the demand
-/// passes to the join parameters, single-unit aggregates and pure aliases
-/// those values borrow through, and stops at an owned lender, which gives its
-/// unit up or is retained where it is written, and at a parameter its
-/// signature borrows and every other borrow, which is retained there.
-fn demandDetached(solver: *Solver, binding: *const BindingResult, root: u32, demanded: *std.ArrayList(u32)) Allocator.Error!void {
-    const allocator = solver.allocator;
-    const first = demanded.items.len;
+/// Demands the detachable borrow `root` and everything whose unit it takes,
+/// along the ownership-flow edges. A component takes none and retains itself.
+/// A join parameter takes one from every value written into it, so each of
+/// those is demanded: one left borrowed may borrow from the parameter's own
+/// previous value, which the write releases. The demand stops at a parameter
+/// its signature borrows, which outlives the join and is retained where it is
+/// written, so no signature changes.
+fn demandDetached(solver: *Solver, graph: *const ParamModeGraph, root: u32, demanded: *std.ArrayList(u32)) Allocator.Error!void {
+    var next = demanded.items.len;
     solver.demand[root] = true;
-    try demanded.append(allocator, root);
-    if (!solver.join_param.isSet(root)) return;
-    var sources = std.ArrayList(u32).empty;
-    defer sources.deinit(allocator);
-    var next = first;
+    try demanded.append(solver.allocator, root);
     while (next < demanded.items.len) : (next += 1) {
         const holder = demanded.items[next];
-        if (!binding.borrowed.isSet(holder)) continue;
-        try appendDefSources(solver, holder, &sources);
-        while (sources.pop()) |source| {
+        for (graph.flow_sources[graph.flow_offsets[holder]..graph.flow_offsets[holder + 1]]) |source| {
             if (solver.demand[source] or paramIsBorrowed(solver, source)) continue;
-            if (binding.borrowed.isSet(source) and !holdsSourceUnit(solver, source)) continue;
             solver.demand[source] = true;
-            try demanded.append(allocator, source);
+            try demanded.append(solver.allocator, source);
         }
     }
-}
-
-/// Whether `local` holds the unit of what it is defined from: a join
-/// parameter, a pure same-value alias, or a single-unit aggregate.
-fn holdsSourceUnit(solver: *const Solver, local: u32) bool {
-    if (solver.join_param.isSet(local) or solver.alias_source[local] != .none) return true;
-    const stmt = solver.def_stmt[local].get() orelse return false;
-    return switch (solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*) {
-        .assign_struct, .assign_tag => true,
-        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => false,
-    };
 }
 
 fn flipParamIfRequired(solver: *Solver, local_index: u32, work: *std.ArrayList(u32)) SolveError!void {

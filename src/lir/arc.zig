@@ -14600,6 +14600,49 @@ test "RC loop state owned through its entry value takes its own rewrapped payloa
     try testing.expectEqual(@as(usize, 1), f.countAllRc());
 }
 
+test "RC loop state held across an in-place mutation of its entry list owns what each write reads from it" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const again = try f.local(.i64);
+    const index = try f.local(.i64);
+    const list_of_lists = try f.layouts.insertList(try f.layouts.insertList(.str));
+    const made = try f.local(list_of_lists);
+    const state = try f.local(list_of_lists);
+    const item = try f.local(list_of_lists);
+    const appended = try f.local(list_of_lists);
+    const result = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // made = []
+    // join j(state) {
+    //     switch again { item = state[index]; state = item; jump j }
+    //     default { appended = append(made); expect state; ret 0 }
+    // }
+    // remainder: state = made; jump j
+    const finish = try f.assignI64(result, 0, try f.ret(result));
+    const read_state = try f.expectStmt(state, finish);
+    const append = try f.assignLowLevel(appended, &.{made}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), read_state);
+    const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, item, .initialize_join_param, back_jump);
+    const read_item = try f.assignListGet(item, state, index, rebind);
+    const body = try f.switchStmt(again, read_item, append, null);
+    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{state}),
+        .body = body,
+        .remainder = try f.setLocal(state, made, .initialize_join_param, entry_jump),
+    } }, .test_fixture);
+
+    _ = try f.addProc(&.{ again, index }, try f.assignList(made, &.{}, join), .i64);
+    try f.run();
+    // The state owns its value, so the item is retained before the write
+    // releases the state it was read from, and the entry write retains the
+    // list the append then consumes.
+    try testing.expectEqual(@as(usize, 1), f.countRc(item, .incref));
+    try testing.expect(f.countRc(state, .decref) >= 2);
+}
+
 /// Asserts `start` is the call that writes `param`, followed immediately by
 /// the param's release and then the jump into its join.
 fn expectReleasedRightAfterCall(f: *const ArcTest, start: LIR.CFStmtId, param: LIR.LocalId) ArcTest.ExpectError!void {
