@@ -27267,6 +27267,8 @@ fn publishLiteralArgumentRoots(
             try self.composed_substs.append(self.allocator, composed);
             const instance_ty = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, inner.instance_ty, &substitution);
             try self.destructured_substs.record(self.allocator, record.expr, composed, instance_ty);
+            // The lookup names a record or tuple, whose scheme keeps every
+            // variable that carries a requirement weak.
             return .{ .callee = inner.callee, .subst = composed, .instance_ty = instance_ty, .evidence = &.{} };
         }
 
