@@ -147,8 +147,8 @@ fn freeConstSlice(gpa: Allocator, s: []const u8) void {
 /// The roc cache directory for downloaded packages:
 /// - Linux/macOS: ~/.cache/roc/packages/ (respects XDG_CACHE_HOME if set)
 /// - Windows: %LOCALAPPDATA%\roc\packages\
-pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir }![]const u8 {
-    if (try cache_config.nonEmptyEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir, RelativeXdgCacheHome }![]const u8 {
+    if (try cache_config.xdgCacheHome(fs, allocator)) |xdg_cache| {
         defer allocator.free(xdg_cache);
         return std.fs.path.join(allocator, &.{ xdg_cache, "roc", "packages" });
     }
@@ -300,6 +300,10 @@ pub const BuildEnv = struct {
 
     /// The modules this build diagrams every top-level `expect` of.
     expect_diagram_demand: ExpectDiagramDemand = .effectful,
+
+    /// Whether the root package's modules record what their derived methods
+    /// need (design.md "Derived Method Needs").
+    record_derived_needs: bool = false,
 
     /// The first of the modules this build started from, when it started
     /// from the ones it diagrams rather than from its root file.
@@ -624,6 +628,10 @@ pub const BuildEnv = struct {
 
     pub fn setExpectDiagramDemand(self: *BuildEnv, demand: ExpectDiagramDemand) void {
         self.expect_diagram_demand = demand;
+    }
+
+    pub fn setRecordDerivedNeeds(self: *BuildEnv, enabled: bool) void {
+        self.record_derived_needs = enabled;
     }
 
     pub fn setEntryClosureOnly(self: *BuildEnv, enabled: bool) void {
@@ -1048,6 +1056,7 @@ pub const BuildEnv = struct {
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
         coord.expect_diagram_demand = self.expect_diagram_demand;
+        coord.record_derived_needs = self.record_derived_needs;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
@@ -2091,7 +2100,7 @@ pub const BuildEnv = struct {
         if (self.package_cache_dir == null) {
             self.package_cache_dir = packagesCacheDir(self.filesystem, self.gpa) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.NoCacheDir => null,
+                error.NoCacheDir, error.RelativeXdgCacheHome => null,
             };
         }
     }
@@ -5083,4 +5092,18 @@ test "packagesCacheDir treats empty environment variables as unset" {
     ctx.vtable.getEnvVar = &emptyCacheEnvVar;
     const dir = try packagesCacheDir(ctx, arena.allocator());
     try std.testing.expectEqualStrings("/home/user/.cache/roc/packages", dir);
+}
+
+/// Environment for the relative-path cache test: `XDG_CACHE_HOME` is relative
+/// and HOME names a usable directory.
+fn relativeXdgEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    if (std.mem.eql(u8, key, cache_config.xdg_cache_home_env_var)) return allocator.dupe(u8, "relcache");
+    return error.EnvironmentVariableMissing;
+}
+
+test "packagesCacheDir rejects a relative XDG_CACHE_HOME" {
+    var ctx = CoreCtx.testing(std.testing.allocator, std.testing.allocator);
+    ctx.vtable.getEnvVar = &relativeXdgEnvVar;
+    try std.testing.expectError(error.RelativeXdgCacheHome, packagesCacheDir(ctx, std.testing.allocator));
 }

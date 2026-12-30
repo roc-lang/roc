@@ -227,9 +227,10 @@ pub fn imagePart(graph: *ImageGraph, plan: Program.ConstPlanId, layout_idx: layo
 
 /// The image of `value`, evaluated at shape `source`, written at shape
 /// `stored`: the shape of the type the value is stored under, whose tag
-/// unions may hold fewer variants than the evaluation's
-/// (`Program.ConstRootPlan.stored`). Each tag is written as the stored
-/// union's variant of the same name, and each part at its stored layout; a
+/// unions may hold fewer variants than the evaluation's, and which may hold
+/// bare a part the evaluation's names (`Program.ConstRootPlan.stored`). Each
+/// tag is written as the stored union's variant of the same name, a named
+/// part stored bare as its backing, and each part at its stored layout; a
 /// part whose two shapes are one is copied as `imageRoot` copies it. The
 /// result's slices belong to `graph`, which the caller deinitializes.
 pub fn imageRootAt(
@@ -258,8 +259,8 @@ const StoredShapeJob = struct {
 };
 
 /// Writes a value evaluated at one shape into an image at another shape of
-/// the same type with narrower tag unions. Parts wait on an explicit queue,
-/// so nesting never becomes native call depth.
+/// the same type with narrower tag unions and fewer named parts. Parts wait
+/// on an explicit queue, so nesting never becomes native call depth.
 const StoredShapeWriter = struct {
     graph: *ImageGraph,
     jobs: std.ArrayList(StoredShapeJob) = .empty,
@@ -281,7 +282,14 @@ const StoredShapeWriter = struct {
         if (self.graph.size(job.stored.ret_layout) == 0) return;
         const layouts = &self.graph.program.layouts;
         const stored_physical = layouts.getLayout(job.stored.ret_layout);
-        switch (self.plan(job.stored.plan)) {
+        const stored_plan = self.plan(job.stored.plan);
+        const source_plan = self.plan(job.source.plan);
+        // A join lifted a part its declaration holds bare into a named type
+        // (`declaredRootType`): the part is stored as that type's backing.
+        if (source_plan == .named and stored_plan != .named) {
+            return self.push(.{ .plan = source_plan.named.backing, .ret_layout = job.source.ret_layout }, job.stored, job.value, job.dest);
+        }
+        switch (stored_plan) {
             .named => |stored_named| {
                 const source_named = switch (self.plan(job.source.plan)) {
                     .named => |named| named,

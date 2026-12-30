@@ -74,7 +74,7 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// evidence parameters recording the edge that hands a captured codec
 /// requirement on, an alias-bound dispatch edge's among them, private codec
 /// instances whose copies of a template's variables the ambiguity rule does
-/// not judge, procedure templates' closed row nodes, and compile-time roots
+/// not judge, procedure templates' named row nodes, and compile-time roots
 /// the checked-value writer completes when they read only constants it
 /// completes. It rejects every earlier format, including the independent
 /// version 19 through 51 formats.
@@ -120,7 +120,15 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// the payload scheme of a destructuring alias across field-kind judgment.
 /// Version 72 marks the own root of a top-level binding that always crashes as
 /// `valueless`, and resolves its body against no evidence chain.
-const checked_envelope_version: u32 = 72;
+/// Version 73 stores each capture of a stored function at the capture's own
+/// Monotype type, never at a row its program joined it to.
+/// Version 74 lists the named row nodes of generalized local scopes as of
+/// procedure templates, open ones with another's labels and row variable
+/// among them; marks a row tail that holds method requirements; types a
+/// polymorphic constant's instance and a literal's conversion at the nominal
+/// types their use has; and records the type each destructured use
+/// instantiates its declaration's lookup at.
+const checked_envelope_version: u32 = 74;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
@@ -222,8 +230,8 @@ test "module_env_layout golden value" {
     // an *intentional* layout change, bump `Constants.CACHE_VERSION` and replace the
     // golden bytes below with the ones this assertion prints.
     const golden: [32]u8 = .{
-        0x37, 0xA8, 0xE1, 0x6E, 0x5E, 0x95, 0x48, 0xF8, 0x44, 0xB9, 0xDC, 0x40, 0xA7, 0xDE, 0xAC, 0x18,
-        0x0E, 0xD3, 0xB8, 0xBA, 0x12, 0xE0, 0x97, 0x85, 0x2E, 0xCA, 0x88, 0x21, 0x1E, 0x3F, 0x12, 0x8F,
+        0x40, 0x1B, 0x3D, 0x52, 0x0E, 0xC3, 0xBF, 0x64, 0x8A, 0x9D, 0xDD, 0xFD, 0x52, 0x1C, 0xF9, 0xD4,
+        0x0A, 0x42, 0xDF, 0xE6, 0xB3, 0x9D, 0xA7, 0xCF, 0xA8, 0x0A, 0x34, 0x44, 0xDA, 0x6E, 0xCC, 0x19,
     };
     try std.testing.expectEqualSlices(u8, &golden, &module_env_layout);
 }

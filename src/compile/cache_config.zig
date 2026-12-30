@@ -10,6 +10,14 @@ const CoreCtx = @import("ctx").CoreCtx;
 
 const Allocator = std.mem.Allocator;
 
+/// Why the environment names no usable cache directory.
+pub const CacheDirError = error{
+    /// Neither the cache variables nor the home directory variable is set.
+    NoHomeDirectory,
+    /// `XDG_CACHE_HOME` holds a relative path.
+    RelativeXdgCacheHome,
+};
+
 const CacheOs = enum { windows, macos, other };
 
 fn cacheOs(os: std.Target.Os.Tag) CacheOs {
@@ -419,7 +427,7 @@ pub const Constants = struct {
     ///      recording whether a kept root reads their binding, and checked
     ///      artifacts listing the value-form expressions their bodies keep.
     /// 194: procedure templates record whether their scheme holds an
-    ///      uncommitted tag tail and list their signature's closed row nodes,
+    ///      uncommitted tag tail and list their signature's named row nodes,
     ///      and generalized local scopes record whether their scheme holds an
     ///      uncommitted tag tail.
     /// 199: combines the 198 entry with the 194 entry above.
@@ -477,7 +485,12 @@ pub const Constants = struct {
     /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
     /// 229: a rejected reference to a local value from a function inside its own
     /// definition has a diagnostic of its own.
-    pub const CACHE_VERSION = 229;
+    /// 230: each codec requirement a binding scheme captured records whether
+    /// it is validation-only.
+    /// 231: CommonIdents carries the builtin Hasher's qualified ident.
+    /// 232: a module can record what each derived method it publishes needs
+    /// from its type's parameters.
+    pub const CACHE_VERSION = 232;
 };
 
 /// Configuration for the Roc cache system.
@@ -495,16 +508,16 @@ pub const CacheConfig = struct {
     /// Get the default cache directory for the current platform.
     ///
     /// This implementation matches the Rust roc_cache_dir() function:
-    /// - Respects XDG_CACHE_HOME if set
+    /// - Respects XDG_CACHE_HOME if set, rejecting a relative path
     /// - Falls back to ~/.cache/roc on Unix and %APPDATA%\Roc on Windows
     /// - Uses "roc" on Unix and "Roc" on Windows as the cache dir name
-    pub fn getDefaultCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getDefaultCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         // ROC_CACHE_DIR selects the cache root ahead of platform defaults.
         // Useful for test isolation and CI on any OS.
         if (try nonEmptyEnvVar(self.roc_ctx, allocator, "ROC_CACHE_DIR")) |roc_dir| return roc_dir;
 
         // Respect XDG_CACHE_HOME if set
-        if (try nonEmptyEnvVar(self.roc_ctx, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+        if (try xdgCacheHome(self.roc_ctx, allocator)) |xdg_cache| {
             defer allocator.free(xdg_cache);
             return std.fs.path.join(allocator, &[_][]const u8{ xdg_cache, getCacheDirName() });
         }
@@ -525,7 +538,7 @@ pub const CacheConfig = struct {
     }
 
     /// Get the effective cache directory, using default if none specified.
-    pub fn getEffectiveCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getEffectiveCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         if (self.cache_dir) |dir| {
             return allocator.dupe(u8, dir);
         } else {
@@ -537,7 +550,7 @@ pub const CacheConfig = struct {
     ///
     /// This isolates cache entries by compiler version to prevent
     /// conflicts when switching between compiler versions.
-    pub fn getVersionCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getVersionCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         const base_dir = try self.getEffectiveCacheDir(allocator);
         defer allocator.free(base_dir);
 
@@ -548,7 +561,7 @@ pub const CacheConfig = struct {
     }
 
     /// Logical checked-artifact scope within this compiler compatibility identity.
-    pub fn getCheckedArtifactCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getCheckedArtifactCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         const version_dir = try self.getVersionCacheDir(allocator);
         defer allocator.free(version_dir);
 
@@ -556,7 +569,7 @@ pub const CacheConfig = struct {
     }
 
     /// Exact platform/app composition results, separate from reusable modules.
-    pub fn getPlatformPairingCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getPlatformPairingCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         const version_dir = try self.getVersionCacheDir(allocator);
         defer allocator.free(version_dir);
         return std.fs.path.join(allocator, &.{ version_dir, "pair" });
@@ -568,7 +581,7 @@ pub const CacheConfig = struct {
     /// their entries on different inputs: a canonicalized entry names one
     /// module's source alone, while a checked entry names a module together
     /// with its imports' checked keys.
-    pub fn getCanonicalizedModuleCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getCanonicalizedModuleCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         const version_dir = try self.getVersionCacheDir(allocator);
         defer allocator.free(version_dir);
 
@@ -576,7 +589,7 @@ pub const CacheConfig = struct {
     }
 
     /// Get the module source cache directory for tooling-owned materialized sources.
-    pub fn getModuleCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getModuleCacheDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         const version_dir = try self.getVersionCacheDir(allocator);
         defer allocator.free(version_dir);
 
@@ -584,7 +597,7 @@ pub const CacheConfig = struct {
     }
 
     /// Get the cache entries directory (alias for module cache dir).
-    pub fn getCacheEntriesDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
+    pub fn getCacheEntriesDir(self: Self, allocator: Allocator) (Allocator.Error || CacheDirError)![]u8 {
         return self.getModuleCacheDir(allocator);
     }
 };
@@ -707,6 +720,36 @@ pub fn nonEmptyEnvVar(ctx: CoreCtx, allocator: Allocator, key: []const u8) Alloc
     return value;
 }
 
+/// What an XDG base directory variable holds. The XDG Base Directory spec
+/// requires an absolute path, since a relative one would name a different
+/// directory for every directory the compiler runs from.
+pub const XdgBaseDir = union(enum) {
+    unset,
+    absolute: []u8,
+    relative: []u8,
+
+    pub fn read(ctx: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!XdgBaseDir {
+        const value = (try nonEmptyEnvVar(ctx, allocator, key)) orelse return .unset;
+        return if (std.fs.path.isAbsolute(value)) .{ .absolute = value } else .{ .relative = value };
+    }
+};
+
+/// The environment variable holding the XDG base directory for caches.
+pub const xdg_cache_home_env_var = "XDG_CACHE_HOME";
+
+/// The XDG base directory for caches, or null when it is unset. Every cache
+/// location derived from `XDG_CACHE_HOME` is derived from this path.
+pub fn xdgCacheHome(ctx: CoreCtx, allocator: Allocator) (Allocator.Error || error{RelativeXdgCacheHome})!?[]u8 {
+    switch (try XdgBaseDir.read(ctx, allocator, xdg_cache_home_env_var)) {
+        .unset => return null,
+        .absolute => |path| return path,
+        .relative => |path| {
+            allocator.free(path);
+            return error.RelativeXdgCacheHome;
+        },
+    }
+}
+
 /// Environment for the empty-variable cache test: every cache variable is set
 /// but empty, except HOME.
 fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
@@ -723,4 +766,19 @@ test "getDefaultCacheDir treats empty environment variables as unset" {
     const config = CacheConfig{ .roc_ctx = ctx };
     const dir = try config.getDefaultCacheDir(arena.allocator());
     try std.testing.expectEqualStrings("/home/user/.cache/roc", dir);
+}
+
+/// Environment for the relative-path cache test: `XDG_CACHE_HOME` is relative
+/// and HOME names a usable directory.
+fn relativeXdgEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    if (std.mem.eql(u8, key, xdg_cache_home_env_var)) return allocator.dupe(u8, "relcache");
+    return error.EnvironmentVariableMissing;
+}
+
+test "getDefaultCacheDir rejects a relative XDG_CACHE_HOME" {
+    var ctx = CoreCtx.testing(std.testing.allocator, std.testing.allocator);
+    ctx.vtable.getEnvVar = &relativeXdgEnvVar;
+    const config = CacheConfig{ .roc_ctx = ctx };
+    try std.testing.expectError(error.RelativeXdgCacheHome, config.getDefaultCacheDir(std.testing.allocator));
 }

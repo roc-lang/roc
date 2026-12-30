@@ -92,10 +92,10 @@ test "ModuleEnv.Serialized roundtrip" {
     try original.recordBindingScheme(@fromBackingInt(@intCast(42)));
     try original.recordBindingScheme(@fromBackingInt(@intCast(7)));
     try original.recordBindingScheme(@fromBackingInt(@intCast(42)));
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(7)), @fromBackingInt(@intCast(91)), @fromBackingInt(@intCast(56)), 78, true, true);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(13)), 35, false, false);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(7)), @fromBackingInt(@intCast(91)), @fromBackingInt(@intCast(56)), 78, true, true, true);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(13)), 35, false, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false, false);
     original.top_level_value_defs = .{ .span = .{ .start = 17, .len = 2 } };
     original.value_binding_defs = .{ .span = .{ .start = 23, .len = 4 } };
     _ = try original.bodyless_local_defs.append(gpa, @fromBackingInt(29));
@@ -183,11 +183,13 @@ test "ModuleEnv.Serialized roundtrip" {
     try std.testing.expectEqual(@as(u32, 78), codec_requirements_7[0].constraint_index);
     try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].requires_instantiation);
     try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].is_synthetic);
+    try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].validation_only);
     const codec_requirements_42 = env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(42)));
     try std.testing.expectEqual(@as(usize, 2), codec_requirements_42.len);
     try std.testing.expectEqual(@as(u32, 90), codec_requirements_42[0].scheme_root);
     try std.testing.expectEqual(@as(u32, 12), codec_requirements_42[0].receiver_var);
     try std.testing.expectEqual(@as(u32, 34), codec_requirements_42[0].constraint_index);
+    try std.testing.expectEqual(@as(u32, 0), codec_requirements_42[0].validation_only);
     try std.testing.expectEqual(@as(u32, 13), codec_requirements_42[1].receiver_var);
     try std.testing.expectEqual(@as(u32, 35), codec_requirements_42[1].constraint_index);
     try std.testing.expectEqual(@as(usize, 0), env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(41))).len);
@@ -226,7 +228,7 @@ test "ModuleEnv.Serialized roundtrip" {
     // Builtin.Num.Range, range_exclusive_to, range_inclusive_to
     // Count reflects the merged builtin set, including structural parser/encoder
     // method identifiers, Builtin.Json.Encoding's parse/encode helpers, and Crypto.
-    try testing.expectEqual(@as(u32, 124), original.common.idents.interner.entry_count);
+    try testing.expectEqual(@as(u32, 125), original.common.idents.interner.entry_count);
     try testing.expectEqualStrings("hello", original.getIdent(hello_idx));
     try testing.expectEqualStrings("world", original.getIdent(world_idx));
 
@@ -237,7 +239,7 @@ test "ModuleEnv.Serialized roundtrip" {
     // First verify that the CommonEnv data was preserved after deserialization
     // Should have same identifiers as original, including the builtin structural method identifiers.
     // (Note: "Try" is now shared with well-known identifiers, reducing total by 1)
-    try testing.expectEqual(@as(u32, 124), env.common.idents.interner.entry_count);
+    try testing.expectEqual(@as(u32, 125), env.common.idents.interner.entry_count);
 
     try testing.expectEqual(@as(usize, 1), env.common.exposed_items.count());
     try testing.expectEqual(@as(?u32, 42), env.common.exposed_items.getValueNodeIndexById(gpa, @as(u32, @bitCast(hello_idx))));

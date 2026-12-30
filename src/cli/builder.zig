@@ -339,6 +339,7 @@ const llvm_externs = if (llvm_available) struct {
     extern fn LLVMAddAttributeAtIndex(fn_val: ?*anyopaque, idx: c_uint, attr: ?*anyopaque) void;
     extern fn LLVMGetNamedFunction(module: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
     extern fn ZigLLVMRunGlobalDCE(module: ?*anyopaque) void;
+    extern fn ZigLLVMEnableBranchTargetEnforcement(module: ?*anyopaque) void;
     // The private runtime's routines are kept through `llvm.compiler.used`.
     extern fn LLVMGetNamedGlobalAlias(module: ?*anyopaque, name: [*]const u8, len: usize) ?*anyopaque;
     extern fn LLVMAddGlobal(module: ?*anyopaque, ty: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
@@ -517,7 +518,8 @@ pub fn writeImportLibrary(
 /// Write a static archive containing the given input files. Inputs that are
 /// themselves archives are flattened into the output, so the result never
 /// nests archives. The archive gets a normal symbol table, so linkers can
-/// resolve members lazily.
+/// resolve members lazily. A failure can leave an incomplete file at
+/// `output_path`, so callers give it a private one.
 pub fn writeStaticArchive(
     gpa: Allocator,
     output_path: []const u8,
@@ -972,6 +974,12 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
             externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, optsize_attr);
             externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, minsize_attr);
         }
+    }
+
+    // Every function the module defines, the linked builtins and private
+    // runtime included, gets its BTI landing pads, and the object its note.
+    if (config.target.usesBranchTargetIdentification()) {
+        externs.ZigLLVMEnableBranchTargetEnforcement(module);
     }
 
     // 5. Create target

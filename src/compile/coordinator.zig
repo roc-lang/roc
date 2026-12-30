@@ -69,6 +69,7 @@ const watch_inputs = @import("watch_inputs.zig");
 const post_check_executor = base.post_check_task_executor;
 const CacheManager = cache_manager_mod.CacheManager;
 const CacheConfig = @import("cache_config.zig").CacheConfig;
+const CacheDirError = @import("cache_config.zig").CacheDirError;
 const CacheStats = @import("cache_config.zig").CacheStats;
 const app_header_mod = @import("app_header.zig");
 const roc_target = @import("roc_target");
@@ -200,9 +201,7 @@ pub const RetiredCheckedArtifact = struct {
 };
 
 /// Thread-safe allocator for worker-thread allocations and shared coordinator
-/// buffers (channels, per-package maps) in multi-threaded mode. base.defaultGpa
-/// resolves per target to a thread-safe, non-page_allocator choice: libc's
-/// malloc, smp_allocator on musl, or wasm_allocator on freestanding (no threads).
+/// buffers (channels, per-package maps) in multi-threaded mode.
 const thread_safe_allocator: Allocator = base.defaultGpa();
 
 const StageTimer = if (threads_available) std.Io.Timestamp else void;
@@ -1206,15 +1205,15 @@ const CacheEntryDirs = struct {
         errdefer dirs.deinit(allocator);
         dirs.checked = manager.config.getCheckedArtifactCacheDir(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => null,
         };
         dirs.canonicalized = manager.config.getCanonicalizedModuleCacheDir(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => null,
         };
         dirs.platform_pairing = manager.config.getPlatformPairingCacheDir(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => null,
         };
         return dirs;
     }
@@ -2515,6 +2514,9 @@ pub const Coordinator = struct {
     track_watch_inputs: bool,
     /// The modules this build diagrams every top-level `expect` of.
     expect_diagram_demand: ExpectDiagramDemand = .effectful,
+    /// Whether the root package's modules record what their derived methods
+    /// need, for a caller that reads the package's API.
+    record_derived_needs: bool = false,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). The coordinator reads it
     /// between units of work and returns `error.Canceled` once it is set.
@@ -3863,6 +3865,7 @@ pub const Coordinator = struct {
                 .depth = mod.depth,
                 .validation = mod.validation,
                 .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
+                .derived_needs_recording = self.derivedNeedsRecording(pkg),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -5455,6 +5458,7 @@ pub const Coordinator = struct {
         module_role: ModuleEnv.ModuleRole,
         validation: can.Can.Validation,
         expect_diagrams: ModuleEnv.ExpectDiagrams,
+        derived_needs_recording: ModuleEnv.DerivedNeedsRecording,
         is_entry_module: bool,
     ) [32]u8 {
         return cache_key_mod.canonicalizedModuleCacheKey(.{
@@ -5464,6 +5468,7 @@ pub const Coordinator = struct {
             .module_role = module_role,
             .validation = validation,
             .expect_diagrams = expect_diagrams,
+            .derived_needs_recording = derived_needs_recording,
             .compiler_version = self.compiler_version,
             .entry_version_hash = canonicalized_module_entry_version_hash,
         }).bytes;
@@ -7806,6 +7811,7 @@ pub const Coordinator = struct {
                 .depth = mod.depth,
                 .validation = mod.validation,
                 .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
+                .derived_needs_recording = self.derivedNeedsRecording(pkg),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -7844,6 +7850,15 @@ pub const Coordinator = struct {
         if (!std.mem.eql(u8, pkg.name, root_package_name)) return false;
         const root_module_id = pkg.root_module_id orelse return false;
         return root_module_id == module_id;
+    }
+
+    /// Whether `pkg`'s modules record what their derived methods need: only
+    /// the root package's do, so other packages' cache entries do not depend
+    /// on whether the caller asks.
+    fn derivedNeedsRecording(self: *const Coordinator, pkg: *const PackageState) ModuleEnv.DerivedNeedsRecording {
+        if (!self.record_derived_needs) return .unrecorded;
+        const root_package_name = self.root_package_name orelse return .unrecorded;
+        return if (std.mem.eql(u8, pkg.name, root_package_name)) .recorded else .unrecorded;
     }
 
     /// Schedule an external import in its owning package
@@ -8231,6 +8246,7 @@ pub const Coordinator = struct {
             if (!std.mem.eql(u8, &serialized.source_digest, &source_read.digest.bytes)) coordinatorInvariant("a canonicalized cache entry records another source digest than its key hashed", .{});
             if (serialized.module_role != task.module_role) coordinatorInvariant("a canonicalized cache entry records another module role than its key hashed", .{});
             if (serialized.expect_diagrams != task.expect_diagrams) coordinatorInvariant("a canonicalized cache entry diagrams other expects than its key hashed", .{});
+            if (serialized.derived_needs_recording != task.derived_needs_recording) coordinatorInvariant("a canonicalized cache entry records derived methods' needs otherwise than its key hashed", .{});
         }
 
         const env = try module_alloc.create(ModuleEnv);
@@ -8367,8 +8383,8 @@ pub const Coordinator = struct {
         const src = source_read.source;
 
         // The stable key names this module's source, basename, entry-module
-        // flag, role, validation mode, diagrammed expects and compiler
-        // compatibility. A declared
+        // flag, role, validation mode, diagrammed expects, whether derived
+        // methods' needs are recorded and compiler compatibility. A declared
         // source version pin carries its separate human-version validation
         // stamp in the entry. A hit checks that stamp, then skips parsing and
         // canonicalization entirely.
@@ -8378,6 +8394,7 @@ pub const Coordinator = struct {
             task.module_role,
             task.validation,
             task.expect_diagrams,
+            task.derived_needs_recording,
             task.is_entry_module,
         );
         const cached_load = self.tryLoadCanonicalizedModule(task, task_allocs, canonicalized_key, source_read) catch |err| {
@@ -8625,6 +8642,7 @@ pub const Coordinator = struct {
             self.builtin_modules.builtin_indices,
             task.validation,
             task.expect_diagrams,
+            task.derived_needs_recording,
             task.is_entry_module,
             self.source_pin_version,
         );
@@ -12026,7 +12044,7 @@ const lifted_const_lib_source =
 
 /// Read bytes using the checked-entry storage key recorded by the producer,
 /// not the artifact's semantic identity.
-fn readCheckedModuleCacheEntry(allocator: Allocator, cache_dir: []const u8, key: [32]u8) (CorruptCheckedModuleCacheError || error{NoHomeDirectory})!?[]u8 {
+fn readCheckedModuleCacheEntry(allocator: Allocator, cache_dir: []const u8, key: [32]u8) (CorruptCheckedModuleCacheError || CacheDirError)!?[]u8 {
     const io = std.testing.io;
     const config = CacheConfig{ .cache_dir = cache_dir };
     const entries_dir = try config.getCheckedArtifactCacheDir(allocator);
@@ -13276,6 +13294,7 @@ test "Coordinator task queue" {
             .module_role = .user,
             .validation = .checking,
             .expect_diagrams = .effectful,
+            .derived_needs_recording = .unrecorded,
             .is_entry_module = false,
         },
     });
@@ -13326,6 +13345,7 @@ test "Coordinator isComplete logic" {
             .module_role = .user,
             .validation = .checking,
             .expect_diagrams = .effectful,
+            .derived_needs_recording = .unrecorded,
             .is_entry_module = false,
         },
     });
@@ -13375,6 +13395,7 @@ test "Coordinator isComplete with multi_threaded max_threads=0 (inline execution
             .module_role = .user,
             .validation = .checking,
             .expect_diagrams = .effectful,
+            .derived_needs_recording = .unrecorded,
             .is_entry_module = false,
         },
     });
@@ -13420,6 +13441,7 @@ test "Coordinator shutdown does not drain buffered tasks" {
                 .module_role = .user,
                 .validation = .checking,
                 .expect_diagrams = .effectful,
+                .derived_needs_recording = .unrecorded,
                 .is_entry_module = false,
             },
         });
@@ -13476,6 +13498,7 @@ test "Coordinator shutdown stops spawned workers promptly" {
                 .module_role = .user,
                 .validation = .checking,
                 .expect_diagrams = .effectful,
+                .derived_needs_recording = .unrecorded,
                 .is_entry_module = false,
             },
         });

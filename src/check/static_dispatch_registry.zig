@@ -1274,6 +1274,14 @@ pub const EvidenceTargetInstantiation = union(enum(u8)) {
     /// unpinned dispatcher. The node carries no substitution; specialization
     /// relates the target's scheme to this callable.
     derived_from_callable: CheckedTypeId,
+
+    /// The target's function type at the edge, where the edge instantiates it.
+    pub fn callableType(self: EvidenceTargetInstantiation) ?CheckedTypeId {
+        return switch (self) {
+            .monomorphic => null,
+            .callable, .alias, .derived_from_callable => |ty| ty,
+        };
+    }
 };
 
 /// Producer-authored source of a target's own evidence vector.
@@ -1376,6 +1384,9 @@ pub const DestructuredUse = extern struct {
     /// use's types, which the use's edge instantiates the lookup's scheme at.
     subst_start: u32 = 0,
     subst_len: u32 = 0,
+    /// The type of the declaration's lookup at the use, with each record or
+    /// tag union of the name's type at the use's own.
+    instance_ty: collections.OptionalId(CheckedTypeId) = .none,
 };
 
 /// Public `SiteEvidenceEntry` declaration.
@@ -2684,6 +2695,14 @@ pub const StaticDispatchPlanTable = struct {
         return self.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
     }
 
+    /// The type a use `expr` of a destructured name instantiates its
+    /// declaration's lookup at, where that lookup's scheme is one the use
+    /// instantiates.
+    pub fn destructuredUseInstanceType(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(DestructuredUse, u32, self.destructured_uses.items(), @backingInt(expr), destructuredUseOrder) orelse return null;
+        return found.instance_ty.get();
+    }
+
     /// The quantified variables of the scheme of the destructured name a
     /// use `expr` reads, which its site substitution is over; null for any
     /// other expression.
@@ -2942,7 +2961,7 @@ fn sourceCallableHasEqualityShape(
     // types can be separate classes (design.md "Class Comparisons").
     const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
     const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
-    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
+    if (!try checked_types.store.view().equalAsWritten(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }

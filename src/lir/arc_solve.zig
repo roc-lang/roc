@@ -1558,7 +1558,10 @@ pub fn solveWithOptions(
     // Merged borrows that a consumer would have to retain are demanded. A
     // demand can flip a parameter to owned, which can leave a borrowed
     // return without its lender; such a return becomes owned, its callers'
-    // results become fresh, and the demands settle again.
+    // results become fresh, and the demands settle again. A demanded
+    // dead-lender or mutation-crossing borrow anchors what borrows through
+    // it, which can leave a join parameter without a qualifying lender; that
+    // parameter owns its value, so its demand settles with the others.
     {
         var merged_borrows = try mergedBorrowTargets(&solver);
         defer merged_borrows.deinit(allocator);
@@ -1566,10 +1569,20 @@ pub fn solveWithOptions(
         defer allocator.free(call_of_target);
         var merged_defs = try lenderBorrowRows(&solver, solver.merged_defs.items, .target);
         defer merged_defs.deinit(allocator);
-        while (true) {
+        var lender_inputs = try lenderBorrowRows(&solver, solver.lender_borrows.items, .source);
+        defer lender_inputs.deinit(allocator);
+        settle: while (true) {
             changed.clearRetainingCapacity();
             try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
-            if (changed.items.len == 0) break;
+            while (changed.items.len == 0) {
+                if (!try demandDeadLenderBorrows(&solver, &binding_updates, &binding, &lender_inputs)) {
+                    // A demanded slice result makes its slice consume the
+                    // list, so any demand can add checked parameters.
+                    try solveCheckedParams(&solver);
+                    if (!try demandMutationCrossingBorrows(&solver, &binding_updates, &binding)) break :settle;
+                }
+                try demandOwnedJoinParams(&solver, &binding, &changed);
+            }
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
             if (try withdrawUnlentReturns(&solver, &binding)) {
@@ -1578,14 +1591,6 @@ pub fn solveWithOptions(
                 try updateBindings(&solver, &binding_updates, &binding, changed.items);
             }
         }
-    }
-    try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
-    try solveCheckedParams(&solver);
-    while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding)) {
-        try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
-        // A demanded slice result makes its slice consume the list, which
-        // can add checked parameters.
-        try solveCheckedParams(&solver);
     }
     try collectMergeLenders(&solver, &binding);
 
@@ -1927,23 +1932,81 @@ const OutcomeBitAccum = struct {
     unit: EntryUnit,
 };
 
-/// Whether RC statements may lie between a call and the switch that refines
-/// its outcome. Insertion and field dismantling read the program before ARC
-/// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines. The
-/// release of a partly taken container is such bookkeeping: it reads the
-/// remaining fields to release each, and for a tag union it first dispatches
-/// on the union's own discriminant, with arms that rejoin at the dispatch's
-/// continuation.
+/// Whether ARC's own statements may lie between a call and the switch that
+/// refines its outcome. Insertion and field dismantling read the program
+/// before ARC places any; certification reads it after. There, RC statements
+/// may sit anywhere on the way, and the release of a partly taken container
+/// the call read last sits before the result's discriminant is read. Neither
+/// changes which switch refines.
 pub const RefinementRcStatements = enum { absent, skipped };
+
+/// Whether `start` reaches `stop` through nothing but the statements that
+/// release what a partly taken container still holds: field reads and RC
+/// statements.
+fn onlyReleasesUntil(store: *const LirStore, start: LIR.CFStmtId, stop: LIR.CFStmtId) bool {
+    var cursor = start;
+    while (cursor != stop) {
+        switch (store.getCFStmt(cursor)) {
+            .assign_ref => |assign| switch (assign.op.kind) {
+                .field => cursor = assign.next,
+                .local, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return false,
+            },
+            inline .incref, .decref, .decref_if_initialized, .free => |rc| cursor = rc.next,
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .set_local,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => return false,
+        }
+    }
+    return true;
+}
+
+/// Where control continues after the release of a partly taken tag union
+/// whose discriminant read continues at `dispatch`: ARC switches on that
+/// discriminant, and every arm only releases before reaching the switch's
+/// continuation. Null when `dispatch` is anything else.
+fn afterUnionRelease(store: *const LirStore, discriminant: LIR.LocalId, dispatch: LIR.CFStmtId) ?LIR.CFStmtId {
+    const stmt = store.getCFStmtImmediate(dispatch);
+    if (stmt.* != .switch_stmt or stmt.switch_stmt.cond != discriminant) return null;
+    const continuation = stmt.switch_stmt.continuation orelse return null;
+    const branches = store.getCFSwitchBranches(stmt.switch_stmt.branches);
+    for (0..GuardedList.borrowLen(branches)) |index| {
+        if (!onlyReleasesUntil(store, GuardedList.at(branches, index).body, continuation)) return null;
+    }
+    return if (onlyReleasesUntil(store, stmt.switch_stmt.default_branch, continuation)) continuation else null;
+}
 
 /// The switch that refines a direct call's outcome, when the result-control
 /// relation is explicit in LIR: starting at `next`, the call result `target`
 /// passes through pure same-value aliases and join declarations (a join
 /// executes only its remainder), then exactly one discriminant read of the
-/// result feeds that switch. Any other statement on the way leaves the call
-/// unrefined. Insertion, field dismantling, and certification all key
-/// restitution on this one statement.
+/// result feeds that switch. Any other statement on the way, except ARC's own
+/// where `rc_statements` skips them, leaves the call unrefined. Insertion,
+/// field dismantling, and certification all key restitution on this one
+/// statement.
 pub fn findOutcomeRefinement(
     allocator: Allocator,
     store: *const LirStore,
@@ -1975,17 +2038,23 @@ pub fn findOutcomeRefinement(
                 },
                 .discriminant => {
                     if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) {
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) {
+                        cursor = switch (rc_statements) {
+                            .absent => return null,
+                            .skipped => afterUnionRelease(store, assign.target, assign.next) orelse return null,
+                        };
+                    } else {
                         discriminant = assign.target;
-                    } else if (rc_statements == .absent or std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) {
-                        return null;
+                        cursor = assign.next;
                     }
-                    cursor = assign.next;
                 },
-                .field => {
-                    if (rc_statements == .absent or discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) return null;
-                    cursor = assign.next;
+                .field => switch (rc_statements) {
+                    .absent => return null,
+                    .skipped => {
+                        if (discriminant != null) return null;
+                        if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) return null;
+                        cursor = assign.next;
+                    },
                 },
                 .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
@@ -2029,11 +2098,7 @@ pub fn findOutcomeRefinement(
                 cursor = join.remainder;
             },
             .switch_stmt => |switch_stmt| {
-                const refined = discriminant orelse {
-                    if (rc_statements == .absent) return null;
-                    cursor = switch_stmt.continuation orelse return null;
-                    continue;
-                };
+                const refined = discriminant orelse return null;
                 return if (switch_stmt.cond == refined) cursor else null;
             },
             inline .incref, .decref, .decref_if_initialized, .free => |rc| switch (rc_statements) {
@@ -4937,63 +5002,74 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// items it drops at once, an aggregate owns its operand's unit, and the
 /// lender is released at its own last use. A demand removes the borrow's
 /// readers from its lender's place, which can leave another borrow of that
-/// place outliving the rest of it in turn, so the demands are settled to a
-/// fixpoint.
-fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
-    if (solver.lender_borrows.items.len == 0) return;
+/// place outliving the rest of it in turn, so the caller settles the demands
+/// to a fixpoint. Runs one round and returns whether it demanded any borrow.
+/// `inputs` holds the rows of `solver.lender_borrows` by the input each borrows.
+fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult, inputs: *const EdgeRows) SolveError!bool {
+    if (solver.lender_borrows.items.len == 0) return false;
     const allocator = solver.allocator;
-    var inputs = try lenderBorrowRows(solver, solver.lender_borrows.items, .source);
-    defer inputs.deinit(allocator);
     var demanded = std.ArrayList(u32).empty;
     defer demanded.deinit(allocator);
     // Locals holding the unit of a borrow this round demanded.
     var units = std.ArrayList(struct { local: u32, lender: u32 }).empty;
     defer units.deinit(allocator);
-    while (true) {
-        var places = try BorrowPlaces.init(solver, binding);
-        defer places.deinit(allocator);
-        demanded.clearRetainingCapacity();
-        for (solver.lender_borrows.items) |slice| {
-            const target = solver.domain.indexOf(slice.flow.target) orelse continue;
-            if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
-            const lender = binding.leader[target];
-            if (binding.borrowed.isSet(lender)) continue;
-            if (binding.extrasOf(target).len != 0) continue;
-            if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
-            if (!try places.borrowOutlivesLender(slice, lender, target)) continue;
-            try demandUnit(solver, &demanded, slice, lender, target);
+    var places = try BorrowPlaces.init(solver, binding);
+    defer places.deinit(allocator);
+    for (solver.lender_borrows.items) |slice| {
+        const target = solver.domain.indexOf(slice.flow.target) orelse continue;
+        if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
+        const lender = binding.leader[target];
+        if (binding.borrowed.isSet(lender)) continue;
+        if (binding.extrasOf(target).len != 0) continue;
+        if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
+        if (!try places.borrowOutlivesLender(slice, lender, target)) continue;
+        try demandUnit(solver, &demanded, slice, lender, target);
 
-            // The demanded borrow owns the unit from here on, so it is the
-            // lender of the borrows that take their input from it, and the
-            // same question decides each of them. Its place is its part of
-            // the lender's, and a merge, which may leave that part, still
-            // counts as a reader. That can only withhold a demand, which the
-            // next round then makes. Asking here rather than in the next
-            // round hands a unit down a chain of nested borrows in one round
-            // instead of one round per link.
-            units.clearRetainingCapacity();
-            if (ownsOnceDemanded(solver, target)) try units.append(allocator, .{ .local = target, .lender = target });
-            while (units.pop()) |unit| {
-                for (inputs.row(unit.local)) |index| {
-                    const nested = solver.lender_borrows.items[index];
-                    const nested_target = solver.domain.indexOf(nested.flow.target) orelse continue;
-                    // A join parameter's other definitions decide with it.
-                    if (solver.join_param.isSet(nested_target)) continue;
-                    if (solver.demand[nested_target] or !binding.borrowed.isSet(nested_target)) continue;
-                    if (binding.extrasOf(nested_target).len != 0) continue;
-                    if (!try places.borrowOutlivesLender(nested, unit.lender, nested_target)) continue;
-                    try demandUnit(solver, &demanded, nested, unit.lender, nested_target);
-                    if (ownsOnceDemanded(solver, nested_target)) try units.append(allocator, .{ .local = nested_target, .lender = nested_target });
-                }
-                for (places.borrowers.row(unit.local)) |borrower| {
-                    if (solver.alias_source[borrower] == OptionalU32.some(unit.local)) {
-                        try units.append(allocator, .{ .local = borrower, .lender = unit.lender });
-                    }
+        // The demanded borrow owns the unit from here on, so it is the
+        // lender of the borrows that take their input from it, and the
+        // same question decides each of them. Its place is its part of
+        // the lender's, and a merge, which may leave that part, still
+        // counts as a reader. That can only withhold a demand, which the
+        // next round then makes. Asking here rather than in the next
+        // round hands a unit down a chain of nested borrows in one round
+        // instead of one round per link.
+        units.clearRetainingCapacity();
+        if (ownsOnceDemanded(solver, target)) try units.append(allocator, .{ .local = target, .lender = target });
+        while (units.pop()) |unit| {
+            for (inputs.row(unit.local)) |index| {
+                const nested = solver.lender_borrows.items[index];
+                const nested_target = solver.domain.indexOf(nested.flow.target) orelse continue;
+                // A join parameter's other definitions decide with it.
+                if (solver.join_param.isSet(nested_target)) continue;
+                if (solver.demand[nested_target] or !binding.borrowed.isSet(nested_target)) continue;
+                if (binding.extrasOf(nested_target).len != 0) continue;
+                if (!try places.borrowOutlivesLender(nested, unit.lender, nested_target)) continue;
+                try demandUnit(solver, &demanded, nested, unit.lender, nested_target);
+                if (ownsOnceDemanded(solver, nested_target)) try units.append(allocator, .{ .local = nested_target, .lender = nested_target });
+            }
+            for (places.borrowers.row(unit.local)) |borrower| {
+                if (solver.alias_source[borrower] == OptionalU32.some(unit.local)) {
+                    try units.append(allocator, .{ .local = borrower, .lender = unit.lender });
                 }
             }
         }
-        if (demanded.items.len == 0) return;
-        try updateBindings(solver, updates, binding, demanded.items);
+    }
+    if (demanded.items.len == 0) return false;
+    try updateBindings(solver, updates, binding, demanded.items);
+    return true;
+}
+
+/// Demands each join parameter that owns its value although nothing demands
+/// it, appending it to `demanded`. An owned parameter takes a unit from every
+/// value written into it, so each of those values must be demanded too: one
+/// left borrowed may borrow from the parameter's own previous value, which
+/// the write releases.
+fn demandOwnedJoinParams(solver: *Solver, binding: *const BindingResult, demanded: *std.ArrayList(u32)) Allocator.Error!void {
+    var join_params = solver.join_param.iterator(.{});
+    while (join_params.next()) |index| {
+        if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
+        solver.demand[index] = true;
+        try demanded.append(solver.allocator, @intCast(index));
     }
 }
 
