@@ -50,7 +50,7 @@ fn instancesOf(source: []const u8, strategy: base.SpecializationStrategy) TestEr
         if (argument.site.kind != .constant_instance or argument.site.node != @backingInt(constant.id)) continue;
         instances.count += 1;
         if (argument.canonical) instances.canonical += 1;
-        if (root.payload == .const_node) instances.stored += 1;
+        if (root.payloadFor(strategy) == .const_node) instances.stored += 1;
     }
     return instances;
 }
@@ -173,5 +173,63 @@ test "a record literal's uncommitted tail keeps a constant weak: its uses share 
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
         const instances = try instancesOf(weak_record, strategy);
         try std.testing.expectEqual(@as(usize, 0), instances.count);
+    }
+}
+
+const light_and_fns =
+    \\fns = { f: |c| match c {
+    \\    Red => {}
+    \\    Blue => {}
+    \\} }
+    \\Light := [Red, Blue]
+    \\light : Light
+    \\light = Light.Blue
+    \\
+;
+
+test "a constant whose tag union each use may lift has an instance for each type its uses lift it into" {
+    // `fns` quantifies no variable: only the tag union its match closed is
+    // copied by each use.
+    const source = "module [fns, Light, shown]\n" ++ light_and_fns ++
+        \\shown : ({}, {}, {})
+        \\shown = ((fns.f)(light), (fns.f)(Red), (fns.f)(light))
+    ;
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        // The plain use shares the canonical root, and the two uses at
+        // `Light` share one.
+        const instances = try instancesOf(source, strategy);
+        try std.testing.expectEqual(@as(usize, 2), instances.count);
+        try std.testing.expectEqual(@as(usize, 1), instances.canonical);
+        try std.testing.expectEqual(@as(usize, 2), instances.stored);
+        try std.testing.expect(instances.constant_pending);
+    }
+}
+
+test "a constant whose tag union no use lifts has its canonical instance alone" {
+    const source = "module [fns, Light, shown]\n" ++ light_and_fns ++
+        \\through = |c| (fns.f)(c)
+        \\shown : ({}, {})
+        \\shown = ((fns.f)(Blue), through(Red))
+    ;
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        const instances = try instancesOf(source, strategy);
+        try std.testing.expectEqual(@as(usize, 1), instances.count);
+        try std.testing.expectEqual(@as(usize, 1), instances.canonical);
+        try std.testing.expectEqual(@as(usize, 1), instances.stored);
+    }
+}
+
+test "a use inside a function forwards the instance to the call that lifts the tag union" {
+    const source = "module [fns, Light, shown]\n" ++ light_and_fns ++
+        \\through = |c| (fns.f)(c)
+        \\twice = |a, b| (through(a), through(b))
+        \\shown : (({}, {}), ({}, {}))
+        \\shown = (twice(light, Red), twice(Blue, light))
+    ;
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        const instances = try instancesOf(source, strategy);
+        try std.testing.expectEqual(@as(usize, 2), instances.count);
+        try std.testing.expectEqual(@as(usize, 1), instances.canonical);
+        try std.testing.expectEqual(@as(usize, 2), instances.stored);
     }
 }
