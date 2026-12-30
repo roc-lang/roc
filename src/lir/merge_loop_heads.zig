@@ -340,9 +340,14 @@ const TestLoops = struct {
         return self.run(lines.items, try self.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture));
     }
 
-    /// `forwards` is whether every parameter of the inner loop starts as one
-    /// of the outer loop's.
-    fn build(store: *LirStore, joins: *BodyClone.JoinParamIndex, random: std.Random, arena: Allocator, forwards: bool) Allocator.Error!LIR.LirProcSpecId {
+    const Built = struct {
+        proc: LIR.LirProcSpecId,
+        /// Whether every parameter of the inner loop starts as one of the
+        /// outer loop's.
+        forwards: bool,
+    };
+
+    fn build(store: *LirStore, joins: *BodyClone.JoinParamIndex, random: std.Random, arena: Allocator) Allocator.Error!Built {
         var self: TestLoops = .{
             .store = store,
             .random = random,
@@ -361,7 +366,8 @@ const TestLoops = struct {
         // from the parameters themselves.
         var entry = std.ArrayList(Line).empty;
         for (self.copies) |copy| try entry.append(arena, .{ .copy = .{ .target = copy, .source = self.outer[random.uintLessThan(usize, self.outer.len)] } });
-        const own = if (forwards or self.inner.len == 1) self.inner.len else 1 + random.uintLessThan(usize, self.inner.len - 1);
+        // The parameter that starts as something else, if there is one.
+        const own = if (self.inner.len == 1 or random.uintLessThan(u32, 4) != 0) self.inner.len else 1 + random.uintLessThan(usize, self.inner.len - 1);
         for (self.inner, 0..) |param, index| {
             const from = if (index == 0) 0 else random.uintLessThan(usize, self.outer.len);
             const start = if (index != own and random.boolean()) self.outer[from] else try self.local();
@@ -443,13 +449,13 @@ const TestLoops = struct {
             .body = outer_body,
             .remainder = try self.run(start.items, try store.addCFStmt(.{ .jump = .{ .target = self.outer_id } }, .test_fixture)),
         } }, .test_fixture);
-        return store.addProcSpec(.{
+        return .{ .forwards = own == self.inner.len, .proc = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(0),
             .args = .empty(),
             .body = .some(loop),
             .ret_layout = .u64,
-        }, .none);
+        }, .none) };
     }
 };
 
@@ -463,12 +469,10 @@ test "merging random loop heads keeps what the loops compute" {
         var joins = BodyClone.JoinParamIndex.init(testing.allocator);
         defer joins.deinit();
         var prng = std.Random.DefaultPrng.init(seed);
-        // An inner loop of one parameter only ever starts with the fuel.
-        const forwards = seed % 4 != 0;
-        const proc = try TestLoops.build(&store, &joins, prng.random(), arena.allocator(), forwards);
+        const built = try TestLoops.build(&store, &joins, prng.random(), arena.allocator());
+        const proc = built.proc;
         const before = try TestRun.of(&store, proc);
         const loop = store.getProcSpecImmediate(proc).body.get().?;
-        const inner_params = store.getLocalSpan(store.getCFStmt(innerLoop(&store, store.getCFStmt(loop).join.body).?.stmt).join.params).len;
         try runJoins(&store, proc, &.{loop}, testing.allocator);
         const after = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, after.value);
@@ -477,10 +481,10 @@ test "merging random loop heads keeps what the loops compute" {
         var loops: usize = 0;
         var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, loop, testing.allocator);
         defer walk.deinit();
-        while (try walk.next()) |id| switch (store.getCFStmt(id)) {
-            .join => |join| loops += @intFromBool(join.params.len != 0),
-            else => {},
-        };
-        try testing.expectEqual(@as(usize, if (forwards or inner_params == 1) 1 else 2), loops);
+        while (try walk.next()) |id| {
+            const stmt = store.getCFStmt(id);
+            if (stmt == .join) loops += @intFromBool(stmt.join.params.len != 0);
+        }
+        try testing.expectEqual(@as(usize, if (built.forwards) 1 else 2), loops);
     }
 }
