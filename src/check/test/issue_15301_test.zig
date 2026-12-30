@@ -60,13 +60,11 @@ test "issue 15301 - a tail two tag rows share takes a row holding both their tag
     try env.assertNoErrors();
 }
 
-test "issue 15301 - a closed row without the tags cannot be the tail two tag rows share" {
+test "issue 15301 - a parameter whose closed row lacks the tags cannot be the tail two tag rows share" {
     var env = try TestEnv.init("Test", shared_tail_source ++
         \\
-        \\rest : [Third]
-        \\rest = Third
-        \\
-        \\rows = both(rest)
+        \\rows : [Third] -> List([First, Second, Third])
+        \\rows = |seed| both(seed)
     );
     defer env.deinit();
 
