@@ -164,6 +164,9 @@ const Pass = struct {
     sites: std.ArrayList(Site) = .empty,
     /// Direct calls given a product.
     calls: std.ArrayList(Call) = .empty,
+    /// The statement now holding each rewritten call that others were put in
+    /// front of.
+    moved_calls: std.AutoHashMapUnmanaged(CFStmtId, CFStmtId) = .empty,
     work: std.ArrayList(u32) = .empty,
     /// The statements that go before the one being rewritten, and its new
     /// operands.
@@ -199,6 +202,7 @@ const Pass = struct {
         self.returned.deinit(self.allocator);
         self.sites.deinit(self.allocator);
         self.calls.deinit(self.allocator);
+        self.moved_calls.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.before.deinit(self.allocator);
         self.operands.deinit(self.allocator);
@@ -556,7 +560,9 @@ const Pass = struct {
     fn readPartsEarly(self: *Pass) Allocator.Error!void {
         var calls = std.ArrayList(early_part_reads.Call).empty;
         defer calls.deinit(self.allocator);
-        for (self.calls.items) |call| {
+        for (self.calls.items) |noted| {
+            var call = noted;
+            if (self.moved_calls.get(call.stmt)) |stmt| call.stmt = stmt;
             try calls.append(self.allocator, .{
                 .proc = @fromBackingInt(call.proc),
                 .call = call.stmt,
@@ -803,6 +809,7 @@ const Pass = struct {
         const origin = self.store.stmtOrigin(place);
         if (self.before.items.len == 0) return self.store.replaceCFStmt(place, stmt, origin);
         var next = try self.store.addCFStmt(stmt, origin);
+        if (stmt == .assign_call) try self.moved_calls.put(self.allocator, place, next);
         var index = self.before.items.len;
         while (index != 0) {
             index -= 1;
