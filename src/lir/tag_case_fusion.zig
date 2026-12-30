@@ -1196,6 +1196,13 @@ const Discovery = struct {
                     break;
                 }
             }
+            // A statement the consumer jumps out to may read the union too.
+            if (aliases_are_linear) {
+                const proc_reads = &(try self.graph.get()).reads;
+                for (union_locals.items) |local| {
+                    if (join_reads.get(local) != proc_reads.get(local)) aliases_are_linear = false;
+                }
+            }
             if (!aliases_are_linear) {
                 union_locals.deinit(allocator);
                 continue;
@@ -1422,6 +1429,11 @@ const EarlierMatch = struct {
         defer if (!keep) self.deinit(allocator);
         try self.aliases.appendSlice(allocator, walk.aliases.items);
         const graph = try discovery.graph.get();
+        // Fusion takes the match only where nothing but the match and its arms
+        // reads the value.
+        for (walk.aliases.items) |stmt_id| {
+            if (graph.reads.get(store.getCFStmtImmediate(stmt_id).assign_ref.op.source) != 1) return null;
+        }
         for (between.items) |stmt_id| {
             if (std.mem.findScalar(LIR.CFStmtId, walk.aliases.items, stmt_id) != null) continue;
             const stmt = store.getCFStmtImmediate(stmt_id);
@@ -1434,11 +1446,13 @@ const EarlierMatch = struct {
                 };
                 // A jump from an arm would enter a copy it is not part of.
                 if (jumps != discovery.entries.get(stmt.join.id)) return null;
+                if (!store.stmtRowOrDefault(stmt.join.extra).maybe_uninitialized_params.isEmpty()) return null;
             }
             if (discovery.settled.contains(stmt_id)) return null;
             try self.moved.append(allocator, stmt_id);
         }
         if (!try freesAnArm(store, discovery.layouts, switch_stmt, allocator)) return null;
+        if (graph.reads.get(read.assign_ref.op.source) != 1 + try armPayloads(store, found.switch_stmt, read.assign_ref.op.source, allocator)) return null;
         for (self.moved.items) |stmt_id| try discovery.settled.put(stmt_id, {});
         keep = true;
         return self;
@@ -1469,6 +1483,19 @@ const EarlierMatch = struct {
         return false;
     }
 
+    /// How many times the arms take a payload out of `value`.
+    fn armPayloads(store: *const LirStore, switch_stmt: LIR.CFStmtId, value: LIR.LocalId, allocator: Allocator) ResourceError!u32 {
+        var walk = try body_clone.ReachableStmts.initWithAllocator(store, switch_stmt, allocator);
+        defer walk.deinit();
+        var taken: u32 = 0;
+        while (try walk.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .assign_ref or stmt.assign_ref.op.source != value) continue;
+            taken += @intFromBool(stmt.assign_ref.op.kind == .tag_payload or stmt.assign_ref.op.kind == .tag_payload_struct);
+        }
+        return taken;
+    }
+
     /// Every statement `switch_stmt` can go on to, once.
     fn appendArms(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), arms: *std.ArrayList(LIR.CFStmtId), allocator: Allocator) ResourceError!void {
         try arms.append(allocator, switch_stmt.default_branch);
@@ -1490,6 +1517,38 @@ const EarlierMatch = struct {
             try body_clone.addStmtReads(store, &reads, stmt);
             try body_clone.addStmtDefs(store, &defs, stmt);
         }
+        // What the copied statements define for themselves is renamed. What
+        // anything else reads keeps its local, and so does the descriptor it
+        // names: every path runs one copy.
+        var kept = collections.DenseMap(LIR.LocalId, void).init(allocator);
+        defer kept.deinit();
+        var defined = defs.counts.constIterator();
+        while (defined.next()) |entry| {
+            const local = entry.key_ptr.*;
+            if (reads.get(local) == proc_reads.get(local)) continue;
+            try kept.put(local, {});
+            if (store.getLocal(local).dyn) |dyn| try kept.put(dyn.desc, {});
+        }
+        // A join takes parameters of its own in each copy. One that something
+        // else reads is an ordinary local, given its value where the copied
+        // join's body starts.
+        var escaping = std.ArrayList(EscapingParam).empty;
+        defer escaping.deinit(allocator);
+        for (self.moved.items) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .join) continue;
+            const params = store.getLocalSpan(stmt.join.params);
+            // Each is given its value in front of the ones listed before it,
+            // so a dynamic value comes after the descriptor it names.
+            for ([_]bool{ true, false }) |dynamic| {
+                for (0..params.len) |index| {
+                    const param = GuardedList.at(params, index);
+                    if ((store.getLocal(param).dyn != null) != dynamic or !kept.remove(param)) continue;
+                    try escaping.append(allocator, .{ .join_stmt = stmt_id, .param = param });
+                    join_params.forgetParam(param);
+                }
+            }
+        }
 
         var arms = std.ArrayList(LIR.CFStmtId).empty;
         defer arms.deinit(allocator);
@@ -1500,12 +1559,20 @@ const EarlierMatch = struct {
             var cloner = try body_clone.BodyCloner(ArmPrefixRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{
                 .match = self,
                 .arm = arm,
-                .proc_reads = proc_reads,
-                .reads = &reads,
+                .kept = &kept,
                 .defs = &defs,
             }, self.start, join_params, allocator);
             defer cloner.deinit();
             copy.* = try cloner.cloneStmt(self.start);
+            for (escaping.items) |escape| {
+                const copied_join = cloner.stmt_map.get(escape.join_stmt).?;
+                const body = try store.addCFStmt(.{ .assign_ref = .{
+                    .target = escape.param,
+                    .op = LIR.RefOp.local(try cloner.mapLocal(escape.param)),
+                    .next = store.getCFStmtImmediate(copied_join).join.body,
+                } }, fusionOrigin(store.stmtOrigin(escape.join_stmt)));
+                store.getCFStmtPtr(copied_join).join.body = body;
+            }
             try new_locals.appendSlice(cloner.new_locals.items);
         }
 
@@ -1534,6 +1601,9 @@ const EarlierMatch = struct {
         }
         store.getCFStmtPtr(self.join_stmt).join.body = next;
     }
+
+    /// A parameter of a join before the match that something after it reads.
+    const EscapingParam = struct { join_stmt: LIR.CFStmtId, param: LIR.LocalId };
 
     /// `stmt` again, with `next` after it.
     fn placeBefore(_: *const EarlierMatch, store: *LirStore, stmt_id: LIR.CFStmtId, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
@@ -1670,15 +1740,13 @@ const ArmReads = struct {
 const ArmPrefixRewriter = struct {
     match: *const EarlierMatch,
     arm: LIR.CFStmtId,
-    proc_reads: *const body_clone.ReadCounts,
-    /// The copied statements' own reads and definitions.
-    reads: *const body_clone.ReadCounts,
+    /// The locals the copied statements define.
     defs: *const body_clone.ReadCounts,
+    /// The defined locals that every copy defines, rather than one of its own.
+    kept: *const collections.DenseMap(LIR.LocalId, void),
 
-    /// What the copied statements define for themselves is renamed. What
-    /// anything else reads keeps its local: every path runs one copy.
     pub fn preserveLocal(self: *ArmPrefixRewriter, local: LIR.LocalId) bool {
-        return self.defs.get(local) == 0 or self.reads.get(local) != self.proc_reads.get(local);
+        return self.defs.get(local) == 0 or self.kept.contains(local);
     }
 
     pub fn interceptStmt(self: *ArmPrefixRewriter, _: anytype, id: LIR.CFStmtId, stmt: LIR.CFStmt, _: LIR.StmtOrigin) ResourceError!body_clone.Intercept {
@@ -4532,12 +4600,18 @@ const WorkBeforeMatch = enum {
     same_reads,
     /// One arm jumps back to a join that holds the operation.
     repeated,
+    /// As `shared_end`, after a join whose parameter only the join both arms
+    /// jump to reads.
+    read_at_end,
+    /// As `operation`, and the join both arms jump to reads the tag.
+    tag_read_at_end,
 };
 
 /// `t = if cond Has(x) else None`, then an operation, then
 /// `match t { Has(h) => h, None => y }`. Returns how many matches and how many
-/// copies of the operation fusion leaves.
-fn matchAfterWork(work: WorkBeforeMatch) Allocator.Error!struct { matches: usize, operations: usize } {
+/// copies of the operation fusion leaves. Where a join takes a parameter, no
+/// other join does, and only its own body reads it.
+fn matchAfterWork(work: WorkBeforeMatch) (Allocator.Error || error{TestUnexpectedResult})!struct { matches: usize, operations: usize } {
     var program = try TestProgram.init();
     defer program.deinit();
     const tag_layout = try program.result(program.list);
@@ -4553,20 +4627,39 @@ fn matchAfterWork(work: WorkBeforeMatch) Allocator.Error!struct { matches: usize
     const matched = if (work == .renamed) name else t;
     const has = switch (work) {
         .operation, .renamed, .repeated => try program.payload(held, matched, try program.ret(held)),
-        .shared_end => try program.payload(held, matched, try program.set(end, held, try program.jump(2))),
+        .shared_end, .read_at_end, .tag_read_at_end => try program.payload(held, matched, try program.set(end, held, try program.jump(2))),
         .same_reads => try program.ret(y),
     };
     const none = switch (work) {
         .operation, .renamed, .same_reads => try program.ret(y),
-        .shared_end => try program.set(end, y, try program.jump(2)),
+        .shared_end, .read_at_end, .tag_read_at_end => try program.set(end, y, try program.jump(2)),
         .repeated => try program.jump(1),
     };
     const match = try program.match(matched, has, none);
     const operation = try program.lowLevel(length, .list_len, &.{y}, if (work == .renamed) try program.alias(name, t, match) else match);
+    const chosen = try program.local(.u64);
+    const one = try program.local(.u64);
+    const total = try program.local(.u64);
+    const other_held = try program.local(program.list);
     const body = switch (work) {
         .operation, .renamed, .same_reads => operation,
         .shared_end => try program.join(2, &.{end}, try program.ret(end), operation),
         .repeated => try program.join(1, &.{}, operation, try program.jump(1)),
+        .read_at_end => try program.join(
+            2,
+            &.{end},
+            try program.lowLevel(total, .num_int_add_wrap, &.{ chosen, chosen }, try program.ret(end)),
+            try program.join(3, &.{chosen}, operation, try program.lowLevel(one, .list_len, &.{y}, try program.branch(
+                cond,
+                try program.set(chosen, one, try program.jump(3)),
+                try program.set(chosen, cond, try program.jump(3)),
+            ))),
+        ),
+        .tag_read_at_end => try program.join(2, &.{end}, try program.match(
+            t,
+            try program.payload(other_held, t, try program.ret(other_held)),
+            try program.ret(end),
+        ), operation),
     };
     const entered = try program.branch(cond, try program.tag(t, x, try program.jump(0)), try program.tag(t, null, try program.jump(0)));
     const proc = try program.proc(&.{ x, y, cond }, try program.join(0, &.{t}, body, entered), program.list);
@@ -4575,9 +4668,22 @@ fn matchAfterWork(work: WorkBeforeMatch) Allocator.Error!struct { matches: usize
     var matches: usize = 0;
     var walk = try body_clone.ReachableStmts.initWithAllocator(&program.store, program.bodyOf(proc), std.testing.allocator);
     defer walk.deinit();
+    var reads = try body_clone.countReachableReadsWithAllocator(&program.store, program.bodyOf(proc), std.testing.allocator);
+    defer reads.deinit();
+    var params = collections.DenseMap(LIR.LocalId, void).init(std.testing.allocator);
+    defer params.deinit();
     while (try walk.next()) |stmt_id| {
         const stmt = program.store.getCFStmtImmediate(stmt_id);
         matches += @intFromBool(stmt.* == .assign_ref and stmt.assign_ref.op.kind == .discriminant);
+        if (stmt.* != .join) continue;
+        var body_reads = try body_clone.countReachableReadsWithAllocator(&program.store, stmt.join.body, std.testing.allocator);
+        defer body_reads.deinit();
+        const declared = program.store.getLocalSpan(stmt.join.params);
+        for (0..declared.len) |index| {
+            const param = GuardedList.at(declared, index);
+            try std.testing.expect(!(try params.getOrPut(param)).found_existing);
+            try std.testing.expectEqual(reads.get(param), body_reads.get(param));
+        }
     }
     return .{ .matches = matches, .operations = try program.count(proc, .assign_low_level) };
 }
@@ -4588,6 +4694,20 @@ test "tag case fusion takes a match ahead of the work in front of it where one a
         try std.testing.expectEqual(0, left.matches);
         try std.testing.expectEqual(2, left.operations);
     }
+}
+
+test "tag case fusion gives each arm's copy of a join its own parameter where the join both arms go on to reads it" {
+    const left = try matchAfterWork(.read_at_end);
+    try std.testing.expectEqual(0, left.matches);
+    // The operation and the length before the branch, in front of each arm,
+    // and what the join at the end adds.
+    try std.testing.expectEqual(5, left.operations);
+}
+
+test "tag case fusion keeps a tag that the join both arms go on to reads" {
+    const left = try matchAfterWork(.tag_read_at_end);
+    try std.testing.expectEqual(2, left.matches);
+    try std.testing.expectEqual(1, left.operations);
 }
 
 test "tag case fusion leaves a match behind work that both arms need the same lists after, or that an arm repeats" {

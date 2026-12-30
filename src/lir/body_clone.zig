@@ -187,12 +187,18 @@ pub const JoinParamIndex = struct {
             const old = store.getLocalSpan(span);
             for (0..old.len) |index| {
                 const local = GuardedList.at(old, index);
-                const count = self.param_locals.getPtr(local).?;
+                const count = self.param_locals.getPtr(local) orelse continue;
                 count.* -= 1;
                 if (count.* == 0) _ = self.param_locals.remove(local);
             }
         }
         self.next_join_point = @max(self.next_join_point, joinPointAfter(@backingInt(join.id)));
+    }
+
+    /// Note that no join takes `local` as a parameter any longer, whichever
+    /// recorded joins did.
+    pub fn forgetParam(self: *JoinParamIndex, local: LocalId) void {
+        _ = self.param_locals.remove(local);
     }
 
     /// Whether some recorded join takes `local` as a parameter.
