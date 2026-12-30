@@ -6030,12 +6030,75 @@ const Inserter = struct {
         return false;
     }
 
+    /// The joins and branches a walk of every path from one statement has
+    /// entered and not yet left.
+    const OpenPaths = struct {
+        /// Joins declared on the way, in order, whose bodies have not run.
+        joins: std.ArrayList(Join) = .empty,
+        /// Where the other arms of the switches passed so far begin.
+        arms: std.ArrayList(Arm) = .empty,
+        /// Joins declared on the way whose bodies the walk has entered.
+        entered: std.ArrayList(u32) = .empty,
+
+        const Join = struct { index: u32, body: LIR.CFStmtId, reached: bool = false };
+        /// `depth` is how many of `joins` were declared before its switch.
+        const Arm = struct { start: LIR.CFStmtId, depth: usize };
+
+        fn deinit(self: *OpenPaths, allocator: Allocator) void {
+            self.joins.deinit(allocator);
+            self.arms.deinit(allocator);
+            self.entered.deinit(allocator);
+        }
+
+        /// Whether every path is at the statement being walked.
+        fn merged(self: *const OpenPaths) bool {
+            if (self.arms.items.len != 0) return false;
+            for (self.joins.items) |join| {
+                if (join.reached) return false;
+            }
+            return true;
+        }
+
+        /// Record a jump, one that closes a loop inside the walk included: what
+        /// the loop runs again was walked already. False when the join was
+        /// declared before the walk, so the jump leaves it.
+        fn jumpTo(self: *OpenPaths, index: u32) bool {
+            for (self.joins.items) |*join| {
+                if (join.index != index) continue;
+                join.reached = true;
+                return true;
+            }
+            return std.mem.findScalar(u32, self.entered.items, index) != null;
+        }
+
+        fn branch(self: *OpenPaths, allocator: Allocator, start: LIR.CFStmtId) Allocator.Error!void {
+            try self.arms.append(allocator, .{ .start = start, .depth = self.joins.items.len });
+        }
+
+        /// Where the walk goes on after a path ends: the body of the last join
+        /// declared in this arm that a path jumped to, else another arm.
+        fn resumeAt(self: *OpenPaths, allocator: Allocator) Allocator.Error!?LIR.CFStmtId {
+            const depth = if (self.arms.getLastOrNull()) |arm| arm.depth else 0;
+            while (self.joins.items.len > depth) {
+                const join = self.joins.pop().?;
+                if (!join.reached) continue;
+                try self.entered.append(allocator, join.index);
+                return join.body;
+            }
+            return if (self.arms.pop()) |arm| arm.start else null;
+        }
+    };
+
     /// Exact initial ownership-place composition rule: between a binding that
     /// carries the root's unit (an ownership-complete field read or a pure
     /// same-value alias of the root) and its checked direct call, only
-    /// same-container aliases, non-RC field reads, and statements that do not
-    /// mention the container may intervene. The call's explicit outcome switch
-    /// must then guard every later use of the root with restitution.
+    /// same-container aliases, non-RC field reads, statements that do not
+    /// mention the container, and calls that only look at the carrier may
+    /// intervene. Branches and loops may too, where every path that goes on
+    /// meets again before the call: each then brings the carrier to the call. An owned
+    /// alias bound where the carrier dies takes the unit on. The call's
+    /// explicit outcome switch must then guard every later use of the root with
+    /// restitution.
     ///
     /// The bind that moves the root's unit cannot take it back at the call, so
     /// everything `callArgOwnership` requires of the carrier's position, and
@@ -6048,94 +6111,136 @@ const Inserter = struct {
         root: LIR.LocalId,
         next: LIR.CFStmtId,
     ) ResourceError!?OutcomeRestitution {
+        const allocator = self.emission_allocator;
         var carrier = bound;
         var aliases: AliasSet = .empty;
-        try aliases.put(self.emission_allocator, root, {});
+        defer aliases.deinit(allocator);
+        try aliases.put(allocator, root, {});
+        var paths = OpenPaths{};
+        defer paths.deinit(allocator);
+        // The call, once one path reached it while others were still walked:
+        // each of those has to end without reaching another.
+        var waiting: ?LIR.CFStmtId = null;
         var cursor = next;
         while (true) {
             const stmt = self.store.getCFStmt(cursor);
-            if (stmt == .assign_ref) {
-                const assign = stmt.assign_ref;
-                switch (assign.op.kind) {
-                    .local => {
-                        if (aliases.contains(assign.op.source)) {
-                            try aliases.put(self.emission_allocator, assign.target, {});
-                        }
-                        // An owned alias bound where the carrier dies takes
-                        // the unit on.
-                        if (self.unitOf(assign.op.source) == carrier and !self.isBindingBorrowed(assign.target) and
-                            !try self.groupUsedInPathExcept(assign.next, assign.op.source, assign.target))
-                        {
-                            carrier = assign.target;
-                        }
-                    },
-                    .field => {
-                        if (aliases.contains(assign.op.source) and self.localContainsRefcounted(assign.target)) {
+            switch (stmt) {
+                .assign_ref => |assign| {
+                    switch (assign.op.kind) {
+                        .local => {
+                            if (aliases.contains(assign.op.source)) try aliases.put(allocator, assign.target, {});
+                            if (self.unitOf(assign.op.source) == carrier and !self.isBindingBorrowed(assign.target) and
+                                !try self.groupUsedInPathExcept(assign.next, assign.op.source, assign.target))
+                            {
+                                if (!paths.merged()) return null;
+                                carrier = assign.target;
+                            }
+                        },
+                        .field => if (aliases.contains(assign.op.source) and self.localContainsRefcounted(assign.target)) return null,
+                        .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => if (aliases.contains(assign.op.source)) return null,
+                    }
+                    cursor = assign.next;
+                },
+                // A join declaration executes only its remainder.
+                .join => |join| {
+                    try paths.joins.append(allocator, .{ .index = self.solution.joinIndexOfStmt(cursor), .body = join.body });
+                    cursor = join.remainder;
+                },
+                .jump => {
+                    if (!paths.jumpTo(self.solution.jumpTargetJoinIndexOf(cursor))) return null;
+                    cursor = try paths.resumeAt(allocator) orelse waiting orelse return null;
+                },
+                .switch_stmt => |switch_stmt| {
+                    const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
+                    for (0..GuardedList.borrowLen(branches)) |index| try paths.branch(allocator, GuardedList.at(branches, index).body);
+                    cursor = switch_stmt.default_branch;
+                },
+                // Nothing runs after these, the root's later uses included.
+                .crash, .runtime_error, .comptime_exhaustiveness_failed => cursor = try paths.resumeAt(allocator) orelse waiting orelse return null,
+                .set_local => |assign| {
+                    if (aliases.contains(assign.value) or aliases.contains(assign.target)) return null;
+                    if (self.unitOf(assign.value) == carrier) return null;
+                    cursor = assign.next;
+                },
+                .assign_literal => |assign| cursor = assign.next,
+                .assign_low_level => |assign| {
+                    if (self.spanContainsAlias(assign.args, &aliases)) return null;
+                    cursor = assign.next;
+                },
+                // A dynamic operation that names no alias of the root, such as
+                // an erased call that computes another argument, does not
+                // mention the container.
+                .dyn => |dyn_stmt| {
+                    for (try self.dynOperands(self.store.stmtRow(dyn_stmt.data))) |operand| {
+                        if (aliases.contains(operand)) return null;
+                    }
+                    cursor = dyn_stmt.next;
+                },
+                .assign_call => |call| {
+                    const args = self.store.getLocalSpan(call.args);
+                    var sig = self.solution.sigOf(call.proc);
+                    const lends_result = sig.ret_mode == .borrowed and self.localContainsRefcounted(call.target);
+                    var carrier_position: ?usize = null;
+                    for (0..GuardedList.borrowLen(args)) |position| {
+                        const arg = GuardedList.at(args, position);
+                        if (arg == carrier) {
+                            if (position < arc_sig.tracked_param_count and sig.paramMode(position) == .borrowed and !lends_result) continue;
+                            if (carrier_position != null) return null;
+                            carrier_position = position;
+                        } else if (aliases.contains(arg)) {
                             return null;
                         }
-                    },
-                    .discriminant => if (aliases.contains(assign.op.source)) return null,
-                    .tag_payload => if (aliases.contains(assign.op.source)) return null,
-                    .tag_payload_struct => if (aliases.contains(assign.op.source)) return null,
-                    inline .list_reinterpret, .nominal => if (aliases.contains(assign.op.source)) return null,
-                }
-                cursor = assign.next;
-            } else if (stmt == .join) {
-                // A join declaration executes only its remainder.
-                cursor = stmt.join.remainder;
-            } else if (stmt == .assign_literal) {
-                cursor = stmt.assign_literal.next;
-            } else if (stmt == .assign_low_level) {
-                if (self.spanContainsAlias(stmt.assign_low_level.args, &aliases)) return null;
-                cursor = stmt.assign_low_level.next;
-            } else if (stmt == .dyn) {
-                // A dynamic operation that names no alias of the root, such
-                // as an erased call that computes another argument, does not
-                // mention the container.
-                for (try self.dynOperands(self.store.stmtRow(stmt.dyn.data))) |operand| {
-                    if (aliases.contains(operand)) return null;
-                }
-                cursor = stmt.dyn.next;
-            } else if (stmt == .assign_call) {
-                const args = self.store.getLocalSpan(stmt.assign_call.args);
-                var carrier_position: ?usize = null;
-                for (0..GuardedList.borrowLen(args)) |position| {
-                    const arg = GuardedList.at(args, position);
-                    if (arg == carrier) {
-                        if (carrier_position != null) return null;
-                        carrier_position = position;
-                    } else if (aliases.contains(arg)) {
-                        return null;
                     }
-                }
-                if (carrier_position) |position| {
-                    // An argument bound before the carrier can read the
-                    // root's place without holding a unit of its own.
+                    const position = carrier_position orelse {
+                        cursor = call.next;
+                        continue;
+                    };
+                    if (waiting) |call_stmt| {
+                        if (call_stmt != cursor) return null;
+                    }
+                    if (!paths.merged()) {
+                        waiting = cursor;
+                        cursor = try paths.resumeAt(allocator) orelse unreachable; // an unmerged walk has a path to go on with
+                        continue;
+                    }
+                    // An argument bound before the carrier can read the root's
+                    // place without holding a unit of its own.
                     const place = self.ownershipPlaceLeader(root);
                     for (0..GuardedList.borrowLen(args)) |other| {
                         const arg = GuardedList.at(args, other);
                         if (other == position or !self.localContainsRefcounted(arg)) continue;
-                        if (self.localInOwnershipPlace(arg, place)) return null;
+                        if (arg == carrier or self.localInOwnershipPlace(arg, place)) return null;
                     }
+                    // A carrier read after the call keeps its unit through it.
+                    if (try self.groupUsedInPath(call.next, carrier)) return null;
                     if (self.operandTakeForEmission(cursor, position) != null) return null;
-                    var sig = self.solution.sigOf(stmt.assign_call.proc);
-                    sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, stmt.assign_call.proc);
-                    const receipt_mask = self.outcomeReceiptMask(stmt.assign_call.args, sig);
-                    if (!self.outcomePositionsOwned(stmt.assign_call.args, sig, receipt_mask)) return null;
-                    if (try self.ownedOperandPlaceStaysRead(stmt.assign_call.args, position, sig)) return null;
-                    if (try self.admissibleOutcomeRefinement(stmt.assign_call.target, stmt.assign_call.next, sig, receipt_mask) == null) return null;
-                    return try self.outcomeRestitutionGuard(
-                        root,
-                        .{ .unit = root },
-                        position,
-                        stmt.assign_call.target,
-                        stmt.assign_call.next,
-                        sig,
-                    );
-                }
-                cursor = stmt.assign_call.next;
-            } else {
-                return null;
+                    sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, call.proc);
+                    const receipt_mask = self.outcomeReceiptMask(call.args, sig);
+                    if (!self.outcomePositionsOwned(call.args, sig, receipt_mask)) return null;
+                    if (try self.ownedOperandPlaceStaysRead(call.args, position, sig)) return null;
+                    if (try self.admissibleOutcomeRefinement(call.target, call.next, sig, receipt_mask) == null) return null;
+                    return try self.outcomeRestitutionGuard(root, .{ .unit = root }, position, call.target, call.next, sig);
+                },
+                .init_uninitialized,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .debug,
+                .expect,
+                .expect_err,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .ret,
+                => return null,
             }
         }
     }

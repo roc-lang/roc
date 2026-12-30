@@ -228,8 +228,6 @@ const Pass = struct {
     }
 
     fn rereadAt(self: *Pass, site: Site) Allocator.Error!void {
-        const reads = self.order.topology.reads_of.row(site.build.record);
-        if (reads.len != 1 or reads[0] != @backingInt(site.build.call)) return;
         if (!try self.collectBetween(site)) return;
 
         var arms = std.ArrayList(CFStmtId).empty;
@@ -239,6 +237,10 @@ const Pass = struct {
             const branches = self.store.getCFSwitchBranches(result_switch.branches);
             for (0..branches.len) |index| try self.addArm(&arms, GuardedList.at(branches, index).body);
             try self.addArm(&arms, result_switch.default_branch);
+        }
+        // A record used again after the call keeps what it holds anyway.
+        for (arms.items) |arm| {
+            if (try self.usedFrom(arm, site.build.record)) return;
         }
         for (arms.items) |arm| {
             self.reread.clearRetainingCapacity();
