@@ -107,10 +107,10 @@ pub const Plan = struct {
         crosses: bool,
     };
 
-    /// How the plan inlines a direct call to `callee` lowered at `place`, if
-    /// it does.
-    pub fn inlinedCall(self: Plan, callee: SpecFnId, place: CallPlace) ?InlinedCall {
-        const known: ?SolvedCrossing.Contexts.Call = if (place.call) |call| self.contexts.callIn(place.context, call, callee) else null;
+    /// How the plan inlines a direct call to `callee`, which lowers to
+    /// `procedure`, at `place`, if it does.
+    pub fn inlinedCall(self: Plan, callee: SpecFnId, procedure: SpecFnId, place: CallPlace) ?InlinedCall {
+        const known: ?SolvedCrossing.Contexts.Call = if (place.call) |call| self.contexts.callIn(place.context, call, procedure) else null;
         if (known) |call| if (call.crosses) return .{
             .body = call.body,
             .context = .{ .node = .some(call.node), .copied = true },
@@ -132,9 +132,10 @@ pub const Plan = struct {
         };
     }
 
-    /// The body some call to `fn_id` inlines, if any does.
-    pub fn anyInlinedBody(self: Plan, fn_id: SpecFnId) ?Lifted.ExprId {
-        return self.bodyForFn(fn_id) orelse self.contexts.crossedBody(fn_id);
+    /// The body some call to `fn_id`, which lowers to `procedure`, inlines, if
+    /// any does.
+    pub fn anyInlinedBody(self: Plan, fn_id: SpecFnId, procedure: SpecFnId) ?Lifted.ExprId {
+        return self.bodyForFn(fn_id) orelse self.contexts.crossedBody(procedure);
     }
 
     pub fn bodyForFn(self: Plan, fn_id: SpecFnId) ?Lifted.ExprId {

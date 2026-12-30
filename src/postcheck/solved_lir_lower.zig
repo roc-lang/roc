@@ -2746,7 +2746,9 @@ const Lowerer = struct {
             const spec = self.lowerer.fn_specs.items[@backingInt(target)];
             const captures_allowed = kind == .direct or spec.capture_ty == .none;
             if (spec.abi == .finite and captures_allowed and !is_cold and !spec.return_reuse.enabled()) {
-                if (self.lowerer.inline_plan.anyInlinedBody(self.lowerer.solved.instances.specFn(spec.source, spec.env))) |body| try self.addAt(.{ .expr = body }, spec.env);
+                const instances = &self.lowerer.solved.instances;
+                const spec_fn = instances.specFn(spec.source, spec.env);
+                if (self.lowerer.inline_plan.anyInlinedBody(spec_fn, instances.specFnProcedure(spec_fn))) |body| try self.addAt(.{ .expr = body }, spec.env);
             }
         }
 
@@ -3118,7 +3120,7 @@ const Lowerer = struct {
                 var where = try self.bodySite(body_expr);
                 const own_spec_fn = self.solved.instances.specFn(spec.source, spec.env);
                 where.owner = own_spec_fn;
-                where.context = self.inline_plan.contexts.procedure(own_spec_fn);
+                where.context = self.inline_plan.contexts.procedure(self.solved.instances.specFnProcedure(own_spec_fn));
                 var body = try self.lowerExprReturn(where, body_expr, entry.ret);
                 if (self.return_forwarding_repeatable_depth != 0) {
                     Common.invariant("function lowering left a repeatable return-forwarding region active");
@@ -8020,7 +8022,8 @@ const Lowerer = struct {
     /// Whether a constant of layout `layout_idx` is built in place, so that a
     /// `match` that inlining brings it to folds: the plan inlines calls by the
     /// whole program's uses, and the constant is a tag union holding nothing
-    /// refcounted, so building it allocates nothing.
+    /// refcounted, so building it allocates nothing (design.md "Compile-Time
+    /// Evaluation").
     fn buildsConstantTag(self: *const Lowerer, layout_idx: layout.Idx) bool {
         if (!self.inline_plan.whole_program) return false;
         const constant = self.result.layouts.getLayout(layout_idx);
@@ -11124,13 +11127,11 @@ const Lowerer = struct {
         return try self.lowerTypeSpan(self.solved_types.span(func.args), solved_fn_ty.env);
     }
 
-    /// The body to inline for a direct call to `callee` lowered in `owner`'s
-    /// body. Worker preparation passes no owner, which admits every body the
-    /// call could inline.
     /// How the plan inlines a call to `callee` lowered at `where`, if it does.
     fn inlinedCall(self: *const Lowerer, callee: Type.FnId, where: LowerSite, call: ?Lifted.ExprId) ?SolvedInline.Plan.InlinedCall {
         const spec = self.fn_specs.items[@backingInt(callee)];
-        const inlined = self.inline_plan.inlinedCall(self.solved.instances.specFn(spec.source, spec.env), .{
+        const spec_fn = self.solved.instances.specFn(spec.source, spec.env);
+        const inlined = self.inline_plan.inlinedCall(spec_fn, self.solved.instances.specFnProcedure(spec_fn), .{
             .owner = where.owner,
             .context = where.context,
             .call = call,

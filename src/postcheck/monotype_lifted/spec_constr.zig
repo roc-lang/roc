@@ -21068,11 +21068,14 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
+    const func_ty = try program.types.add(.{ .func = .{ .args = .empty(), .ret = ty } });
     const tag_a = try program.names.internTagLabel("A");
     const unit_expr = try program.addExpr(.{ .ty = ty, .data = .unit });
     const tag_expr = try program.addExpr(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
 
-    // Callee matches its argument after a preceding statement so it is not a wrapper.
+    // Callee matches its argument after a preceding statement so it is not a
+    // wrapper. It also takes a function, so SpecConstr decides its calls.
+    const func_local = try program.addLocal(@fromBackingInt(4), func_ty);
     const arg_local = try program.addLocal(@fromBackingInt(1), ty);
     const arg_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg_local } });
     const a_pat = try program.addPat(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
@@ -21091,20 +21094,22 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
     const callee = try program.addFn(.{
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
-        .args = try program.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = ty }}),
+        .args = try program.addTypedLocalSpan(&.{ .{ .local = arg_local, .ty = ty }, .{ .local = func_local, .ty = func_ty } }),
         .captures = .empty(),
         .body = .{ .roc = callee_body },
         .ret = ty,
     });
 
+    const caller_func = try program.addLocal(@fromBackingInt(5), func_ty);
+    const func_ref = try program.addExpr(.{ .ty = func_ty, .data = .{ .local = caller_func } });
     const call_expr = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
         .callee = .{ .lifted = callee },
-        .args = try program.addExprSpan(&.{tag_expr}),
+        .args = try program.addExprSpan(&.{ tag_expr, func_ref }),
     } } });
     const caller = try program.addFn(.{
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(3),
-        .args = .empty(),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = caller_func, .ty = func_ty }}),
         .captures = .empty(),
         .body = .{ .roc = call_expr },
         .ret = ty,
@@ -21157,6 +21162,14 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
     // If the argument is not tracked in `used_args`, direct inlining is still admitted.
     pass.plans[@backingInt(callee)].used_args[0] = false;
     try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+
+    // A callee whose signature holds no function is left to solved inline
+    // analysis wherever its call lies, unless its value decides a callable.
+    callee_fn.args = try program.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = ty }});
+    program.setFn(callee, callee_fn);
+    try cloner.loop_stack.append(allocator, .{ .values = &.{}, .any_demoted = false });
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.residual, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    _ = cloner.loop_stack.pop();
 }
 
 /// Bytes SpecConstr allocates while localizing `worker_count` single-use

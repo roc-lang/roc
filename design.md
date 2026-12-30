@@ -3149,11 +3149,17 @@ record, or guard exists for the root. Discriminant-only enums (including Bool)
 are scalar values for this rule, even though their layout is a tag union.
 Small strings may likewise use their immediate representation. Restoring
 stored constants uses the same rule, so these values stay constructions,
-visible to constant propagation and worker preparation. All aggregate
+visible to constant propagation and worker preparation. All other aggregate
 values, including empty lists, records, tuples, payload-bearing tags, boxes,
 and captured functions, read immutable stored
 data. There is no construction tree, runtime constructor, or fresh alternative
-for a completed value. Mutation uses the normal copy-on-write operation.
+for a completed value, with one exception: under the `.wrappers` inline mode, a
+constant whose layout is a tag union holding nothing refcounted, and whose
+store node is not itself a stored image, is built where it is read. A call
+inlined after Lambda Solved can bring such a tag to the `match` it selects,
+which folds only against a construction; building it stores immediates and
+allocates nothing. The rule reads the constant's layout and its store node,
+never whether a cache supplied it. Mutation uses the normal copy-on-write operation.
 A list's or string's capacity is part of the frozen value (Static Lists And
 Strings Keep Their Capacity): its descriptor records the capacity the value
 was evaluated with, while its allocation stores the items alone, with no
@@ -13595,8 +13601,9 @@ The explicit `InlineMode` controls the optional specialization work:
   type-only operand has no runtime value, and a wrapper procedure would take
   it as a runtime argument, keeping it live until the call (`List.map`'s input
   list would then share the buffer the loop rewrites in place).
-- `.wrappers` runs SpecConstr and produces wrapper and exact-single-use inline
-  decisions from Lambda Solved. Size and speed modes select this. A body is
+- `.wrappers` runs SpecConstr and produces wrapper, exact-single-use and
+  crossing-call inline decisions from Lambda Solved. Size and speed modes
+  select this. A body is
   single-use when the functions the program's roots reach, by direct calls
   and function references, call it once: a function SpecConstr inlined at
   every call is unreferenced, and its body is never lowered.
@@ -13651,7 +13658,8 @@ checked pipeline retains that sidecar across Lambda Solved and supplies it to
 the solved inline analyzer; the analyzer does not rescan the whole program or
 reconstruct uses from emitted code. Lambda Solved does not change the lifted
 expression graph, so function ids and use counts remain exact across that
-boundary. When a group has a further instance, uses are counted per function
+boundary. The same count yields every direct call in a reached body with the
+function that holds it, which the analyzer explores crossing calls from. When a group has a further instance, uses are counted per function
 at each instance instead, and summed over the instances that lower to one
 procedure ("Lambda Set Instances").
 
@@ -13728,6 +13736,48 @@ operands included, a wrapper calls at most one procedure whose body the
 compiler does not provide (`FnTemplate.provided_low_level`). Substituting a
 provided body adds one low-level operation, but a wrapper that calls another
 wrapper twice would double its copies at every level of a chain of them.
+
+Under `.wrappers`, the plan also inlines a direct call that a known value
+crosses, when the callee's signature is callable-free: no argument, capture or
+result type of the callee can hold a function. Inlining such a call moves no
+callable across a procedure boundary, so it cannot change a lambda set, and it
+is decided here, over the solved program and its exact calls, instead of in
+SpecConstr. What crossing means is defined once, by the queries in
+`inline_crossing.zig` ("SpecConstr And Loop Scalarization"): a known part of
+an operand, or a part the callee builds, meets a `match`, or a loop's entry,
+on the other side of the call. `solved_crossing.zig` asks them.
+
+A decision belongs to a call in a context: the chain of inlined calls from a
+lowered procedure to the body that holds the call. A `Try` built three inlined
+bodies deep is matched by the caller of the outermost one, and a tag passed at
+one call of a helper is unknown at another. The analysis starts at the
+functions entered other than by a direct call (roots, functions used as
+values, literal roots and requested layouts), follows every call that stays a
+call to its callee, and walks each inlined body in place, wrappers and
+single-use bodies included, so it explores the procedures that will be lowered
+and no others. `Contexts` stores as a tree the chains that hold or lead to a
+crossing call; lowering descends it as it substitutes bodies and looks each
+call up under the context it is lowering, so a body no crossing call lies in
+costs lowering nothing. Functions are named by the procedure they lower to,
+since functions that lower alike keep one procedure.
+
+A crossing call stays a call when it is cold or demand-shaped, when the callee
+is already being inlined around it (recursion), when the callee's body holds a
+procedure-relative `return` or is a layout-resolved Builtin wrapper, when the
+body has more than `200` lifted expressions, or when the bodies crossing calls
+copy into one procedure would exceed `65536` expressions together. Both sizes
+count as the single-use bounds do. The body of a crossing call is one of
+several copies, so a body the program calls once is not inlined beneath it for
+being called once, which would lower that body once per copy; it can still
+cross there itself.
+
+The call graph's components come from Lambda Solved (`fn_groups`). A body is
+indexed for crossing queries when a query first reads it, so a procedure whose
+calls carry no known value indexes only the bodies its calls name.
+
+A constant tag holding nothing refcounted is built where it is read under this
+mode, so that a `match` which inlining brings it to folds ("Compile-Time
+Evaluation").
 
 Under `.wrappers_and_source_single_use`, how many callers a whole program has
 plays no part. Checking outputs, per module, the procedure templates its
@@ -14338,6 +14388,30 @@ and ordinary value flow expose a known iterator constructor, SpecConstr can:
 - supply each reachable `continue` edge with the scalar leaves required by the
   loop fixed point.
 
+SpecConstr inlines the direct calls that a callable depends on, because those
+decide which lambda sets the program forms and so must be settled before
+Lambda Solved. Every other productive call is decided after it, by the solved
+inline plan. The callee's signature divides them:
+
+- A callee that takes, captures or returns a value that can hold a function
+  (`InlineCrossing.Session.signatureIsCallableFree` is false: a function, an
+  erased callable, or a named type whose backing is not visible, anywhere in
+  the type) is decided here, by every consumer below
+  (`InlineCrossing.Scope.every`).
+- A callable-free callee is decided here only when its known part chooses a
+  callable (`InlineCrossing.Scope.callable`). The part counts where it reaches
+  a `match` whose own value can hold a function, and where it reaches a
+  `match` whose selected arm builds a part that goes on to one: a range's
+  direction tag holds no function, but it selects an arm inside the iterator's
+  step, and until that arm is known the loop cannot keep the step's closure.
+  The walk follows the selected arm's value under a path that begins with a
+  `selected` step naming the `match`, and asks the arms, not the seed, what
+  they build.
+
+Wrappers are inlined here whatever their signature. A wrapper's body does less
+work than its call, so substituting it early only shortens what later clones
+and Lambda Solved read.
+
 A clone that admits only productive direct inlines inlines a direct call only
 when the copied body pays for itself. Three kinds of call always qualify: a
 wrapper whose body does less work than its
@@ -14353,7 +14427,8 @@ inlines `for_each!` into itself on the function reference it supplies, so its
 clone is a whole loop wherever it lands; it stays one procedure, and copies of
 it at each caller are admitted only where they are productive there.
 Any other call qualifies only when a known value crosses the call's boundary
-and meets a consumer that gains from it on the other side:
+and meets a consumer in the callee's scope that gains from it on the other
+side:
 
 - a known part of an argument or capture reaches a `match` on a known tag, a
   call of a known callable, or a loop entered with a known tag or callable,
@@ -14449,7 +14524,10 @@ is passed stays a call.
 
 `inline_crossing.zig` decides this with a query at each call the clone asks
 about; nothing is summarized for the whole program, and no part of a type is
-ever enumerated. Before any clone or discovery task runs, `Index` records, in
+ever enumerated except to ask whether it can hold a function, an answer kept
+per type. Solved inline analysis asks the same queries of an index that adds a
+body when a query first reads it (`Index.initOnDemand`), since it reads few of
+them. In SpecConstr, before any clone or discovery task runs, `Index` records, in
 one pass over the source bodies, every use of every expression and local (a
 lifted body may share an expression node between parents, and bodies may share
 nodes with each other, so a node keeps one list of uses per body), each body's

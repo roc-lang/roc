@@ -67,6 +67,9 @@ const Node = struct {
 const ChildKey = struct { parent: u32, call: Lifted.ExprId };
 
 /// The inlined calls of every lowered procedure that lead to a crossing call.
+/// Functions are named by the procedure they lower to
+/// (`Instances.Table.specFnProcedure`), since lowering keeps one spec function
+/// for all those that lower alike.
 pub const Contexts = struct {
     nodes: std.ArrayList(Node) = .empty,
     children: std.AutoHashMapUnmanaged(ChildKey, u32) = .empty,
@@ -239,8 +242,9 @@ const Explorer = struct {
         return self.solved.instances.specFnSource(fn_id);
     }
 
-    /// Explore `fn_id` as a lowered procedure, unless it already is one.
-    fn enter(self: *Explorer, fn_id: SpecFnId) Allocator.Error!void {
+    /// Explore the procedure `spec_fn` lowers to, unless it was entered before.
+    fn enter(self: *Explorer, spec_fn: SpecFnId) Allocator.Error!void {
+        const fn_id = self.solved.instances.specFnProcedure(spec_fn);
         const raw = @backingInt(fn_id);
         if (self.entered.isSet(raw)) return;
         self.entered.set(raw);
@@ -308,7 +312,7 @@ const Explorer = struct {
         const program = &self.solved.lifted;
         const call = program.getExpr(call_expr).data.call_proc;
         const callee = Lifted.localDirectCallee(call) orelse Common.invariant("a recorded direct call named no local callee");
-        const fn_id = self.solved.instances.specFn(callee, Instances.referenceEnv(self.solved, call_expr, callee, env));
+        const fn_id = self.solved.instances.specFnProcedure(self.solved.instances.specFn(callee, Instances.referenceEnv(self.solved, call_expr, callee, env)));
         const body = switch (program.getFn(callee).body) {
             .roc => |body| body,
             .hosted => return,

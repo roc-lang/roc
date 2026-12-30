@@ -2735,6 +2735,125 @@ test "an argument the callee returns meets the caller's match" {
     try std.testing.expect(try session.argumentCrosses(seed.oracle(), .every, caller, &.{}, call, identity, .{ .kind = .arg, .index = 0 }));
 }
 
+test "only a match on the path to a callable counts in the callable scope" {
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
+    defer t.deinit();
+    const func_ty = try t.program.types.add(.{ .func = .{ .args = .empty(), .ret = t.ty } });
+    var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+
+    // plain(x) = match x { A => {}, _ => {} }
+    const x = try t.local();
+    const plain = try t.function(&.{x}, &.{}, try t.matchOne(try t.ref(x), try t.tagPat("A", &.{}), try t.unit()));
+
+    // selects(x) = match x { A => f, _ => f }, whose value is a function.
+    const y = try t.local();
+    const step = try t.function(&.{}, &.{}, try t.unit());
+    const step_ref = try t.program.addExpr(.{ .ty = func_ty, .data = .{ .fn_ref = .{ .fn_id = step } } });
+    const chosen = try t.program.addExpr(.{ .ty = func_ty, .data = .{ .match_ = .{
+        .scrutinee = try t.ref(y),
+        .branches = try t.program.addBranchSpan(&.{
+            .{ .pat = try t.tagPat("A", &.{}), .body = step_ref },
+            .{ .pat = try t.wildcard(), .body = step_ref },
+        }),
+    } } });
+    const selects = try t.function(&.{y}, &.{}, chosen);
+
+    // through(x) = selects(match x { A => B, _ => {} }): the first match
+    // selects the tag the second selects a function by.
+    const z = try t.local();
+    const through = try t.function(&.{z}, &.{}, try t.call(selects, &.{
+        try t.matchOne(try t.ref(z), try t.tagPat("A", &.{}), try t.tag("B", &.{})),
+    }));
+
+    // stops(x) = plain(match x { A => B, _ => {} })
+    const w = try t.local();
+    const stops = try t.function(&.{w}, &.{}, try t.call(plain, &.{
+        try t.matchOne(try t.ref(w), try t.tagPat("A", &.{}), try t.tag("B", &.{})),
+    }));
+
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+    const slot: Slot = .{ .kind = .arg, .index = 0 };
+    for ([_]Ast.FnId{ plain, selects, through, stops }) |callee| {
+        try std.testing.expect(try session.calleeConsumes(seed.oracle(), .every, callee, slot));
+    }
+    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .callable, plain, slot));
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .callable, selects, slot));
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .callable, through, slot));
+    try std.testing.expect(!try session.calleeConsumes(seed.oracle(), .callable, stops, slot));
+}
+
+test "a type holds a callable wherever a function lies in it, through recursion" {
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
+    defer t.deinit();
+    const types = &t.program.types;
+    const func_ty = try types.add(.{ .func = .{ .args = .empty(), .ret = t.ty } });
+    const list_of_unit = try types.add(.{ .list = t.ty });
+    const list_of_func = try types.add(.{ .list = func_ty });
+    // A type that holds itself, and no function.
+    const slot = try types.beginRecursive();
+    const cycle = slot.ty;
+    const cycle_list = try types.add(.{ .list = cycle });
+    types.finishRecursive(slot, .{ .box = cycle_list });
+
+    const index = try Index.build(gpa, &t.program, &.{});
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+    for (0..2) |_| {
+        try std.testing.expect(!try session.typeHoldsCallable(t.ty));
+        try std.testing.expect(!try session.typeHoldsCallable(list_of_unit));
+        try std.testing.expect(!try session.typeHoldsCallable(cycle));
+        try std.testing.expect(!try session.typeHoldsCallable(cycle_list));
+        try std.testing.expect(try session.typeHoldsCallable(func_ty));
+        try std.testing.expect(try session.typeHoldsCallable(list_of_func));
+    }
+
+    const x = try t.local();
+    const free = try t.function(&.{x}, &.{}, try t.ref(x));
+    try std.testing.expect(try session.signatureIsCallableFree(free));
+    const f = try t.program.addLocal(t.symbol(), func_ty);
+    const takes = try t.program.addFn(.{
+        .shapes = t.program.finishFnShapes(.{}),
+        .symbol = t.symbol(),
+        .args = try t.program.addTypedLocalSpan(&.{.{ .local = f, .ty = func_ty }}),
+        .captures = .empty(),
+        .body = .{ .roc = try t.unit() },
+        .ret = t.ty,
+    });
+    try std.testing.expect(!try session.signatureIsCallableFree(takes));
+}
+
+test "an index built on demand answers as a whole index does, and holds only the bodies read" {
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
+    defer t.deinit();
+    // inner(x) = match x { A => {}, _ => {} }; outer(y) = inner(y)
+    const x = try t.local();
+    const inner = try t.function(&.{x}, &.{}, try t.matchOne(try t.ref(x), try t.tagPat("A", &.{}), try t.unit()));
+    const y = try t.local();
+    const outer = try t.function(&.{y}, &.{}, try t.call(inner, &.{try t.ref(y)}));
+    const z = try t.local();
+    const unread = try t.function(&.{z}, &.{}, try t.call(outer, &.{try t.ref(z)}));
+
+    const index = try Index.initOnDemand(gpa, &t.program, &.{ 0, 1, 2 });
+    defer index.deinit();
+    var session = try Session.initOnDemand(gpa, index, &t.program);
+    defer session.deinit();
+    var seed: TestSeed = .{ .known_paths = &.{.{ .steps = &.{}, .kinds = tag_kinds }} };
+    try std.testing.expect(try session.calleeConsumes(seed.oracle(), .every, outer, .{ .kind = .arg, .index = 0 }));
+    try std.testing.expect(index.on_demand.?.isSet(@backingInt(inner)));
+    try std.testing.expect(index.on_demand.?.isSet(@backingInt(outer)));
+    try std.testing.expect(!index.on_demand.?.isSet(@backingInt(unread)));
+    try std.testing.expect(try testConsumes(&t, &seed, outer));
+}
+
 test "a deep recursive walk over a wide recursive type follows only known structure" {
     // A checker over a union of many variants, each holding a record of
     // further nodes, the shape of a parser's syntax tree: a type with

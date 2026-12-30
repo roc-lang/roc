@@ -18036,3 +18036,203 @@ test "List.keep_if over a unique seamless slice keeps its list_owned_unique quer
     try std.testing.expect(check_free >= 1);
     try std.testing.expectEqual(@as(usize, 0), checked);
 }
+
+/// Statement totals over the procedures reached from `main` that a program's
+/// optimized form must not exceed. A program keeps its shape whichever stage
+/// inlines its calls: SpecConstr, which inlines the calls a callable depends
+/// on, or solved inline analysis, which inlines every other one.
+const ShapeLimits = struct {
+    /// Tag values built. A known tag that meets its `match` builds none.
+    tags: usize,
+    /// Record and tuple values built.
+    structs: usize,
+    /// Calls between procedures.
+    calls: usize,
+    /// Reference counts taken.
+    increfs: usize = 0,
+};
+
+fn expectShapeWithin(source: []const u8, limits: ShapeLimits) TestError!void {
+    const allocator = std.testing.allocator;
+    var lowered_source = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+        .prove_ranges = true,
+        .list_in_place_map = true,
+    });
+    defer lowered_source.deinit(allocator);
+    const lowered = &lowered_source.lowered;
+    const found: ShapeLimits = .{
+        .tags = try reachableProcShapeFieldTotal(allocator, lowered, "tag_assign_count") +
+            try reachableProcShapeFieldTotal(allocator, lowered, "store_tag_count"),
+        .structs = try reachableProcShapeFieldTotal(allocator, lowered, "struct_assign_count") +
+            try reachableProcShapeFieldTotal(allocator, lowered, "store_struct_count"),
+        .calls = try reachableProcShapeFieldTotal(allocator, lowered, "direct_call_count"),
+        .increfs = try reachableProcShapeFieldTotal(allocator, lowered, "incref_count"),
+    };
+    errdefer std.debug.print("found {any}, limits {any}\n", .{ found, limits });
+    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, lowered, "erased_call_count"));
+    try std.testing.expect(found.tags <= limits.tags);
+    try std.testing.expect(found.structs <= limits.structs);
+    try std.testing.expect(found.calls <= limits.calls);
+    try std.testing.expect(found.increfs <= limits.increfs);
+}
+
+test "optimized shape: an iterator pipeline fuses into loops over scalars" {
+    try expectShapeWithin(
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    t = (0.U64..<n).iter().map(|x| x.times_wrap(3)).keep_if(|x| x % 5 != 0).fold(0.U64, |a, b| a.plus_wrap(b))
+        \\    (0.U64..<n).iter().map(|x| x.bitwise_xor(9)).fold(t, |a, b| a.plus_wrap(b))
+        \\}
+    , .{ .tags = 0, .structs = 0, .calls = 0 });
+}
+
+test "optimized shape: a stream pipeline fuses into a loop over scalars" {
+    try expectShapeWithin(
+        \\main : U64 => U64
+        \\main = |n| {
+        \\    Stream.custom(n, Err(Unknown), |left| if left == 0 Err(NoMore) else Ok((left, left - 1)))
+        \\        .map(|x| x.times_wrap(3))
+        \\        .fold!(0.U64, |acc, x| acc.plus_wrap(x))
+        \\}
+    , .{ .tags = 0, .structs = 0, .calls = 0 });
+}
+
+test "optimized shape: the tuple a loop returns is read apart by each caller" {
+    try expectShapeWithin(
+        \\min_max : List(U64) -> (U64, U64)
+        \\min_max = |l| {
+        \\    var $lo = 18446744073709551615
+        \\    var $hi = 0
+        \\    for x in l {
+        \\        if x < $lo { $lo = x }
+        \\        if x > $hi { $hi = x }
+        \\    }
+        \\    ($lo, $hi)
+        \\}
+        \\
+        \\main : List(U64), U64 -> U64
+        \\main = |l, r| {
+        \\    (lo, hi) = min_max(l)
+        \\    (lo2, _) = min_max(l.drop_first(r % 7))
+        \\    lo.plus_wrap(hi).plus_wrap(lo2)
+        \\}
+    , .{ .tags = 0, .structs = 1, .calls = 2, .increfs = 1 });
+}
+
+test "optimized shape: record-threading recursion runs on the record's fields" {
+    try expectShapeWithin(
+        \\State : { list : List(U64), pos : U64, sum : U64 }
+        \\
+        \\next : State -> Try((State, U64), [Done])
+        \\next = |s| match List.get(s.list, s.pos) {
+        \\    Ok(x) => Ok(({ ..s, pos: s.pos + 1, sum: s.sum.plus_wrap(x) }, x))
+        \\    Err(_) => Err(Done)
+        \\}
+        \\
+        \\drain : State, U64 -> U64
+        \\drain = |s, acc| match next(s) {
+        \\    Ok((s2, x)) => match next(s2) {
+        \\        Ok((s3, y)) => drain(s3, acc.plus_wrap(x.times_wrap(y)))
+        \\        Err(Done) => acc.plus_wrap(x)
+        \\    }
+        \\    Err(Done) => acc.plus_wrap(s.sum)
+        \\}
+        \\
+        \\main : List(U64), U64 -> U64
+        \\main = |l, r| drain({ list: l, pos: 0, sum: r }, r)
+    , .{ .tags = 0, .structs = 2, .calls = 1 });
+}
+
+test "optimized shape: a tag argument known at each call selects the callee's arm there" {
+    try expectShapeWithin(
+        \\Op : [Add, Sub, Mul(U64), Mix(U64, U64)]
+        \\
+        \\apply : Op, U64, U64 -> U64
+        \\apply = |op, a, b| match op {
+        \\    Add => a.plus_wrap(b)
+        \\    Sub => a.minus_wrap(b)
+        \\    Mul(k) => a.times_wrap(b).plus_wrap(k)
+        \\    Mix(k, m) => a.bitwise_xor(b.times_wrap(k)).plus_wrap(m)
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    var $acc = 1
+        \\    var $i = 0
+        \\    while $i < n {
+        \\        $acc = apply(Add, $acc, $i)
+        \\        $acc = apply(Mul(3), $acc, 31)
+        \\        $acc = apply(Sub, $acc, $i)
+        \\        $acc = apply(Mix($i, 5), $acc, 17)
+        \\        $i = $i + 1
+        \\    }
+        \\    $acc
+        \\}
+    , .{ .tags = 0, .structs = 0, .calls = 0 });
+}
+
+test "optimized shape: a Try returned to a match at several calls is never built" {
+    try expectShapeWithin(
+        \\checked : U64, U64 -> Try(U64, [Overflow, Odd])
+        \\checked = |a, b| {
+        \\    d = a.plus_wrap(b).bitwise_xor(b.shr_zf_wrap(3))
+        \\    if d % 1021 == 0 {
+        \\        Err(Overflow)
+        \\    } else if d % 509 == 0 {
+        \\        Err(Odd)
+        \\    } else {
+        \\        Ok(d)
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    var $acc = 1
+        \\    var $i = 0
+        \\    while $i < n {
+        \\        $acc = match checked($acc, $i) {
+        \\            Ok(v) => v
+        \\            Err(Overflow) => $i
+        \\            Err(Odd) => 7
+        \\        }
+        \\        $acc = match checked($i, $acc) {
+        \\            Ok(v) => v.plus_wrap(1)
+        \\            Err(_) => 3
+        \\        }
+        \\        $i = $i + 1
+        \\    }
+        \\    $acc
+        \\}
+    , .{ .tags = 0, .structs = 0, .calls = 2 });
+}
+
+test "optimized shape: a list updated through Try-returning helpers is never shared" {
+    // Each `set` is given the only reference to its list, so it writes in
+    // place. A call kept between the update and its default would hold the
+    // list across the `set`.
+    try expectShapeWithin(
+        \\put : List(U64), U64, U64 -> List(U64)
+        \\put = |l, i, x| List.set(l, i, x) ?? l
+        \\
+        \\Pair : { a : List(U64), b : List(U64) }
+        \\
+        \\step : Pair, U64 -> Try(Pair, [Failed])
+        \\step = |p, i| {
+        \\    a1 = match List.set(p.a, i % 64, i) { Ok(x) => x, Err(_) => List.with_capacity(2) }
+        \\    Ok({ a: a1, b: put(p.b, i % 64, i + 2) })
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    var $p = { a: List.repeat(n, 64), b: List.repeat(n, 64) }
+        \\    var $i = 0
+        \\    while $i < n {
+        \\        $p = step($p, $i) ?? { a: [0], b: [0] }
+        \\        $p = step($p, $i + 7) ?? { a: [0], b: [0] }
+        \\        $i = $i + 1
+        \\    }
+        \\    $p.a.len() + $p.b.len()
+        \\}
+    , .{ .tags = 0, .structs = 8, .calls = 8 });
+}
