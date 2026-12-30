@@ -16012,6 +16012,7 @@ test "Boxy object record reservation OOM releases the transferred unit" {
             .rc_ret_lenders = 0,
             .rc_read_only_params = 0,
             .rc_checked_params = 0,
+            .rc_ret_shares_params = 0,
             .rc_ret_unique_fields = 0,
             .rc_ret_borrowed = false,
             .rc_ret_unique = false,

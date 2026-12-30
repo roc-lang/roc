@@ -407,6 +407,9 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanStep.pre_release_extra` (`releaseTailCallerFrame`): owned state
     /// of a frame that a tail call replaces.
     tail_call_frame,
+    /// `ArcPlanStep.pre_release_extra` (`releaseLendersBeforeCall`): a value
+    /// that dies at a call whose retained argument was borrowed from it.
+    lender_before_call,
     /// The allocation a consuming dead-lender read takes its result out of:
     /// the box of a consuming unbox, the reuse argument of a consuming
     /// capture load.
@@ -2203,7 +2206,7 @@ pub const LirProcSpec = struct {
     /// sites.
     rc_borrowed_params: u64 = 0,
     rc_ret_borrowed: bool = false,
-    rc_ret_lenders: u64 = 0,
+    rc_ret_lenders: u16 = 0,
     /// The uniqueness facts ARC solved for a base proc, which its callers'
     /// uniqueness inference reads: borrowed positions the body only reads,
     /// a return (or returned fields) whose allocation has count 1, and the
@@ -2220,6 +2223,13 @@ pub const LirProcSpec = struct {
     /// carries the mask so callers of a cached proc detach as they would
     /// against its body.
     rc_checked_params: u16 = 0,
+    /// The argument positions whose contents an owned result of an exported
+    /// procedure may hold a unit retained out of
+    /// (`arc_sig.RcSig.ret_shares_params`). A caller that updates the result
+    /// in place releases such an argument first; an object-cache entry
+    /// carries the mask so callers of a cached proc release it as they would
+    /// against its body.
+    rc_ret_shares_params: u16 = 0,
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),

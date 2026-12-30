@@ -135,7 +135,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v99: `str_from_parts_borrowed` renumbers later LowLevel ops.
 /// v100: the layout store's per-layout facts record demand holes beside
 ///      recursive cycles (`layout_facts`).
-pub const FORMAT_VERSION: u32 = 100;
+/// v101: a procedure records the arguments whose contents its owned result
+///      may share (`rc_ret_shares_params`).
+pub const FORMAT_VERSION: u32 = 101;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.

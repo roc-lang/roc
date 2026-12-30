@@ -378,8 +378,10 @@ pub const Dismantles = struct {
     /// the parameter itself, or a projection binding whose takes that
     /// parameter's owned override activates.
     owned_only_containers: collections.DenseMap(LIR.LocalId, Container),
-    /// Parameter positions whose owned variant activates an exact field take,
-    /// indexed directly by source procedure id.
+    /// Parameter positions whose owned variant activates an exact field take
+    /// or releases the parameter before an in-place update it would otherwise
+    /// force to copy (`arc_solve.EarlyReleaseSites`), indexed directly by
+    /// source procedure id.
     owned_only_param_benefits: []arc_sig.ParamMask,
     /// Bindings that hold a stored unit taken from their container: the
     /// owned targets of unconditional field takes, projected containers
@@ -5444,8 +5446,7 @@ fn computeInto(
         .views = .init(gpa),
     };
     errdefer result.deinit();
-    result.owned_only_param_benefits = try result.arena.allocator().alloc(arc_sig.ParamMask, store.procSpecCount());
-    @memset(result.owned_only_param_benefits, 0);
+    result.owned_only_param_benefits = try result.arena.allocator().dupe(arc_sig.ParamMask, solution.early_releases.params);
     result.take_bindings = try result.arena.allocator().alloc(bool, store.localCount());
     @memset(result.take_bindings, false);
     result.owned_only_binding_roots = try SparseIndexColumn.init(gpa, store.localCount());
@@ -5866,13 +5867,15 @@ fn computeInto(
     // A direct call passing a parameter's place to a callee position:
     // `source` is the parameter's benefit key, `root` the parameter, and
     // `whole` whether the argument is the parameter's own value rather than
-    // a projection of it.
+    // a projection of it, and `released` whether the argument's contents came
+    // out of a parameter that the call and what follows it never read.
     const BenefitEdge = struct {
         source: u32,
         root: u32,
         call: LIR.CFStmtId,
         position: u8,
         whole: bool,
+        released: bool = false,
     };
     var benefit_edges: collections.SortedGroups(BenefitEdge) = .{};
     var edge_last_uses = std.AutoHashMapUnmanaged(CallArg, bool).empty;
@@ -5952,7 +5955,7 @@ fn computeInto(
                 path_takes.retractSettlements();
                 for (component_place_keys.items) |key| _ = places.remove(key);
                 for (scc_procs) |proc_index| {
-                    result.owned_only_param_benefits[proc_index] = 0;
+                    result.owned_only_param_benefits[proc_index] = solution.early_releases.params[proc_index];
                     component_totals[proc_index] = 0;
                 }
             }
@@ -7232,6 +7235,23 @@ fn computeInto(
                         .whole = if (place_origin) |origin| !origin.projected else true,
                     });
                 }
+                // An argument read out of a parameter any other way (an item
+                // of a list, a call's result) reaches the callee as the only
+                // holder of its contents once the caller, owning the
+                // parameter, releases it ahead of the call.
+                for (solution.early_releases.callsAt(@fromBackingInt(call_index))) |site| {
+                    if (solution.isPinnedProc(@fromBackingInt(site.proc))) continue;
+                    const target_key: u32 = @intCast(@backingInt(call.proc) * arc_sig.tracked_param_count + site.position);
+                    const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(site.proc)).args);
+                    try benefit_edges.add(gpa, target_key, .{
+                        .source = @intCast(site.proc * arc_sig.tracked_param_count + site.param),
+                        .root = @backingInt(GuardedList.at(params, site.param)),
+                        .call = @fromBackingInt(call_index),
+                        .position = site.position,
+                        .whole = false,
+                        .released = true,
+                    });
+                }
             }
             benefit_edges.finish();
             var benefit_runs = benefit_edges.runs();
@@ -7270,7 +7290,7 @@ fn computeInto(
                     const source_proc_index = source_key / arc_sig.tracked_param_count;
                     const source_bit = arc_sig.paramBit(source_key % arc_sig.tracked_param_count).?;
                     if ((result.owned_only_param_benefits[source_proc_index] & source_bit) != 0) continue;
-                    if (!try edgeIsLastUse(&edge_last_uses, gpa, store, solution, &result, rc_local, &forward_scratch, &places, edge, source_proc_index)) continue;
+                    if (!edge.released and !try edgeIsLastUse(&edge_last_uses, gpa, store, solution, &result, rc_local, &forward_scratch, &places, edge, source_proc_index)) continue;
                     result.owned_only_param_benefits[source_proc_index] |= source_bit;
                     try benefit_work.append(gpa, source_key);
                 }

@@ -1179,6 +1179,7 @@ fn recordProcedureFacts(store: *LirStore, layouts: *const layout_mod.Store, solu
         spec.rc_param_unread_slots = unread_slots;
         spec.rc_read_only_params = sig.read_only_params;
         spec.rc_checked_params = sig.checked_params;
+        spec.rc_ret_shares_params = sig.ret_shares_params;
         spec.rc_ret_unique = sig.ret_unique;
         spec.rc_ret_unique_fields = sig.ret_unique_fields;
         spec.rc_ret_conditions = conditions;
@@ -1359,6 +1360,7 @@ const ArcLaneScratch = struct {
     transfer_positions: std.ArrayList(u32) = .empty,
     retain_args: std.ArrayList(LIR.LocalId) = .empty,
     kept_retains: std.ArrayList(PreRetain) = .empty,
+    lender_releases: std.ArrayList(ReleaseDecision) = .empty,
     dismantle_temps: std.ArrayList(LIR.LocalId) = .empty,
     dyn_operands: std.ArrayList(LIR.LocalId) = .empty,
 
@@ -1375,6 +1377,7 @@ const ArcLaneScratch = struct {
         self.transfer_positions.deinit(self.allocator);
         self.retain_args.deinit(self.allocator);
         self.kept_retains.deinit(self.allocator);
+        self.lender_releases.deinit(self.allocator);
         self.dismantle_temps.deinit(self.allocator);
         self.dyn_operands.deinit(self.allocator);
     }
@@ -1385,6 +1388,7 @@ const ArcLaneScratch = struct {
         self.transfer_positions.clearRetainingCapacity();
         self.retain_args.clearRetainingCapacity();
         self.kept_retains.clearRetainingCapacity();
+        self.lender_releases.clearRetainingCapacity();
         self.dismantle_temps.clearRetainingCapacity();
         self.dyn_operands.clearRetainingCapacity();
     }
@@ -2129,6 +2133,7 @@ const VariantTable = struct {
             .tail_carry = source_spec.tail_carry,
             .rc_read_only_params = source_spec.rc_read_only_params,
             .rc_checked_params = source_spec.rc_checked_params,
+            .rc_ret_shares_params = source_spec.rc_ret_shares_params,
             .rc_ret_unique = source_spec.rc_ret_unique,
             .rc_ret_unique_fields = source_spec.rc_ret_unique_fields,
             .rc_ret_conditions = source_spec.rc_ret_conditions,
@@ -2450,7 +2455,7 @@ const ArcPlanStep = struct {
     pre_release: ?ReleaseDecision = null,
     pre_release_extra: PlanSpan = .{},
     /// Why `pre_release_extra` was filled: the tail-call frame release of an
-    /// `assign_call`. Set by the planner that fills the list.
+    /// `assign_call`, or the dying lenders of the arguments it retains. Set by the planner that fills the list.
     pre_release_extra_reason: collections.OptionalEnum(LIR.RcReason) = .none,
     pre_retain: PlanSpan = .{},
     retain_assign_ref_target: bool = true,
@@ -2766,6 +2771,7 @@ const Inserter = struct {
     transfer_position_scratch: *std.ArrayList(u32) = undefined,
     retain_arg_scratch: *std.ArrayList(LIR.LocalId) = undefined,
     kept_retain_scratch: *std.ArrayList(PreRetain) = undefined,
+    lender_release_scratch: *std.ArrayList(ReleaseDecision) = undefined,
     dyn_operand_scratch: *std.ArrayList(LIR.LocalId) = undefined,
     lane_allocator: Allocator = undefined,
     /// Storage that dies when the current ARC task callback returns.
@@ -2776,6 +2782,9 @@ const Inserter = struct {
         /// Whole-move arguments: each passes the caller's unit to the callee,
         /// and the caller raises only the fields it reads after the call.
         kept_retains: []const PreRetain = &.{},
+        /// The dying lenders of retained arguments, released before the call
+        /// (`releaseLendersBeforeCall`).
+        lender_releases: []const ReleaseDecision = &.{},
         /// Ownership vector the call site demands; differs from the callee's
         /// solved signature only when borrowed positions upgrade to moves.
         demanded: arc_sig.RcSig = arc_sig.RcSig.all_owned,
@@ -2818,6 +2827,7 @@ const Inserter = struct {
         self.transfer_position_scratch = &env.lane.transfer_positions;
         self.retain_arg_scratch = &env.lane.retain_args;
         self.kept_retain_scratch = &env.lane.kept_retains;
+        self.lender_release_scratch = &env.lane.lender_releases;
         self.dyn_operand_scratch = &env.lane.dyn_operands;
         self.dismantle_temps = &env.lane.dismantle_temps;
         self.lane_allocator = env.lane.allocator;
@@ -3883,6 +3893,10 @@ const Inserter = struct {
                         else
                             fact.frame_call;
                     } else {
+                        if (transfer.args.lender_releases.len != 0) {
+                            try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, transfer.args.lender_releases);
+                            step.pre_release_extra_reason = .some(.lender_before_call);
+                        }
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign.target, transfer.args.demanded.ret_mode, assign.next, self.death_scratch);
                         try self.postStmtDeaths(&segment.owned, &.{}, assign.args, assign.next, self.death_scratch);
                         try self.copyDeathScratchToStep(step, &segment.owned);
@@ -7638,6 +7652,30 @@ const Inserter = struct {
         };
     }
 
+    /// Releases, before a call, each lender of the borrowed argument at
+    /// `position` that has no use after the call. The caller retains the
+    /// argument for the callee ahead of these releases, so a lender that held
+    /// the argument's only other unit leaves the callee the sole owner, and
+    /// the callee's uniqueness checks update the argument in place. Another
+    /// operand living in a lender's place keeps the lender through the call,
+    /// and so does a dynamic view, whose bytes are in its lender's storage.
+    /// Returns whether a lender was released.
+    fn releaseLendersBeforeCall(
+        self: *Inserter,
+        owned: *OwnedSet,
+        span: LIR.LocalSpan,
+        position: usize,
+        local: LIR.LocalId,
+        next: LIR.CFStmtId,
+    ) ResourceError!bool {
+        if (!self.isBindingBorrowed(local)) return false;
+        if (self.store.localDyn(local)) |dyn| if (dyn.storage == .view) return false;
+        if (try self.groupSharesOtherOperand(span, position)) return false;
+        const released = self.lender_release_scratch.items.len;
+        try self.noteDeathIfUnused(owned, local, next, self.lender_release_scratch);
+        return self.lender_release_scratch.items.len != released;
+    }
+
     fn callArgOwnership(
         self: *Inserter,
         call_stmt: ?LIR.CFStmtId,
@@ -7652,6 +7690,7 @@ const Inserter = struct {
     ) ResourceError!CallArgOwnership {
         self.retain_arg_scratch.clearRetainingCapacity();
         self.kept_retain_scratch.clearRetainingCapacity();
+        self.lender_release_scratch.clearRetainingCapacity();
         var demanded = callee_sig;
         const locals = self.store.getLocalSpan(span);
         // A call across emission units adapts to the callee's base signature,
@@ -7869,6 +7908,21 @@ const Inserter = struct {
                         }
                     }
                 }
+                // An argument borrowed from a value that dies at this call has
+                // no unit to move, but the owned variant still gets its only
+                // unit once the argument is retained and its lender released.
+                if (enables_field_take and !can_transfer and !requires_tail_transfer and tail_call == null and
+                    self.solution.updatesArgument(callee.?, position) and
+                    try self.releaseLendersBeforeCall(owned, span, position, local, next))
+                {
+                    demanded.borrowed_params &= ~bit;
+                    if (return_borrows_param) {
+                        demanded.ret_mode = .owned;
+                        demanded.ret_lenders = 0;
+                    }
+                    try self.retain_arg_scratch.append(self.lane_allocator, local);
+                    continue;
+                }
                 if (!can_transfer and !requires_tail_transfer) continue;
                 if (!return_borrows_param and !seeds_unique_param and !enables_field_take and !requires_tail_transfer) continue;
                 demanded.borrowed_params &= ~bit;
@@ -7964,6 +8018,9 @@ const Inserter = struct {
                 if (kept) |retain| {
                     try self.kept_retain_scratch.append(self.lane_allocator, retain);
                 } else {
+                    if (callee != null and tail_call == null and receipt == null) {
+                        _ = try self.releaseLendersBeforeCall(owned, span, position, local, next);
+                    }
                     try self.retain_arg_scratch.append(self.lane_allocator, local);
                 }
             }
@@ -7976,6 +8033,7 @@ const Inserter = struct {
         return .{
             .retain_args = self.retain_arg_scratch.items,
             .kept_retains = self.kept_retain_scratch.items,
+            .lender_releases = self.lender_release_scratch.items,
             .demanded = demanded,
         };
     }
@@ -10343,7 +10401,7 @@ test "RC exported field-take convention preserves a borrowed result lender" {
     const emitted = f.store.getProcSpecImmediate(proc);
     try testing.expectEqual(@as(u64, 1), emitted.rc_borrowed_params);
     try testing.expect(emitted.rc_ret_borrowed);
-    try testing.expectEqual(@as(u64, 1), emitted.rc_ret_lenders);
+    try testing.expectEqual(@as(u16, 1), emitted.rc_ret_lenders);
     try f.expectRc(field, 0, 0, 0);
 }
 

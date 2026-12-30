@@ -185,6 +185,12 @@ pub const RcSig = struct {
     /// position's bit. A caller holding a borrow of the argument across the
     /// call keeps the argument's count above 1 there, and the check copies.
     checked_params: ParamMask = 0,
+    /// For an owned return, bit i set means the returned value may hold a
+    /// unit retained out of what argument position i holds. A caller that
+    /// keeps the argument alive keeps that part of the result's count above
+    /// 1. Solved for exported procedures and where a caller updates the
+    /// result in place, and zero for any other.
+    ret_shares_params: ParamMask = 0,
     /// Bit i set means argument position i is treated as born-unique inside
     /// the proc body: the call site proved its dying argument unique, so
     /// runtime uniqueness checks that consume the parameter go check-free.
