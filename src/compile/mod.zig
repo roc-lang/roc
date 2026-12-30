@@ -504,12 +504,15 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14169_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14168_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14335_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14882_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14897_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14898_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14858_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14424_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_recursion_box_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14937_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14880_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14340_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14394_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14398_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14338_test.zig"));

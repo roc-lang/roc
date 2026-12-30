@@ -667,7 +667,7 @@ test "Monotype structural equality result probes remain graph-native" {
     const dispatch_equality = sourceSliceBetween(
         lower_source,
         "fn beginStructuralEqualityAtNode(",
-        "const StructuralBinaryOperands = struct",
+        "fn beginStructuralHashAtNode(",
     );
     try expectContains(dispatch_equality, "self.graph.functionNodes(callable_node)");
     try expectContains(dispatch_equality, "self.structuralDerivationOperandFromNode(fn_nodes.args[0])");
@@ -690,6 +690,20 @@ test "Monotype structural equality result probes remain graph-native" {
     try expectContains(direct_hash, "self.structuralHashOperandType(h)");
     try expectContains(direct_hash, "deferStructuralDerivationOperandsAtNode");
     try expectNotContains(direct_hash, "lowerExprType(");
+}
+
+test "Monotype derived map match remains graph-native" {
+    const lower_source = @embedFile("monotype/lower.zig");
+    const map_source = sourceSliceBetween(
+        lower_source,
+        "fn lowerStructuralMapAtNode(",
+        "fn lowerStructuralParser(",
+    );
+    try expectContains(map_source, "self.graph.functionNodes(callable_node)");
+    try expectContains(map_source, "self.graph.tagRowNodes(input_node)");
+    try expectContains(map_source, "self.addConstructorPatAtNode(input_node");
+    try expectNotContains(map_source, "resolvedTypeViewForNode");
+    try expectNotContains(map_source, "activeTypeFromNode");
 }
 
 test "Monotype loop carries remain graph-native through headers and backedges" {
