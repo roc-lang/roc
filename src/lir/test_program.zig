@@ -179,10 +179,10 @@ pub fn declare(self: *TestProgram, args: []const LocalId, ret_layout: layout_mod
     }, .none);
 }
 
-/// Whether the frame of `proc` holds `local`.
-pub fn isInFrame(self: *const TestProgram, proc: LIR.LirProcSpecId, local: LocalId) bool {
-    const frame = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).frame_locals);
-    for (0..frame.len) |index| if (GuardedList.at(frame, index) == local) return true;
+/// Whether the frame of `proc_id` holds `wanted`.
+pub fn isInFrame(self: *const TestProgram, proc_id: LIR.LirProcSpecId, wanted: LocalId) bool {
+    const frame = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).frame_locals);
+    for (0..frame.len) |index| if (GuardedList.at(frame, index) == wanted) return true;
     return false;
 }
 

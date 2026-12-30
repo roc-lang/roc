@@ -2293,7 +2293,9 @@ fn appendLendingCalls(
 /// body of each join in `join_param_bodies` that lists it among its
 /// parameters. Its fields nothing
 /// observes from there on die there. A point after which nothing observes
-/// the container at all is its ordinary death and needs no site.
+/// the container at all is its ordinary death and needs no site, unless a
+/// view that holds some of its slots can still be read there, which keeps the
+/// container.
 fn collectFieldDeaths(
     gpa: Allocator,
     store: *const LirStore,
@@ -2306,6 +2308,7 @@ fn collectFieldDeaths(
     param_body: ?LIR.CFStmtId,
     join_param_bodies: ?*const JoinParamBodies,
     rc_mask: u64,
+    has_held_views: bool,
     sites: *std.ArrayList(FieldDeathSite),
 ) Error!void {
     if (param_body) |body| try appendBodyFieldDeath(gpa, future_fields, body, rc_mask, sites);
@@ -2313,7 +2316,7 @@ fn collectFieldDeaths(
         if (body_clone.linearNextOrNull(store.getCFStmtImmediate(def_stmt).*)) |next| {
             const later = future_fields.observed(next);
             const dead = rc_mask & ~later;
-            if (later != 0 and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = def_stmt, .edge = .after }, .mask = dead });
+            if ((later != 0 or has_held_views) and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = def_stmt, .edge = .after }, .mask = dead });
         }
     }
     var prologue_stmts = collections.DenseMap(LIR.CFStmtId, void).init(gpa);
@@ -2339,11 +2342,11 @@ fn collectFieldDeaths(
         const next = body_clone.linearNextOrNull(stmt) orelse continue;
         const later = future_fields.observed(next);
         const dead = rc_mask & ~later;
-        if (later == 0 or (dead & read.value_ptr.bit) == 0) continue;
+        if ((later == 0 and !has_held_views) or (dead & read.value_ptr.bit) == 0) continue;
         try sites.append(gpa, .{ .point = .{ .stmt = stmt_id, .edge = .after }, .mask = dead });
     }
     for (future_fields.nodes.items) |node| {
-        if (node.observed == 0) continue;
+        if (node.observed == 0 and !has_held_views) continue;
         const dead = rc_mask & ~node.observed;
         if (dead == 0) continue;
         for (future_fields.predecessorsOf(graph, node.stmt)) |edge| {
@@ -2428,7 +2431,7 @@ test "dynamic prologue tail defers field deaths past explicit-descriptor param t
     var sites: std.ArrayList(FieldDeathSite) = .empty;
     defer sites.deinit(gpa);
     // Bit 2 (field 1) and bit 4 (field 2) are RC; only bit 4 is read after the prologue.
-    try collectFieldDeaths(gpa, &store, &future, graph, record, &reads, frame_alloc, table_stmt, null, null, 2 | 4, &sites);
+    try collectFieldDeaths(gpa, &store, &future, graph, record, &reads, frame_alloc, table_stmt, null, null, 2 | 4, false, &sites);
     try std.testing.expectEqual(@as(usize, 1), sites.items.len);
     try std.testing.expectEqual(FieldDeathPoint{ .stmt = frame_alloc, .edge = .after }, sites.items[0].point);
     try std.testing.expectEqual(@as(u64, 2), sites.items[0].mask);
@@ -7063,11 +7066,13 @@ fn computeInto(
                     // view the solve declines is a borrowed view again, whose reads
                     // are this container's.
                     held_views.clearRetainingCapacity();
-                    for (candidate.reads.items, view_demand.items) |read, demanded| {
+                    var held_mask: u64 = 0;
+                    for (candidate.reads.items, view_demand.items, read_masks.items) |read, demanded, bit| {
                         if (!demanded) continue;
                         const target_index = @backingInt(read.target);
                         if (declined_takes.contains(target_index)) continue;
                         try held_views.put(gpa, target_index, {});
+                        held_mask |= bit;
                     }
                     deferred_takes.clearRetainingCapacity();
                     read_kinds.clearRetainingCapacity();
@@ -7392,6 +7397,7 @@ fn computeInto(
                     kept_death_mask = 0;
                     // A view holding its slots reads them itself, so its
                     // container's observations do not cover them.
+                    const dying_mask = rc_mask & ~held_mask;
                     // A projected container whose reads observe no unit has
                     // nothing to release early: taking its root's unit would
                     // only make its definition keep the root alive.
@@ -7402,7 +7408,7 @@ fn computeInto(
                         }
                         break :observes false;
                     };
-                    const wants_deaths = death_eligible and held_views.count() == 0 and
+                    const wants_deaths = death_eligible and dying_mask != 0 and
                         read_kinds.count() != 0 and observes_a_unit;
                     const solved_mask: u64 = solve: {
                         if (candidate_mask == 0 and move_sites.items.len == 0 and !wants_deaths) break :solve 0;
@@ -7492,11 +7498,11 @@ fn computeInto(
                                 null;
                             const param_body: ?LIR.CFStmtId = if (!is_join_param and candidate.def_count == 0 and prologue_after == null) spine_start else null;
                             const join_param_bodies: ?*const JoinParamBodies = if (is_join_param) &proc_join_param_bodies[owner] else null;
-                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, prologue_after, param_prologue_start, param_body, join_param_bodies, rc_mask, &death_sites);
+                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, prologue_after, param_prologue_start, param_body, join_param_bodies, dying_mask, held_mask != 0, &death_sites);
                             for (keeping_reads.items) |keeping| {
                                 const kind = read_kinds.get(keeping) orelse continue;
                                 const next = body_clone.linearNextOrNull(store.getCFStmtImmediate(keeping).*).?;
-                                kept_death_mask |= rc_mask & kind.bit & ~future_fields.observed(next);
+                                kept_death_mask |= dying_mask & kind.bit & ~future_fields.observed(next);
                             }
                         }
                         if (candidate_mask == 0 and moved_mask == 0) break :solve 0;
