@@ -1,4 +1,6 @@
-//! Regression tests for loop exit selection.
+//! Regression tests for how a loop hands its result to the code after it: the
+//! exits write the components the continuation reads, never an aggregate that
+//! is built at one side and taken apart at the other.
 
 const std = @import("std");
 const layout = @import("layout");
@@ -6,7 +8,7 @@ const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 const expectLowersToLir = harness.expectLowersToLir;
 
-test "selected loop exit carrying substituted local binder state lowers to LIR" {
+test "loop exit carrying substituted local binder state lowers to LIR" {
     try expectLowersToLir(
         \\walk_closure = |s, v| {
         \\    v_num = match U64.from_str(v) { Ok(n) => n, _ => 0 }
@@ -39,9 +41,11 @@ const ExitShape = struct {
 };
 
 var exit_shape: ExitShape = .{};
+/// Text only the procedure under test contains.
+var exit_shape_marker: []const u8 = "";
 
-/// Count the retains and struct constructions in the proc that writes the
-/// walked list.
+/// Count the retains and struct constructions in the procedure that contains
+/// `exit_shape_marker`.
 fn countExitShape(store: *const lir.LirStore, layouts: *const layout.Store) harness.LowerToLirHarnessError!void {
     exit_shape = .{};
     const gpa = std.testing.allocator;
@@ -51,7 +55,7 @@ fn countExitShape(store: *const lir.LirStore, layouts: *const layout.Store) harn
         var writer = std.Io.Writer.fixed(buf);
         try lir.DebugPrint.writeProc(gpa, store, layouts, @fromBackingInt(@intCast(@as(u32, @intCast(index)))), &writer);
         const text = writer.buffered();
-        if (std.mem.count(u8, text, "list_set") == 0) continue;
+        if (std.mem.count(u8, text, exit_shape_marker) == 0) continue;
         exit_shape = .{
             .found = true,
             .increfs = std.mem.count(u8, text, "incref "),
@@ -67,7 +71,7 @@ fn countExitShape(store: *const lir.LirStore, layouts: *const layout.Store) harn
 // over directly: built as a tuple and read back field by field, every read
 // would retain and release the list inside it on each pass of the outer loop.
 test "a loop left by break hands every variable its continuation reads to it directly" {
-    try harness.expectLirInspectionWithOptions(
+    try expectDirectExits("list_set",
         \\walk : List(U16), List(U32), U64 -> List(U32)
         \\walk = |xs0, out0, n| {
         \\    var $xs = xs0
@@ -104,11 +108,131 @@ test "a loop left by break hands every variable its continuation reads to it dir
         \\    echo!(Str.inspect(List.len(out)))
         \\    Ok({})
         \\}
-    ,
+    );
+}
+
+/// Lower `app_body` as `--opt=speed` does and require that the procedure
+/// containing `marker` neither builds a struct nor retains anything.
+fn expectDirectExits(marker: []const u8, app_body: []const u8) harness.LowerToLirHarnessError!void {
+    exit_shape_marker = marker;
+    try harness.expectLirInspectionWithOptions(
+        app_body,
         .{ .inline_mode = .wrappers, .prove_ranges = true },
         countExitShape,
     );
     try std.testing.expect(exit_shape.found);
     try std.testing.expectEqual(@as(usize, 0), exit_shape.structs);
     try std.testing.expectEqual(@as(usize, 0), exit_shape.increfs);
+}
+
+test "a fold's tuple result with a component bound and unread is delivered by field" {
+    try expectDirectExits("list_append",
+        \\collect : List(U64), U64 -> List(U64)
+        \\collect = |items, limit| {
+        \\    (kept, _steps) = List.fold_until(items, ([], 0.U64), |(out, n), item| {
+        \\        if n > limit Break((out, n)) else Continue((List.append(out, item + n), n + 1))
+        \\    })
+        \\    kept
+        \\}
+        \\
+        \\main! = |args| {
+        \\    out = collect(List.repeat(3, args.len()), args.len())
+        \\    echo!(Str.inspect(List.len(out)))
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "a fold's tuple result with a refcounted component ignored by `_` is delivered by field" {
+    try expectDirectExits("list_append",
+        \\collect : List(U64), U64 -> (List(U64), U64)
+        \\collect = |items, limit| {
+        \\    (kept, _, steps) = List.fold_until(items, ([], "start", 0.U64), |(out, tag, n), item| {
+        \\        if n > limit Break((out, "limit", n)) else Continue((List.append(out, item + n), tag, n + 1))
+        \\    })
+        \\    (kept, steps)
+        \\}
+        \\
+        \\main! = |args| {
+        \\    (out, steps) = collect(List.repeat(3, args.len()), args.len())
+        \\    echo!(Str.inspect(List.len(out) + steps))
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "a loop exit whose tuple comes from a function is delivered by field" {
+    try expectDirectExits("list_append",
+        \\finish : List(U64), U64 -> (List(U64), U64, Str)
+        \\finish = |xs, n| if n > 100 (xs, n, "big") else (List.append(xs, n), n + 1, "small")
+        \\
+        \\main! = |args| {
+        \\    (xs, _, tag) = List.fold_until(List.repeat(3.U64, args.len()), ([], 0, "start"), |(acc, n, label), x| {
+        \\        if n > 1000 Break(finish(acc, n)) else Continue((List.append(acc, x + n), n + 1, label))
+        \\    })
+        \\    echo!(Str.inspect(xs.len() + tag.count_utf8_bytes()))
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "a loop result of scalars is delivered by field" {
+    try expectDirectExits("list_get_unsafe",
+        \\scan : List(U8), U64 -> U64
+        \\scan = |bytes, start| {
+        \\    var $i = start
+        \\    var $h = 5381.U64
+        \\    while True {
+        \\        b = match bytes.get($i) {
+        \\            Ok(v) => v
+        \\            Err(_) => break
+        \\        }
+        \\        if b == 32 { break }
+        \\        $h = $h.times_wrap(33).plus_wrap(b.to_u64())
+        \\        $i = $i.plus_wrap(1)
+        \\    }
+        \\    $h.bitwise_xor($i)
+        \\}
+        \\
+        \\main! = |args| {
+        \\    echo!(Str.inspect(scan(List.repeat(97, args.len()), args.len())))
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "a fused stream left by break delivers its loop's variables by field" {
+    try expectDirectExits("list_append",
+        \\main! = |args| {
+        \\    var $out = List.with_capacity(8)
+        \\    var $last = 0.U64
+        \\    stream = args.iter().map(|arg| arg.count_utf8_bytes()).stream().map(|n| n + 1)
+        \\    for! n in stream {
+        \\        if n > 100 { break }
+        \\        $out = List.append($out, n)
+        \\        $last = n
+        \\    }
+        \\    echo!(Str.inspect(List.len($out) + $last))
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "recursion threading a record becomes a loop that carries the record by field" {
+    try expectDirectExits("list_append",
+        \\step : { xs : List(U64), i : U64, name : Str }, U64 -> { xs : List(U64), i : U64, name : Str }
+        \\step = |st, n| if st.i >= n st else step({ ..st, xs: List.append(st.xs, st.i), i: st.i + 1 }, n)
+        \\
+        \\main! = |args| {
+        \\    var $total = 0.U64
+        \\    var $k = 0.U64
+        \\    while $k < 3 {
+        \\        result = step({ xs: [], i: 0, name: "a" }, args.len())
+        \\        $total = $total + result.xs.len()
+        \\        $k = $k + 1
+        \\    }
+        \\    echo!(Str.inspect($total))
+        \\    Ok({})
+        \\}
+    );
 }
