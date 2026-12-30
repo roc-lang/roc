@@ -8,9 +8,11 @@ python3 ci/builtin_oracles.py --smoke listSortWideElements
 python3 ci/builtin_oracles.py --bench listSortWideElements
 ```
 
-The examples straddle the 32-item scratch-buffer and 132-item partition
-thresholds in `src/build/roc/Builtin.roc`. The tests also include empty,
-singleton, small merge and partition-tail lengths. The examples are encoded
+The examples straddle the 32-item scratch-buffer threshold
+(`sort_scratchless_len`) and the 16-item insertion-sort threshold
+(`sort_small_len`) in `src/build/roc/Builtin.roc`. They also include empty and
+singleton lists, and lengths on both sides of 96 and 132 items, which take
+several rounds of splitting. The examples are encoded
 and then decoded as runtime inputs. The property constructs slices, retained
 aliases and spare capacity after decoding.
 

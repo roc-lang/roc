@@ -3,8 +3,9 @@ import pf.Star
 import OraclePolicy
 
 SortProbe :: {}.{
-	# Straddle both strategy changes in Builtin.roc, including the first
-	# partitioned length. Repeated keys cross run boundaries.
+	# Straddle the insertion-sort and scratch-buffer thresholds in Builtin.roc,
+	# and include lengths that are split several times. Repeated keys cross run
+	# boundaries.
 	lengths : List(U64)
 	lengths = [0, 1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 95, 96, 97, 131, 132, 133, 257]
 
