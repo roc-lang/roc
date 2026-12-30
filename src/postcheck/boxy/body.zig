@@ -1008,6 +1008,9 @@ pub const Builder = struct {
     /// call among them may receive the procedure's reuse allocation
     /// (`handOnReuse`).
     result_exprs: collections.DenseMapUnmanaged(ExprId, void) = .empty,
+    /// The direct calls a match being lowered reads at the callee's own
+    /// result type (`matchCallDirectly`).
+    matched_calls: collections.DenseMapUnmanaged(ExprId, MatchedCall) = .empty,
     /// Set by a call task whose expression is in `result_exprs`, for the
     /// call it finishes next.
     hand_on_armed: bool = false,
@@ -1285,6 +1288,7 @@ pub const Builder = struct {
         self.value_destinations.deinit(self.allocator);
         self.tail_exprs.deinit(self.allocator);
         self.result_exprs.deinit(self.allocator);
+        self.matched_calls.deinit(self.allocator);
         self.step_slot_exprs.deinit(self.allocator);
         self.reuse_at_joins.deinit(self.allocator);
         self.tail_calls.deinit();
@@ -5219,7 +5223,7 @@ pub const Builder = struct {
                     return try self.push(.{ .expr = match.cond });
                 }
                 try self.push(.{ .match_start = .{ .expr = expr_id, .binders = try self.boundBinders(try self.bodies().stateMergeBinders(expr_id)) } });
-                try self.push(.{ .expr = match.cond });
+                try self.push(if (try self.matchCallDirectly(expr_id, match)) .{ .own_expr = match.cond } else .{ .expr = match.cond });
             },
             .binop => |binop| switch (binop.op) {
                 .@"and", .@"or" => try self.lowerShortCircuit(binop.op == .@"and", binop.lhs, binop.rhs),
@@ -5539,7 +5543,7 @@ pub const Builder = struct {
         };
         const try_ty = try self.program.converter().nominalAt(self.module, ret, &.{ result_ty, try self.convert(row) });
         try self.push(.{ .finish_literal_conversion = .{ .node = node, .kind = kind, .try_ty = try_ty, .result = result_ty } });
-        try self.lowerDispatchAt(plan_id, try_ty, false);
+        try self.lowerDispatchAt(plan_id, try_ty, null);
     }
 
     /// Pop a literal conversion's `Try` result: push its `Ok` payload at
@@ -8429,7 +8433,7 @@ pub const Builder = struct {
                 .params = try self.program.arena.allocator().dupe(TypeId, params),
                 .arg_types = arg_types,
                 .ret = ret,
-                .result = try self.exprType(expr_id),
+                .result = try self.callResultType(expr_id, ret, try self.exprType(expr_id)),
                 .hand_on = self.result_exprs.contains(expr_id),
                 .step_slot = self.step_slot_exprs.contains(expr_id),
             } });
@@ -8488,7 +8492,7 @@ pub const Builder = struct {
             .params = params,
             .arg_types = &.{},
             .ret = function.ret,
-            .result = try self.exprType(expr_id),
+            .result = try self.callResultType(expr_id, function.ret, try self.exprType(expr_id)),
             .hand_on = self.result_exprs.contains(expr_id),
             .step_slot = self.step_slot_exprs.contains(expr_id),
         } });
@@ -9378,7 +9382,7 @@ pub const Builder = struct {
             .bound = instance.bound,
             .arg_types = arg_types,
             .ret = instance.ret,
-            .result = try self.exprType(expr_id),
+            .result = try self.callResultType(expr_id, instance.ret, try self.exprType(expr_id)),
             .hand_on = top_level and self.result_exprs.contains(expr_id),
             .step_slot = top_level and self.step_slot_exprs.contains(expr_id),
         } });
@@ -11416,7 +11420,7 @@ pub const Builder = struct {
     }
 
     pub fn lowerDispatch(self: *Builder, expr_id: ExprId, plan_id: static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
-        try self.lowerDispatchAt(plan_id, try self.exprType(expr_id), self.step_slot_exprs.contains(expr_id));
+        try self.lowerDispatchAt(plan_id, try self.exprType(expr_id), expr_id);
     }
 
     /// The equality test of a custom literal pattern: its `is_eq` dispatch
@@ -11425,7 +11429,7 @@ pub const Builder = struct {
     fn lowerLiteralPatternGuard(self: *Builder, pattern: PatternId) Allocator.Error!void {
         const guard = self.bodies().literalPatternGuard(pattern) orelse invariant("a literal guard was asked of a pattern compared directly");
         self.region = self.nodeRegion(@backingInt(pattern));
-        try self.lowerDispatchAt(guard.equality_plan orelse invariant("a custom literal pattern had no checked equality plan"), try self.convert(guard.equality_ty), false);
+        try self.lowerDispatchAt(guard.equality_plan orelse invariant("a custom literal pattern had no checked equality plan"), try self.convert(guard.equality_ty), null);
     }
 
     /// The value of a custom literal pattern's guard operand where no
@@ -11465,9 +11469,13 @@ pub const Builder = struct {
         };
     }
 
-    /// `step_slot` marks the call producing a loop's iterable that is itself
-    /// its iterator (`step_slot_exprs`).
-    pub fn lowerDispatchAt(self: *Builder, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId, step_slot: bool) Allocator.Error!void {
+    /// Lower the dispatch `plan_id`, whose value is of `result_ty`. `expr` is
+    /// the call expression it is, if any: one producing a loop's iterable
+    /// that is itself its iterator receives the loop's step slot
+    /// (`step_slot_exprs`), and one a match switches on directly gives its
+    /// callee's own result (`callResultType`).
+    pub fn lowerDispatchAt(self: *Builder, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId, expr: ?ExprId) Allocator.Error!void {
+        const step_slot = if (expr) |call| self.step_slot_exprs.contains(call) else false;
         const table = self.view.view.static_dispatch_plans;
         const call_plan = self.dispatchPlan(plan_id);
         const operands = call_plan.argsSlice(table);
@@ -11541,7 +11549,7 @@ pub const Builder = struct {
                         try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
                     },
                 }
-                try self.push(.{ .finish_call = .{ .callee = callee, .hidden = instance.hidden, .bound = instance.bound, .arg_types = try self.program.arena.allocator().dupe(TypeId, operand_types), .ret = instance.ret, .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty, .step_slot = step_slot } });
+                try self.push(.{ .finish_call = .{ .callee = callee, .hidden = instance.hidden, .bound = instance.bound, .arg_types = try self.program.arena.allocator().dupe(TypeId, operand_types), .ret = instance.ret, .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else if (expr) |call| try self.callResultType(call, instance.ret, result_ty) else result_ty, .step_slot = step_slot } });
                 var index = operands.len;
                 while (index > 0) {
                     index -= 1;
@@ -12635,10 +12643,88 @@ pub const Builder = struct {
         return try self.comptimeFailure(self.view.view.exhaustiveness_sites.lookupByMatchExpr(expr_id));
     }
 
+    /// A direct call a match reads at the callee's own result type.
+    pub const MatchedCall = struct {
+        /// The match.
+        match: ExprId,
+        /// The type of the call's value as the match reads it.
+        ty: TypeId,
+    };
+
+    /// Whether the match `expr_id` reads its scrutinee, a call, at the
+    /// callee's own result type, whose rows the call's may widen: each branch
+    /// tests a tag of it or nothing. The match then switches on the outcome
+    /// the callee returned, and only a payload a branch reads is converted to
+    /// the type the branch reads it at (design.md "Sealed Result Rows").
+    fn matchCallDirectly(self: *Builder, expr_id: ExprId, match: @FieldType(bodies_mod.ExprData, "match_")) Allocator.Error!bool {
+        switch (self.bodies().exprDataKind(match.cond)) {
+            .call, .dispatch_call, .type_dispatch_call => {},
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .method_eq, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
+        }
+        if (self.destination_types.contains(match.cond)) return false;
+        if (try self.program.hasError(self.module, self.bodies().exprType(match.cond))) return false;
+        const own = try self.exprType(match.cond);
+        // The call's value is read without its row coercion.
+        if (self.bodies().rowCoercion(match.cond) != null and !try self.testsTagsOf(expr_id, own)) return false;
+        try self.matched_calls.put(self.allocator, match.cond, .{ .match = expr_id, .ty = own });
+        return true;
+    }
+
+    /// The type a direct call `expr_id` of a callee returning `ret` gives its
+    /// value at: `ret` where a match switches on the call directly and tests
+    /// only tags of `ret`, and `result_ty`, the call's own type, otherwise.
+    fn callResultType(self: *Builder, expr_id: ExprId, ret: TypeId, result_ty: TypeId) Allocator.Error!TypeId {
+        const matched = self.matched_calls.getPtr(expr_id) orelse return result_ty;
+        if (try self.storageDifference(ret, result_ty) != .rows) return result_ty;
+        if (!try self.testsTagsOf(matched.match, ret)) return result_ty;
+        matched.ty = ret;
+        return ret;
+    }
+
+    /// Whether every pattern of the match `expr_id` tests a tag of `ty`,
+    /// whose tags this body knows, or nothing.
+    fn testsTagsOf(self: *Builder, expr_id: ExprId, ty: TypeId) Allocator.Error!bool {
+        const structural = try self.structuralType(ty);
+        const tags = switch (self.program.store.get(structural)) {
+            .tag_union => |tag_union| tag_union.tags,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => return false,
+        };
+        if (!try self.closed(structural) and try self.rowClosedUnion(ty) == null) return false;
+        const match = self.bodies().exprDataOf(expr_id, .match_);
+        for (match.branches) |branch_idx| {
+            for (self.bodies().matchBranch(branch_idx).patterns) |alternative_idx| {
+                const alternative = self.bodies().matchBranchPattern(alternative_idx);
+                if (alternative.degenerate) return false;
+                const tested = self.testedPattern(alternative.pattern);
+                switch (self.bodies().patternDataKind(tested)) {
+                    .underscore => {},
+                    .applied_tag => {
+                        const tag = self.bodies().patternDataOf(tested, .applied_tag);
+                        const name = try self.program.store.internName(self.view.nameStore().tagLabelText(self.bodies().tagLabel(tag.name)));
+                        for (self.program.store.tagSpan(tags)) |candidate| {
+                            if (candidate.name == name and candidate.payloads.len == tag.args.len) break;
+                        } else return false;
+                    },
+                    .assign, .as, .nominal, .record_destructure, .list, .tuple, .numeral_literal, .str_literal, .str_interpolation, .runtime_error => return false,
+                }
+            }
+        }
+        return true;
+    }
+
+    /// The pattern a value `pattern` matches is tested against: its backing's
+    /// for a nominal pattern.
+    pub fn testedPattern(self: *Builder, pattern: PatternId) PatternId {
+        var current = pattern;
+        while (self.bodies().patternDataKind(current) == .nominal) current = self.bodies().patternDataOf(current, .nominal).backing_pattern;
+        return current;
+    }
+
     pub fn matchStart(self: *Builder, expr_id: ExprId, merge_binders: []const BinderId) Allocator.Error!void {
         const scrutinee = self.popValue();
         const match = self.bodies().exprDataOf(expr_id, .match_);
-        const scrutinee_ty = try self.valueType(match.cond);
+        const direct_call = self.matched_calls.fetchRemove(match.cond);
+        const scrutinee_ty = if (direct_call) |call| call.value.ty else try self.valueType(match.cond);
         const tail = self.isTail(expr_id) and !try self.returnsConstructedTag(expr_id);
         const state = try self.program.arena.allocator().create(Match.State);
         state.* = .{
@@ -12676,6 +12762,7 @@ pub const Builder = struct {
         // one branch share its one lowered body.
         const arena = state.arena.allocator();
         const ctx: Match.Ctx = .{ .b = self, .state = state };
+        if (direct_call != null) try ctx.readAtOwnType(match);
         var rows: std.ArrayList(Match.Compiler.Branch) = .empty;
         var remaps: std.ArrayList(checked.AlternativeBinderRemap) = .empty;
         for (match.branches, 0..) |branch_idx, index| {

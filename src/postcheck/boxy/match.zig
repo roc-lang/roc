@@ -73,6 +73,12 @@ pub const State = struct {
     /// where every branch body starts (`Builder.reuse_available`).
     reuse_start: bool,
 
+    /// The patterns read at the type of a scrutinee that is a direct call's
+    /// own result, with the backing patterns they test: every other pattern
+    /// is read at its own type, to which the payload it matches is converted
+    /// (`Builder.matchCallDirectly`). Null for any other scrutinee.
+    own_type_patterns: ?collections.DenseMapUnmanaged(PatternId, void) = null,
+
     /// The type of each occurrence local.
     occ_types: collections.DenseMapUnmanaged(LocalId, TypeId) = .empty,
     /// The local each pattern binder is bound to.
@@ -156,6 +162,24 @@ pub const Ctx = struct {
     /// Record the scrutinee's type for the reads of its components.
     pub fn noteScrutinee(self: Ctx, scrutinee: LIR.LocalId, ty: types.TypeId) Allocator.Error!void {
         try self.noteOcc(scrutinee, ty);
+    }
+
+    /// Read the scrutinee of `match` at the type its value has, a direct
+    /// call's own result type (`State.own_type_patterns`).
+    pub fn readAtOwnType(self: Ctx, match: @FieldType(bodies_mod.ExprData, "match_")) Allocator.Error!void {
+        var patterns: collections.DenseMapUnmanaged(PatternId, void) = .empty;
+        for (match.branches) |branch| {
+            for (self.b.bodies().matchBranch(branch).patterns) |alternative| {
+                var pattern = self.b.bodies().matchBranchPattern(alternative).pattern;
+                const tested = self.b.testedPattern(pattern);
+                while (true) {
+                    try patterns.put(self.arena(), pattern, {});
+                    if (pattern == tested) break;
+                    pattern = self.patternData(pattern).nominal.backing_pattern;
+                }
+            }
+        }
+        self.state.own_type_patterns = patterns;
     }
 
     // -- Construction --
@@ -352,12 +376,21 @@ pub const Ctx = struct {
     }
 
     /// A pattern on an optional field matches the field's presence as
-    /// `Try(value, [MissingField])`, which its slot stores another way.
+    /// `Try(value, [MissingField])`, which its slot stores another way. A
+    /// payload of a direct call's own result is matched at the type its
+    /// pattern reads it at, whose rows may be wider
+    /// (`State.own_type_patterns`).
     pub fn retype(self: Ctx, pat: PatternId, ty: types.TypeId) ?struct { key: u32, ty: types.TypeId } {
-        if (self.b.program.layouts.presenceSlotPayload(ty) == null) return null;
+        if (self.b.program.layouts.presenceSlotPayload(ty) == null) {
+            const own_type_patterns = self.state.own_type_patterns orelse return null;
+            if (own_type_patterns.contains(pat) or self.patternData(pat) == .underscore) return null;
+            const read_ty = self.b.patternType(pat) catch invariant("out of memory reading a pattern's type");
+            const difference = self.b.storageDifference(ty, read_ty) catch invariant("out of memory comparing a payload's types");
+            return if (difference == .none) null else .{ .key = @backingInt(read_ty), .ty = read_ty };
+        }
         const pattern_ty = self.b.patternType(pat) catch invariant("out of memory reading a pattern's type");
         if (pattern_ty == ty) return null;
-        return .{ .key = 0, .ty = pattern_ty };
+        return .{ .key = @backingInt(pattern_ty), .ty = pattern_ty };
     }
 
     pub fn callableVariant(_: Ctx, _: PatternId, _: types.TypeId) u32 {
@@ -673,8 +706,11 @@ pub const Ctx = struct {
 
     pub fn readRetype(self: Ctx, dest: LIR.LocalId, ty: types.TypeId, source: LIR.LocalId, source_ty: types.TypeId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         const start = try self.b.beginBackward();
-        const presence = try self.b.presenceTry(source, source_ty, ty);
-        try self.b.emitLinear(.{ .assign_ref = .{ .target = dest, .op = LIR.RefOp.local(presence), .next = undefined } });
+        const read = if (self.b.program.layouts.presenceSlotPayload(source_ty) != null)
+            try self.b.presenceTry(source, source_ty, ty)
+        else
+            try self.b.adaptValue(source, source_ty, ty);
+        try self.b.emitLinear(.{ .assign_ref = .{ .target = dest, .op = LIR.RefOp.local(read), .next = undefined } });
         return try self.b.endBackward(start, next);
     }
 
