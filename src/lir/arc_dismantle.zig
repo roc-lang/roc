@@ -3829,10 +3829,9 @@ fn forwardsWholeOnEveryReturn(
             switch (store.getCFStmtImmediate(stmt_id).*) {
                 .assign_ref => |stmt| {
                     if (stmt.op.kind == .discriminant) continue;
-                    if (stmt.op.kind == .local and !solution.isBorrowed(stmt.target)) {
-                        // The parameter lent this binding nothing, so the
-                        // binding is one several statements write, such as a
-                        // loop's join parameter, and it owns what it holds.
+                    if (stmt.op.kind == .local and solution.isJoinParam(stmt.target) and !solution.isBorrowed(stmt.target)) {
+                        // An owned join parameter, such as a loop's state,
+                        // takes the unit of the value a statement binds it to.
                         if (!carriesReadValue(analysis, solution, stmt.op.source, root, .unboxed)) return false;
                         try scratch.forwards.append(gpa, mention);
                         continue;
