@@ -233,9 +233,6 @@ test "specialization discovery submits a child before an unrelated task finishes
     try std.testing.expectEqual(solved_lir.tasks_submitted, solved_lir.tasks_committed);
     try std.testing.expectEqual(rewrites.tasks_submitted, rewrites.tasks_committed);
     try std.testing.expectEqual(spec_constr.tasks_submitted, spec_constr.tasks_committed);
-    var spec_constr_tasks: u64 = 0;
-    for (spec_constr.committed_by_phase) |count| spec_constr_tasks += count;
-    try std.testing.expectEqual(spec_constr.tasks_committed, spec_constr_tasks);
     try std.testing.expectEqual(arc.source_tasks_submitted, arc.source_tasks_committed);
     try std.testing.expectEqual(arc.planning_tasks_submitted, arc.planning_tasks_committed);
     try std.testing.expectEqual(arc.emission_tasks_submitted, arc.emission_tasks_committed);

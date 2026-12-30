@@ -1,4 +1,4 @@
-//! Real-source determinism at SpecConstr's immutable discovery and body shards.
+//! Real-source determinism at SpecConstr's discovery shards.
 //! Ordinary specialized bodies deliberately remain serial; their captures and
 //! strict binding chains must survive the parallel stages without changing IDs.
 
@@ -47,26 +47,5 @@ test "SpecConstr staged workers discover value patterns and preserve strict capt
         \\    echo!(Str.inspect(scenario!(List.len(args))))
         \\    Ok({})
         \\}
-    , .{ .inline_mode = .wrappers }, &.{.discovery});
-}
-
-test "SpecConstr staged workers project loop results deterministically" {
-    // Adapt the real source regression for #11209: both source and generated
-    // loop-state tuples remain live, but the continuation observes only `res`.
-    try harness.expectSpecConstrParallelismDeterministicLir(
-        \\main! = |args| {
-        \\    for _ in args {
-        \\        (res, _) = List.fold_until(
-        \\            args,
-        \\            (0, 0),
-        \\            |(p, f), v| {
-        \\                n = if v == "" 1 else 0
-        \\                if n <= p (if f == 1 Break((0, 1)) else Continue((p, 1))) else Continue((n, f))
-        \\            },
-        \\        )
-        \\        _ = if res == 0 0 else 0
-        \\    }
-        \\    Ok({})
-        \\}
-    , .{ .inline_mode = .wrappers }, &.{.unused_loop_results});
+    , .{ .inline_mode = .wrappers }, true);
 }

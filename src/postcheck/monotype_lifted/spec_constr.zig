@@ -234,7 +234,6 @@ const Type = @import("../monotype/type.zig");
 const check = @import("check");
 const names = @import("check").CheckedNames;
 
-const ExitDemand = @import("loop_exit_demand.zig");
 const InlineCrossing = @import("inline_crossing.zig");
 const WrapperBody = @import("wrapper_body.zig");
 const Allocator = std.mem.Allocator;
@@ -265,10 +264,6 @@ fn OwnedWalkRows(comptime T: type) type {
 fn ownedWalkRows(program: *const Ast.Program, allocator: Allocator, comptime T: type, span: Ast.Span(T)) Allocator.Error!OwnedWalkRows(T) {
     if (program.frozenSpanRows(T, span)) |rows| return .{ .items = rows, .owned = false };
     return .{ .items = try GuardedList.dupe(allocator, T, program.spanRows(T, span)), .owned = true };
-}
-
-fn checkedIdentityTotal(start: u32, count: u32) Allocator.Error!u32 {
-    return std.math.add(u32, start, count) catch error.OutOfMemory;
 }
 
 /// Exact post-SpecConstr use information for one lifted procedure. Uses are
@@ -378,9 +373,6 @@ pub const CallPatternCopies = enum {
     }
 };
 
-/// Independent work separated by coordinator-owned graph mutation barriers.
-pub const Phase = enum { discovery, unused_loop_results };
-
 /// Callback counters count only executor submissions. Work totals also include
 /// inline execution, which uses exactly the same private-shard boundary.
 pub const ParallelMetrics = struct {
@@ -398,13 +390,7 @@ pub const ParallelMetrics = struct {
     /// Prefix functions that hold a tag-independent statement run of a body
     /// copied more than once.
     prefix_functions: u64 = 0,
-    bodies_committed: u64 = 0,
-    expressions_committed: u64 = 0,
     peak_retained_shards: u64 = 0,
-    committed_by_phase: [phase_count]u64 = @splat(0),
-    changed_by_phase: [phase_count]u64 = @splat(0),
-
-    const phase_count = @typeInfo(Phase).@"enum".field_names.len;
 
     /// Accumulate independent pass totals without wrapping long-lived counters.
     pub fn add(self: *ParallelMetrics, other: ParallelMetrics) void {
@@ -415,11 +401,7 @@ pub const ParallelMetrics = struct {
         self.workers_written +|= other.workers_written;
         self.spec_count_denials +|= other.spec_count_denials;
         self.prefix_functions +|= other.prefix_functions;
-        self.bodies_committed +|= other.bodies_committed;
-        self.expressions_committed +|= other.expressions_committed;
         self.peak_retained_shards = @max(self.peak_retained_shards, other.peak_retained_shards);
-        for (&self.committed_by_phase, other.committed_by_phase) |*total, count| total.* +|= count;
-        for (&self.changed_by_phase, other.changed_by_phase) |*total, count| total.* +|= count;
     }
 };
 
@@ -1246,23 +1228,6 @@ const SuppliedSlot = struct {
     demoted: bool,
 };
 
-/// Exact live items passed from a loop's typed tuple result to the
-/// continuation that consumes it. Back-edge state is deliberately unaffected:
-/// a one-item exit breaks with that existing item type, while a multi-item exit
-/// jumps to a typed shared continuation.
-const LoopExitSelection = struct {
-    source_ty: Type.TypeId,
-    source_arity: usize,
-    kept_types: []const Type.TypeId,
-    kept_indices: []const u32,
-    transfer: union(enum) {
-        break_value,
-        jump: struct {
-            target: Ast.JoinPointId,
-        },
-    },
-};
-
 /// A function currently being inlined. A same-function call nested inside its
 /// own inlining may re-enter when its known-constructor arguments are strictly
 /// smaller, which is what lets an adapter's step inline `Iter.next` on its own
@@ -1365,16 +1330,6 @@ const SpecAdmission = enum {
     admitted,
     denied_body_size,
     denied_spec_count,
-};
-
-/// The phase that owns a clone. Loop-exit selection is deliberately separate
-/// from specialization and ordinary rewrites: their full lexical clones can
-/// expose another projectable loop through an inlined callee, so only the final
-/// call-opaque exit-selection phase may initiate another selected exit ABI.
-const ClonePurpose = enum {
-    specialization,
-    rewrite,
-    loop_exit_selection,
 };
 
 const InlineCallMode = enum {
@@ -1499,7 +1454,7 @@ const Pass = struct {
     /// Only symbolic discovery workers have a sink. Its arena survives the
     /// callback; the coordinator alone admits and durably copies requests.
     pattern_requests: ?*RequestSink = null,
-    /// Phase-entry eligibility is independent of coordinator admission in earlier waves.
+    /// Eligibility when discovery started, independent of coordinator admission in earlier waves.
     discovery_admission: ?[]const SpecAdmission = null,
     borrowed_worker: bool = false,
     /// What each frozen source loop body contains, keyed by the body. One
@@ -1538,10 +1493,9 @@ const Pass = struct {
     const Work = struct {
         source: *Pass,
         fn_id: Ast.FnId,
-        phase: Phase,
         discovery_admission: ?[]const SpecAdmission = null,
-        /// The function's shapes excluded it from the phase; the task runs only
-        /// to verify that the phase indeed changes nothing, and is never merged.
+        /// The function's shapes excluded it from discovery; the task runs only
+        /// to verify that discovery indeed finds nothing, and is never merged.
         verify_only: bool = false,
         output: ?*Output = null,
         failure: ?Common.LowerError = null,
@@ -1559,15 +1513,16 @@ const Pass = struct {
             errdefer allocator.destroy(output);
             output.* = .{
                 .allocator = allocator,
-                .program = try self.source.program.cloneForSpecConstrBody(allocator, self.fn_id),
                 .requests = .{ .arena = collections.SingleThreadArena.init(allocator) },
             };
-            errdefer output.program.deinit();
             errdefer output.requests.arena.deinit();
+            // Discovery retains function/pattern requests, never its generated AST.
+            var program = try self.source.program.cloneForSpecConstrBody(allocator, self.fn_id);
+            defer program.deinit();
             var pass: Pass = .{
                 .allocator = scratch,
                 .arena = collections.SingleThreadArena.init(scratch),
-                .program = &output.program,
+                .program = &program,
                 .plans = self.source.plans,
                 .symbols = self.source.symbols,
                 .clone_inlining = self.source.clone_inlining,
@@ -1578,10 +1533,11 @@ const Pass = struct {
                 .next_join_point = self.source.next_join_point,
                 .static_data_structure = .init(scratch),
                 .discovery_admission = self.discovery_admission,
+                .pattern_requests = &output.requests,
                 .borrowed_worker = true,
                 .crossing_index = self.source.crossing_index,
             };
-            var session: ?InlineCrossing.Session = if (pass.crossing_index) |index| try InlineCrossing.Session.init(scratch, index, &output.program) else null;
+            var session: ?InlineCrossing.Session = if (pass.crossing_index) |index| try InlineCrossing.Session.init(scratch, index, &program) else null;
             defer if (session) |*owned| owned.deinit();
             if (session) |*owned| pass.crossing_session = owned;
             defer pass.arena.deinit();
@@ -1589,72 +1545,48 @@ const Pass = struct {
             defer pass.callable_workers.deinit();
             defer pass.loop_body_contents.deinit(scratch);
             defer pass.releaseSpareClonerScratch();
-            if (self.phase == .discovery) pass.pattern_requests = &output.requests;
-            switch (self.phase) {
-                .discovery => {
-                    const mark = pass.markAnalysis();
-                    var cloner = Cloner.initForRewrite(&pass);
-                    defer cloner.deinit();
-                    cloner.rewrite_call_patterns = false;
-                    cloner.emit_callable_workers = false;
-                    cloner.inline_calls = .none;
-                    cloner.inline_direct_requires_productivity = true;
-                    cloner.crossing_root_fn = self.fn_id;
-                    try cloner.collectCallPatternsInExpr(self.fn_id, pass.sourceBody(self.fn_id).roc);
-                    pass.rewindAnalysis(mark);
-                },
-                .unused_loop_results => output.changed = try pass.projectUnusedLoopResultsInFn(self.fn_id),
-            }
-            output.symbol_count = pass.symbols.next - self.source.symbols.next;
-            output.join_count = pass.next_join_point - self.source.next_join_point;
-            if (self.phase == .discovery) {
-                // Discovery retains function/pattern requests, never its generated AST.
-                output.program.deinit();
-                output.program_live = false;
-            }
+            var cloner = Cloner.initForRewrite(&pass);
+            defer cloner.deinit();
+            cloner.rewrite_call_patterns = false;
+            cloner.emit_callable_workers = false;
+            cloner.inline_calls = .none;
+            cloner.inline_direct_requires_productivity = true;
+            cloner.crossing_root_fn = self.fn_id;
+            try cloner.collectCallPatternsInExpr(self.fn_id, pass.sourceBody(self.fn_id).roc);
             self.output = output;
         }
     };
 
     const Output = struct {
         allocator: Allocator,
-        program: Ast.Program,
-        program_live: bool = true,
         requests: RequestSink,
-        changed: bool = false,
-        symbol_count: u32 = 0,
-        join_count: u32 = 0,
 
         fn deinit(self: *Output) void {
             self.requests.arena.deinit();
-            if (self.program_live) self.program.deinit();
             self.allocator.destroy(self);
         }
     };
 
-    /// Whether a function's recorded shapes admit it to a phase: the phase can
-    /// only change a function whose body has the shape it rewrites. Discovery
-    /// with whole-program clone inlining can meet a known-shaped argument in
+    /// Whether a function's recorded shapes admit it to discovery: only a
+    /// function whose body has the shapes discovery reads can yield a pattern.
+    /// With whole-program clone inlining a known-shaped argument can appear in
     /// any inlined callee, so there only a direct call is required.
-    fn phaseAdmits(self: *const Pass, phase: Phase, fn_id: Ast.FnId) bool {
+    fn discoveryAdmits(self: *const Pass, fn_id: Ast.FnId) bool {
         const shapes = self.program.getFn(fn_id).shapes;
-        return switch (phase) {
-            .discovery => switch (self.clone_inlining) {
-                .all_calls => shapes.direct_call,
-                .no_calls => shapes.direct_call and shapes.constructs_value,
-            },
-            .unused_loop_results => shapes.loop_tuple_result,
+        return switch (self.clone_inlining) {
+            .all_calls => shapes.direct_call,
+            .no_calls => shapes.direct_call and shapes.constructs_value,
         };
     }
 
-    fn runIndependentPhase(self: *Pass, phase: Phase, fn_count: usize) Common.LowerError!void {
+    /// Discover call patterns in the source bodies of the first `fn_count`
+    /// functions, each in a private shard, and admit them in source order.
+    fn discoverCallPatterns(self: *Pass, fn_count: usize) Common.LowerError!void {
         try self.program.names.prepareForReadSharing();
         try self.program.types.prepareForReadSharingQueries(&self.program.names, Type.Store.ReadSharingQueries.spec_constr);
-        const admission = if (phase == .discovery) try self.allocator.alloc(SpecAdmission, self.plans.len) else null;
-        defer if (admission) |snapshot| self.allocator.free(snapshot);
-        if (admission) |snapshot| {
-            for (snapshot, 0..) |*entry, raw| entry.* = self.newSpecAdmission(raw);
-        }
+        const admission = try self.allocator.alloc(SpecAdmission, self.plans.len);
+        defer self.allocator.free(admission);
+        for (admission, 0..) |*entry, raw| entry.* = self.newSpecAdmission(raw);
         // Task scratch for the inline path, emptied after each task and kept
         // with its capacity for the next.
         var serial_scratch = collections.SingleThreadArena.init(self.allocator);
@@ -1665,19 +1597,16 @@ const Pass = struct {
             var count: usize = 0;
             while (next_fn < fn_count and count < wave_capacity) : (next_fn += 1) {
                 const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(next_fn))));
-                const body = if (phase == .unused_loop_results) self.program.getFn(fn_id).body else self.sourceBody(fn_id);
-                if (body == .hosted) continue;
-                const admitted = self.phaseAdmits(phase, fn_id);
+                if (self.sourceBody(fn_id) == .hosted) continue;
+                const admitted = self.discoveryAdmits(fn_id);
                 if (!admitted and builtin.mode != .debug) continue;
-                work[count] = .{ .source = self, .fn_id = fn_id, .phase = phase, .discovery_admission = admission, .verify_only = !admitted };
+                work[count] = .{ .source = self, .fn_id = fn_id, .discovery_admission = admission, .verify_only = !admitted };
                 count += 1;
             }
             defer for (work[0..count]) |item| {
                 if (item.output) |output| output.deinit();
             };
             if (count == 0) continue;
-            const symbol_start = self.symbols.next;
-            const join_start = self.next_join_point;
             if (self.options.executor) |executor| {
                 var session = try executor.begin();
                 var submitted: usize = 0;
@@ -1715,15 +1644,12 @@ const Pass = struct {
             for (work[0..count]) |item| {
                 if (item.failure) |err| return err;
                 const output = item.output orelse Common.invariant("SpecConstr task completed without output");
+                if (self.options.metrics_out) |metrics| {
+                    if (self.options.executor != null) metrics.tasks_committed += 1;
+                }
                 if (item.verify_only) {
-                    if (output.changed or output.requests.items.items.len != 0) {
-                        invariant("SpecConstr {s} changed function {d} whose shapes {any} excluded it from the phase", .{ @tagName(phase), @backingInt(item.fn_id), self.program.getFn(item.fn_id).shapes });
-                    }
-                    if (self.options.metrics_out) |metrics| {
-                        if (self.options.executor != null) {
-                            metrics.tasks_committed += 1;
-                            metrics.committed_by_phase[@backingInt(phase)] += 1;
-                        }
+                    if (output.requests.items.items.len != 0) {
+                        invariant("SpecConstr discovery found a call pattern in function {d} whose shapes {any} excluded it", .{ @backingInt(item.fn_id), self.program.getFn(item.fn_id).shapes });
                     }
                     continue;
                 }
@@ -1731,26 +1657,9 @@ const Pass = struct {
                 for (output.requests.items.items) |request| {
                     if (try self.admitPatternRequest(request)) admitted += 1;
                 }
-                if (output.changed) {
-                    const symbol_end = try checkedIdentityTotal(self.symbols.next, output.symbol_count);
-                    const join_end = try checkedIdentityTotal(self.next_join_point, output.join_count);
-                    const before = self.program.exprCount();
-                    try self.program.appendSpecConstrBody(&output.program, symbol_start, self.symbols.next - symbol_start, join_start, self.next_join_point - join_start);
-                    self.symbols.next = symbol_end;
-                    self.next_join_point = join_end;
-                    if (self.options.metrics_out) |metrics| {
-                        metrics.bodies_committed += 1;
-                        metrics.expressions_committed += self.program.exprCount() - before;
-                    }
-                }
                 if (self.options.metrics_out) |metrics| {
-                    if (self.options.executor != null) {
-                        metrics.tasks_committed += 1;
-                        metrics.committed_by_phase[@backingInt(phase)] += 1;
-                    }
                     metrics.patterns_recorded += output.requests.items.items.len;
                     metrics.patterns_admitted += admitted;
-                    if (output.changed or admitted != 0) metrics.changed_by_phase[@backingInt(phase)] += 1;
                 }
             }
         }
@@ -2162,7 +2071,6 @@ const Pass = struct {
         try self.rewriteAllOriginalBodies(original_fn_count);
         try self.createSpecializations(original_fn_count);
         try self.renormalizeSplitBodies(original_fn_count);
-        try self.projectUnusedLoopResults();
         var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
         defer worker_calls.deinit(self.allocator);
         const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
@@ -2621,7 +2529,7 @@ const Pass = struct {
                 .hosted => continue,
             };
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            if (!self.phaseAdmits(.discovery, fn_id)) continue;
+            if (!self.discoveryAdmits(fn_id)) continue;
             try self.collectCallPatternsInExpr(body);
         }
     }
@@ -2630,7 +2538,7 @@ const Pass = struct {
     /// argument is known when it is first named by a `let`. Walk with the
     /// cloner's substitution environment so those calls still reserve workers.
     fn collectValueAwareCallPatterns(self: *Pass, original_fn_count: usize) Common.LowerError!void {
-        try self.runIndependentPhase(.discovery, original_fn_count);
+        try self.discoverCallPatterns(original_fn_count);
     }
 
     fn reserveSpecIds(self: *Pass) Allocator.Error!void {
@@ -3986,46 +3894,6 @@ const Pass = struct {
         if (fn_index < self.whole_body_cloned.len) self.whole_body_cloned[fn_index] = true;
     }
 
-    /// Once the specialization graph is complete, clone only functions whose
-    /// loop result tuple their exact continuation never observes whole: the
-    /// exit then transfers the components the continuation reads, dropping
-    /// any it cannot observe.
-    /// Calls and loop-carried state stay unchanged in this final pass; its sole
-    /// authority is the producer-visible result binding and continuation.
-    fn projectUnusedLoopResults(self: *Pass) Common.LowerError!void {
-        try self.runIndependentPhase(.unused_loop_results, self.program.fnCount());
-    }
-
-    fn projectUnusedLoopResultsInFn(self: *Pass, fn_id: Ast.FnId) Common.LowerError!bool {
-        const fn_ = self.program.getFn(fn_id);
-        const body = switch (fn_.body) {
-            .roc => |body| body,
-            .hosted => return false,
-        };
-        var demands = ExitDemand.Inventory.init(self.allocator, self.program);
-        defer demands.deinit();
-        try demands.collect(body);
-        if (!demands.hasSelection()) return false;
-
-        var cloner = Cloner.initForLoopExitSelection(self);
-        defer cloner.deinit();
-        cloner.exit_demands = &demands;
-        const outer_shapes = self.program.beginFnShapes(fn_id);
-        const cloned = try cloner.cloneExpr(body);
-        // Unchanged subtrees of the source body are reused rather than
-        // re-created, so the rewritten body keeps the source body's shapes.
-        const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
-        self.program.setFn(fn_id, .{
-            .symbol = fn_.symbol,
-            .args = fn_.args,
-            .captures = fn_.captures,
-            .body = .{ .roc = cloned },
-            .ret = fn_.ret,
-            .shapes = shapes,
-        });
-        return true;
-    }
-
     /// Redirect every direct call in `expr_id` to its selected
     /// specialization, children before the call that uses them. `done`
     /// marks expressions already visited, so a shared subtree is rewritten
@@ -5076,8 +4944,6 @@ const ClonerScratch = struct {
     subst: Subst,
     inline_stack: std.ArrayList(InlineFrame),
     loop_stack: std.ArrayList(LoopPattern),
-    loop_exit_stack: std.ArrayList(?LoopExitSelection),
-    exit_tuple_items: collections.DenseMap(Ast.LocalId, []OptionalExprId),
     join_stack: std.ArrayList(ActiveJoinClone),
     let_case_builds: std.ArrayList(*LetCaseBuild),
     clone_templates: std.ArrayList(ExprIdRange),
@@ -5100,8 +4966,6 @@ const ClonerScratch = struct {
             .subst = Subst.init(allocator),
             .inline_stack = .empty,
             .loop_stack = .empty,
-            .loop_exit_stack = .empty,
-            .exit_tuple_items = .init(allocator),
             .join_stack = .empty,
             .let_case_builds = .empty,
             .clone_templates = .empty,
@@ -5125,8 +4989,6 @@ const ClonerScratch = struct {
         self.subst.clearRetainingCapacity();
         self.inline_stack.clearRetainingCapacity();
         self.loop_stack.clearRetainingCapacity();
-        self.loop_exit_stack.clearRetainingCapacity();
-        self.exit_tuple_items.clearRetainingCapacity();
         self.join_stack.clearRetainingCapacity();
         self.let_case_builds.clearRetainingCapacity();
         self.clone_templates.clearRetainingCapacity();
@@ -5142,8 +5004,6 @@ const ClonerScratch = struct {
     fn deinit(self: *ClonerScratch, allocator: Allocator) void {
         self.inline_stack.deinit(allocator);
         self.loop_stack.deinit(allocator);
-        self.loop_exit_stack.deinit(allocator);
-        self.exit_tuple_items.deinit();
         self.join_stack.deinit(allocator);
         self.let_case_builds.deinit(allocator);
         self.clone_templates.deinit(allocator);
@@ -5163,7 +5023,6 @@ const ClonerScratch = struct {
 
 const Cloner = struct {
     pass: *Pass,
-    purpose: ClonePurpose,
     /// Only whole-body replacement may retain immutable source nodes: every
     /// other clone needs a disjoint expression identity space.
     source_reuse: SourceReuse,
@@ -5176,12 +5035,6 @@ const Cloner = struct {
     subst: Subst,
     inline_stack: std.ArrayList(InlineFrame),
     loop_stack: std.ArrayList(LoopPattern),
-    /// Exit-ABI selection for each loop body currently being cloned,
-    /// innermost last. A null frame preserves that loop's source exit ABI and
-    /// shadows any selection owned by an enclosing loop.
-    loop_exit_stack: std.ArrayList(?LoopExitSelection),
-    exit_demands: ?*const ExitDemand.Inventory = null,
-    exit_tuple_items: collections.DenseMap(Ast.LocalId, []OptionalExprId),
     join_stack: std.ArrayList(ActiveJoinClone),
     /// Remaining arms the shape-preserving let-of-case rewrite may still
     /// process. Each arm receives its own clone of the small dispatch, so on
@@ -5204,8 +5057,8 @@ const Cloner = struct {
     output_start: usize,
     /// Expression ranges this clone built from source parts in order to
     /// clone them (a let-of-case dispatch, a `let` over a block's remaining
-    /// statements, the block after a planned loop exit): the one kind of
-    /// emitted expression the clone reads as source.
+    /// statements): the one kind of emitted expression the clone reads as
+    /// source.
     clone_templates: std.ArrayList(ExprIdRange),
     /// The symbolic result value of every arm of each `match` or `if` this
     /// clone emitted from cloned arms, keyed by the emitted expression.
@@ -5313,7 +5166,6 @@ const Cloner = struct {
         const scratch = pass.takeClonerScratch();
         return .{
             .pass = pass,
-            .purpose = .specialization,
             .source_reuse = .none,
             .arena = scratch.arena,
             .source_fn = source_fn,
@@ -5321,8 +5173,6 @@ const Cloner = struct {
             .subst = scratch.subst,
             .inline_stack = scratch.inline_stack,
             .loop_stack = scratch.loop_stack,
-            .loop_exit_stack = scratch.loop_exit_stack,
-            .exit_tuple_items = scratch.exit_tuple_items,
             .join_stack = scratch.join_stack,
             .let_case_shape_growth = .init(let_case_shape_arm_budget),
             .let_case_builds = scratch.let_case_builds,
@@ -5354,7 +5204,6 @@ const Cloner = struct {
     fn initForRewrite(pass: *Pass) Cloner {
         // A rewrite never calls buildArgs, the only reader of `source_fn`.
         var cloner = init(pass, undefined, .{ .args = &.{} });
-        cloner.purpose = .rewrite;
         cloner.inline_direct_requires_productivity = false;
         return cloner;
     }
@@ -5365,23 +5214,12 @@ const Cloner = struct {
         return cloner;
     }
 
-    fn initForLoopExitSelection(pass: *Pass) Cloner {
-        var cloner = initForRewrite(pass);
-        cloner.purpose = .loop_exit_selection;
-        cloner.inline_calls = .none;
-        cloner.rewrite_call_patterns = false;
-        cloner.emit_callable_workers = false;
-        return cloner;
-    }
-
     fn deinit(self: *Cloner) void {
         var scratch: ClonerScratch = .{
             .arena = self.arena,
             .subst = self.subst,
             .inline_stack = self.inline_stack,
             .loop_stack = self.loop_stack,
-            .loop_exit_stack = self.loop_exit_stack,
-            .exit_tuple_items = self.exit_tuple_items,
             .join_stack = self.join_stack,
             .let_case_builds = self.let_case_builds,
             .clone_templates = self.clone_templates,
@@ -5552,10 +5390,6 @@ const Cloner = struct {
                 self.spare_lists.stmts.give(allocator, task.statements);
                 task.statements_owned = false;
             },
-            .exit_block_value => |*task| if (task.statements_owned) {
-                self.spare_lists.stmts.give(allocator, task.statements);
-                task.statements_owned = false;
-            },
             .let_case_arm_body => |*task| {
                 task.emitted_statements.deinit(allocator);
                 task.emitted_statements = .empty;
@@ -5587,7 +5421,7 @@ const Cloner = struct {
                 task.scopes.deinit(allocator);
                 task.scopes = .empty;
             },
-            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
+            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .make_reusable, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
         }
     }
 
@@ -5670,15 +5504,6 @@ const Cloner = struct {
         return (try self.runClone(.{ .select_known_match = .{ .scrutinee = scrutinee, .branches = branches, .bindings = bindings } })).get(.maybe_value);
     }
 
-    fn cloneSelectedLoopExit(self: *Cloner, break_ty: Type.TypeId, value_expr: Ast.ExprId, selection: LoopExitSelection) Common.LowerError!Ast.ExprId {
-        return (try self.runClone(.{ .selected_loop_exit = .{ .break_ty = break_ty, .value_expr = value_expr, .selection = selection } })).get(.expr);
-    }
-
-    fn cloneLoopWithSelectedExit(self: *Cloner, ty: Type.TypeId, loop: @FieldType(Ast.ExprData, "loop_"), selection: LoopExitSelection) Common.LowerError!Ast.ExprId {
-        const chain = try self.newChain();
-        return (try self.runClone(try self.wrappedValueTask(.{ .loop_value = try self.storedTask(LoopValueTask, .{ .ty = ty, .loop = loop, .bindings = chain, .exit_selection = selection }) }, chain))).get(.expr);
-    }
-
     const CloneTask = union(enum) {
         /// `cloneExpr`
         expr: Ast.ExprId,
@@ -5703,9 +5528,6 @@ const Cloner = struct {
         let_with_value: LetWithValueTask,
         bind_let_value: BindLetValueTask,
         positioned_reusable: PositionedReusableTask,
-        loop_exit_values: LoopExitValuesTask,
-        loop_body: LoopBodyTask,
-        selected_loop_exit: SelectedLoopExitTask,
         /// `makeReusableForMatch`
         make_reusable: MakeReusableTask,
         let_of_case: LetOfCaseTask,
@@ -5720,7 +5542,6 @@ const Cloner = struct {
         /// any other task's, and frames copy their task.
         loop_value: *LoopValueTask,
         block_value: BlockValueTask,
-        exit_block_value: ExitBlockValueTask,
         emit_block_with_tail: EmitBlockWithTailTask,
         continue_: ContinueTask,
         call_proc: CallProcTask,
@@ -5775,9 +5596,6 @@ const Cloner = struct {
             .let_with_value => |*task| self.stepLetWithValue(frame, task, input),
             .bind_let_value => |*task| self.stepBindLetValue(task),
             .positioned_reusable => |*task| self.stepPositionedReusable(frame, task, input),
-            .loop_exit_values => |*task| self.stepLoopExitValues(frame, task, input),
-            .loop_body => |*task| self.stepLoopBody(frame, task, input),
-            .selected_loop_exit => |*task| self.stepSelectedLoopExit(frame, task, input),
             .make_reusable => |*task| self.stepMakeReusable(frame, task, input),
             .let_of_case => |*task| self.stepLetOfCase(frame, task, input),
             .let_of_case_shared => |*task| self.stepLetOfCaseShared(frame, task, input),
@@ -5789,7 +5607,6 @@ const Cloner = struct {
             .rebuild_let_case_join_value => |*task| self.stepRebuildLetCaseJoinValue(frame, task, input),
             .loop_value => |task| self.stepLoopValue(frame, task, input),
             .block_value => |*task| self.stepBlockValue(frame, task, input),
-            .exit_block_value => |*task| self.stepExitBlockValue(frame, task, input),
             .emit_block_with_tail => |*task| self.stepEmitBlockWithTail(frame, task, input),
             .continue_ => |*task| self.stepContinue(frame, task, input),
             .call_proc => |*task| self.stepCallProc(frame, task, input),
@@ -6071,7 +5888,7 @@ const Cloner = struct {
             .loop_ => |loop| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
                 frame.cursor = 1;
-                return .{ .call = .{ .loop_value = try self.storedTask(LoopValueTask, .{ .ty = expr.ty, .loop = loop, .bindings = bindings, .exit_selection = null }) } };
+                return .{ .call = .{ .loop_value = try self.storedTask(LoopValueTask, .{ .ty = expr.ty, .loop = loop, .bindings = bindings }) } };
             },
             .block => |block| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
@@ -6087,7 +5904,6 @@ const Cloner = struct {
             .tuple_access => |access| switch (frame.cursor) {
                 0 => {
                     if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
-                    if (self.selectedTupleItem(access)) |item| return self.finishExprValue(task, .{ .expr = item });
                     task.binding_mark = bindings.mark();
                     frame.cursor = 1;
                     return .{ .call = .{ .demanding = .{ .expr = access.tuple, .bindings = bindings } } };
@@ -6112,14 +5928,7 @@ const Cloner = struct {
             .match_ => |match| switch (frame.cursor) {
                 0 => {
                     frame.cursor = 1;
-                    // A match has one strict operand before its branches, so
-                    // `loop_exit_selection` (where `demanding` only pins multi-child
-                    // operands into fresh locals) must evaluate the scrutinee in
-                    // place to preserve layout-resolved `match` sites.
-                    return .{ .call = if (self.purpose == .loop_exit_selection)
-                        .{ .expr_value = .{ .expr = match.scrutinee, .bindings = bindings } }
-                    else
-                        .{ .demanding = .{ .expr = match.scrutinee, .bindings = bindings } } };
+                    return .{ .call = .{ .demanding = .{ .expr = match.scrutinee, .bindings = bindings } } };
                 },
                 1 => {
                     task.value = input.?.get(.value);
@@ -6133,12 +5942,8 @@ const Cloner = struct {
                 },
                 3 => {
                     task.expr_out = input.?.get(.expr);
-                    if (self.purpose != .loop_exit_selection) {
-                        frame.cursor = 4;
-                        return .{ .call = .{ .case_of_case = .{ .ty = expr.ty, .scrutinee_expr = task.expr_out, .outer_branches = match.branches } } };
-                    }
-                    frame.cursor = 5;
-                    return .{ .call = .{ .branch_span = .{ .span = match.branches } } };
+                    frame.cursor = 4;
+                    return .{ .call = .{ .case_of_case = .{ .ty = expr.ty, .scrutinee_expr = task.expr_out, .outer_branches = match.branches } } };
                 },
                 4 => {
                     if (input.?.get(.maybe_value)) |value| return self.finishExprValue(task, value);
@@ -6367,24 +6172,6 @@ const Cloner = struct {
     fn stepDemanding(self: *Cloner, frame: *CloneFrame, task: *DemandingTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const expr_id = task.expr;
         const bindings = task.bindings;
-        if (self.purpose == .loop_exit_selection) {
-            switch (frame.cursor) {
-                0 => {
-                    frame.cursor = 1;
-                    return .{ .call = .{ .expr_value = .{ .expr = expr_id, .bindings = bindings } } };
-                },
-                else => {
-                    const value = input.?.get(.value);
-                    // Finish a constructor child's strict work before visiting the
-                    // next child, whose block may contribute its own binding chain.
-                    // A typed runtime anchor must also keep its boundary evaluation.
-                    return .{ .tail = try self.makeReusableTask(if (value == .runtime_anchor)
-                        .{ .expr = value.runtime_anchor.runtime }
-                    else
-                        value, bindings) };
-                },
-            }
-        }
         const expr = self.pass.program.getExpr(expr_id);
         const value_task: CloneTask = .{ .expr_value = .{ .expr = expr_id, .bindings = bindings } };
         switch (expr.data) {
@@ -6851,21 +6638,15 @@ const Cloner = struct {
             .loop_ => |loop| {
                 if (cursor == 0) {
                     const chain = try self.newChain();
-                    return .{ .call = try self.wrappedValueTask(.{ .loop_value = try self.storedTask(LoopValueTask, .{ .ty = expr.ty, .loop = loop, .bindings = chain, .exit_selection = null }) }, chain) };
+                    return .{ .call = try self.wrappedValueTask(.{ .loop_value = try self.storedTask(LoopValueTask, .{ .ty = expr.ty, .loop = loop, .bindings = chain }) }, chain) };
                 }
                 return self.finishPlainExpr(task, input.?.get(.expr));
             },
             .break_ => |maybe| {
                 if (cursor == 0) {
-                    if (self.currentLoopExitSelection()) |selection| {
-                        const value = maybe orelse Common.invariant("selected value-producing loop had a valueless break");
-                        frame.cursor = 10;
-                        return .{ .call = .{ .selected_loop_exit = .{ .break_ty = expr.ty, .value_expr = value, .selection = selection } } };
-                    }
                     const value = maybe orelse return self.finishPlainData(task, expr, .{ .break_ = null });
                     return .{ .call = .{ .expr = value } };
                 }
-                if (cursor == 10) return self.finishPlainExpr(task, input.?.get(.expr));
                 return self.finishPlainData(task, expr, .{ .break_ = input.?.get(.expr) });
             },
             .continue_ => |continue_| {
@@ -7079,23 +6860,14 @@ const Cloner = struct {
     };
 
     fn stepLetValue(self: *Cloner, frame: *CloneFrame, task: *LetValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        switch (frame.cursor) {
-            0 => {
-                if (self.purpose == .loop_exit_selection) {
-                    frame.cursor = 1;
-                    return .{ .call = .{ .loop_exit_values = .{ .let_ = task.let_ } } };
-                }
-            },
-            1 => if (input.?.get(.maybe_expr)) |selected| return retValue(.{ .expr = selected }),
-            else => {
-                const value = input.?.get(.value);
-                task.bindings.appendChain(task.value_chain.*);
-                return .{ .tail = .{ .let_with_value = .{ .let_ = task.let_, .value = value, .bindings = task.bindings } } };
-            },
+        if (frame.cursor == 0) {
+            task.value_chain = try self.newChain();
+            frame.cursor = 1;
+            return .{ .call = .{ .expr_value = .{ .expr = task.let_.value, .bindings = task.value_chain } } };
         }
-        task.value_chain = try self.newChain();
-        frame.cursor = 2;
-        return .{ .call = .{ .expr_value = .{ .expr = task.let_.value, .bindings = task.value_chain } } };
+        const value = input.?.get(.value);
+        task.bindings.appendChain(task.value_chain.*);
+        return .{ .tail = .{ .let_with_value = .{ .let_ = task.let_, .value = value, .bindings = task.bindings } } };
     }
 
     /// Consume an already-cloned producer. Block traversal uses this only when
@@ -7112,7 +6884,7 @@ const Cloner = struct {
 
     fn stepLetWithValue(self: *Cloner, frame: *CloneFrame, task: *LetWithValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const let_ = task.let_;
-        const case_expr = if (self.purpose == .loop_exit_selection) null else self.caseExprFromValue(task.value);
+        const case_expr = self.caseExprFromValue(task.value);
         switch (frame.cursor) {
             0 => {
                 frame.cursor = 1;
@@ -7232,214 +7004,6 @@ const Cloner = struct {
             return .{ .ret = .{ .flag = false } };
         }
         return .{ .ret = .{ .flag = true } };
-    }
-
-    /// Consume the immutable function demand plan. This returns completed
-    /// output: neither the loop nor its continuation is cloned a second time.
-    const LoopExitValuesTask = struct {
-        let_: LetParts,
-        change_start: usize = 0,
-        plan: *const ExitDemand.Plan = undefined,
-        params: []Ast.TypedLocal = &.{},
-        tuple_items: ?[]OptionalExprId = null,
-        rest_ty: Type.TypeId = undefined,
-        result_ty: Type.TypeId = undefined,
-        target: ?Ast.JoinPointId = null,
-        loop: Ast.ExprId = undefined,
-    };
-
-    fn stepLoopExitValues(self: *Cloner, frame: *CloneFrame, task: *LoopExitValuesTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        const let_ = task.let_;
-        switch (frame.cursor) {
-            0 => {
-                const demands = self.exit_demands orelse return .{ .ret = .{ .maybe_expr = null } };
-                task.plan = demands.get(let_.bind) orelse return .{ .ret = .{ .maybe_expr = null } };
-                const plan = task.plan;
-                const loop_expr = self.pass.program.getExpr(let_.value);
-                if (loop_expr.data != .loop_) Common.invariant("planned exit binding lost its loop");
-                task.change_start = self.subst.watermark();
-
-                const count = plan.used_count;
-                const kept = try self.arena.allocator().alloc(u32, count);
-                const types = try self.arena.allocator().alloc(Type.TypeId, count);
-                task.params = try self.arena.allocator().alloc(Ast.TypedLocal, count);
-                task.tuple_items = if (plan.aggregate != null)
-                    try self.arena.allocator().alloc(OptionalExprId, plan.items.len)
-                else
-                    null;
-                if (task.tuple_items) |items| @memset(items, .none);
-                var index: usize = 0;
-                for (plan.items, 0..) |item, source_index| {
-                    if (!item.used) continue;
-                    kept[index] = @intCast(source_index);
-                    types[index] = item.ty;
-                    task.params[index] = .{ .ty = item.ty, .local = try self.pass.program.addLocal(self.pass.symbols.fresh(), item.ty) };
-                    index += 1;
-                }
-                task.rest_ty = self.pass.program.getExpr(let_.rest).ty;
-                task.result_ty = if (count == 1) task.params[0].ty else task.rest_ty;
-                task.target = if (count == 1) null else self.pass.freshJoinPoint();
-                const selection = LoopExitSelection{
-                    .source_ty = plan.source_ty,
-                    .source_arity = plan.items.len,
-                    .kept_types = types,
-                    .kept_indices = kept,
-                    .transfer = if (task.target) |join| .{ .jump = .{ .target = join } } else .break_value,
-                };
-                // Initial values are in the enclosing scope, before result bindings.
-                const chain = try self.newChain();
-                frame.cursor = 1;
-                return .{ .call = try self.wrappedValueTask(.{ .loop_value = try self.storedTask(LoopValueTask, .{
-                    .ty = task.result_ty,
-                    .loop = loop_expr.data.loop_,
-                    .bindings = chain,
-                    .exit_selection = selection,
-                }) }, chain) };
-            },
-            1 => {
-                task.loop = input.?.get(.expr);
-                const plan = task.plan;
-                var index: usize = 0;
-                for (plan.items, 0..) |item, source_index| {
-                    if (!item.used) continue;
-                    const ref = Value{ .expr = try self.addExpr(.{ .ty = item.ty, .data = .{ .local = task.params[index].local } }) };
-                    if (item.local) |local| try self.subst.put(self.pass.program, local, ref);
-                    if (task.tuple_items) |items| items[source_index] = .some(ref.expr);
-                    index += 1;
-                }
-                if (plan.aggregate) |local| {
-                    if (self.exit_tuple_items.contains(local)) Common.invariant("loop exit selection rebound an active aggregate");
-                    try self.exit_tuple_items.put(local, task.tuple_items.?);
-                }
-                frame.cursor = 2;
-                return .{ .call = .{ .expr = let_.rest } };
-            },
-            else => {
-                const rest = input.?.get(.expr);
-                const result = if (task.target) |join|
-                    try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .join_point = .{
-                        .id = join,
-                        .params = try self.pass.program.addTypedLocalSpan(task.params),
-                        .body = rest,
-                        .remainder = task.loop,
-                    } } })
-                else blk: {
-                    const bind = try self.pass.program.addPat(.{ .ty = task.result_ty, .data = .{ .bind = task.params[0].local } });
-                    break :blk try self.addExpr(.{ .ty = task.rest_ty, .data = .{ .let_ = .{
-                        .bind = bind,
-                        .value = task.loop,
-                        .rest = rest,
-                        .comptime_site = let_.comptime_site,
-                    } } });
-                };
-                if (task.plan.aggregate) |local| _ = self.exit_tuple_items.remove(local);
-                self.subst.restore(task.change_start);
-                return .{ .ret = .{ .maybe_expr = result } };
-            },
-        }
-    }
-
-    const LoopBodyTask = struct { body: Ast.ExprId, selection: ?LoopExitSelection };
-
-    fn stepLoopBody(self: *Cloner, frame: *CloneFrame, task: *LoopBodyTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        if (frame.cursor == 0) {
-            try self.loop_exit_stack.append(self.pass.allocator, task.selection);
-            frame.cursor = 1;
-            return .{ .call = .{ .expr = task.body } };
-        }
-        _ = self.loop_exit_stack.pop();
-        return .{ .ret = input.? };
-    }
-
-    const SelectedLoopExitTask = struct {
-        break_ty: Type.TypeId,
-        value_expr: Ast.ExprId,
-        selection: LoopExitSelection,
-        chain: *BindingChain = undefined,
-        reusable: Value = undefined,
-        args: []Ast.ExprId = &.{},
-    };
-
-    fn stepSelectedLoopExit(self: *Cloner, frame: *CloneFrame, task: *SelectedLoopExitTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        const selection = task.selection;
-        switch (frame.cursor) {
-            0 => {
-                task.chain = try self.newChain();
-                // Exit selection discards tuple construction, never strict work. Name every
-                // opaque leaf, including unselected components, in source order.
-                frame.cursor = 1;
-                return .{ .call = .{ .demanding = .{ .expr = task.value_expr, .bindings = task.chain } } };
-            },
-            1 => {
-                task.reusable = input.?.get(.value);
-                task.args = try self.arena.allocator().alloc(Ast.ExprId, selection.kept_indices.len);
-                if (task.reusable == .tuple and task.reusable.tuple.ty == selection.source_ty) {
-                    if (task.reusable.tuple.items.len != selection.source_arity) {
-                        Common.invariant("selected loop exit tuple arity differed from its source ABI");
-                    }
-                    frame.cursor = 2;
-                } else {
-                    // Runtime tuples and typed boundaries have exact typed tuple reads
-                    // too. Keep their runtime representation boundary and
-                    // evaluate the producer once, without building symbolic dead items.
-                    frame.cursor = 3;
-                    return .{ .call = .{ .materialize = .{ .value = task.reusable } } };
-                }
-            },
-            // A selected tuple item, materialized.
-            2 => {
-                task.args[frame.index] = input.?.get(.expr);
-                frame.index += 1;
-            },
-            3 => {
-                frame.cursor = 4;
-                return .{ .call = try self.makeReusableTask(.{ .expr = input.?.get(.expr) }, task.chain) };
-            },
-            4 => {
-                frame.cursor = 5;
-                return .{ .call = .{ .materialize = .{ .value = input.?.get(.value) } } };
-            },
-            else => {
-                const receiver = input.?.get(.expr);
-                for (selection.kept_indices, selection.kept_types, task.args) |index, ty, *out| {
-                    out.* = try self.addExpr(.{ .ty = ty, .data = .{ .tuple_access = .{
-                        .tuple = receiver,
-                        .elem_index = index,
-                    } } });
-                }
-                return retExpr(try self.selectedLoopExitTransfer(task));
-            },
-        }
-        if (frame.index < selection.kept_indices.len) {
-            return .{ .call = .{ .materialize = .{ .value = task.reusable.tuple.items[selection.kept_indices[frame.index]] } } };
-        }
-        return retExpr(try self.selectedLoopExitTransfer(task));
-    }
-
-    fn selectedLoopExitTransfer(self: *Cloner, task: *SelectedLoopExitTask) Common.LowerError!Ast.ExprId {
-        const selection = task.selection;
-        const projected = switch (selection.transfer) {
-            .break_value => blk: {
-                if (selection.kept_indices.len != 1) Common.invariant("direct loop exit selection did not contain one value");
-                const projected_expr = try self.addExpr(.{
-                    .ty = task.break_ty,
-                    .data = .{ .break_ = task.args[0] },
-                });
-                break :blk projected_expr;
-            },
-            .jump => |jump_transfer| blk: {
-                const jump = try self.addExpr(.{
-                    .ty = task.break_ty,
-                    .data = .{ .jump = .{
-                        .target = jump_transfer.target,
-                        .args = try self.pass.program.addExprSpan(task.args),
-                    } },
-                });
-                break :blk jump;
-            },
-        };
-
-        return try self.wrapBindings(task.chain.*, projected);
     }
 
     fn makeReusableTask(self: *Cloner, value: Value, bindings: *BindingChain) Allocator.Error!CloneTask {
@@ -8498,7 +8062,6 @@ const Cloner = struct {
         ty: Type.TypeId,
         loop: @FieldType(Ast.ExprData, "loop_"),
         bindings: *BindingChain,
-        exit_selection: ?LoopExitSelection,
         params: []const Ast.TypedLocal = &.{},
         initial_values: []const Ast.ExprId = &.{},
         values: []Value = &.{},
@@ -8566,9 +8129,7 @@ const Cloner = struct {
             LoopValueCursor.initial_value => {
                 const index = frame.index;
                 task.values[index] = input.?.get(.value);
-                if (self.purpose == .loop_exit_selection) {
-                    task.shapes[index] = .{ .any = task.params[index].ty };
-                } else switch (try self.pass.shapeFromValue(task.values[index])) {
+                switch (try self.pass.shapeFromValue(task.values[index])) {
                     .proven => |shape| {
                         task.shapes[index] = shape;
                         task.has_constructor = true;
@@ -8731,7 +8292,7 @@ const Cloner = struct {
                 .any_demoted = false,
             });
             frame.cursor = @backingInt(LoopValueCursor.split_body);
-            return .{ .call = .{ .loop_body = .{ .body = task.loop.body, .selection = task.exit_selection } } };
+            return .{ .call = .{ .expr = task.loop.body } };
         }
         const index = frame.index;
         const param = task.params[index];
@@ -8784,7 +8345,7 @@ const Cloner = struct {
             .any_demoted = false,
         });
         frame.cursor = @backingInt(LoopValueCursor.whole_body);
-        return .{ .call = .{ .loop_body = .{ .body = task.loop.body, .selection = task.exit_selection } } };
+        return .{ .call = .{ .expr = task.loop.body } };
     }
 
     /// Clone each source statement once. Strict bindings can travel with the
@@ -8839,9 +8400,6 @@ const Cloner = struct {
         const block = task.block;
         switch (@as(BlockValueCursor, @fromBackingInt(frame.cursor))) {
             BlockValueCursor.start => {
-                if (self.purpose == .loop_exit_selection) {
-                    return .{ .tail = .{ .exit_block_value = .{ .ty = task.ty, .block = block, .bindings = task.bindings } } };
-                }
                 task.change_start = self.subst.watermark();
                 task.block_bindings = try self.newChain();
                 task.statements = try self.arena.allocator().create(std.ArrayList(Ast.StmtId));
@@ -9035,129 +8593,6 @@ const Cloner = struct {
             return .{ .call = .{ .let_with_value = .{ .let_ = continuation, .value = cloned, .bindings = task.block_bindings } } };
         }
         return .{ .call = .{ .let_value = .{ .let_ = continuation, .bindings = task.block_bindings } } };
-    }
-
-    /// Exit selection consumes its planned source continuation directly, rather
-    /// than running the general let-of-case transformations over that suffix.
-    const ExitBlockValueTask = struct {
-        ty: Type.TypeId,
-        block: @FieldType(Ast.ExprData, "block"),
-        bindings: *BindingChain,
-        change_start: usize = 0,
-        block_bindings: *BindingChain = undefined,
-        statements: *std.ArrayList(Ast.StmtId) = undefined,
-        statements_owned: bool = false,
-        final: ?Ast.ExprId = null,
-        value: Value = undefined,
-    };
-
-    fn stepExitBlockValue(self: *Cloner, frame: *CloneFrame, task: *ExitBlockValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        const block = task.block;
-        switch (frame.cursor) {
-            0 => {
-                task.change_start = self.subst.watermark();
-                task.block_bindings = try self.newChain();
-                task.statements = try self.arena.allocator().create(std.ArrayList(Ast.StmtId));
-                task.statements.* = self.spare_lists.stmts.take();
-                task.statements_owned = true;
-                frame.cursor = 1;
-            },
-            // A statement expression's discarded value.
-            1 => frame.index += 1,
-            // A planned loop selection consumed the rest of the block.
-            2 => {
-                task.final = input.?.get(.maybe_expr) orelse Common.invariant("planned loop selection was not consumed");
-                return try self.finishExitBlock(frame, task, .{ .expr = task.final.? });
-            },
-            // A cloned statement.
-            3 => {
-                const cloned = input.?.get(.stmt);
-                task.block_bindings.appendChain(cloned.bindings);
-                if (cloned.stmt) |out| {
-                    if (self.pass.program.getStmt(out) == .let_) {
-                        try task.block_bindings.appendStatement(self.arena.allocator(), out);
-                    } else {
-                        try self.appendBindingStmts(task.block_bindings.*, task.statements);
-                        task.block_bindings.* = .{};
-                        try task.statements.append(self.pass.allocator, out);
-                    }
-                }
-                frame.index += 1;
-            },
-            // The block's final value.
-            4 => return try self.finishExitBlock(frame, task, input.?.get(.value)),
-            else => {
-                const materialized = input.?.get(.expr);
-                const result = if (frame.cursor == 5)
-                    try self.addExpr(.{ .ty = task.ty, .data = .{ .block = .{
-                        .statements = try self.pass.program.addStmtSpan(task.statements.items),
-                        .final_expr = materialized,
-                    } } })
-                else
-                    try self.wrapBindings(task.block_bindings.*, materialized);
-                self.spare_lists.stmts.give(self.pass.allocator, task.statements);
-                task.statements_owned = false;
-                self.subst.restore(task.change_start);
-                return retValue(.{ .expr = result });
-            },
-        }
-        while (frame.index < block.statements.len) {
-            const index = frame.index;
-            const stmt_id = GuardedList.at(self.pass.program.stmtSpan(block.statements), index);
-            const stmt = self.pass.program.getStmt(stmt_id);
-            if (stmt == .expr) {
-                frame.cursor = 1;
-                return .{ .call = .{ .demanding = .{ .expr = stmt.expr, .bindings = task.block_bindings } } };
-            }
-            if (stmt == .let_ and !stmt.let_.recursive) {
-                if (self.exit_demands) |demands| {
-                    if (demands.get(stmt.let_.pat) != null) {
-                        // The remaining block is a template built from
-                        // source parts for this clone to read as source.
-                        const template_start = self.pass.program.exprCount();
-                        const tail = try self.addExpr(.{ .ty = task.ty, .data = .{ .block = .{
-                            .statements = .{
-                                .start = block.statements.start + @as(u32, @intCast(index)) + 1,
-                                .len = block.statements.len - @as(u32, @intCast(index)) - 1,
-                            },
-                            .final_expr = block.final_expr,
-                        } } });
-                        try self.registerCloneTemplate(template_start);
-                        frame.cursor = 2;
-                        return .{ .call = .{ .loop_exit_values = .{ .let_ = .{
-                            .bind = stmt.let_.pat,
-                            .value = stmt.let_.value,
-                            .rest = tail,
-                            .comptime_site = stmt.let_.comptime_site.get(),
-                        } } } };
-                    }
-                }
-            }
-            frame.cursor = 3;
-            return .{ .call = .{ .stmt = .{ .stmt = stmt_id } } };
-        }
-        frame.cursor = 4;
-        return .{ .call = .{ .expr_value = .{ .expr = block.final_expr, .bindings = task.block_bindings } } };
-    }
-
-    fn finishExitBlock(self: *Cloner, frame: *CloneFrame, task: *ExitBlockValueTask, value: Value) Common.LowerError!CloneStep {
-        task.value = value;
-        if (task.statements.items.len != 0) {
-            try self.appendBindingStmts(task.block_bindings.*, task.statements);
-            frame.cursor = 5;
-            return .{ .call = .{ .materialize = .{ .value = value } } };
-        }
-        // A terminating statement owns its unreachable final marker. Keep
-        // that block intact instead of exposing the marker as an ordinary value.
-        if (task.final == null and self.pass.program.getExpr(task.block.final_expr).data == .@"unreachable") {
-            frame.cursor = 6;
-            return .{ .call = .{ .materialize = .{ .value = value } } };
-        }
-        task.bindings.appendChain(task.block_bindings.*);
-        self.spare_lists.stmts.give(self.pass.allocator, task.statements);
-        task.statements_owned = false;
-        self.subst.restore(task.change_start);
-        return retValue(value);
     }
 
     /// Emit a block from cloned statements and its cloned tail. The tail's
@@ -9737,7 +9172,6 @@ const Cloner = struct {
         const access = task.access;
         switch (frame.cursor) {
             0 => {
-                if (self.selectedTupleItem(access)) |item| return retExpr(item);
                 frame.cursor = 1;
                 return .{ .call = .{ .expr_value_owned = .{ .expr = access.tuple, .demand_shape = true } } };
             },
@@ -9783,7 +9217,7 @@ const Cloner = struct {
         switch (frame.cursor) {
             0 => {
                 frame.cursor = 1;
-                return .{ .call = .{ .expr_value_owned = .{ .expr = match.scrutinee, .demand_shape = self.purpose != .loop_exit_selection } } };
+                return .{ .call = .{ .expr_value_owned = .{ .expr = match.scrutinee, .demand_shape = true } } };
             },
             1 => {
                 task.scrutinee = input.?.get(.cloned);
@@ -13054,7 +12488,6 @@ const Cloner = struct {
     };
 
     fn markLoopAttempt(self: *Cloner) Allocator.Error!LoopAttemptMark {
-        std.debug.assert(self.purpose != .loop_exit_selection);
         var join_count: usize = 0;
         for (self.let_case_builds.items) |build| join_count += build.joins.len;
         const let_case_sites = try self.arena.allocator().alloc(LetCaseSitesMark, join_count);
@@ -13088,7 +12521,7 @@ const Cloner = struct {
     /// template and ABIs alone, so the retry and every later clone reuse it,
     /// and its body lies in the program suffix the attempt appended. The
     /// suffix, and the ids minted for it, are rewound only when the attempt
-    /// created no worker. Exit selection never retries.
+    /// created no worker.
     fn rewindLoopAttempt(
         self: *Cloner,
         mark: LoopAttemptMark,
@@ -13145,11 +12578,6 @@ const Cloner = struct {
         self.clone_templates.shrinkRetainingCapacity(mark.clone_templates);
 
         self.pass.rewindAnalysis(mark.analysis);
-    }
-
-    fn currentLoopExitSelection(self: *Cloner) ?LoopExitSelection {
-        if (self.loop_exit_stack.items.len == 0) return null;
-        return self.loop_exit_stack.items[self.loop_exit_stack.items.len - 1];
     }
 
     fn caseExprFromValue(self: *Cloner, value: Value) ?Ast.ExprId {
@@ -13398,17 +12826,6 @@ const Cloner = struct {
                 break;
             }
         }
-    }
-
-    /// A narrowed aggregate binding has only these source-proven field uses.
-    /// It has no runtime whole-tuple local and no fabricated dead components.
-    fn selectedTupleItem(self: *Cloner, access: anytype) ?Ast.ExprId {
-        if (self.purpose != .loop_exit_selection) return null;
-        const source = self.pass.program.getExpr(access.tuple).data;
-        if (source != .local) return null;
-        const items = self.exit_tuple_items.get(source.local) orelse return null;
-        if (access.elem_index >= items.len) Common.invariant("selected tuple access exceeded its source type");
-        return items[access.elem_index].get() orelse Common.invariant("continuation read an unselected tuple item");
     }
 
     /// Total work budget for measuring one known value's constructor size.
@@ -17207,11 +16624,6 @@ test "static candidates stay in their own body and are copied with locals of the
     defer rewrite.deinit();
     try Copy.expectOwnCopy(&program, candidate, try rewrite.cloneExpr(candidate), local, static_data);
     try Copy.expectOwnCopy(&program, candidate, try rewrite.cloneExprPlain(candidate), local, static_data);
-    var exit = Cloner.initForLoopExitSelection(&pass);
-    defer exit.deinit();
-    const cloned = try exit.cloneExprValueDemandingShape(candidate);
-    try std.testing.expect(cloned.bindings.isEmpty());
-    try Copy.expectOwnCopy(&program, candidate, try exit.materialize(cloned.value), local, static_data);
 
     // The source is unchanged.
     try std.testing.expectEqual(initializer, program.getExpr(candidate).data.static_data_candidate.value.runtime);
@@ -17297,29 +16709,6 @@ test "static candidate match rebinding preserves the initializer and its private
     try std.testing.expectEqual(tuple, program.getExpr(candidate).data.static_data_candidate.value.runtime);
 }
 
-test "loop exit selection clone is isolated from ordinary rewrites" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-
-    var rewrite = Cloner.initForRewrite(&pass);
-    defer rewrite.deinit();
-    try std.testing.expectEqual(ClonePurpose.rewrite, rewrite.purpose);
-    try std.testing.expectEqual(InlineCallMode.all, rewrite.inline_calls);
-    try std.testing.expect(rewrite.rewrite_call_patterns);
-    try std.testing.expect(rewrite.emit_callable_workers);
-
-    var exit_selection = Cloner.initForLoopExitSelection(&pass);
-    defer exit_selection.deinit();
-    try std.testing.expectEqual(ClonePurpose.loop_exit_selection, exit_selection.purpose);
-    try std.testing.expectEqual(InlineCallMode.none, exit_selection.inline_calls);
-    try std.testing.expect(!exit_selection.rewrite_call_patterns);
-    try std.testing.expect(!exit_selection.emit_callable_workers);
-}
-
 test "only original-body rewrites reuse unchanged source expressions" {
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
@@ -17385,12 +16774,6 @@ test "only original-body rewrites reuse unchanged source expressions" {
     const cloned = try ordinary.cloneExprPlain(leaf);
     try std.testing.expect(cloned != leaf);
     try std.testing.expectEqual(before_clone + 1, program.exprCount());
-
-    var loop_exit = Cloner.initForLoopExitSelection(&pass);
-    defer loop_exit.deinit();
-    const before_loop_exit = program.exprCount();
-    try std.testing.expect(try loop_exit.cloneExprPlain(leaf) != leaf);
-    try std.testing.expectEqual(before_loop_exit + 1, program.exprCount());
 }
 
 test "rejected loop shape attempts do not retain emitted expressions" {
@@ -18026,14 +17409,6 @@ test "staged SpecConstr discovery admits source order with duplicates and bounde
     }
 }
 
-test "SpecConstr shard identity totals reject exhaustion before publication" {
-    const max = std.math.maxInt(u32);
-    try std.testing.expectEqual(max, try checkedIdentityTotal(max - 1, 1));
-    try std.testing.expectEqual(max, try checkedIdentityTotal(max, 0));
-    try std.testing.expectError(error.OutOfMemory, checkedIdentityTotal(max, 1));
-    try std.testing.expectError(error.OutOfMemory, checkedIdentityTotal(max - 1, 2));
-}
-
 test "SpecConstr retained local compaction ignores raw ID gaps and keeps first typed occurrences" {
     var program = emptyLiftedProgramForTest(std.testing.allocator);
     defer program.deinit();
@@ -18209,8 +17584,8 @@ test "staged SpecConstr submission failure drains accepted tasks" {
     try std.testing.expectEqual(@as(usize, 0), executor.len);
 }
 
-fn checkSpecConstrShardAllocationFailure(allocator: Allocator, source: *Pass, fn_id: Ast.FnId, phase: Phase) Common.LowerError!void {
-    var work: Pass.Work = .{ .source = source, .fn_id = fn_id, .phase = phase };
+fn checkSpecConstrShardAllocationFailure(allocator: Allocator, source: *Pass, fn_id: Ast.FnId) Common.LowerError!void {
+    var work: Pass.Work = .{ .source = source, .fn_id = fn_id };
     var lane = TaskExecutor.LaneState.init(allocator);
     defer lane.deinit();
     _ = Pass.Work.callback(&work, .{
@@ -18223,12 +17598,10 @@ fn checkSpecConstrShardAllocationFailure(allocator: Allocator, source: *Pass, fn
         std.debug.assert(work.output == null);
         return err;
     }
-    const output = work.output.?;
-    defer output.deinit();
-    if (phase != .discovery) std.debug.assert(output.changed);
+    work.output.?.deinit();
 }
 
-fn specConstrSelectionProgramForTest(allocator: Allocator) Allocator.Error!struct { program: Ast.Program, fn_id: Ast.FnId } {
+fn specConstrLoopProgramForTest(allocator: Allocator) Allocator.Error!struct { program: Ast.Program, fn_id: Ast.FnId } {
     var program = emptyLiftedProgramForTest(allocator);
     errdefer program.deinit();
     var symbols: Common.SymbolGen = .{};
@@ -18268,36 +17641,14 @@ fn specConstrSelectionProgramForTest(allocator: Allocator) Allocator.Error!struc
 
 test "staged SpecConstr shard allocation failures release output and scratch owners" {
     const allocator = std.testing.allocator;
-    var fixture = try specConstrSelectionProgramForTest(allocator);
+    var fixture = try specConstrLoopProgramForTest(allocator);
     const program = &fixture.program;
     defer program.deinit();
     var pass = try Pass.init(allocator, program);
     defer pass.deinit();
     // Heap-layout dependent remaps would vary the allocation count between runs.
     var deterministic = @import("base").DeterministicAllocator.init(allocator);
-    for ([_]Phase{ .discovery, .unused_loop_results }) |phase| {
-        try std.testing.checkAllAllocationFailures(deterministic.allocator(), checkSpecConstrShardAllocationFailure, .{ &pass, fixture.fn_id, phase });
-    }
-}
-
-fn checkSpecConstrCommitAllocationFailure(allocator: Allocator) (Allocator.Error || error{TestExpectedEqual})!void {
-    var fixture = try specConstrSelectionProgramForTest(allocator);
-    const program = &fixture.program;
-    defer program.deinit();
-    var pass = try Pass.init(allocator, program);
-    defer pass.deinit();
-    // Callback allocations succeed, so the sweep reaches coordinator commit
-    // with a live changed shard whose ownership must also be released on OOM.
-    var executor: ReverseSpecConstrExecutor = .{ .worker_count = 2 };
-    var metrics: ParallelMetrics = .{};
-    pass.options = .{ .executor = executor.executor(), .metrics_out = &metrics };
-    try pass.runIndependentPhase(.unused_loop_results, program.fnCount());
-    try std.testing.expectEqual(@as(u64, 1), metrics.bodies_committed);
-}
-
-test "staged SpecConstr changed shard commit allocation failures release owners" {
-    var deterministic = @import("base").DeterministicAllocator.init(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(deterministic.allocator(), checkSpecConstrCommitAllocationFailure, .{});
+    try std.testing.checkAllAllocationFailures(deterministic.allocator(), checkSpecConstrShardAllocationFailure, .{ &pass, fixture.fn_id });
 }
 
 fn checkSpecConstrRequestAllocationFailure(allocator: Allocator) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
@@ -20328,338 +19679,7 @@ test "call-pattern specialization declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
 
-test "SpecConstr loop projection scan is stack safe on deep sequential expressions" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const unit_ty = try program.types.add(.zst);
-    const unit = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
-    var body = unit;
-    for (0..50_000) |_| {
-        const local = try program.addLocal(@fromBackingInt(@intCast(@as(u32, @intCast(program.localsView().len)))), unit_ty);
-        const pat = try program.addPat(.{ .ty = unit_ty, .data = .{ .bind = local } });
-        body = try program.addExpr(.{ .ty = unit_ty, .data = .{ .let_ = .{ .bind = pat, .value = unit, .rest = body } } });
-    }
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var demand = ExitDemand.Inventory.init(allocator, &program);
-    defer demand.deinit();
-    try demand.collect(body);
-    try std.testing.expect(!demand.hasSelection());
-}
-
-// These fixtures exercise the exit ABI independently of front-end inlining.
-fn testExitProducer(program: *Ast.Program, ty: Type.TypeId, symbol: u32) std.mem.Allocator.Error!Ast.ExprId {
-    const fn_id = try program.addFn(.{
-        .shapes = program.finishFnShapes(.{}),
-        .symbol = @fromBackingInt(@intCast(symbol)),
-        .args = .empty(),
-        .captures = .empty(),
-        .body = .{ .hosted = .empty() },
-        .ret = ty,
-    });
-    return program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = fn_id }, .args = .empty() } } });
-}
-
-test "loop exit projection evaluates an opaque producer once for multiple fields" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const ty = try program.types.add(.{ .primitive = .u8 });
-    const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ ty, ty, ty }) });
-    const producer = try testExitProducer(&program, tuple_ty, 1);
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var cloner = Cloner.initForLoopExitSelection(&pass);
-    defer cloner.deinit();
-    const exit_join = pass.freshJoinPoint();
-    const result = try cloner.cloneSelectedLoopExit(ty, producer, .{
-        .source_ty = tuple_ty,
-        .source_arity = 3,
-        .kept_indices = &.{ 2, 0 },
-        .kept_types = &.{ ty, ty },
-        .transfer = .{ .jump = .{
-            .target = exit_join,
-        } },
-    });
-    const block = program.getExpr(result).data.block;
-    try std.testing.expectEqual(@as(u32, 1), block.statements.len);
-    const binding = program.getStmt(GuardedList.at(program.stmtSpan(block.statements), 0)).let_;
-    try std.testing.expectEqualDeep(program.getExpr(producer).data.call_proc.callee, program.getExpr(binding.value).data.call_proc.callee);
-    try std.testing.expectEqual(@as(u32, 0), program.getExpr(binding.value).data.call_proc.args.len);
-    const local = program.getPat(binding.pat).data.bind;
-    const jump = program.getExpr(block.final_expr).data.jump;
-    try std.testing.expectEqual(exit_join, jump.target);
-    try std.testing.expectEqual(@as(u32, 2), jump.args.len);
-    for ([_]u32{ 2, 0 }, 0..) |field, i| {
-        const read = program.getExpr(GuardedList.at(program.exprSpan(jump.args), i));
-        try std.testing.expectEqual(ty, read.ty);
-        try std.testing.expectEqual(field, read.data.tuple_access.elem_index);
-        try std.testing.expectEqual(local, program.getExpr(read.data.tuple_access.tuple).data.local);
-    }
-}
-
-test "loop exit projection preserves discarded strict components in evaluation order" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const ty = try program.types.add(.{ .primitive = .u8 });
-    const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ ty, ty, ty }) });
-    const producers = [_]Ast.ExprId{
-        try testExitProducer(&program, ty, 1),
-        try testExitProducer(&program, ty, 2),
-        try testExitProducer(&program, ty, 3),
-    };
-    const tuple = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&producers) } });
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var cloner = Cloner.initForLoopExitSelection(&pass);
-    defer cloner.deinit();
-    const result = try cloner.cloneSelectedLoopExit(ty, tuple, .{
-        .source_ty = tuple_ty,
-        .source_arity = 3,
-        .kept_indices = &.{1},
-        .kept_types = &.{ty},
-        .transfer = .break_value,
-    });
-    const block = program.getExpr(result).data.block;
-    try std.testing.expectEqual(@as(u32, 3), block.statements.len);
-    for (producers, 0..) |producer, i| {
-        const binding = program.getStmt(GuardedList.at(program.stmtSpan(block.statements), i)).let_;
-        try std.testing.expectEqualDeep(program.getExpr(producer).data.call_proc.callee, program.getExpr(binding.value).data.call_proc.callee);
-        try std.testing.expectEqual(@as(u32, 0), program.getExpr(binding.value).data.call_proc.args.len);
-    }
-    const selected = program.getStmt(GuardedList.at(program.stmtSpan(block.statements), 1)).let_;
-    const value = program.getExpr(block.final_expr).data.break_.?;
-    try std.testing.expectEqual(program.getPat(selected.pat).data.bind, program.getExpr(value).data.local);
-}
-
-test "loop exit demand is linear in tuple width and rejects whole tuple uses" {
-    const allocator = std.testing.allocator;
-    for ([_]usize{ 8, 128 }) |width| {
-        var program = emptyLiftedProgramForTest(allocator);
-        defer program.deinit();
-        const ty = try program.types.add(.zst);
-        const tys = try allocator.alloc(Type.TypeId, width);
-        defer allocator.free(tys);
-        @memset(tys, ty);
-        const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(tys) });
-        const input = try program.addLocal(@fromBackingInt(@intCast(1)), tuple_ty);
-        const ref = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = input } });
-        const exit = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .break_ = ref } });
-        const loop = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .loop_ = .{
-            .params = .empty(),
-            .initial_values = .empty(),
-            .body = exit,
-        } } });
-        const pats = try allocator.alloc(Ast.PatId, width);
-        defer allocator.free(pats);
-        for (pats, 0..) |*pat, i| pat.* = try program.addPat(.{
-            .ty = ty,
-            .data = .{ .bind = try program.addLocal(@fromBackingInt(@intCast(@as(u32, @intCast(i)) + 2)), ty) },
-        });
-        const pat = try program.addPat(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addPatSpan(pats) } });
-        const uses = try allocator.alloc(Ast.ExprId, width);
-        defer allocator.free(uses);
-        for (uses) |*use| use.* = try program.addExpr(.{ .ty = ty, .data = .{ .local = program.getPat(pats[0]).data.bind } });
-        const rest = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(uses) } });
-        const body = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .let_ = .{ .bind = pat, .value = loop, .rest = rest } } });
-        var demand = ExitDemand.Inventory.init(allocator, &program);
-        defer demand.deinit();
-        try demand.collect(body);
-        try std.testing.expect(demand.get(pat) != null);
-        // One body walk, independent of how many locals the pattern defines.
-        try std.testing.expectEqual(width + 5, demand.expr_visits);
-
-        const aggregate = try program.addLocal(@fromBackingInt(@intCast(@as(u32, @intCast(width)) + 2)), tuple_ty);
-        const aggregate_pat = try program.addPat(.{ .ty = tuple_ty, .data = .{ .bind = aggregate } });
-        const aggregate_ref = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = aggregate } });
-        const whole_use = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .let_ = .{
-            .bind = aggregate_pat,
-            .value = loop,
-            .rest = aggregate_ref,
-        } } });
-        var whole = ExitDemand.Inventory.init(allocator, &program);
-        defer whole.deinit();
-        try whole.collect(whole_use);
-        try std.testing.expect(!whole.hasSelection());
-    }
-}
-
-test "loop exit demand selects a fully read tuple exactly when a component may be refcounted" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const ty = try program.types.add(.{ .list = try program.types.add(.zst) });
-    const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ ty, ty }) });
-    const input = try program.addLocal(@fromBackingInt(@intCast(1)), tuple_ty);
-    const ref = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = input } });
-    const exit = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .break_ = ref } });
-    const loop = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .loop_ = .{
-        .params = .empty(),
-        .initial_values = .empty(),
-        .body = exit,
-    } } });
-
-    // Both components bound by the pattern and both read.
-    const first = try program.addLocal(@fromBackingInt(@intCast(2)), ty);
-    const second = try program.addLocal(@fromBackingInt(@intCast(3)), ty);
-    const pats = [_]Ast.PatId{
-        try program.addPat(.{ .ty = ty, .data = .{ .bind = first } }),
-        try program.addPat(.{ .ty = ty, .data = .{ .bind = second } }),
-    };
-    const pat = try program.addPat(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addPatSpan(&pats) } });
-    const reads = [_]Ast.ExprId{
-        try program.addExpr(.{ .ty = ty, .data = .{ .local = first } }),
-        try program.addExpr(.{ .ty = ty, .data = .{ .local = second } }),
-    };
-    const rest = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&reads) } });
-    const body = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .let_ = .{ .bind = pat, .value = loop, .rest = rest } } });
-    var demand = ExitDemand.Inventory.init(allocator, &program);
-    defer demand.deinit();
-    try demand.collect(body);
-    const plan = demand.get(pat) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 2), plan.used_count);
-
-    // Both components projected from a bound aggregate.
-    const aggregate = try program.addLocal(@fromBackingInt(@intCast(4)), tuple_ty);
-    const aggregate_pat = try program.addPat(.{ .ty = tuple_ty, .data = .{ .bind = aggregate } });
-    const aggregate_ref = [_]Ast.ExprId{
-        try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = aggregate } }),
-        try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = aggregate } }),
-    };
-    const projections = [_]Ast.ExprId{
-        try program.addExpr(.{ .ty = ty, .data = .{ .tuple_access = .{ .tuple = aggregate_ref[0], .elem_index = 0 } } }),
-        try program.addExpr(.{ .ty = ty, .data = .{ .tuple_access = .{ .tuple = aggregate_ref[1], .elem_index = 1 } } }),
-    };
-    const projected = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&projections) } });
-    const projected_body = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .let_ = .{
-        .bind = aggregate_pat,
-        .value = loop,
-        .rest = projected,
-    } } });
-    var projected_demand = ExitDemand.Inventory.init(allocator, &program);
-    defer projected_demand.deinit();
-    try projected_demand.collect(projected_body);
-    try std.testing.expect(projected_demand.get(aggregate_pat) != null);
-
-    // The same projections followed by a read of the whole tuple.
-    const whole_ref = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = aggregate } });
-    const both = [_]Ast.ExprId{ projected, whole_ref };
-    const both_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ tuple_ty, tuple_ty }) });
-    const whole_rest = try program.addExpr(.{ .ty = both_ty, .data = .{ .tuple = try program.addExprSpan(&both) } });
-    const whole_body = try program.addExpr(.{ .ty = both_ty, .data = .{ .let_ = .{
-        .bind = aggregate_pat,
-        .value = loop,
-        .rest = whole_rest,
-    } } });
-    var whole = ExitDemand.Inventory.init(allocator, &program);
-    defer whole.deinit();
-    try whole.collect(whole_body);
-    try std.testing.expect(!whole.hasSelection());
-
-    // Scalar components, both read, keep the tuple.
-    const scalar_ty = try program.types.add(.{ .primitive = .u64 });
-    const scalar_tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ scalar_ty, scalar_ty }) });
-    const scalar_input = try program.addLocal(@fromBackingInt(@intCast(5)), scalar_tuple_ty);
-    const scalar_ref = try program.addExpr(.{ .ty = scalar_tuple_ty, .data = .{ .local = scalar_input } });
-    const scalar_exit = try program.addExpr(.{ .ty = scalar_tuple_ty, .data = .{ .break_ = scalar_ref } });
-    const scalar_loop = try program.addExpr(.{ .ty = scalar_tuple_ty, .data = .{ .loop_ = .{
-        .params = .empty(),
-        .initial_values = .empty(),
-        .body = scalar_exit,
-    } } });
-    const scalar_first = try program.addLocal(@fromBackingInt(@intCast(6)), scalar_ty);
-    const scalar_second = try program.addLocal(@fromBackingInt(@intCast(7)), scalar_ty);
-    const scalar_pats = [_]Ast.PatId{
-        try program.addPat(.{ .ty = scalar_ty, .data = .{ .bind = scalar_first } }),
-        try program.addPat(.{ .ty = scalar_ty, .data = .{ .bind = scalar_second } }),
-    };
-    const scalar_pat = try program.addPat(.{ .ty = scalar_tuple_ty, .data = .{ .tuple = try program.addPatSpan(&scalar_pats) } });
-    const scalar_reads = [_]Ast.ExprId{
-        try program.addExpr(.{ .ty = scalar_ty, .data = .{ .local = scalar_first } }),
-        try program.addExpr(.{ .ty = scalar_ty, .data = .{ .local = scalar_second } }),
-    };
-    const scalar_rest = try program.addExpr(.{ .ty = scalar_tuple_ty, .data = .{ .tuple = try program.addExprSpan(&scalar_reads) } });
-    const scalar_body = try program.addExpr(.{ .ty = scalar_tuple_ty, .data = .{ .let_ = .{ .bind = scalar_pat, .value = scalar_loop, .rest = scalar_rest } } });
-    var scalars = ExitDemand.Inventory.init(allocator, &program);
-    defer scalars.deinit();
-    try scalars.collect(scalar_body);
-    try std.testing.expect(scalars.get(scalar_pat) == null);
-}
-
-test "loop exit projection retains typed boundaries around known tuples" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const ty = try program.types.add(.zst);
-    const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ ty, ty }) });
-    const unit = try program.addExpr(.{ .ty = ty, .data = .unit });
-    const tuple = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&.{ unit, unit }) } });
-    const boundary = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .typed_boundary = .{ .value = tuple } } });
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var cloner = Cloner.initForLoopExitSelection(&pass);
-    defer cloner.deinit();
-    const result = try cloner.cloneSelectedLoopExit(ty, boundary, .{
-        .source_ty = tuple_ty,
-        .source_arity = 2,
-        .kept_indices = &.{0},
-        .kept_types = &.{ty},
-        .transfer = .break_value,
-    });
-    const block = program.getExpr(result).data.block;
-    try std.testing.expectEqual(@as(u32, 1), block.statements.len);
-    const binding = program.getStmt(GuardedList.at(program.stmtSpan(block.statements), 0)).let_;
-    try std.testing.expect(program.getExpr(binding.value).data == .typed_boundary);
-    const read = program.getExpr(program.getExpr(block.final_expr).data.break_.?).data.tuple_access;
-    try std.testing.expectEqual(program.getPat(binding.pat).data.bind, program.getExpr(read.tuple).data.local);
-}
-
-test "loop exit projection preserves nested exits and established tuple parameters" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const ty = try program.types.add(.zst);
-    const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ ty, ty }) });
-    const unit = try program.addExpr(.{ .ty = ty, .data = .unit });
-    const tuple = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&.{ unit, unit }) } });
-    const param = try program.addLocal(@fromBackingInt(@intCast(1)), tuple_ty);
-    const param_ref = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .local = param } });
-    const nested_exit = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .break_ = tuple } });
-    const nested = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .loop_ = .{
-        .params = .empty(),
-        .initial_values = .empty(),
-        .body = nested_exit,
-    } } });
-    const statement = try program.addStmt(.{ .expr = nested });
-    const exit = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .break_ = param_ref } });
-    const body = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .block = .{
-        .statements = try program.addStmtSpan(&.{statement}),
-        .final_expr = exit,
-    } } });
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var cloner = Cloner.initForLoopExitSelection(&pass);
-    defer cloner.deinit();
-    const result = try cloner.cloneLoopWithSelectedExit(ty, Mono.LoopExpr{
-        .params = try program.addTypedLocalSpan(&.{.{ .local = param, .ty = tuple_ty }}),
-        .initial_values = try program.addExprSpan(&.{tuple}),
-        .body = body,
-    }, .{ .source_ty = tuple_ty, .source_arity = 2, .kept_indices = &.{0}, .kept_types = &.{ty}, .transfer = .break_value });
-    const loop = program.getExpr(result).data.loop_;
-    try std.testing.expectEqual(@as(u32, 1), loop.params.len);
-    try std.testing.expectEqual(tuple_ty, GuardedList.at(program.typedLocalSpan(loop.params), 0).ty);
-    const block = program.getExpr(loop.body).data.block;
-    const nested_out = program.getExpr(program.getStmt(GuardedList.at(program.stmtSpan(block.statements), 0)).let_.value).data.loop_;
-    try std.testing.expectEqual(tuple_ty, program.getExpr(program.getExpr(nested_out.body).data.break_.?).ty);
-    const selected = program.getExpr(program.getExpr(block.final_expr).data.break_.?);
-    try std.testing.expectEqual(ty, selected.ty);
-    try std.testing.expectEqual(@as(u32, 0), selected.data.tuple_access.elem_index);
-    try std.testing.expectEqual(GuardedList.at(program.typedLocalSpan(loop.params), 0).local, program.getExpr(selected.data.tuple_access.tuple).data.local);
-}
-
-test "loop exit projection keeps an uninitialized payload initializer on its own loop" {
+test "SpecConstr keeps an uninitialized payload initializer on its own loop" {
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
@@ -20675,13 +19695,14 @@ test "loop exit projection keeps an uninitialized payload initializer on its own
     const exit = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .break_ = result_tuple } });
     var pass = try Pass.init(allocator, &program);
     defer pass.deinit();
-    var cloner = Cloner.initForLoopExitSelection(&pass);
+    var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
-    const result = try cloner.cloneLoopWithSelectedExit(ty, Mono.LoopExpr{
+    const source = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .loop_ = .{
         .params = try program.addTypedLocalSpan(&.{ .{ .local = flag, .ty = ty }, .{ .local = payload, .ty = ty } }),
         .initial_values = try program.addExprSpan(&.{ zero, empty_payload }),
         .body = exit,
-    }, .{ .source_ty = tuple_ty, .source_arity = 2, .kept_indices = &.{0}, .kept_types = &.{ty}, .transfer = .break_value });
+    } } });
+    const result = try cloner.cloneExpr(source);
     // No strict binding names the initializer ahead of the loop.
     try std.testing.expect(program.getExpr(result).data == .loop_);
     const loop = program.getExpr(result).data.loop_;
@@ -20692,42 +19713,6 @@ test "loop exit projection keeps an uninitialized payload initializer on its own
     try std.testing.expect(initial == .uninitialized_payload);
     try std.testing.expectEqual(GuardedList.at(params, 0).local, initial.uninitialized_payload.condition);
     try std.testing.expectEqual(@as(u64, 1), initial.uninitialized_payload.mask);
-}
-
-test "loop exit projection orders an earlier opaque item before a later block chain" {
-    const allocator = std.testing.allocator;
-    var program = emptyLiftedProgramForTest(allocator);
-    defer program.deinit();
-    const ty = try program.types.add(.zst);
-    const tuple_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ ty, ty }) });
-    const calls = [_]Ast.ExprId{
-        try testExitProducer(&program, ty, 1),
-        try testExitProducer(&program, ty, 2),
-        try testExitProducer(&program, ty, 3),
-    };
-    const stmt = try program.addStmt(.{ .expr = calls[1] });
-    const block = try program.addExpr(.{ .ty = ty, .data = .{ .block = .{
-        .statements = try program.addStmtSpan(&.{stmt}),
-        .final_expr = calls[2],
-    } } });
-    const tuple = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&.{ calls[0], block }) } });
-    var pass = try Pass.init(allocator, &program);
-    defer pass.deinit();
-    var cloner = Cloner.initForLoopExitSelection(&pass);
-    defer cloner.deinit();
-    const result = try cloner.cloneSelectedLoopExit(ty, tuple, .{
-        .source_ty = tuple_ty,
-        .source_arity = 2,
-        .kept_indices = &.{1},
-        .kept_types = &.{ty},
-        .transfer = .break_value,
-    });
-    const out = program.getExpr(result).data.block;
-    try std.testing.expectEqual(@as(u32, 3), out.statements.len);
-    for (calls, 0..) |call, i| {
-        const binding = program.getStmt(GuardedList.at(program.stmtSpan(out.statements), i)).let_;
-        try std.testing.expectEqualDeep(program.getExpr(call).data.call_proc.callee, program.getExpr(binding.value).data.call_proc.callee);
-    }
 }
 
 test "SpecConstr reads a mutable version bound ahead of the operand that assigned it" {
@@ -21003,24 +19988,6 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
     try std.testing.expect(inspector.reuse_branch_ok);
     try std.testing.expect(!inspector.saw_len_call);
     try std.testing.expect(inspector.saw_len_low_level);
-
-    // `projectUnusedLoopResults` (`loop_exit_selection`) must also leave both
-    // layout-resolved `match` scrutinees in place rather than hoisting them
-    // into a fresh `let` local.
-    var loop_pass = try Pass.init(allocator, &program);
-    defer loop_pass.deinit();
-    var loop_cloner = Cloner.initForLoopExitSelection(&loop_pass);
-    defer loop_cloner.deinit();
-    const after_loop_exit = try loop_cloner.cloneExpr(program.getFn(caller).body.roc);
-
-    var loop_inspector: Inspector = .{ .program = &program, .len_wrapper = len_wrapper };
-    try Ast.walkExprs(allocator, &program, .{ .expr = after_loop_exit }, &loop_inspector);
-    try std.testing.expect(!loop_inspector.saw_unexpected_match);
-    try std.testing.expect(loop_inspector.saw_size_match);
-    try std.testing.expect(loop_inspector.size_bound_ok);
-    try std.testing.expect(loop_inspector.size_branches_ok);
-    try std.testing.expect(loop_inspector.saw_reuse_match);
-    try std.testing.expect(loop_inspector.reuse_branch_ok);
 }
 
 test "issue 13419: argument-only crossing defers to call-pattern worker outside loops and workers" {

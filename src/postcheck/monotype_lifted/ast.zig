@@ -146,11 +146,11 @@ pub const FnIdentity = struct {
 /// What a lifted function body contains, recorded by whoever emitted its
 /// expressions: the lifter as it rewrites each expression of a body, and the
 /// program's expression creation for bodies cloned afterwards. SpecConstr
-/// selects the functions each of its phases can change by these shapes
+/// selects the functions whose bodies can hold a call pattern by these shapes
 /// instead of walking every body. A shape flag is a superset: it may be set for a
-/// body a phase then leaves alone, but a body a phase would change always
-/// carries the shape flag, and Debug builds verify that by also running each phase
-/// on the functions its shapes excluded.
+/// body that holds no call pattern, but a body that holds one always carries
+/// the flags discovery requires, and Debug builds verify that by also running
+/// discovery on the functions its shapes excluded.
 pub const FnShapes = packed struct(u8) {
     /// A direct call.
     direct_call: bool = false,
@@ -159,13 +159,11 @@ pub const FnShapes = packed struct(u8) {
     constructs_value: bool = false,
     /// A loop.
     loop: bool = false,
-    /// A loop whose result is a tuple of at least two values.
-    loop_tuple_result: bool = false,
     /// A direct call to the function itself.
     self_call: bool = false,
     /// A `return` expression.
     contains_return: bool = false,
-    _: u2 = 0,
+    _: u3 = 0,
 
     pub fn merged(self: FnShapes, other: FnShapes) FnShapes {
         return @bitCast(@as(u8, @bitCast(self)) | @as(u8, @bitCast(other)));
@@ -571,12 +569,6 @@ pub const Program = struct {
         result.app_dependencies = null;
         result.row_join_edges = .empty;
         return result;
-    }
-
-    /// Commit one completed private body in coordinator order. Failure leaves
-    /// all logical rows and the selected function unchanged.
-    pub fn appendSpecConstrBody(self: *Program, worker: *const Program, source_symbol_start: u32, symbol_offset: u32, source_join_start: u32, join_offset: u32) std.mem.Allocator.Error!void {
-        return BodyShard.append(self, worker, source_symbol_start, symbol_offset, source_join_start, join_offset);
     }
 
     /// Whether an expression belongs to the frozen source a body shard
@@ -1139,13 +1131,7 @@ pub const Program = struct {
                 self.shapes.constructs_value = true;
             },
             .tag, .record, .record_update, .tuple, .nominal, .list, .fn_ref, .lambda, .fn_def, .static_data_candidate, .comptime_value => self.shapes.constructs_value = true,
-            .loop_ => {
-                self.shapes.loop = true;
-                const result_ty = self.types.get(expr.ty);
-                if (result_ty == .tuple and result_ty.tuple.len >= 2) {
-                    self.shapes.loop_tuple_result = true;
-                }
-            },
+            .loop_ => self.shapes.loop = true,
             .local, .int_lit, .dec_lit, .str_lit, .bytes_lit, .typed_boundary, .row_widen, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .join_point, .jump, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .literal_rejected, .expect, .@"unreachable", .unit, .frac_f32_lit, .frac_f64_lit, .uninitialized => {},
         }
     }

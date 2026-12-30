@@ -13356,11 +13356,9 @@ test "issue 10461 SpecConstr keeps outer loop back edge out of inner loop body" 
     }
 }
 
-// A selected loop-result ABI applies to every break owned by that loop,
-// including breaks nested inside match arms. Rewriting only the terminating
-// spine leaves those tuple-valued breaks stamped with the selected scalar type
-// and Lambda Solved rejects the inconsistent expression.
-test "SpecConstr rewrites nested match breaks with the selected loop exit ABI" {
+// Every break owned by a loop delivers the loop's result, including breaks
+// nested inside match arms, whether or not the continuation reads all of it.
+test "breaks nested in match arms deliver a loop result that is only partly read" {
     const allocator = std.testing.allocator;
     const source =
         \\main : List(U8), U64, U64 -> U64
@@ -17281,7 +17279,7 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
 
     // `List.sort_with` on `Str` (item size <= 96 on both 32- and 64-bit)
     // must fold away `sort_wide` before LIR lowering even when SpecConstr runs
-    // with `.all_calls` and `projectUnusedLoopResults` rewrites `sort_impl`.
+    // with `.all_calls`.
     {
         const sort_source =
             \\main : U64

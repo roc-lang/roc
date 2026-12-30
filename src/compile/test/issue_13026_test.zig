@@ -292,7 +292,7 @@ test "issue 13026: splitting is deterministic across schedules" {
     try harness.expectSpecConstrParallelismDeterministicLir(combined_app, .{
         .inline_mode = .wrappers,
         .spec_constr_clone_inlining = .all_calls,
-    }, &.{});
+    }, false);
 }
 
 test "issue 13026: a split first made inside a rejected loop attempt outlives the attempt" {

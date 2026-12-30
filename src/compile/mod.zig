@@ -508,4 +508,5 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14394_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14398_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14338_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13971_test.zig"));
 }

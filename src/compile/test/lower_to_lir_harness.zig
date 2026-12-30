@@ -536,7 +536,7 @@ pub fn expectLirPassParallelismDeterministicLir(
 pub fn expectSpecConstrParallelismDeterministicLir(
     app_body: []const u8,
     options: LirLoweringOptions,
-    comptime phases: []const lir.CheckedPipeline.SpecConstrPhase,
+    require_patterns: bool,
 ) LowerToLirHarnessError!void {
     const Metrics = lir.CheckedPipeline.SpecConstrParallelMetrics;
     const seeded: Metrics = .{
@@ -544,11 +544,7 @@ pub fn expectSpecConstrParallelismDeterministicLir(
         .tasks_committed = 92,
         .patterns_recorded = 93,
         .patterns_admitted = 94,
-        .bodies_committed = 95,
-        .expressions_committed = 96,
-        .peak_retained_shards = 97,
-        .committed_by_phase = @splat(98),
-        .changed_by_phase = @splat(99),
+        .peak_retained_shards = 95,
     };
     const gpa = std.testing.allocator;
     var reference = std.Io.Writer.Allocating.init(gpa);
@@ -566,30 +562,14 @@ pub fn expectSpecConstrParallelismDeterministicLir(
     try std.testing.expectEqualDeep(serial, timing.spec_constr_parallel);
     try std.testing.expectEqual(@as(u64, 0), serial.tasks_submitted);
     try std.testing.expectEqual(@as(u64, 0), serial.tasks_committed);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, serial.committed_by_phase);
     try std.testing.expect(serial.peak_retained_shards > 0);
     try std.testing.expect(serial.peak_retained_shards <= 32);
     if (options.inline_mode == .none) {
         try std.testing.expectEqual(@as(u64, 0), serial.patterns_recorded);
         try std.testing.expectEqual(@as(u64, 0), serial.patterns_admitted);
-        inline for (.{ .discovery, .unused_loop_results }) |phase| {
-            const typed_phase: lir.CheckedPipeline.SpecConstrPhase = phase;
-            try std.testing.expectEqual(@as(u64, 0), serial.changed_by_phase[@backingInt(typed_phase)]);
-        }
     }
-    inline for (phases) |phase| {
-        if (serial.changed_by_phase[@backingInt(phase)] == 0) {
-            std.debug.print("No useful {s} SpecConstr work in serial fixture\n", .{@tagName(phase)});
-        }
-        try std.testing.expect(serial.changed_by_phase[@backingInt(phase)] > 0);
-        if (phase == .discovery) {
-            try std.testing.expect(serial.patterns_admitted > 0);
-            try std.testing.expect(serial.patterns_recorded >= serial.patterns_admitted);
-        } else {
-            try std.testing.expect(serial.bodies_committed > 0);
-            try std.testing.expect(serial.expressions_committed > 0);
-        }
-    }
+    if (require_patterns) try std.testing.expect(serial.patterns_admitted > 0);
+    try std.testing.expect(serial.patterns_recorded >= serial.patterns_admitted);
 
     var metrics = seeded;
     opts.spec_constr_parallel_metrics_out = &metrics;
@@ -610,19 +590,11 @@ pub fn expectSpecConstrParallelismDeterministicLir(
             try std.testing.expectEqualDeep(metrics, timing.spec_constr_parallel);
             try std.testing.expect(metrics.tasks_submitted > 0);
             try std.testing.expectEqual(metrics.tasks_submitted, metrics.tasks_committed);
-            var committed: u64 = 0;
-            for (metrics.committed_by_phase) |count| committed += count;
-            try std.testing.expectEqual(metrics.tasks_committed, committed);
-            inline for (phases) |phase| {
-                try std.testing.expect(metrics.committed_by_phase[@backingInt(phase)] > 0);
-                try std.testing.expect(metrics.changed_by_phase[@backingInt(phase)] > 0);
-            }
             // Common work includes inline shard execution. Compare every common
             // field rather than allowing scheduling to change admission or IDs.
             var common = metrics;
             common.tasks_submitted = 0;
             common.tasks_committed = 0;
-            common.committed_by_phase = @splat(0);
             try std.testing.expectEqualDeep(serial, common);
             if (expected_parallel) |expected| {
                 try std.testing.expectEqualDeep(expected, metrics);

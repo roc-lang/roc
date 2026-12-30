@@ -94,6 +94,6 @@ test "issue 13419: bounded single-use inlining is deterministic across SpecConst
     try harness.expectSpecConstrParallelismDeterministicLir(
         mega_collapse_app,
         .{ .inline_mode = .wrappers, .spec_constr_clone_inlining = .all_calls },
-        &.{},
+        false,
     );
 }

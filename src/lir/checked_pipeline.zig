@@ -180,7 +180,6 @@ pub const SolvedLirParallelMetrics = postcheck.SolvedLirLower.ParallelMetrics;
 
 /// Exact staged SpecConstr work, independent of worker completion order.
 pub const SpecConstrParallelMetrics = postcheck.MonotypeLifted.SpecConstr.ParallelMetrics;
-pub const SpecConstrPhase = postcheck.MonotypeLifted.SpecConstr.Phase;
 
 /// Deterministic worker counters for procedure-local LIR optimization phases.
 pub const LirPassParallelMetrics = ProcPasses.ParallelMetrics;
@@ -1261,11 +1260,7 @@ test "pipeline timing aggregates SpecConstr totals and preserves peaks" {
         .tasks_committed = 3,
         .patterns_recorded = 5,
         .patterns_admitted = 2,
-        .bodies_committed = 4,
-        .expressions_committed = 30,
         .peak_retained_shards = 2,
-        .committed_by_phase = .{ 1, 2 },
-        .changed_by_phase = .{ 1, 1 },
     };
     timing.addSpecConstrParallel(first);
     var aggregate = Timing.init(std.testing.io);
@@ -1275,18 +1270,10 @@ test "pipeline timing aggregates SpecConstr totals and preserves peaks" {
     inline for (@typeInfo(SpecConstrParallelMetrics).@"struct".field_names) |field_name| {
         if (comptime std.mem.eql(u8, field_name, "peak_retained_shards")) {
             try std.testing.expectEqual(@field(first, field_name), @field(doubled, field_name));
-        } else if (@FieldType(SpecConstrParallelMetrics, field_name) == u64) {
+        } else {
             try std.testing.expectEqual(2 * @field(first, field_name), @field(doubled, field_name));
-        } else {
-            for (@field(first, field_name), @field(doubled, field_name)) |value, total| {
-                try std.testing.expectEqual(2 * value, total);
-            }
         }
-        if (@FieldType(SpecConstrParallelMetrics, field_name) == u64) {
-            @field(first, field_name) = std.math.maxInt(u64);
-        } else {
-            @memset(&@field(first, field_name), std.math.maxInt(u64));
-        }
+        @field(first, field_name) = std.math.maxInt(u64);
     }
     aggregate.addSpecConstrParallel(first);
     aggregate.addSpecConstrParallel(first);

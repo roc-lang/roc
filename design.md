@@ -14116,8 +14116,11 @@ erased-callable values and indirect calls.
 
 Monotype Lifted SpecConstr is a general constructor- and callable-shape pass.
 In optimizing inline modes it performs call-pattern discovery, creates workers
-whose arguments are the parts the callee immediately observes, normalizes
-function bodies, and projects unused loop results.
+whose arguments are the parts the callee immediately observes, and normalizes
+function bodies. Which components of a loop's result its continuation reads is
+not SpecConstr's concern: a loop's result keeps its source type through
+Monotype Lifted, and LIR splits it and drops what nothing reads (see "Loop
+Results").
 
 SpecConstr compares types, and keys workers and call patterns, by the
 representation digest: the full stored-content digest. Monotype may hold
@@ -14536,52 +14539,10 @@ with memoized (function or expression, path) results, a function whose result
 reaches itself at the same part building nothing there. Building the index is
 linear in U.
 
-When the continuation never observes a tuple loop result whole, SpecConstr
-gives the loop an exit ABI of the components it reads, dropping any it cannot
-observe, without narrowing its back-edge state. A result whose every component
-is read takes that ABI too unless every component is a scalar (a primitive
-other than `Str`, or zero-sized): built as a tuple at each exit and read back
-field by field, each read would retain and release every refcounted component,
-which a loop left by `break` from inside an enclosing loop pays on every pass.
-A tuple of scalars costs nothing to build and take apart, and keeping it leaves
-each exit its own copy of the continuation, where values the exit fixes stay
-constants. This applies equally to source tuples and
-compiler-generated state tuples; tuple type does not imply a statically
-visible tuple constructor.
-
-Exit selection is a distinct final phase after the specialization graph is
-complete. One source-order traversal of each finalized function records loop
-result bindings and all uses of their local identities. The resulting immutable
-demand plan carries source tuple types, component types, and live components.
-A whole-tuple use, including a capture or retained ownership operand, demands
-every component. The analysis visits a continuation once, not once per field.
-Ordinary specialization and body-rewrite clones never initiate exit selection.
-
-The exit rewrite consumes that plan while preserving the established loop
-parameter representation. It neither retries loop scalarization nor feeds its
-completed loops or continuations back through general normalization. Calls stay
-opaque; it cannot discover call patterns, emit workers, or reopen the
-specialization graph. Existing branch structure and shared continuations remain
-shared rather than being distributed into branch arms. Statement suffixes are
-borrowed source spans, not repeatedly copied sequences. An
-`uninitialized_payload` loop initializer is not a value and evaluates nothing,
-so no clone, this one included, names it with a strict binding: it stays a
-direct initial value of its own loop, naming that loop's emitted flag
-parameter, which is the only position LIR lowering reads it from.
-
-The rewrite is lexical: it carries the selected exit ABI while traversing the
-owning loop body and rewrites every owned `break`, including those in branch
-arms and statement values. A nested loop body pushes an explicit null selection;
-its initial values remain in the enclosing lexical loop context. Completed
-transfers are output once and are never reinterpreted as source tuple exits.
-
-Each exit preserves its complete strict binding chain, including computations
-in discarded tuple components. Known, reusable tuple components transfer
-directly. An opaque tuple producer is evaluated once and supplies exact typed
-reads for only the selected components. Typed representation boundaries remain
-explicit. No tuple shape is guessed, no dead symbolic tuple is reconstructed at
-an exit, and no backend participates in this decision. Every selected exit must
-transfer exactly the components declared by its demand plan.
+An `uninitialized_payload` loop initializer is not a value and evaluates
+nothing, so no clone names it with a strict binding: it stays a direct initial
+value of its own loop, naming that loop's emitted flag parameter, which is the
+only position LIR lowering reads it from.
 
 Monotype Lifted remains source-shaped when SpecConstr begins: calls and other
 strict computations can still occur inside constructor operands and branch
@@ -14601,8 +14562,8 @@ whole bodies to classify branch-chosen loops, count construction-call depth,
 recognize iterator types by text, or set a guessed body category that changes
 how a later clone interprets opaque calls.
 
-Value-aware pattern discovery and unused loop-result removal may run as
-independent tasks over a frozen lifted program.
+Value-aware pattern discovery may run as independent tasks over a frozen
+lifted program.
 Discovery returns ordered function identities and owned call patterns; only the coordinator
 admits patterns, in source-function and request order. Discovery eligibility is
 fixed at phase entry. Requests neither consume admission capacity nor change
@@ -14613,25 +14574,20 @@ Ordinary specialization cloning and callable-worker creation remain serial
 because discovering a new worker can change the current clone's call decision.
 They cannot be made parallel by replaying that decision after emitting its body.
 
-Body tasks borrow source rows and own only appended AST columns and their
-selected function's replacement record. Types and interned names remain
+Discovery tasks borrow source rows and own only the AST columns their symbolic
+evaluation appends, which are discarded with the task. Types and interned names remain
 immutable: the coordinator prepares query caches before sharing them, and
 workers neither intern identities nor populate shared caches. A missing
 prepared query is an invariant violation, not a serial fallback. Preparation
 is explicit about query kinds: these workers need full and equality digests,
 not specialization digests or iterator-containment caches.
 
-The coordinator commits bounded task waves in source-function order, relocating
-all generated AST references, spans, source metadata, and fresh symbol/join
-identities together. Frozen identities retain their meaning. Allocation counts,
-not surviving-node scans, determine fresh identity ranges. Task scratch cannot
-escape through committed rows or retained discovery requests. Accepted tasks
-are drained before their owners are destroyed, including failure paths.
-Donor rows remain immutable, and allocator-owned text retains its independent
-ownership across the row commit boundary.
-Serial execution uses the same task and commit boundary. Exact capture
-finalization and usage-dependent localization remain coordinator barriers over
-the completed program.
+The coordinator admits the requests of bounded task waves in source-function
+order. Task scratch cannot escape through retained discovery requests. Accepted
+tasks are drained before their owners are destroyed, including failure paths.
+Serial execution uses the same task boundary. Exact capture finalization and
+usage-dependent localization remain coordinator barriers over the completed
+program.
 
 After the exact append-tail pre-clone rewrite, SpecConstr seals each original
 function's source body together with its measured body-size admission result.
@@ -28652,7 +28608,10 @@ switch, callable dispatch, value-position join, or inlined body holding a
 either: each branch writes the result local and returns it, exactly as an early
 `return` does, so a by-memory result is never built in a join parameter and
 copied out again. Every such branch returns the same local, so the procedure's
-returns still name one local, as outcome restitution requires. A loop's `break`s all continue at the statement after the loop, so a join
+returns still name one local, as outcome restitution requires. A loop whose
+result is a struct is one of these forms too: its `break`s deliver through a
+value join around the loop (see "Loop Results"). The `break`s of any other loop
+all continue at the statement after the loop, so a join
 declared for one `break`'s value and another `break` may enter one LIR
 statement: LIR consumers treat such a statement as a merge of every edge into
 it, not as a body entered only through one join's jumps. These forms express
@@ -30712,6 +30671,30 @@ cycle has no constructor or join-parameter root and cannot authorize their
 scalarization. Rewrites invalidate this per-round inventory before the next
 collection. Neither propagation nor root lookup repeatedly walks the same long
 chain.
+
+### Loop Results
+
+A loop is left by any number of `break`s, each building its own result. When
+the result's layout is a struct, direct LIR lowering delivers it like any other
+branching form's: one value join around the loop has the result as its
+parameter and the statement after the loop as its body, and every `break`
+initializes the parameter and jumps. Join scalarization then splits a result
+the continuation only takes apart into one parameter per field, each exit
+writing its fields directly, and unread join-parameter pruning removes the
+fields nothing reads together with the work only they needed. A field read by
+the continuation is moved out of the exit that built it, so no exit retains or
+releases a refcounted component just to pass it on.
+
+This is one rule for every loop: it applies whether the source took the result
+apart with a pattern, read its fields, or ignored some of them, and whether an
+exit builds the result in place or receives it from a call. An exit whose value
+is a runtime aggregate supplies its fields by reading them once. Strict work in
+an unread component is a statement of the exit like any other, so it runs in
+source order; only a definition with no effect is removed with its field.
+
+A result of any other layout has no components to split. Its `break`s write the
+result local and continue at the statement after the loop, and a loop no
+`break` leaves with a value declares no join.
 
 ### Unread Join-Parameter Pruning
 

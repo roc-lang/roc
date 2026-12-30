@@ -1263,6 +1263,11 @@ const Lowerer = struct {
         result_target: LIR.LocalId,
         result_ty: Type.TypeId,
         after_loop: LIR.CFStmtId,
+        /// How a `break` delivers an aggregate result (see `loopValueJoin`);
+        /// null when it writes `result_target` and continues at `after_loop`.
+        done: ?ValueJoin,
+        /// Some lowered `break` delivers a value through `done`.
+        delivers: bool = false,
     };
 
     const PayloadCondition = struct {
@@ -7001,6 +7006,11 @@ const Lowerer = struct {
         entered: bool = false,
         active_param_count: usize = 0,
         loop_pushed: bool = false,
+        /// How each `break` delivers the loop's result to `next`, when the
+        /// result is an aggregate and some `break` delivers one (see
+        /// `loopValueJoin`).
+        done: ?ValueJoin = null,
+        consumer_pushed: bool = false,
         param_tys: []Type.TypeId = &.{},
         param_span: LIR.LocalSpan = undefined,
         maybe_uninitialized_span: LIR.LocalSpan = undefined,
@@ -7885,6 +7895,12 @@ const Lowerer = struct {
             .break_ => |value| blk: {
                 const loop = self.currentLoop();
                 const expr = value orelse break :blk .{ .ret = try self.assignZst(where, loop.result_target, loop.after_loop) };
+                if (loop.done) |done| {
+                    if (!try self.exprDiverges(expr)) {
+                        self.loop_stack.items[self.loop_stack.items.len - 1].delivers = true;
+                        break :blk .{ .tail = try self.valueDeliveryTask(where, loop.result_target, expr, loop.result_ty, done) };
+                    }
+                }
                 break :blk .{ .tail = exprTask(where, loop.result_target, expr, loop.result_ty, loop.after_loop) };
             },
             .continue_ => |continue_| try self.continueStep(where, continue_.values),
@@ -10126,6 +10142,8 @@ const Lowerer = struct {
                 task.maybe_uninitialized_span = try self.result.store.addLocalSpan(maybe_uninitialized_params.items);
                 task.maybe_uninitialized_conditions_span = try self.result.store.addLocalSpan(maybe_uninitialized_conditions.items);
                 task.maybe_uninitialized_condition_masks_span = try self.result.store.addU64Span(maybe_uninitialized_condition_masks.items);
+                task.done = self.loopValueJoin(task.next, task.target);
+                if (task.done) |done| task.consumer_pushed = try self.enterValueJoin(done, task.target);
                 task.join_id = self.freshJoinPointId();
 
                 try self.loop_stack.append(self.allocator, .{
@@ -10135,6 +10153,7 @@ const Lowerer = struct {
                     .result_target = task.target,
                     .result_ty = task.result_ty,
                     .after_loop = task.next,
+                    .done = task.done,
                 });
                 task.loop_pushed = true;
                 frame.cursor = 1;
@@ -10142,6 +10161,8 @@ const Lowerer = struct {
             },
             1 => {
                 task.body_stmt = input.?;
+                self.leaveValueJoin(&task.consumer_pushed);
+                if (!self.currentLoop().delivers) task.done = null;
                 const initial_values = self.solved.lifted.exprSpan(task.initial_values);
                 const jump_args = try self.lowerExprsToJoinTempsAtTypes(task.param_span, task.param_tys, initial_values);
                 defer jump_args.deinit(self.allocator);
@@ -10168,13 +10189,28 @@ const Lowerer = struct {
                     }),
                 } }, task.where.glue());
                 self.leaveLoop(task);
-                return .{ .ret = stmt };
+                const done = task.done orelse return .{ .ret = stmt };
+                return .{ .ret = try self.declareValueJoin(task.where, done, task.target, task.next, stmt) };
             },
         }
     }
 
+    /// The join a loop's exits deliver an aggregate result through. A loop is
+    /// left by any number of `break`s, each building its own result, so an
+    /// aggregate result is a join parameter like any other branching form's:
+    /// `scalarize_joins` splits one the continuation only takes apart, and
+    /// `prune_join_params` drops the components it never reads. Any other
+    /// result has no components, so each exit writes it and falls through to
+    /// the continuation.
+    fn loopValueJoin(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ?ValueJoin {
+        const result_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
+        if (result_layout.tag != .struct_) return null;
+        return self.valueJoinFor(next, target);
+    }
+
     /// Remove the loop's lowerer state. Idempotent.
     fn leaveLoop(self: *Lowerer, task: *LoopTask) void {
+        self.leaveValueJoin(&task.consumer_pushed);
         if (task.loop_pushed) _ = self.loop_stack.pop();
         task.loop_pushed = false;
         const params = self.solved.lifted.typedLocalSpan(task.params);

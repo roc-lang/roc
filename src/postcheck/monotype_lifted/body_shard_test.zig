@@ -1,8 +1,5 @@
-//! Body-shard ownership and relocation contracts, checked against serial construction.
-//!
-//! The serial oracle allocates real typed IDs rather than reproducing the
-//! relocation implementation. Unequal table lengths expose accidental use of
-//! one arena's offset for another.
+//! Body-shard ownership contracts: a shard reads its frozen source, owns only
+//! what it appends, and rewinds only its own suffix.
 
 const std = @import("std");
 const base = @import("base");
@@ -12,7 +9,7 @@ const Type = @import("../monotype/type.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
-test "body shards borrow compile-time descriptors through publication and rollback" {
+test "body shards borrow compile-time descriptors through rollback" {
     const Common = @import("../common.zig");
     var ids: PrefixIds = undefined; // Fully initialized by prefix before use.
     var source = try prefix(testing.allocator, 0, &ids);
@@ -46,18 +43,8 @@ test "body shards borrow compile-time descriptors through publication and rollba
         worker.rewindSpecConstrAnalysis(mark);
         worker.finishSpecConstrAnalysis(mark);
         try testing.expectEqualDeep(root_b, worker.getComptimeValueRoot(b));
-        const value = try expr(&worker, ids.ty, .{ .comptime_value = .{ .root = b, .initializer = ids.expression } });
-        var function = worker.getFn(ids.functions[0]);
-        function.body = .{ .roc = value };
-        worker.setFn(ids.functions[0], function);
-        // Publication must preserve the frozen root domain, even when body IDs move.
-        _ = try expr(&source, ids.ty, .unit);
-        try source.appendSpecConstrBody(&worker, 100, 17, 50, 23);
     }
     try testing.expectEqualDeep(&[_]Common.ComptimeValueRoot{root_b}, source.comptimeValueReadsView());
-    const published = source.getExpr(source.getFn(ids.functions[0]).body.roc).data.comptime_value;
-    try testing.expectEqual(b, published.root);
-    try testing.expectEqualDeep(root_b, source.getComptimeValueRoot(published.root));
     try testing.expectEqualDeep(root_a, source.view().getComptimeValueRoot(a));
     const mark = source.markSpecConstrAnalysis();
     _ = try source.addComptimeValueRoot(root_a);
@@ -170,8 +157,8 @@ fn expr(p: *Ast.Program, ty: Type.TypeId, data: Ast.ExprData) Allocator.Error!As
     return p.addExpr(.{ .ty = ty, .data = data });
 }
 
-/// Every reference either comes from the frozen prefix or from an API result.
-/// Only the supplied generated identity domains differ in the serial oracle.
+/// A body using every row pool. Every reference either comes from the frozen
+/// prefix or from an API result.
 fn body(p: *Ast.Program, ids: PrefixIds, fn_id: Ast.FnId, symbol: u32, join: u32) Allocator.Error!void {
     const ty = ids.ty;
     const frozen = ids.expression;
@@ -311,72 +298,6 @@ fn body(p: *Ast.Program, ids: PrefixIds, fn_id: Ast.FnId, symbol: u32, join: u32
     p.setFn(fn_id, patch);
 }
 
-/// Compare the actual owned coordinator, not its worker's virtual view.
-fn equalPrograms(expected: *const Ast.Program, expected_ids: PrefixIds, actual: *const Ast.Program, actual_ids: PrefixIds) error{TestExpectedEqual}!void {
-    const a = expected.view();
-    const b = actual.view();
-    try testing.expectEqual(expected.next_lift_capture_id, actual.next_lift_capture_id);
-    try testing.expectEqual(expected.names.recordFieldLabelCount(), actual.names.recordFieldLabelCount());
-    try testing.expectEqual(expected.names.tagLabelCount(), actual.names.tagLabelCount());
-    try testing.expectEqualDeep(expected.types.get(expected_ids.ty), actual.types.get(actual_ids.ty));
-    inline for (@typeInfo(Ast.ProgramView).@"struct".field_names) |field_name| {
-        if (comptime !std.mem.eql(u8, field_name, "names") and
-            !std.mem.eql(u8, field_name, "types") and
-            !std.mem.eql(u8, field_name, "proc_debug_names") and
-            !std.mem.eql(u8, field_name, "next_symbol") and
-            !std.mem.eql(u8, field_name, "string_literals") and
-            !std.mem.eql(u8, field_name, "local_name_table"))
-        {
-            try testing.expectEqualDeep(@field(a, field_name), @field(b, field_name));
-        }
-    }
-    for (a.local_names) |name| {
-        try testing.expectEqualStrings(a.local_name_table.text(name), b.local_name_table.text(name));
-    }
-    try testing.expectEqual(a.string_literals.len, b.string_literals.len);
-    for (a.string_literals, b.string_literals) |left, right| {
-        try testing.expectEqualStrings(left.backing, right.backing);
-        try testing.expectEqual(left.offset, right.offset);
-        try testing.expectEqual(left.len, right.len);
-    }
-}
-
-test "body shards relocate two overlapping private domains exactly like serial construction" {
-    var ids: PrefixIds = undefined; // Fully initialized by prefix before use.
-    var coordinator = try prefix(testing.allocator, 0, &ids);
-    defer coordinator.deinit();
-    var expected_ids: PrefixIds = undefined; // Fully initialized by prefix before use.
-    var expected = try prefix(testing.allocator, 0, &expected_ids);
-    defer expected.deinit();
-    {
-        var first = try coordinator.cloneForSpecConstrBody(testing.allocator, ids.functions[0]);
-        defer first.deinit();
-        var second = try coordinator.cloneForSpecConstrBody(testing.allocator, ids.functions[1]);
-        defer second.deinit();
-        try body(&first, ids, ids.functions[0], 100, 50);
-        try body(&second, ids, ids.functions[1], 100, 50);
-        const original_exprs = try testing.allocator.dupe(Ast.Expr, second.exprs.unsafeRawItemsForView());
-        defer testing.allocator.free(original_exprs);
-        const original_ids = try testing.allocator.dupe(Ast.ExprId, second.expr_ids.unsafeRawItemsForView());
-        defer testing.allocator.free(original_ids);
-        const original_fn = second.getFn(ids.functions[1]);
-        try testing.expectEqual(coordinator.getFn(ids.functions[0]).body.roc, second.getFn(ids.functions[0]).body.roc);
-        try testing.expectEqualDeep(coordinator.getExpr(ids.expression), second.getExpr(ids.expression));
-        try coordinator.appendSpecConstrBody(&first, 100, 0, 50, 0);
-        try coordinator.appendSpecConstrBody(&second, 100, 17, 50, 23);
-        // Publication relocates the new destination rows, never donor storage.
-        // Only inspect owned rows here: source getters cease at publication.
-        try testing.expectEqualDeep(original_exprs, second.exprs.unsafeRawItemsForView());
-        try testing.expectEqualDeep(original_ids, second.expr_ids.unsafeRawItemsForView());
-        try testing.expectEqualDeep(original_fn, second.body_prefix.?.patch);
-    }
-    // All private owners are gone before inspecting literals and local names.
-    try body(&expected, expected_ids, expected_ids.functions[0], 100, 50);
-    try body(&expected, expected_ids, expected_ids.functions[1], 117, 73);
-    try equalPrograms(&expected, expected_ids, &coordinator, ids);
-    try testing.expectEqualStrings("frozen_local", coordinator.localName(ids.local));
-}
-
 test "body shard creation and private append do not scale with unrelated prefix" {
     var ids: PrefixIds = undefined; // Fully initialized by prefix before use.
     var source = try prefix(testing.allocator, 10000, &ids);
@@ -421,40 +342,4 @@ test "body shard speculative rewind owns only its suffix" {
     try testing.expectEqual(source.localCount(), worker.localCount());
     try testing.expectEqualDeep(source.getFn(ids.functions[0]), worker.getFn(ids.functions[0]));
     try testing.expectEqual(@as(usize, 1), source.exprCount());
-}
-
-test "body shard coordinator allocation failures leave append logically atomic" {
-    var expected_ids: PrefixIds = undefined; // Fully initialized by prefix before use.
-    var expected = try prefix(testing.allocator, 0, &expected_ids);
-    defer expected.deinit();
-    var committed_ids: PrefixIds = undefined; // Fully initialized by prefix before use.
-    var committed = try prefix(testing.allocator, 0, &committed_ids);
-    defer committed.deinit();
-    try body(&committed, committed_ids, committed_ids.functions[0], 117, 73);
-    var failures: usize = 0;
-    for (0..1000) |fail_index| {
-        var failing = testing.FailingAllocator.init(testing.allocator, .{});
-        var ids: PrefixIds = undefined; // Fully initialized by prefix before use.
-        var coordinator = try prefix(failing.allocator(), 0, &ids);
-        defer coordinator.deinit();
-        var worker = try coordinator.cloneForSpecConstrBody(testing.allocator, ids.functions[0]);
-        defer worker.deinit();
-        try body(&worker, ids, ids.functions[0], 100, 50);
-        failing.fail_index = failing.alloc_index + fail_index;
-        coordinator.appendSpecConstrBody(&worker, 100, 17, 50, 23) catch |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
-            failures += 1;
-            try equalPrograms(&expected, expected_ids, &coordinator, ids);
-            try testing.expectEqual(expected.next_symbol, coordinator.next_symbol);
-            // The same worker must remain reusable after a failed commit.
-            failing.fail_index = std.math.maxInt(usize);
-            try coordinator.appendSpecConstrBody(&worker, 100, 17, 50, 23);
-            try equalPrograms(&committed, committed_ids, &coordinator, ids);
-            continue;
-        };
-        try equalPrograms(&committed, committed_ids, &coordinator, ids);
-        try testing.expect(failures > 0);
-        return;
-    }
-    return error.AppendNeverSucceeded;
 }
