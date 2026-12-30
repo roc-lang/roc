@@ -34206,8 +34206,9 @@ two places:
   an observation
 
 A payload container whose take is declined too holds no unit, so its takes
-apply in no emission, and every read through the union observes the container's
-slot. Both takes follow the container's own applicability: they apply to every
+apply in no emission, every read through the union observes the container's
+slot, and the payload container stays in the liveness group of its lender:
+the container holding the slot lives until the last read through it. Both takes follow the container's own applicability: they apply to every
 emission when it holds its unit in every emission, and are owned-only when it
 is a parameter solved borrowed. This is what lets a loop over
 `{ first : Dict(k, v), second : Dict(k, v), writes : U64 }` update both
@@ -34444,8 +34445,11 @@ emissions the binding holds nothing and its container is a borrowed
 parameter, which no release waits for, so one grouping serves every
 emission. The binding keeps its borrow source, which the ownership-place
 query still follows to the nearest binding the current emission makes
-owned. An ownership-complete aggregate read of such a binding denotes the unit
-it holds,
+owned. Only a binding that some emission gives a unit is adopted: one whose
+take applies to every emission, or whose activation roots lead to a parameter
+or a recursive tail argument that an emission can bind owned. Any other
+binding's uses must keep extending its lender's lifetime. An
+ownership-complete aggregate read of such a binding denotes the unit it holds,
 exactly as an ownership-complete aggregate read of an owned binding does.
 Dominance is computed from the control-flow graph with a synthetic entry for
 all procedure roots: a statement's structural successors, except that a

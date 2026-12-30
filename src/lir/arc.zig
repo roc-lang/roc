@@ -668,13 +668,8 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     // holds a unit of its own where that take applies, so it leads its own
     // liveness group and its container dies at the container's last use.
     {
-        var held = std.ArrayList(LIR.LocalId).empty;
+        var held = try collectHeldBindings(store.allocator, store, &solution, &dismantles);
         defer held.deinit(store.allocator);
-        for (0..store.localCount()) |local_index| {
-            const local: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(local_index))));
-            if (!solution.isBorrowed(local)) continue;
-            if (dismantles.isTakeBinding(local) or dismantles.ownedOnlyBindingRoot(local) != null) try held.append(store.allocator, local);
-        }
         try solution.adoptHeldBindings(store.allocator, held.items);
     }
     solution.viewBorrowedCaptures(store);
@@ -1603,6 +1598,50 @@ fn procStatementsDisjoint(allocator: Allocator, store: *const LirStore, solution
         }
     }
     return true;
+}
+
+/// The bindings solved borrowed that hold a unit of their own in some emission,
+/// by the rule `installOwnedBindingOverrides` applies to each: the bindings of
+/// takes that apply to every emission, and those whose activation roots lead to
+/// a binding an emission can own directly. A container read out of a tag union
+/// that never receives its slot has a root no emission owns, so it holds nothing
+/// anywhere and keeps its lender alive like any other borrow.
+fn collectHeldBindings(
+    allocator: Allocator,
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    dismantles: *const arc_dismantle.Dismantles,
+) Allocator.Error!std.ArrayList(LIR.LocalId) {
+    var held = std.ArrayList(LIR.LocalId).empty;
+    errdefer held.deinit(allocator);
+    var overridable = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, store.localCount());
+    defer overridable.deinit(allocator);
+    for (0..store.procSpecCount()) |proc_index| {
+        const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
+        const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
+        for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+            overridable.set(@backingInt(GuardedList.at(params, position)));
+        }
+        for (solution.tailCallsOf(proc)) |*tail_call| {
+            const args = store.getLocalSpan(store.getCFStmtImmediate(tail_call.stmt).assign_call.args);
+            for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+                const argument = GuardedList.at(args, position);
+                if (!solution.isBorrowed(argument) or dismantles.projectionUnitOf(argument) != null) continue;
+                overridable.set(@backingInt(solution.unitLocalOf(argument)));
+            }
+        }
+    }
+    for (0..store.localCount()) |local_index| {
+        const local: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(local_index))));
+        if (!solution.isBorrowed(local)) continue;
+        var cursor = local;
+        const holds_unit = while (!dismantles.isTakeBinding(cursor)) {
+            cursor = dismantles.ownedOnlyBindingRoot(cursor) orelse break false;
+            if (overridable.isSet(@backingInt(cursor))) break true;
+        } else true;
+        if (holds_unit) try held.append(allocator, local);
+    }
+    return held;
 }
 
 /// The locals whose solved borrowed binding one emission of `source_proc`
@@ -13713,6 +13752,57 @@ test "RC record inside a parameter's unions gives up one list and releases the o
         _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
         try testing.expectEqual(@as(usize, 0), f.countAllIncrefs());
     };
+}
+
+test "RC record inside a union that keeps its slot keeps the enclosing record alive" {
+    // proc(p): pick = p.0; pair = pick's record; call(p.0); ret mutate(pair.0)
+    for ([_]bool{ false, true }) |owned| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const pick_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.pair_list });
+        const param_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = pick_layout },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        const param = try f.local(param_layout);
+        const pick = try f.local(pick_layout);
+        const pair = try f.local(f.pair_list);
+        const again = try f.local(pick_layout);
+        const ignored = try f.local(.i64);
+        const list = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const mutate = try f.assignLowLevel(changed, &.{list}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try f.ret(changed));
+        const read_list = try f.assignRefField(list, pair, 0, mutate);
+        const read_again = try f.assignRefField(again, param, 0, try f.assignCall(ignored, &.{again}, read_list));
+        const read_pair = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = pair,
+            .op = .tagPayloadStruct(pick, 1, 1),
+            .next = read_again,
+        } }, .test_fixture);
+        const proc = try f.addProc(&.{param}, try f.assignRefField(pick, param, 0, read_pair), f.list_i64);
+        if (owned) f.store.getProcSpecPtr(proc).stable_signature = true;
+
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        {
+            var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+            defer solution.deinit();
+            var dismantles = try arc_dismantle.compute(testing.allocator, &f.store, &f.layouts, rc, &solution, .{});
+            defer dismantles.deinit();
+            // The second read of the union observes the slot after both of
+            // its possible takes, so neither the union nor the record in it
+            // holds a unit, and the record's reads are reads of `param`.
+            try testing.expect(!dismantles.isTakeBinding(pick) and dismantles.ownedOnlyBindingRoot(pick) == null);
+            try testing.expect(!dismantles.isTakeBinding(pair));
+            var held = try collectHeldBindings(testing.allocator, &f.store, &solution, &dismantles);
+            defer held.deinit(testing.allocator);
+            try testing.expect(std.mem.findScalar(LIR.LocalId, held.items, pair) == null);
+            try solution.adoptHeldBindings(testing.allocator, held.items);
+            try testing.expectEqual(solution.leaderOf(param), solution.leaderOf(pair));
+        }
+        // Emission certifies that the parameter outlives the record's reads.
+        try f.run();
+    }
 }
 
 test "RC residual shell metadata uses semantic field indices" {

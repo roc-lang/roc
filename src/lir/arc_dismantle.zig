@@ -5459,10 +5459,6 @@ fn computeInto(
     while (own_counts_it.next()) |candidate| {
         candidate.own_read_count = @intCast(candidate.reads.items.len);
     }
-    var own_view_counts_it = analysis.view_candidates.valueIterator();
-    while (own_view_counts_it.next()) |candidate| {
-        candidate.own_read_count = @intCast(candidate.reads.items.len);
-    }
 
     // Classification recorded every occurrence of each borrowed struct
     // parameter on its candidate, which is all its read slots need (design.md
@@ -6082,8 +6078,13 @@ fn computeInto(
                         try payload_walk.append(gpa, below);
                         var next_enclosing = analysis.view_parent.get(union_view).get();
                         while (next_enclosing) |enclosing| : (next_enclosing = analysis.view_parent.get(enclosing).get()) {
-                            const enclosing_candidate = analysis.view_candidates.getPtr(enclosing).?;
-                            enclosing_candidate.reads.shrinkRetainingCapacity(enclosing_candidate.own_read_count);
+                            // An earlier solve of this component appended
+                            // payload reads after the view's own.
+                            const enclosing_reads = &analysis.view_candidates.getPtr(enclosing).?.reads;
+                            while (enclosing_reads.getLastOrNull()) |last| {
+                                if (!last.payload) break;
+                                _ = enclosing_reads.pop();
+                            }
                         }
                     }
                     while (payload_walk.pop()) |payload| {

@@ -27,6 +27,11 @@ const forms = [_][]const u8{
     "record with two lists beside an arm using the whole argument",
 };
 
+/// The fixture's form that matches a union again inside a match on it. It reads
+/// the list after the inner match, so the test checks only its result and that
+/// every allocation is released exactly once.
+const nested_match_form = forms.len;
+
 /// The host's `{ count : U64, form : U64 }` argument.
 const Input = extern struct {
     count: u64,
@@ -89,6 +94,11 @@ fn probe(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirH
             failed = true;
         }
     }
+    const nested = runProbe(lowered, nested_match_form, small_n) catch |err| {
+        std.log.err("issue 15161 nested match probe failed: {s}", .{@errorName(err)});
+        return error.TestUnexpectedResult;
+    };
+    std.testing.expectEqual(small_n, nested.len) catch return error.TestUnexpectedResult;
     if (failed) return error.TestUnexpectedResult;
 }
 

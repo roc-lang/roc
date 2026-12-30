@@ -70,6 +70,29 @@ weigh = |s, k|
 		weigh(s, k - 1)
 	}
 
+# A match on the union inside a match on the same union reads the record again,
+# and the outer match's payload is still read afterwards, so nothing leaves the
+# record before that.
+rebuild : Two, U64 -> Two
+rebuild = |s, k|
+	if k == 0 {
+		{
+			log: s.log,
+			tree: match s.tree {
+				Has(outer) => {
+					total = match s.tree {
+						Has(inner) => inner.items.len() + inner.other.len()
+						Gone => 0
+					}
+					Has({ items: outer.items.append(total), other: outer.other })
+				}
+				Gone => Gone
+			},
+		}
+	} else {
+		rebuild(s, k - 1)
+	}
+
 run_one : List(U64), U64 -> List(U64)
 run_one = |items, n|
 	if n == 0 items else run_one(push_one({ tree: Has({ items, size: n }), log: [n] }, n, 1), n - 1)
@@ -86,11 +109,23 @@ run_whole : List(U64), U64 -> List(U64)
 run_whole = |items, n|
 	if n == 0 items else run_whole(push_whole({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
 
+run_rebuild : Two, U64 -> List(U64)
+run_rebuild = |s, n|
+	if n == 0 {
+		match s.tree {
+			Has({ items, other }) => if other.len() == 1 items else []
+			Gone => []
+		}
+	} else {
+		run_rebuild(rebuild(s, 1), n - 1)
+	}
+
 probe : { count : U64, form : U64 } -> U64
 probe = |{ count, form }|
 	match form {
 		0 => run_one([], count).len()
 		1 => run_two([], count).len()
 		2 => run_nested([], count).len()
-		_ => run_whole([], count).len()
+		3 => run_whole([], count).len()
+		_ => run_rebuild({ tree: Has({ items: [], other: [count] }), log: [count] }, count).len()
 	}
