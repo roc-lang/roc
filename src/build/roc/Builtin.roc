@@ -28277,6 +28277,19 @@ range_standard_last = |lower, upper, step, upper_bound| {
 	}
 }
 
+# Whether a range counting up to `upper` contains `item`, which is at or after
+# its first item.
+range_reaches : num, num, [Exclusive, Inclusive] -> Bool
+	where [
+		num.is_lt : num, num -> Bool,
+		num.is_lte : num, num -> Bool,
+	]
+range_reaches = |item, upper, upper_bound|
+	match upper_bound {
+		Exclusive => item < upper
+		Inclusive => item <= upper
+	}
+
 # Shared range iterator for integers and Dec. Concrete numeric `range_iter`
 # methods call this helper after static dispatch has selected their arithmetic.
 # Both directions use one tagged seed shape, so the public Range source owns a
@@ -28296,8 +28309,10 @@ range_iter_standard : num, num, num, [Exclusive, Inclusive], [To, From], Try(U64
 		num.from_numeral : Builtin.Num.Numeral -> Try(num, [InvalidNumeral(Str)]),
 	]
 range_iter_standard = |lower, upper, step, upper_bound, direction, len_if_known| {
+	# An empty range starts out done, so the item count and the first item of a
+	# loop over the range are decided by the same test.
 	initial = match direction {
-		To => if step > 0 {
+		To => if step > 0 and range_reaches(lower, upper, upper_bound) {
 			RangeAt(lower)
 		} else {
 			RangeDone
@@ -28316,11 +28331,7 @@ range_iter_standard = |lower, upper, step, upper_bound, direction, len_if_known|
 				RangeDone => Err(NoMore)
 				RangeAt(current) => match direction {
 					To => {
-						within_upper = match upper_bound {
-							Exclusive => current < upper
-							Inclusive => current <= upper
-						}
-						if step > 0 and within_upper {
+						if step > 0 and range_reaches(current, upper, upper_bound) {
 							next_state = match current.plus_try(step) {
 								Ok(next) => if (next > current) RangeAt(next) else RangeDone
 								Err(Overflow) => RangeDone
@@ -28362,7 +28373,7 @@ range_iter_float : num, num, num, [Exclusive, Inclusive], [To, From], Try(U64, [
 range_iter_float = |current, upper, step, upper_bound, direction, len_if_known| {
 	initial = match direction {
 		From => RangeDone
-		To => if (step > 0) RangeAt(current) else RangeDone
+		To => if (step > 0 and range_reaches(current, upper, upper_bound)) RangeAt(current) else RangeDone
 	}
 	Iter.custom(
 		initial,
@@ -28371,12 +28382,7 @@ range_iter_float = |current, upper, step, upper_bound, direction, len_if_known| 
 			match state {
 				RangeDone => Err(NoMore)
 				RangeAt(item) => {
-					within_upper = match upper_bound {
-						Exclusive => item < upper
-						Inclusive => item <= upper
-					}
-
-					if step > 0 and within_upper {
+					if step > 0 and range_reaches(item, upper, upper_bound) {
 						next = item + step
 						next_state = if (next > item) RangeAt(next) else RangeDone
 						Ok((item, next_state))

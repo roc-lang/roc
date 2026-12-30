@@ -7556,13 +7556,14 @@ fn localLoopStateIsSplitToTwoLeaves(shape: ProcShape) bool {
 
 /// Loop state of a counter and a callable no pass changes: the callable and
 /// its captures are the same on every pass, so the loop carries only the
-/// counter and builds no struct.
+/// counter. The one struct holds the captures for the call after the loop; a
+/// loop carrying the record would build one before the loop and one per pass.
 fn whileRecordStateCarriesOnlyCounter(shape: ProcShape) bool {
     return shape.self_call_count == 0 and
         shape.join_count >= 1 and
         shape.max_join_param_count == 1 and
         shape.jump_count >= 2 and
-        shape.struct_assign_count == 0;
+        shape.struct_assign_count <= 1;
 }
 
 fn whileRecordStateWithZeroCaptureCallableIsSpecialized(shape: ProcShape) bool {

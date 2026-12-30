@@ -178,6 +178,7 @@ fn knownDiscriminant(known: *const collections.DenseMap(LocalId, KnownDef), defs
     }
 }
 
+/// The arm `switch_stmt` runs when its condition is `discriminant`.
 pub fn selectedArmOf(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) CFStmtId {
     const branches = store.getCFSwitchBranches(switch_stmt.branches);
     for (0..branches.len) |index| {
@@ -251,6 +252,8 @@ const OutlinedScope = struct {
     arm: CFStmtId,
 };
 
+/// What one walk of a procedure finds about its joins, jumps, switches and
+/// the tags it names.
 pub const Analysis = struct {
     store: *LirStore,
     body: CFStmtId,

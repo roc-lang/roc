@@ -30945,14 +30945,15 @@ loop first; otherwise each combination with it would be a state of its own.
   get one. A tag a jump computes is an unknown part of the state, and the copy
   for it keeps the test. A parameter a jump passes on is known when every jump
   that writes it, directly or through other parameters, writes the same tag.
-- A jump entering the loop with a tag it computes makes the first pass's test
-  itself and goes to the copy for the outcome, so no copy of the whole loop
-  runs for the first pass alone. It does so only when that test is the first
-  thing the pass decides, so no path tests more than before, and when the
-  loop's own jumps name every variant of the tag, or name all but one and
-  compute none, so the outcomes add no copy the undecided state would not have
-  needed. A loop whose copies then have no nesting, or exceed the limits below,
-  is planned with its entries as they are.
+- A jump entering the loop with a tag it computes, which the pass it starts may
+  test, tests that tag itself and goes to the copy for the outcome, so no copy
+  of the whole loop runs for the first pass alone. Entering the loop then takes
+  at most one test per tag, and no pass takes more than before. This is done
+  only when the loop's own jumps name every variant of the tag, or name all but
+  one and compute none, so the outcomes add no copy the undecided state would
+  not have needed. A tag whose outcomes lead to copies with no nesting is left
+  for the passes to test, as is every tag when the copies exceed the limits
+  below.
 - LIR joins are lexically scoped, so each copy is declared inside the copy
   every path to it runs through last, and beside its siblings in an order that
   puts a jump's target around its source. States that jump to each other in a
