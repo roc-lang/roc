@@ -17855,6 +17855,34 @@ record whose labels are distinct. A tag row's occurrences are one tag when their
 payloads agree, and otherwise two variants of one label (One label, two payload
 types).
 
+**Tag Tails Solved Up To Repeats.** A tag row's tail can hold a tag the row
+already names, so relating `[A, ..e]` to `[A, B]` settles only part of `e`: it
+has `B`, it has nothing beyond `A` and `B`, and it may or may not have `A`.
+Monotype relates rows where checking substitutes for variables, so it must keep
+that open question open. `check : Try(Str, [Failed(Str), ..e]) -> ...` called
+with an error row `[BadSpec, Failed(Str)]` can have an `e` with `Failed` or one
+without it, depending on what else the caller's rows share, and an instance that
+settled `e` from this one relation would disagree with a later one.
+
+When a row related to a closed row closes, its tail becomes the tags the closed
+row adds, ending in a variable that records the tags the tail can still repeat
+(`InstVariable.repeats`): the tags the row names, as a closed row. Such a tail
+is closed to every other tag, and a tag it takes relates its payloads to the
+recorded occurrence's. A later relation of the tail narrows the recorded tags to
+those that both relations allow. A row whose own tags include every tag its
+tail can repeat gains nothing from the tail, so flattening it ends it in the
+empty tag union, and the row is as closed as the one it was related to. A
+recorded tail that no relation gives a repeated tag denotes the empty tag union.
+Two related rows reach the same solution in either order, because no relation
+decides a repeat that it does not determine.
+
+Two rows that end in one tail name together what that tail holds: relating
+`[A, ..e]` to `[B, ..e]` gives `e` both tags and an open rest. A tail related to
+a row that ends in it, as `e` to `[A, ..e]`, is the same relation with a row
+that names nothing, so `e` has `A` and no row ever contains itself. This is the
+tag row ending in itself above. Neither rule applies to record rows, whose tails
+never repeat a field.
+
 Before checking seals the solver store, every tag and record row reachable
 from a type the checked module provides is checked once; rows that repeat a label
 are normalized in ascending root order. Those types are the expression,
@@ -26022,7 +26050,10 @@ A curried chain of nested lambdas therefore costs each level work proportional t
 its own arguments, not to the remaining depth of its function type.
 
 A body relates the binders of its environment to their locals once, in a base
-context shared by every nested context it creates. Each nested context forks
+context shared by every nested context it creates. The base answers an enclosing
+variable from the evidence that binds it before relating any binder that
+mentions it, so a binder's type never decides what the evidence already states.
+Each nested context forks
 those relations and joins every variable node the base instantiated with its
 own evidence's answer for that variable, which places it in exactly the class
 that relating the binders in the nested context would have; the relations

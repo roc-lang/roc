@@ -6918,10 +6918,10 @@ pub const InstGraph = struct {
         }
         if (!self.relatesAsTagRows(left, left_content, right, right_content) and
             ((left_content == .unresolved and !(right_content == .named and right_content.named.kind == .alias) and
-            !(right_content == .leaf and !self.leafJoinsVariable(right_content.leaf, left_content))) or
-            (right_content == .unresolved and !(left_content == .named and left_content.named.kind == .alias) and
-                !(left_content == .leaf and !self.leafJoinsVariable(left_content.leaf, right_content))) or
-            (left_content == .primitive and right_content == .primitive and left_content.primitive == right_content.primitive)))
+                !(right_content == .leaf and !self.leafJoinsVariable(right_content.leaf, left_content))) or
+                (right_content == .unresolved and !(left_content == .named and left_content.named.kind == .alias) and
+                    !(left_content == .leaf and !self.leafJoinsVariable(left_content.leaf, right_content))) or
+                (left_content == .primitive and right_content == .primitive and left_content.primitive == right_content.primitive)))
         {
             const left_generated_private = self.contentIsGeneratedPrivateRoot(left_content);
             const right_generated_private = self.contentIsGeneratedPrivateRoot(right_content);
@@ -13014,6 +13014,199 @@ test "issue 11235: normalized rows retain a shared tail through later extension"
         try std.testing.expectEqual(label, GuardedList.at(sibling_tags, index).name);
     }
     try std.testing.expectEqual(other, GuardedList.at(sibling_tags, 2).name);
+}
+
+/// A graph and named tags for the tests that solve tag row tails.
+const TagTailFixture = struct {
+    types: Type.Store,
+    name_store: names.NameStore,
+    graph: *InstGraph,
+
+    fn init(self: *TagTailFixture) Allocator.Error!void {
+        self.types = Type.Store.init(std.testing.allocator);
+        self.name_store = names.NameStore.init(std.testing.allocator);
+        self.graph = try InstGraph.create(std.testing.allocator, &self.types, &self.name_store);
+    }
+
+    fn deinit(self: *TagTailFixture) void {
+        self.graph.destroy();
+        self.name_store.deinit();
+        self.types.deinit();
+    }
+
+    fn openTail(self: *TagTailFixture) Allocator.Error!NodeId {
+        return try self.graph.newNode(.{ .unresolved = InstVariable.row(.empty_tag_union) });
+    }
+
+    /// A row with one tag for each byte of `labels`, extended by `ext`, or
+    /// closed without one.
+    fn row(self: *TagTailFixture, labels: []const u8, ext: ?NodeId) Allocator.Error!NodeId {
+        const tags = try self.graph.arena().alloc(InstTag, labels.len);
+        for (tags, 0..) |*tag, index| {
+            const label = try self.name_store.internTagLabel(labels[index..][0..1]);
+            tag.* = .{ .name = label, .checked_name = label, .payloads = &.{} };
+        }
+        return try self.graph.newNode(.{ .tag_union = .{ .tags = tags, .ext = ext orelse try self.graph.newNode(.empty_tag_union) } });
+    }
+
+    /// Expect `node` to seal to a union of exactly `labels`, in order.
+    fn expectSeals(self: *TagTailFixture, labels: []const u8, node: NodeId) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+        const content = self.types.get(try self.graph.sealNode(node));
+        if (content != .tag_union) return error.TestUnexpectedResult;
+        const tags = self.types.tagSpan(content.tag_union);
+        try std.testing.expectEqual(labels.len, tags.len);
+        for (labels, 0..) |label, index| {
+            try std.testing.expectEqualStrings(&.{label}, self.name_store.tagLabelText(GuardedList.at(tags, index).name));
+        }
+    }
+};
+
+test "issue 15073: a tail solved from a closed row can still hold the tags its row names" {
+    // Relating `[A, ..e]` to `[A, B]` leaves open whether `e` has `A`, so a
+    // relation of `e` alone decides it, whichever comes first.
+    for ([_][]const u8{ "AB", "B" }) |own_tags| for ([_]bool{ false, true }) |tail_first| {
+        var fixture: TagTailFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const graph = fixture.graph;
+        const e = try fixture.openTail();
+        const row = try fixture.row("A", e);
+        if (tail_first) try graph.unify(e, try fixture.row(own_tags, null));
+        try graph.unify(row, try fixture.row("AB", null));
+        if (!tail_first) try graph.unify(e, try fixture.row(own_tags, null));
+        try graph.freezeRelations();
+        try fixture.expectSeals("AB", row);
+        try fixture.expectSeals(own_tags, e);
+    };
+}
+
+test "issue 15073: a tail no relation gives a repeated tag holds only the tags beyond its row" {
+    var fixture: TagTailFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const graph = fixture.graph;
+    const e = try fixture.openTail();
+    const row = try fixture.row("A", e);
+    try graph.unify(row, try fixture.row("AB", null));
+    // The row's own tags are settled, and its tail takes no tag but `A`.
+    try std.testing.expect(try graph.tagRowIsClosed(row));
+    try std.testing.expect(try graph.tagRowIsClosed(e));
+    const flat = try graph.flattenTagRow(e);
+    const repeats = (try graph.repeatedRow(flat.ext)).?;
+    try std.testing.expectEqual(@as(usize, 1), repeats.tags.len);
+    try std.testing.expectEqualStrings("A", fixture.name_store.tagLabelText(repeats.tags[0].name));
+    try graph.freezeRelations();
+    try fixture.expectSeals("B", e);
+}
+
+test "issue 15073: rows that share a tail settle its repeats in every order" {
+    // `[A, ..e]` is `[A, B, C]`, `[B, ..e]` is `[A, B, C]`, and `[C, ..e]` is
+    // `[A, B, C]`: each allows `e` to omit only its own tag, so `e` has all
+    // three.
+    const orders = [_][3]u8{ "ABC".*, "ACB".*, "BAC".*, "BCA".*, "CAB".*, "CBA".* };
+    for (orders) |order| {
+        var fixture: TagTailFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const graph = fixture.graph;
+        const e = try fixture.openTail();
+        for (order) |label| try graph.unify(try fixture.row(&.{label}, e), try fixture.row("ABC", null));
+        try graph.freezeRelations();
+        try fixture.expectSeals("ABC", e);
+    }
+}
+
+test "issue 15073: a repeated tag's payloads relate to the payloads of the tag it repeats" {
+    var fixture: TagTailFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const graph = fixture.graph;
+    const label = try fixture.name_store.internTagLabel("A");
+    const payload = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+    const e = try fixture.openTail();
+    const head = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = label, .checked_name = label, .payloads = try graph.arena().dupe(NodeId, &.{try graph.newNode(.{ .primitive = .str })}) }}),
+        .ext = e,
+    } });
+    const closed = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = label, .checked_name = label, .payloads = try graph.arena().dupe(NodeId, &.{try graph.newNode(.{ .primitive = .str })}) }}),
+        .ext = try graph.newNode(.empty_tag_union),
+    } });
+    try graph.unify(head, closed);
+    try graph.unify(e, try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = label, .checked_name = label, .payloads = try graph.arena().dupe(NodeId, &.{payload}) }}),
+        .ext = try graph.newNode(.empty_tag_union),
+    } }));
+    try std.testing.expectEqual(InstNode{ .primitive = .str }, try graph.content(payload));
+}
+
+test "issue 15073: a tail joined with another keeps the tags either can repeat" {
+    // `e` may repeat `A` and `f` may repeat `B`. Joined, each takes the tags
+    // the other's row fixed.
+    for ([_]bool{ false, true }) |swap| {
+        var fixture: TagTailFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const graph = fixture.graph;
+        const e = try fixture.openTail();
+        const f = try fixture.openTail();
+        try graph.unify(try fixture.row("A", e), try fixture.row("ABC", null));
+        try graph.unify(try fixture.row("B", f), try fixture.row("ABC", null));
+        try graph.unify(if (swap) f else e, if (swap) e else f);
+        try graph.freezeRelations();
+        try fixture.expectSeals("ABC", e);
+        try fixture.expectSeals("ABC", f);
+    }
+}
+
+test "issue 15073: a tail related to a row that ends in it holds that row's tags" {
+    // `e` is `[A, ..e]`: `e` has `A`, and what else it has stays open.
+    for ([_]bool{ false, true }) |swap| {
+        var fixture: TagTailFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const graph = fixture.graph;
+        const e = try fixture.openTail();
+        const row = try fixture.row("A", e);
+        try graph.unify(if (swap) row else e, if (swap) e else row);
+        try std.testing.expect(!try graph.tagRowIsClosed(e));
+        try graph.unify(e, try fixture.row("AB", null));
+        try graph.freezeRelations();
+        try fixture.expectSeals("AB", row);
+        try fixture.expectSeals("AB", e);
+    }
+}
+
+test "issue 15073: rows with different tags and one tail give the tail both" {
+    var fixture: TagTailFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const graph = fixture.graph;
+    const e = try fixture.openTail();
+    try graph.unify(try fixture.row("A", e), try fixture.row("B", e));
+    try graph.freezeRelations();
+    try fixture.expectSeals("AB", e);
+}
+
+test "issue 15073: an interface keeps which tags a tail can repeat" {
+    var fixture: TagTailFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const graph = fixture.graph;
+    var tails: [2]NodeId = undefined;
+    for (&tails, "AC") |*tail, label| {
+        tail.* = try fixture.openTail();
+        try graph.unify(try fixture.row(&.{label}, tail.*), try fixture.row(&.{ label, 'D' }, null));
+    }
+    const first = try InterfaceConstraints.capture(graph, graph.arena(), &.{tails[0]});
+    const second = try InterfaceConstraints.capture(graph, graph.arena(), &.{tails[1]});
+    try std.testing.expect(!try (try first.identity(graph)).eql(try second.identity(graph), &fixture.types, &fixture.name_store));
+    // A copy can repeat the same tag.
+    const copy = (try first.instantiate(graph))[0];
+    try graph.unify(copy, try fixture.row("AD", null));
+    try graph.freezeRelations();
+    try fixture.expectSeals("AD", copy);
+    try fixture.expectSeals("D", tails[0]);
 }
 
 test "issue 11235: long overlapping row chains normalize once and repeated reads allocate nothing" {
