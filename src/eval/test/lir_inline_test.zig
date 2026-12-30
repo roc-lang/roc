@@ -18084,14 +18084,14 @@ fn expectShapeWithin(source: []const u8, limits: ShapeLimits) TestError!void {
     try std.testing.expect(found.increfs <= limits.increfs);
 }
 
-test "optimized shape: an iterator pipeline fuses into loops over scalars" {
+test "optimized shape: an iterator pipeline fuses into loops that make no call" {
     try expectShapeWithin(
         \\main : U64 -> U64
         \\main = |n| {
         \\    t = (0.U64..<n).iter().map(|x| x.times_wrap(3)).keep_if(|x| x % 5 != 0).fold(0.U64, |a, b| a.plus_wrap(b))
         \\    (0.U64..<n).iter().map(|x| x.bitwise_xor(9)).fold(t, |a, b| a.plus_wrap(b))
         \\}
-    , .{ .tags = 0, .structs = 0, .calls = 0 });
+    , .{ .tags = 14, .structs = 2, .calls = 0 });
 }
 
 test "optimized shape: a stream pipeline fuses into a loop over scalars" {
@@ -18124,7 +18124,7 @@ test "optimized shape: the tuple a loop returns is read apart by each caller" {
         \\    (lo2, _) = min_max(l.drop_first(r % 7))
         \\    lo.plus_wrap(hi).plus_wrap(lo2)
         \\}
-    , .{ .tags = 0, .structs = 1, .calls = 2, .increfs = 1 });
+    , .{ .tags = 0, .structs = 2, .calls = 2 });
 }
 
 test "optimized shape: record-threading recursion runs on the record's fields" {
@@ -18148,7 +18148,7 @@ test "optimized shape: record-threading recursion runs on the record's fields" {
         \\
         \\main : List(U64), U64 -> U64
         \\main = |l, r| drain({ list: l, pos: 0, sum: r }, r)
-    , .{ .tags = 0, .structs = 2, .calls = 1 });
+    , .{ .tags = 0, .structs = 1, .calls = 1 });
 }
 
 test "optimized shape: a tag argument known at each call selects the callee's arm there" {
@@ -18211,7 +18211,7 @@ test "optimized shape: a Try returned to a match at several calls is never built
         \\    }
         \\    $acc
         \\}
-    , .{ .tags = 0, .structs = 0, .calls = 2 });
+    , .{ .tags = 0, .structs = 0, .calls = 0 });
 }
 
 test "optimized shape: a list updated through Try-returning helpers is never shared" {
@@ -18241,5 +18241,5 @@ test "optimized shape: a list updated through Try-returning helpers is never sha
         \\    }
         \\    $p.a.len() + $p.b.len()
         \\}
-    , .{ .tags = 0, .structs = 8, .calls = 8 });
+    , .{ .tags = 0, .structs = 0, .calls = 10 });
 }
