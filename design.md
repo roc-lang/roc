@@ -34000,9 +34000,15 @@ stored unit for that field, dismantling the container instead of releasing it
 whole.
 
 Certification distinguishes borrowing a field from spending its unit.
-When a projected record has spent its retained copy, its original unit can
-still be held in its parent's exact slot. A read may observe that unit
-without claiming it; another live slot in the same parent proves nothing.
+Retaining a borrowed value and spending the retained unit, whole or field by
+field, leaves the borrowed unit where it was, so the value reads exactly as it
+did before the retain. For a value read out of a record or tag union, that
+unit is the one stored in the parent's exact slot; another live slot in the
+same parent proves nothing. For a value lent whole (a borrowed parameter, or a
+borrow such as a list element, whose lenders are all live), it is the lender's
+unit, which no claim on the value ever spends. A read may observe the borrowed
+unit without claiming it, and a call may be lent it; a take needs a unit of the
+value's own or an unclaimed slot of its parent.
 
 A container qualifies for dismantling when all of the following hold:
 
@@ -34535,9 +34541,10 @@ they are not a path-local snapshot of one binding. The later consumption and
 terminal balance checks independently prove those transfers. An RC-bearing field or
 tag payload read does consult those claims: reading a field whose stored unit a
 take on that path has already spent (settled, or pending settlement from an
-aggregate move) fails certification unless an intact surplus unit still keeps
-the field live, because the field's bytes no longer denote a unit the value
-holds. A borrowed result
+aggregate move) fails certification unless an intact surplus unit, or the unit
+the value borrows (see Field Takes From Dying Aggregates), still keeps the
+field live, because the field's bytes otherwise denote no unit that is still
+held. A borrowed result
 keeps the root unit key until a later consuming operation makes the same
 path-sensitive decision. This applies to ordinary owned locals and to owned
 join parameters; join parameters are not themselves assigned one global place

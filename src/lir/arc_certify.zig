@@ -2743,15 +2743,42 @@ const Certifier = struct {
         seen: *std.bit_set.DynamicBitSetUnmanaged,
         mutations: ?*std.ArrayList(OwnershipMutation),
     ) Allocator.Error!bool {
-        return self.parentUnit(state, root, seen, mutations, .consume);
+        return self.parentUnit(state, root, null, seen, mutations, .consume);
+    }
+
+    /// Whether `slots` of `value`, or all of it when null, still sit in a
+    /// unit `value` does not hold itself: the unit stored in the container it
+    /// was read from, or the unit its lender keeps. Retaining a borrowed value
+    /// and spending that unit leaves the borrowed unit where it was, so the
+    /// value reads exactly as it did before the retain.
+    fn borrowedUnitHolds(self: *Certifier, state: *State, value: ValueId, slots: ?SlotRange) Allocator.Error!bool {
+        if (state.conditionalConditionOf(value) != null) return false;
+        return self.parentUnit(state, value, slots, try self.valueWalkScratch(), null, .observe);
+    }
+
+    /// Whether a value read out of no container is lent whole: a borrowed
+    /// parameter, or a borrow of values that are all live. Claims on such a
+    /// value spend only units it was retained with, never its lender's. `seen`
+    /// holds the values on the walk that reached it.
+    fn isLent(self: *Certifier, state: *const State, value: ValueId, seen: *std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!bool {
+        const info = self.values.items[value];
+        std.debug.assert(info.payload_source == no_value);
+        if (info.always_live) return true;
+        if (info.lenders.len == 0) return false;
+        for (info.lenders) |lender| {
+            if (!try self.valueIsLiveSeen(state, lender, seen)) return false;
+        }
+        return true;
     }
 
     /// Observing the same projection uses the same availability proof,
-    /// without settling balances or recording a claim on the path.
+    /// without settling balances or recording a claim on the path. `slots`
+    /// narrows the proof to those slots of `root`.
     fn parentUnit(
         self: *Certifier,
         state: *State,
         root: ValueId,
+        slots: ?SlotRange,
         seen: *std.bit_set.DynamicBitSetUnmanaged,
         mutations: ?*std.ArrayList(OwnershipMutation),
         comptime mode: enum { observe, consume },
@@ -2777,7 +2804,7 @@ const Certifier = struct {
             marked.appendAssumeCapacity(value);
 
             const info = self.values.items[value];
-            if (info.payload_source == no_value) break :walk false;
+            if (info.payload_source == no_value) break :walk mode == .observe and try self.isLent(state, value, seen);
             const container = info.payload_source;
             if (info.payload_projection.isNone()) break :walk false;
             // Consuming a value still in its slot's recursion box would leave
@@ -2791,7 +2818,9 @@ const Certifier = struct {
                     const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, container_origin) orelse {
                         // A dynamic tag union has no enumerated shape: its
                         // complete payload projection spends its one unit.
-                        if (container_layout.tag != .dynamic or !arc_dismantle.projectionOwnsAllRc(
+                        // Any part of its payload is held while that unit is.
+                        if (container_layout.tag != .dynamic) break :walk false;
+                        if (mode == .consume and !arc_dismantle.projectionOwnsAllRc(
                             self.store,
                             self.layouts,
                             container_origin,
@@ -2800,13 +2829,20 @@ const Certifier = struct {
                         )) break :walk false;
                         break :blk .{ .first = 0, .count = 1 };
                     };
-                    break :blk carried orelse .{
-                        .first = fields.slotBase(info.payload_projection.first),
+                    if (carried) |range| break :blk range;
+                    const read_slots: SlotRange = (if (value == root) slots else null) orelse .{
+                        .first = 0,
                         .count = self.layouts.ownershipSlotCount(self.store.getLocal(info.origin).layout_idx),
+                    };
+                    break :blk .{
+                        .first = fields.slotBase(info.payload_projection.first) + read_slots.first,
+                        .count = read_slots.count,
                     };
                 },
                 .tag_union => blk: {
-                    if (!arc_dismantle.projectionOwnsAllRc(
+                    // Only a complete projection moves the union's one unit,
+                    // which holds every part of its payload.
+                    if (mode == .consume and !arc_dismantle.projectionOwnsAllRc(
                         self.store,
                         self.layouts,
                         container_origin,
@@ -2846,13 +2882,16 @@ const Certifier = struct {
                     // or continues a dismantle of its own.
                     if (state.conditionalConditionOf(container) != null) break :walk false;
                     if (mode == .observe and (!existing.eql(required) or state.balanceOf(container) >= 2)) {
+                        // Where every explicit unit gave the field away,
+                        // only the unit the container borrows can hold it.
                         const balance = state.balanceOf(container);
-                        if (balance < 2) return false;
-                        for (range.first..range.first + range.count) |slot| {
+                        const held = balance >= 2 and for (range.first..range.first + range.count) |slot| {
                             const field: u32 = @intCast(slot);
-                            if (required.contains(field) and state.claimCount(container, field) >= @as(u32, @intCast(balance))) return false;
-                        }
-                        return true;
+                            if (required.contains(field) and state.claimCount(container, field) >= @as(u32, @intCast(balance))) break false;
+                        } else true;
+                        if (held) break :walk true;
+                        value = container;
+                        continue :walk;
                     }
                     if (!existing.eql(required)) {
                         break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
@@ -7277,9 +7316,6 @@ const Certifier = struct {
         }
         if (state.claimsOf(container).isEmpty()) return;
         const required = try self.requiredClaims(container) orelse return;
-        if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
-            self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return;
         const units: u32 = @intCast(@max(state.balanceOf(container), 1));
         var slot = first;
         while (slot < first + count) : (slot += 1) {
@@ -7289,6 +7325,7 @@ const Certifier = struct {
             if (read_slots) |slots| {
                 if (relative < 64 and (slots & (@as(u64, 1) << @intCast(relative))) == 0) continue;
             }
+            if (try self.borrowedUnitHolds(state, container, .{ .first = slot, .count = 1 })) continue;
             self.diag.context_local = arg;
             self.diag.context_proc = self.current_proc;
             self.diag.context_stmt = self.current_stmt;
@@ -7488,7 +7525,8 @@ const Certifier = struct {
     /// projected field. Once a take has spent that unit on this path (settled,
     /// or pending settlement from an aggregate move), the field's bytes no
     /// longer denote a unit this value holds, so reading them again is
-    /// invalid unless another unit of the container still holds the field.
+    /// invalid unless another unit of the container, or the unit the
+    /// container borrows (`borrowedUnitHolds`), still holds the field.
     fn requireFieldUntaken(
         self: *Certifier,
         state: *State,
@@ -7551,11 +7589,12 @@ const Certifier = struct {
                     for (0..shell.len) |index| {
                         if (GuardedList.at(shell, index) == slot - range.first) listed = true;
                     }
-                    if (!listed) break :blk true;
+                    if (listed) continue;
+                    if (!try self.borrowedUnitHolds(state, container, .{ .first = slot, .count = 1 })) break :blk true;
                 }
                 break :blk false;
             },
-            .tag_union => state.claimCount(container, 0) >= units,
+            .tag_union => state.claimCount(container, 0) >= units and !try self.borrowedUnitHolds(state, container, null),
             .scalar,
             .box,
             .box_of_zst,
@@ -7568,11 +7607,7 @@ const Certifier = struct {
             .ptr,
             => false,
         };
-        if (!taken) return true;
-        if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
-            self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return true;
-        return false;
+        return !taken;
     }
 
     fn validateResidualShellFields(
@@ -10507,6 +10542,188 @@ fn checkProjectedRecordBorrow(spend_parent: bool) (CertifyError || error{ TestEx
         try testing.expect(std.mem.find(u8, f.diag.message(), "stored unit was taken") != null or
             std.mem.find(u8, f.diag.message(), "use of dead refcounted local") != null);
     } else try f.certify();
+}
+
+/// Borrows the `Str` in field `field_idx` of `source` and counts its bytes.
+fn borrowedStrReadStmt(f: *CertifyTest, source: LIR.LocalId, field_idx: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    const target = try f.local(.str);
+    const use = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = try f.local(.u64),
+        .op = .str_count_utf8_bytes,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{target}),
+        .next = next,
+    } }, .test_fixture);
+    return try fieldReadStmt(f, target, source, field_idx, use);
+}
+
+/// Takes field `field_idx` of `source` and releases it.
+fn spendFieldStmt(f: *CertifyTest, source: LIR.LocalId, field_idx: u32, field_layout: layout_mod.Idx, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    const taken = try f.local(field_layout);
+    return try takeFieldStmt(f, taken, source, field_idx, try f.decrefStmt(taken, field_layout, next));
+}
+
+/// What `buildLentRecordRead` does with `record`, a pair a live lender lends,
+/// and `alias`, a copy of it holding one retained unit.
+const LentRecordRead = enum {
+    /// Reads the record's field 0 after the alias gave its own away, and again
+    /// after the alias gave every field away.
+    sound,
+    /// Lends the whole record to a call after the alias gave every field away.
+    lent_to_call,
+    /// Takes field 0 out of the alias twice, the second time with nothing but
+    /// the lender's unit left to take it from.
+    overtake,
+    /// Reads the record's field 0 after its lender died.
+    lender_dead,
+};
+
+/// The record is an element of a list the procedure owns.
+fn buildLentRecordRead(f: *CertifyTest, variant: LentRecordRead) Allocator.Error!LIR.LirProcSpecId {
+    const callee_arg = try f.local(f.pair_str);
+    const callee_result = try f.local(.i64);
+    const callee = try f.addProc(&.{callee_arg}, try f.assignI64(callee_result, try f.ret(callee_result)), .i64);
+
+    const list_layout = try f.layouts.insertList(f.pair_str);
+    const list = try f.local(list_layout);
+    const index = try f.local(.u64);
+    const record = try f.local(f.pair_str);
+    const alias = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+
+    var body = try f.assignI64(result, try f.ret(result));
+    if (variant != .lender_dead) body = try f.decrefStmt(list, list_layout, body);
+    if (variant == .lent_to_call) body = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = try f.local(.i64),
+        .proc = callee,
+        .args = try f.store.addLocalSpan(&.{record}),
+        .next = body,
+    } }, .test_fixture);
+    if (variant == .sound) body = try borrowedStrReadStmt(f, record, 0, body);
+    body = try spendFieldStmt(f, alias, 1, .str, body);
+    if (variant == .overtake) body = try spendFieldStmt(f, alias, 0, .str, body);
+    body = try borrowedStrReadStmt(f, record, 0, body);
+    if (variant == .lender_dead) body = try f.decrefStmt(list, list_layout, body);
+    body = try spendFieldStmt(f, alias, 0, .str, body);
+    body = try f.increfStmt(alias, f.pair_str, body);
+    body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = alias,
+        .op = .local(record),
+        .next = body,
+    } }, .test_fixture);
+    body = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = record,
+        .op = .list_get_unsafe,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{ list, index }),
+        .next = body,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ list, index }, body, .i64);
+    return callee;
+}
+
+fn certifyLentRecordRead(f: *CertifyTest, variant: LentRecordRead) CertifyError!void {
+    const callee = try buildLentRecordRead(f, variant);
+    var sigs = [_]arc_sig.RcSig{ .{}, .{} };
+    sigs[@backingInt(callee)] = .{ .borrowed_params = 1 };
+    try f.certifyWith(.{ .sigs = &sigs });
+}
+
+test "certify accepts reads of a lent record whose retained unit was dismantled" {
+    for ([_]LentRecordRead{ .sound, .lent_to_call }) |variant| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        errdefer std.debug.print("{s}\n", .{f.diag.message()});
+        try certifyLentRecordRead(&f, variant);
+    }
+}
+
+test "certify flags a take of a lent record's field from its lender's unit" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyLentRecordRead(&f, .overtake));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "without an ownership unit") != null);
+}
+
+test "certify flags a read of a dismantled record's field after its lender died" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyLentRecordRead(&f, .lender_dead));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "after the field's stored unit was taken") != null);
+}
+
+/// `outer = { 0: { 0: Pair, 1: Str } }` is lent when `outer_lent`, and owned
+/// otherwise. Its middle record is retained and gives its whole pair away, and
+/// the pair, retained too, gives its field 0 away. Only the unit stored in
+/// `outer` then still holds the field 0 that is read last.
+fn checkNestedRetainedRead(outer_lent: bool) (CertifyError || error{ TestExpectedError, TestUnexpectedError, TestUnexpectedResult })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const middle_layout = try f.layouts.putStructFields(&.{ .{ .index = 0, .layout = f.pair_str }, .{ .index = 1, .layout = .str } });
+    const outer_layout = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = middle_layout }});
+    const outer = try f.local(outer_layout);
+    const middle = try f.local(middle_layout);
+    const pair = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+
+    var body = try f.assignI64(result, try f.ret(result));
+    if (!outer_lent) body = try f.decrefStmt(outer, outer_layout, body);
+    body = try spendFieldStmt(&f, middle, 1, .str, body);
+    body = try spendFieldStmt(&f, pair, 1, .str, body);
+    body = try borrowedStrReadStmt(&f, pair, 0, body);
+    body = try spendFieldStmt(&f, middle, 0, f.pair_str, body);
+    body = try spendFieldStmt(&f, pair, 0, .str, body);
+    body = try f.increfStmt(pair, f.pair_str, body);
+    body = try fieldReadStmt(&f, pair, middle, 0, body);
+    body = try f.increfStmt(middle, middle_layout, body);
+    body = try fieldReadStmt(&f, middle, outer, 0, body);
+    _ = try f.addProc(&.{outer}, body, .i64);
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = if (outer_lent) 1 else 0 }};
+    try f.certifyWith(.{ .sigs = &sigs });
+}
+
+test "certify accepts a read only the outermost container's unit still holds" {
+    try checkNestedRetainedRead(true);
+    try checkNestedRetainedRead(false);
+}
+
+/// `record`, a view of field 0 of an owned `parent`, is retained and gives its
+/// field 0 away, and `parent` gives the record's field 1 away through a view of
+/// its own. The parent's unit still holds the record's field 0 but not its
+/// field 1.
+fn checkRetainedViewRead(read_field: u32) (CertifyError || error{ TestExpectedError, TestUnexpectedError, TestUnexpectedResult })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const parent_layout = try f.layouts.putStructFields(&.{ .{ .index = 0, .layout = f.pair_str }, .{ .index = 1, .layout = .str } });
+    const parent = try f.local(parent_layout);
+    const record = try f.local(f.pair_str);
+    const other_view = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+
+    var body = try f.assignI64(result, try f.ret(result));
+    body = try spendFieldStmt(&f, parent, 1, .str, body);
+    body = try spendFieldStmt(&f, other_view, 0, .str, body);
+    body = try borrowedStrReadStmt(&f, record, read_field, body);
+    body = try spendFieldStmt(&f, record, 1, .str, body);
+    body = try spendFieldStmt(&f, record, 0, .str, body);
+    body = try spendFieldStmt(&f, other_view, 1, .str, body);
+    body = try f.increfStmt(record, f.pair_str, body);
+    body = try fieldReadStmt(&f, other_view, parent, 0, body);
+    body = try fieldReadStmt(&f, record, parent, 0, body);
+    _ = try f.addProc(&.{parent}, body, .i64);
+    if (read_field == 1) {
+        try testing.expectError(error.Certification, f.certify());
+        try testing.expect(std.mem.find(u8, f.diag.message(), "after the field's stored unit was taken") != null);
+    } else {
+        errdefer std.debug.print("{s}\n", .{f.diag.message()});
+        try f.certify();
+    }
+}
+
+test "certify reads a retained view's field from exactly the parent slot that still holds it" {
+    try checkRetainedViewRead(0);
+    try checkRetainedViewRead(1);
 }
 
 /// A payload taken from a tag borrows the tag's stored unit until it is

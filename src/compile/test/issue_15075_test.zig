@@ -1,9 +1,10 @@
 //! repro for https://github.com/roc-lang/roc/issues/15075
 //!
 //! A loop takes the text out of a list item through two helper functions, then
-//! passes the item itself to another function. Under `--opt=size
-//! --specialize=yes` settings this must lower to LIR that passes ARC
-//! certification, and the program must echo the right sizes without leaking.
+//! passes the item itself to another function, once or twice. Under
+//! `--opt=size --specialize=yes` settings this must lower to LIR that passes
+//! ARC certification, and the program must echo the right sizes without
+//! leaking.
 const std = @import("std");
 const builtins = @import("builtins");
 const eval = @import("eval");
@@ -28,7 +29,7 @@ const size_options: harness.LirLoweringOptions = .{
     .include_internal_static_data = true,
 };
 
-const app =
+const declarations =
     \\Name : [Utf8(Str), Unix(U64)]
     \\
     \\checked = |name| match name {
@@ -54,7 +55,10 @@ const app =
     \\show_all! = |names| {
     \\    for item in names {
     \\        text = to_str(checked(item)?)?
-    \\        show!(item, Utf8("${text}!"))
+    \\
+;
+
+const rest =
     \\    }
     \\    Ok({})
     \\}
@@ -65,6 +69,17 @@ const app =
     \\    Ok({})
     \\}
 ;
+
+const shown_once = declarations ++
+    \\        show!(item, Utf8("${text}!"))
+    \\
+++ rest;
+
+const shown_twice = declarations ++
+    \\        show!(item, Utf8("${text}!"))
+    \\        show!(item, Utf8("${text}??"))
+    \\
+++ rest;
 
 /// Stands in for the platform's `Echo.line!`, collecting what the app echoes.
 const EchoHost = struct {
@@ -81,7 +96,7 @@ const EchoHost = struct {
     }
 };
 
-fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
+fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram, expected: []const u8) RunError!void {
     var host = eval.RuntimeHostEnv.init(std.testing.allocator);
     defer host.deinit();
     const program = &lowered.lir_result;
@@ -118,20 +133,29 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
         .ret_ptr = @ptrCast(&exit_code),
     });
     try std.testing.expectEqual(@as(i8, 0), exit_code);
-    // The first name is 55 bytes and `text` with "!" appended is one more. The
-    // second name has no text, so the loop returns before showing it.
-    try std.testing.expectEqualStrings("55 56\n", echo_host.output.items);
+    try std.testing.expectEqualStrings(expected, echo_host.output.items);
     try host.checkForLeaks();
 }
 
-/// Runs the lowered app, which must echo the right sizes, exit with 0, and leak nothing.
-fn expectAppRunsSuccessfully(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
-    runApp(lowered) catch |err| {
-        std.log.err("list item reread run failed: {s}", .{@errorName(err)});
-        return error.TestUnexpectedResult;
-    };
+/// An inspection that runs the lowered app, which must echo `expected`, exit
+/// with 0, and leak nothing.
+fn expectEcho(comptime expected: []const u8) fn (*const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    return struct {
+        fn inspect(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+            runApp(lowered, expected) catch |err| {
+                std.log.err("list item reread run failed: {s}", .{@errorName(err)});
+                return error.TestUnexpectedResult;
+            };
+        }
+    }.inspect;
 }
 
+// The first name is 55 bytes. The second name has no text, so the loop returns
+// before showing it.
 test "issue 15075: a list item is passed to a function after its text is taken out (size)" {
-    try harness.runLoweredInspection(app, size_options, expectAppRunsSuccessfully);
+    try harness.runLoweredInspection(shown_once, size_options, expectEcho("55 56\n"));
+}
+
+test "issue 15075: a list item is passed to two calls after its text is taken out (size)" {
+    try harness.runLoweredInspection(shown_twice, size_options, expectEcho("55 56\n55 57\n"));
 }
