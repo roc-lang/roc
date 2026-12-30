@@ -1109,6 +1109,10 @@ const ValueInfo = struct {
     /// its arguments once, and a later switch on the same result decides
     /// nothing about them.
     call_refinement: ?LIR.CFStmtId = null,
+    /// The parameters whose exact entry units a record the procedure built is
+    /// made of, when it holds nothing else that is counted, and zero otherwise.
+    /// Noted only where the procedure hands parameters back.
+    made_of_params: arc_sig.ParamMask = 0,
 };
 
 /// One exact ownership state along a control-flow path. Forks share all
@@ -3533,17 +3537,14 @@ const Certifier = struct {
             while (positions != 0) : (positions &= positions - 1) {
                 const receipt = info.call_restitution[@ctz(positions)];
                 if (receipt.unitless) continue;
-                const param_bit = for (0..GuardedList.borrowLen(params)) |position| {
-                    const bit = arc_sig.paramBit(position) orelse break null;
-                    if (self.values.items[receipt.value].origin == GuardedList.at(params, position)) break bit;
-                } else null;
-                const bit = param_bit orelse
-                    return self.fail("returned call hands back an argument that is no parameter of its caller", .{});
-                if (handed_on & bit != 0 or mask & bit == 0) {
+                const given = self.paramsOf(receipt.value);
+                if (given == 0) return self.fail("returned call hands back an argument that is no parameter of its caller", .{});
+                if (handed_on & given != 0 or given & ~mask != 0) {
                     return self.fail("outcome {d} of a returned call hands back a parameter its caller does not", .{outcome.discriminant});
                 }
-                // Exactly the parameter's entry unit moved into the call, and
-                // nothing has touched the parameter since.
+                // Exactly the unit of the parameter, or of the record made of
+                // parameters, moved into the call, and nothing has touched it
+                // since.
                 const whole = receipt.mutations.len == 1 and switch (receipt.mutations[0]) {
                     .balance => |mutation| mutation.value == receipt.value and mutation.before == 1 and mutation.after == 0,
                     .claims, .repeat_claims => false,
@@ -3554,7 +3555,16 @@ const Certifier = struct {
                 {
                     return self.fail("returned call was not given the exact entry unit of a parameter it hands back", .{});
                 }
-                handed_on |= bit;
+                // Nor has anything touched the parameters inside the record.
+                if (self.values.items[receipt.value].made_of_params != 0) for (0..GuardedList.borrowLen(params)) |position| {
+                    const bit = arc_sig.paramBit(position) orelse break;
+                    if (given & bit == 0) continue;
+                    const value = state.valueOf(GuardedList.at(params, position));
+                    if (value == no_value or state.balanceOf(value) != 0 or !state.claimsOf(value).isEmpty()) {
+                        return self.fail("a parameter was used after it moved into a record a returned call hands back", .{});
+                    }
+                };
+                handed_on |= given;
             }
             const rest = mask & ~handed_on;
             if (held) |units| {
@@ -3566,6 +3576,36 @@ const Certifier = struct {
             try self.seen_outcomes.put(outcome.discriminant, {});
         }
         return true;
+    }
+
+    /// The parameters whose exact entry units a record of `fields` is made of,
+    /// or zero when it would hold anything else that is counted.
+    fn madeOfParams(self: *const Certifier, state: *const State, fields: anytype) arc_sig.ParamMask {
+        if (self.current_sig.outcomes.isEmpty()) return 0;
+        var made_of: arc_sig.ParamMask = 0;
+        for (0..GuardedList.borrowLen(fields)) |index| {
+            const field = GuardedList.at(fields, index);
+            if (!self.isRc(field)) continue;
+            const value = state.valueOf(field);
+            if (value == no_value or state.balanceOf(value) != 1 or
+                !state.claimsOf(value).isEmpty() or state.holderOf(value) != no_value) return 0;
+            const inner = self.paramsOf(value);
+            if (inner == 0 or made_of & inner != 0) return 0;
+            made_of |= inner;
+        }
+        return made_of;
+    }
+
+    /// The parameters whose entry units `value` is: itself, or the ones the
+    /// record it names was built of.
+    fn paramsOf(self: *const Certifier, value: ValueId) arc_sig.ParamMask {
+        const info = self.values.items[value];
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
+        for (0..GuardedList.borrowLen(params)) |position| {
+            const bit = arc_sig.paramBit(position) orelse break;
+            if (info.origin == GuardedList.at(params, position)) return bit;
+        }
+        return info.made_of_params;
     }
 
     /// Give the caller back the entry units of the parameters in `mask`.
@@ -6829,7 +6869,10 @@ const Certifier = struct {
                     cursor = assign.next;
                 },
                 .assign_struct => |assign| {
-                    try self.applyValueAggregate(&state, assign.target, self.store.getLocalSpan(assign.fields), assign.borrowed);
+                    const fields = self.store.getLocalSpan(assign.fields);
+                    const made_of_params = if (assign.borrowed) 0 else self.madeOfParams(&state, fields);
+                    try self.applyValueAggregate(&state, assign.target, fields, assign.borrowed);
+                    if (made_of_params != 0) self.values.items[state.valueOf(assign.target)].made_of_params = made_of_params;
                     cursor = assign.next;
                 },
                 .assign_tag => |assign| {
