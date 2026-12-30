@@ -4381,8 +4381,8 @@ fn appendSpanLocals(store: *const LirStore, gpa: Allocator, uses: *std.ArrayList
     for (0..GuardedList.borrowLen(locals)) |index| try uses.append(gpa, GuardedList.at(locals, index));
 }
 
-/// Appends the parameters of `proc` that the restitution boundary `stmt`
-/// hands back.
+/// Appends the parameters of `proc`, and the records built of them, that the
+/// restitution boundary `stmt` hands back.
 pub fn appendRestitutionParams(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
@@ -4391,6 +4391,7 @@ pub fn appendRestitutionParams(
     gpa: Allocator,
     uses: *std.ArrayList(LIR.LocalId),
 ) Allocator.Error!void {
+    try uses.appendSlice(gpa, solution.restitutionRecordsAt(stmt));
     const mask = solution.restitutionParamsAt(stmt);
     if (mask == 0) return;
     const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
@@ -5871,7 +5872,9 @@ fn computeInto(
             try classifyStatement(&analysis, store, &operand_reads, carrying_stmt, &direct_call_position_by_arg, current);
             // A restitution boundary hands each restituted parameter's exact
             // entry unit back to the caller, so it is a whole use of that
-            // parameter: no field take may run before it on any path.
+            // parameter, as it is of a record it hands back: no field take may
+            // run before it on any path.
+            for (solution.restitutionRecordsAt(current)) |record| try analysis.useWholeAt(record, current);
             const restituted = solution.restitutionParamsAt(current);
             if (restituted == 0) continue;
             for (0..GuardedList.borrowLen(proc_params)) |position| {

@@ -4380,11 +4380,7 @@ const Inserter = struct {
                     } else if (!try self.consumeAtTerminal(&segment.owned, ret_stmt.value)) {
                         retain_value = ret_stmt.value;
                     }
-                    const restitution_mask = if (self.current_sig.outcomes.isEmpty())
-                        0
-                    else
-                        self.solution.restitutionParamsAt(segment.cursor);
-                    if (restitution_mask == 0) {
+                    if (self.current_sig.outcomes.isEmpty()) {
                         try self.setArcPlanTerminal(segment.plan_index, segment.cursor, &segment.owned, null, retain_value);
                     } else {
                         var keep = OwnedSet.init(self.domain());
@@ -4662,6 +4658,12 @@ const Inserter = struct {
         keep: *OwnedSet,
     ) ResourceError!void {
         if (self.current_sig.outcomes.isEmpty()) return;
+        for (self.solution.restitutionRecordsAt(stmt)) |record| {
+            if (!owned.contains(record) or owned.residualMask(record) != owned.fullResidualMask(record)) {
+                arcInvariant("ARC restitution boundary did not carry the whole unit of a record it hands back");
+            }
+            try keep.copyResourceFrom(owned, record);
+        }
         const mask = self.solution.restitutionParamsAt(stmt);
         if (mask == 0) return;
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
@@ -4729,6 +4731,7 @@ const Inserter = struct {
         reads: *Row,
         stmt: LIR.CFStmtId,
     ) ResourceError!void {
+        for (self.solution.restitutionRecordsAt(stmt)) |record| try self.noteLivenessUseLocal(reads, record);
         const mask = self.solution.restitutionParamsAt(stmt);
         if (mask == 0) return;
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_source_proc).args);
@@ -5902,11 +5905,14 @@ const Inserter = struct {
 
         const Pending = struct { decision: CompleteProjectionDecision, next: LIR.CFStmtId, unit: LIR.LocalId };
         var pending = std.ArrayList(Pending).empty;
-        // The parameters some restitution boundary of this procedure hands
-        // back; only their places gain uses under the outcome contract.
+        // The parameters and records some restitution boundary of this
+        // procedure hands back; only their places gain uses under the outcome
+        // contract.
         var restituted: arc_sig.ParamMask = 0;
+        var restituted_records = std.ArrayList(LIR.LocalId).empty;
         for (self.solution.procStatements(proc)) |stmt| {
             restituted |= self.solution.restitutionParamsAt(stmt);
+            try restituted_records.appendSlice(scratch, self.solution.restitutionRecordsAt(stmt));
             const root = self.dismantles.completeTakeRoot(stmt) orelse continue;
             const assign = self.store.getCFStmtImmediate(stmt).assign_ref;
             if (self.isBindingBorrowed(assign.target)) continue;
@@ -5929,12 +5935,12 @@ const Inserter = struct {
         self.place_use_facts = null;
         for (pending.items) |*entry| entry.decision.retains = try self.ownershipPlaceUsedInPath(entry.next, entry.unit);
         // Both contracts share one statement graph, and the outcome contract
-        // adds only uses of the restituted parameters at restitution
-        // boundaries, so a read whose place holds no restituted parameter
-        // has one answer under both.
+        // adds only uses of what restitution boundaries hand back, so a read
+        // whose place holds nothing handed back has one answer under both.
         var restituted_places = std.ArrayList(LIR.LocalId).empty;
         const available = self.solution.availableOutcomeSpanOf(proc);
-        if (!available.isEmpty() and restituted != 0) {
+        if (!available.isEmpty()) {
+            for (restituted_records.items) |record| try restituted_places.append(scratch, self.ownershipPlaceLeader(record));
             const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
             for (0..GuardedList.borrowLen(params)) |position| {
                 const bit = arc_sig.paramBit(position) orelse break;
