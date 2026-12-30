@@ -24,6 +24,7 @@ const forms = [_][]const u8{
     "record with one list",
     "record with two lists",
     "record with two lists in two unions",
+    "record with two lists in a union in a record in a union",
     "record with two lists beside an arm using the whole argument",
 };
 

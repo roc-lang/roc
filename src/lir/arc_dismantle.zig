@@ -5196,6 +5196,19 @@ fn computeInto(
     for (projection_edges.items) |edge| {
         if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
+    // Only ownership-complete projections have a source, and readers probe
+    // single locals.
+    var projection_source = try SparseIndexColumn.init(gpa, store.localCount());
+    defer projection_source.deinit(gpa);
+    // Each projected local's access-path parent: the local its ownership-
+    // complete projection or borrowed same-value alias reads.
+    const path_source = try denseIndexColumn(gpa, store.localCount());
+    defer gpa.free(path_source);
+    for (projection_edges.items) |edge| {
+        if (edge.in_box) continue;
+        path_source[@backingInt(edge.target)] = .some(@backingInt(edge.source));
+        if (edge.is_projection) projection_source.items[@backingInt(edge.target)] = .some(@backingInt(edge.source));
+    }
     // A tag union read out of a field that is not its product's only stored
     // unit is on no access path. Its slot is a unit of its own once the
     // product gives it up, so such a union roots the reads below it. Which
@@ -5218,6 +5231,20 @@ fn computeInto(
                 }
             }
             if (!projection_changed) break;
+            // One that lies below another on its access path has that one's
+            // root.
+            var nested = std.ArrayList(u32).empty;
+            defer nested.deinit(gpa);
+            var union_field_it = union_fields.iterator(.{});
+            while (union_field_it.next()) |target_index| {
+                var on_path = path_source[target_index];
+                while (on_path.get()) |above| : (on_path = path_source[above]) {
+                    if (!union_fields.isSet(above)) continue;
+                    try nested.append(gpa, @intCast(target_index));
+                    break;
+                }
+            }
+            for (nested.items) |target_index| union_fields.unset(target_index);
         }
         projection_changed = false;
         for (projection_edges.items) |edge| {
@@ -5253,19 +5280,6 @@ fn computeInto(
                 projection_changed = true;
             }
         }
-    }
-    // Only ownership-complete projections have a source, and readers probe
-    // single locals.
-    var projection_source = try SparseIndexColumn.init(gpa, store.localCount());
-    defer projection_source.deinit(gpa);
-    // Each projected local's access-path parent: the local its ownership-
-    // complete projection or borrowed same-value alias reads.
-    const path_source = try denseIndexColumn(gpa, store.localCount());
-    defer gpa.free(path_source);
-    for (projection_edges.items) |edge| {
-        if (edge.in_box) continue;
-        path_source[@backingInt(edge.target)] = .some(@backingInt(edge.source));
-        if (edge.is_projection) projection_source.items[@backingInt(edge.target)] = .some(@backingInt(edge.source));
     }
     var path_takes = try PathTakes.init(gpa, store.localCount());
     defer path_takes.deinit(gpa);

@@ -13686,16 +13686,25 @@ test "RC owned complete payload takes only the enclosing record slot" {
 }
 
 test "RC record inside a parameter's unions gives up one list and releases the other" {
-    // take(p): pick = p.0, a union around a record of two lists, or a union
-    // around that union; list = the record's first list; ret mutate(list).
+    // take(p): pick = p.0, a union around a record of two lists, a union
+    // around that union, or a union around a record of that union and a
+    // number; list = the record's first list; ret mutate(list).
     // With `whole_arm`, that runs only for one tag of pick, and the other tag
     // passes p whole to a call that borrows it.
-    for ([_]bool{ false, true }) |whole_arm| for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |owned| {
+    for ([_]bool{ false, true }) |whole_arm| for ([_]enum { single, in_union, in_record }{ .single, .in_union, .in_record }) |nesting| for ([_]bool{ false, true }) |owned| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const zst = try f.layouts.ensureZstLayout();
         const inner_layout = try f.layouts.putTagUnion(&.{ zst, f.pair_list });
-        const pick_layout = if (nested) try f.layouts.putTagUnion(&.{ zst, inner_layout }) else inner_layout;
+        const between_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = inner_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const pick_layout = switch (nesting) {
+            .single => inner_layout,
+            .in_union => try f.layouts.putTagUnion(&.{ zst, inner_layout }),
+            .in_record => try f.layouts.putTagUnion(&.{ zst, between_layout }),
+        };
         const param_layout = try f.layouts.putStructFields(&.{
             .{ .index = 0, .layout = pick_layout },
             .{ .index = 1, .layout = f.list_i64 },
@@ -13703,7 +13712,7 @@ test "RC record inside a parameter's unions gives up one list and releases the o
 
         const param = try f.local(param_layout);
         const pick = try f.local(pick_layout);
-        const inner = if (nested) try f.local(inner_layout) else pick;
+        const inner = if (nesting == .single) pick else try f.local(inner_layout);
         const pair = try f.local(f.pair_list);
         const list = try f.local(f.list_i64);
         const changed = try f.local(f.list_i64);
@@ -13714,7 +13723,18 @@ test "RC record inside a parameter's unions gives up one list and releases the o
             .op = .tagPayloadStruct(inner, 1, 1),
             .next = read_list,
         } }, .test_fixture);
-        const read_inner = if (nested) try f.assignTagPayload(inner, pick, read_pair) else read_pair;
+        const read_inner = switch (nesting) {
+            .single => read_pair,
+            .in_union => try f.assignTagPayload(inner, pick, read_pair),
+            .in_record => read_inner: {
+                const between = try f.local(between_layout);
+                break :read_inner try f.store.addCFStmt(.{ .assign_ref = .{
+                    .target = between,
+                    .op = .tagPayloadStruct(pick, 1, 1),
+                    .next = try f.assignRefField(inner, between, 0, read_pair),
+                } }, .test_fixture);
+            },
+        };
         const after_pick = if (whole_arm) after_pick: {
             const tag = try f.local(.u32);
             const other = try f.local(f.list_i64);

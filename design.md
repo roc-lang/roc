@@ -34178,8 +34178,9 @@ A tag union read borrowed out of a container dismantles through the containers
 read out of it. When the union's field is not the only field of its product
 holding refcounted data, the read lies on no access path from the product's
 root, so the union roots the ownership-complete reads below it itself
-(`Analysis.union_fields`), however many nested unions and single-field records
-those reads go through. A struct reached that way is a projected container
+(`Analysis.union_fields`), however many nested unions and records with one
+refcounted field those reads go through. A union field that lies below such a
+union on an access path has that union as its root. A struct reached that way is a projected container
 whose activation root is the union, exactly as one read out of a parameter has
 the parameter: it is solved before the container the union was read out of, and
 its takes are owned-only, applying wherever it is given the union's unit. A
@@ -34208,9 +34209,10 @@ two places:
 A payload container whose take is declined too holds no unit, so its takes
 apply in no emission, every read through the union observes the container's
 slot, and the payload container stays in the liveness group of its lender:
-the container holding the slot lives until the last read through it. Both takes follow the container's own applicability: they apply to every
-emission when it holds its unit in every emission, and are owned-only when it
-is a parameter solved borrowed. This is what lets a loop over
+the container holding the slot lives until the last read through it. Both takes
+follow the container's own applicability: they apply to every emission when it
+holds its unit in every emission, and are owned-only when it is a parameter
+solved borrowed. This is what lets a loop over
 `{ first : Dict(k, v), second : Dict(k, v), writes : U64 }` update both
 dictionaries in place: a `Dict` is a single-tag union around the record of
 its lists, and each list leaves the dying loop state by a take instead of a

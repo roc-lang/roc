@@ -11,13 +11,15 @@ Two : { tree : [Has({ items : List(U64), other : List(U64) }), Gone], log : List
 
 Nested : { tree : [Has([Has({ items : List(U64), other : List(U64) }), Gone]), Gone], log : List(U64) }
 
+Between : { tree : [Has({ inner : [Has({ items : List(U64), other : List(U64) }), Gone], size : U64 }), Gone], log : List(U64) }
+
 # Every `push` is recursive, so that it stays a separate function under every
 # lowering policy.
 push_one : One, U64, U64 -> List(U64)
 push_one = |s, item, k|
 	if k == 0 {
 		match s.tree {
-			Has({ items, size }) => if s.log.len() > size + 1000 [] else items.append(item)
+			Has({ items, size }) => if (s.log.len() > size + 1000) [] else items.append(item)
 			Gone => []
 		}
 	} else {
@@ -28,7 +30,7 @@ push_two : Two, U64, U64 -> List(U64)
 push_two = |s, item, k|
 	if k == 0 {
 		match s.tree {
-			Has({ items, other }) => if s.log.len() > other.len() + 1000 [] else items.append(item)
+			Has({ items, other }) => if (s.log.len() > other.len() + 1000) [] else items.append(item)
 			Gone => []
 		}
 	} else {
@@ -39,11 +41,22 @@ push_nested : Nested, U64, U64 -> List(U64)
 push_nested = |s, item, k|
 	if k == 0 {
 		match s.tree {
-			Has(Has({ items, other })) => if s.log.len() > other.len() + 1000 [] else items.append(item)
+			Has(Has({ items, other })) => if (s.log.len() > other.len() + 1000) [] else items.append(item)
 			_ => []
 		}
 	} else {
 		push_nested(s, item, k - 1)
+	}
+
+push_between : Between, U64, U64 -> List(U64)
+push_between = |s, item, k|
+	if k == 0 {
+		match s.tree {
+			Has({ inner: Has({ items, other }), size }) => if (s.log.len() > size + other.len() + 1000) [] else items.append(item)
+			_ => []
+		}
+	} else {
+		push_between(s, item, k - 1)
 	}
 
 # Another arm uses the whole record, so the union cannot leave it before the
@@ -52,8 +65,8 @@ push_whole : Two, U64, U64 -> List(U64)
 push_whole = |s, item, k|
 	if k == 0 {
 		match s.tree {
-			Has({ items, other }) => if s.log.len() > other.len() + 1000 [] else items.append(item)
-			Gone => if weigh(s, 1) > 1000 s.log else []
+			Has({ items, other }) => if (s.log.len() > other.len() + 1000) [] else items.append(item)
+			Gone => if (weigh(s, 1) > 1000) s.log else []
 		}
 	} else {
 		push_whole(s, item, k - 1)
@@ -95,25 +108,29 @@ rebuild = |s, k|
 
 run_one : List(U64), U64 -> List(U64)
 run_one = |items, n|
-	if n == 0 items else run_one(push_one({ tree: Has({ items, size: n }), log: [n] }, n, 1), n - 1)
+	if (n == 0) items else run_one(push_one({ tree: Has({ items, size: n }), log: [n] }, n, 1), n - 1)
 
 run_two : List(U64), U64 -> List(U64)
 run_two = |items, n|
-	if n == 0 items else run_two(push_two({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
+	if (n == 0) items else run_two(push_two({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
 
 run_nested : List(U64), U64 -> List(U64)
 run_nested = |items, n|
-	if n == 0 items else run_nested(push_nested({ tree: Has(Has({ items, other: [n] })), log: [n] }, n, 1), n - 1)
+	if (n == 0) items else run_nested(push_nested({ tree: Has(Has({ items, other: [n] })), log: [n] }, n, 1), n - 1)
+
+run_between : List(U64), U64 -> List(U64)
+run_between = |items, n|
+	if (n == 0) items else run_between(push_between({ tree: Has({ inner: Has({ items, other: [n] }), size: n }), log: [n] }, n, 1), n - 1)
 
 run_whole : List(U64), U64 -> List(U64)
 run_whole = |items, n|
-	if n == 0 items else run_whole(push_whole({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
+	if (n == 0) items else run_whole(push_whole({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
 
 run_rebuild : Two, U64 -> List(U64)
 run_rebuild = |s, n|
 	if n == 0 {
 		match s.tree {
-			Has({ items, other }) => if other.len() == 1 items else []
+			Has({ items, other }) => if (other.len() == 1) items else []
 			Gone => []
 		}
 	} else {
@@ -126,6 +143,7 @@ probe = |{ count, form }|
 		0 => run_one([], count).len()
 		1 => run_two([], count).len()
 		2 => run_nested([], count).len()
-		3 => run_whole([], count).len()
+		3 => run_between([], count).len()
+		4 => run_whole([], count).len()
 		_ => run_rebuild({ tree: Has({ items: [], other: [count] }), log: [count] }, count).len()
 	}
