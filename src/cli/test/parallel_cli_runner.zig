@@ -2065,6 +2065,12 @@ const issue_15073_shared_error_rows_stdout =
     "same row: NoContext\n" ++
     "nested: NoHost(\"h\")\n";
 
+const issue_14574_lambda_returns_input_error_stdout =
+    "zed: Ok(4) Ok(5)\n" ++
+    "ann: Ok(8) Ok(5)\n" ++
+    "bob: Ok(4) Err(KeyNotFound)\n" ++
+    "[Err(Absent(\"flu\")), Err(High), Ok(4), Err(High)]\n";
+
 const issue_15301_shared_tag_tail_stdout =
     "First, Second 2\n" ++
     "Second 9, Second 9\n" ++
@@ -2074,6 +2080,9 @@ const issue_15301_shared_tag_tail_stdout =
 const issue_15303_recursive_method_errors_stdout = "Ok(1)\nOk(5)\nErr(Odd)\nErr(Odd)\nErr(Long)\n";
 
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 14574: a lambda given to a method returns an error its input's row names (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_14574_lambda_returns_input_error.roc", .stdout_exact = issue_14574_lambda_returns_input_error_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14574: a lambda given to a method returns an error its input's row names (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14574_lambda_returns_input_error.roc", .stdout_exact = issue_14574_lambda_returns_input_error_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14574: a lambda given to a method returns an error its input's row names (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_14574_lambda_returns_input_error.roc", .stdout_exact = issue_14574_lambda_returns_input_error_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15301: rows sharing one open tail meet in a list (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_15301_shared_tag_tail.roc", .stdout_exact = issue_15301_shared_tag_tail_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15301: rows sharing one open tail meet in a list (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_15301_shared_tag_tail.roc", .stdout_exact = issue_15301_shared_tag_tail_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15301: rows sharing one open tail meet in a list (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_15301_shared_tag_tail.roc", .stdout_exact = issue_15301_shared_tag_tail_stdout } } },
