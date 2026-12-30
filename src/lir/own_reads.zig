@@ -88,18 +88,23 @@ pub const OwnReads = struct {
         self.moved.clearRetainingCapacity();
         self.chosen.clearRetainingCapacity();
         if (parts.len == 0 or consumers.len == 0) return;
-        self.definitions.clearRetainingCapacity();
-        for (parts) |part| {
-            const was = self.store.getCFStmt(part);
-            try self.definitions.put(BodyClone.writtenLocal(was).?, .{ .stmt = part, .was = was });
-        }
+        try self.collectDefinitions(parts);
         var order: ?UseOrder = null;
         defer if (order) |*built| built.deinit();
+        var renamed = false;
         for (consumers) |call| {
-            const stmt = self.store.getCFStmtImmediate(call);
-            if (stmt.* != .assign_call) continue;
-            if (!BodyClone.returnsVariants(self.layouts, self.store.getProcSpecImmediate(stmt.assign_call.proc).*)) continue;
-            const args = self.store.getLocalSpan(stmt.assign_call.args);
+            const args = self.fallibleArgs(call) orelse continue;
+            for (0..args.len) |position| {
+                if (try self.nameByRead(&order, proc_id, call, GuardedList.at(args, position))) renamed = true;
+            }
+        }
+        if (renamed) {
+            order.?.deinit();
+            order = null;
+            try self.collectDefinitions(parts);
+        }
+        for (consumers) |call| {
+            const args = self.fallibleArgs(call) orelse continue;
             for (0..args.len) |position| {
                 const arg = GuardedList.at(args, position);
                 if (self.chosen.contains(arg) or !self.isReadOut(arg)) continue;
@@ -125,6 +130,75 @@ pub const OwnReads = struct {
             for (order.?.topology.reads_of.row(value)) |use| try self.rewriteUse(&order.?, @fromBackingInt(use));
         }
         try BodyClone.addFrameLocals(self.allocator, self.store, proc_id, self.added.items);
+    }
+
+    fn collectDefinitions(self: *OwnReads, parts: []const CFStmtId) Allocator.Error!void {
+        self.definitions.clearRetainingCapacity();
+        for (parts) |part| {
+            const was = self.store.getCFStmt(part);
+            try self.definitions.put(BodyClone.writtenLocal(was).?, .{ .stmt = part, .was = was });
+        }
+    }
+
+    /// The arguments of `consumer` when it is a direct call that can fail.
+    fn fallibleArgs(self: *const OwnReads, consumer: CFStmtId) ?@TypeOf(self.store.getLocalSpan(LIR.LocalSpan.empty())) {
+        const stmt = self.store.getCFStmtImmediate(consumer);
+        if (stmt.* != .assign_call) return null;
+        if (!BodyClone.returnsVariants(self.layouts, self.store.getProcSpecImmediate(stmt.assign_call.proc).*)) return null;
+        return self.store.getLocalSpan(stmt.assign_call.args);
+    }
+
+    /// Give a value `call` takes one name. `r = { items: x, .. }` followed by
+    /// `step(r.items)` gives the list a second name, and `x` used again after
+    /// the call would keep it shared although the call can hand it back. Each
+    /// use of `x` after the read becomes a use of what was read, and so for the
+    /// records it lies in. Returns whether any did.
+    fn nameByRead(self: *OwnReads, order: *?UseOrder, proc_id: LIR.LirProcSpecId, call: CFStmtId, arg: LocalId) Allocator.Error!bool {
+        var renamed = false;
+        var read = arg;
+        while (self.definitions.get(read)) |definition| {
+            if (definition.was != .assign_ref) break;
+            if (self.storedIn(read)) |stored| if (self.isSameKind(stored, read)) {
+                if (order.* == null) order.* = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
+                const uses = &order.*.?;
+                if (uses.topology.defs_of.row(stored).len <= 1 and try uses.usesAfter(@backingInt(call), stored)) {
+                    self.holders.clearRetainingCapacity();
+                    try self.holders.append(self.allocator, stored);
+                    for (uses.topology.reads_of.row(stored)) |use| {
+                        if (!try self.canReadAt(uses, definition.stmt, use, .any_use)) continue;
+                        try BodyClone.renameReads(self.allocator, self.store, @fromBackingInt(use), Rename{ .from = stored, .to = read }, Rename.name);
+                        renamed = true;
+                    }
+                }
+            };
+            read = definition.was.assign_ref.op.source;
+        }
+        return renamed;
+    }
+
+    const Rename = struct {
+        from: LocalId,
+        to: LocalId,
+
+        fn name(self: Rename, local: LocalId) LocalId {
+            return if (local == self.from) self.to else local;
+        }
+    };
+
+    /// The local whose value was stored where the field `value` was read.
+    fn storedIn(self: *const OwnReads, value: LocalId) ?LocalId {
+        const definition = self.definitions.get(value) orelse return null;
+        if (definition.was != .assign_ref) return null;
+        const op = definition.was.assign_ref.op;
+        const record = self.definitions.get(self.storedIn(op.source) orelse op.source) orelse return null;
+        if (record.was != .assign_struct) return null;
+        return GuardedList.at(self.store.getLocalSpan(record.was.assign_struct.fields), op.index);
+    }
+
+    fn isSameKind(self: *const OwnReads, a: LocalId, b: LocalId) bool {
+        const left = self.store.getLocal(a);
+        const right = self.store.getLocal(b);
+        return left.layout_idx == right.layout_idx and left.product == right.product and left.dyn == null and right.dyn == null;
     }
 
     /// The arguments of `consumer` when it is one that can take them.
@@ -257,7 +331,7 @@ pub const OwnReads = struct {
             uses_holder.* = uses_holder.* or try order.usesAfter(@backingInt(call), holder);
         }
         for (uses) |use| {
-            if (!try self.canReadAt(order, definition.stmt, use)) return false;
+            if (!try self.canReadAt(order, definition.stmt, use, .only_looks)) return false;
         }
         return true;
     }
@@ -275,16 +349,17 @@ pub const OwnReads = struct {
         }
     }
 
-    /// Whether nothing between `read` and `use` can change one of `holders`,
-    /// or take it away.
-    fn canReadAt(self: *OwnReads, order: *const UseOrder, read: CFStmtId, use: u32) Allocator.Error!bool {
+    /// Whether every way to `use` passes `read`, and nothing in between gives
+    /// one of `holders` another value, or uses it in a way `allowed` does not
+    /// name.
+    fn canReadAt(self: *OwnReads, order: *const UseOrder, read: CFStmtId, use: u32, allowed: HolderUses) Allocator.Error!bool {
         self.between.clearRetainingCapacity();
         self.is_between.clearRetainingCapacity();
         try self.between.append(self.allocator, use);
         var index: usize = 0;
         while (index < self.between.items.len) : (index += 1) {
             const stmt = self.between.items[index];
-            if (index != 0 and !self.leavesHolders(order, stmt)) return false;
+            if (index != 0 and !self.leavesHolders(order, stmt, allowed)) return false;
             const preds = order.topology.preds.rowAt(stmt);
             if (preds.len == 0) return false;
             for (preds) |pred| {
@@ -296,8 +371,14 @@ pub const OwnReads = struct {
         return true;
     }
 
-    fn leavesHolders(self: *const OwnReads, order: *const UseOrder, stmt: u32) bool {
-        const only_looks = self.store.getCFStmtImmediate(@fromBackingInt(stmt)).* == .assign_ref;
+    const HolderUses = enum {
+        /// Reading their fields, which cannot take them away.
+        only_looks,
+        any_use,
+    };
+
+    fn leavesHolders(self: *const OwnReads, order: *const UseOrder, stmt: u32, allowed: HolderUses) bool {
+        const only_looks = allowed == .any_use or self.store.getCFStmtImmediate(@fromBackingInt(stmt)).* == .assign_ref;
         for (self.holders.items) |holder| {
             if (order.defines(stmt, holder) or (!only_looks and order.reads(stmt, holder))) return false;
         }
