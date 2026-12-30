@@ -78,10 +78,10 @@ const Exit = union(enum) {
 /// the discriminant of a tag bound exactly once. Layouts are not consulted:
 /// only statement structure and explicit tag discriminants decide, where a
 /// literal with the `bool` layout is a payload-free tag whose discriminant is
-/// its value.
-pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex) ResourceError!void {
+/// its value. Returns whether anything was rewritten.
+pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex) ResourceError!bool {
     var stats: WorkStats = .{};
-    try runProcWithStats(store, proc, allocator, joins, &stats);
+    return try runProcWithStats(store, proc, allocator, joins, &stats);
 }
 
 /// What a local bound exactly once is bound to, as far as folding a switch
@@ -134,8 +134,8 @@ const WorkStats = struct {
     rounds: usize = 0,
 };
 
-fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, stats: *WorkStats) ResourceError!void {
-    const body = body_clone.rewritableProcBody(store, proc) orelse return;
+fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, stats: *WorkStats) ResourceError!bool {
+    const body = body_clone.rewritableProcBody(store, proc) orelse return false;
     // A round analyzes the procedure in one walk and tries every jump in
     // turn, rewriting each edge it can thread. A rewrite keeps the analysis
     // exact for the jumps after it, apart from `tag_defs`, which can lack a
@@ -150,6 +150,7 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
     // What one jump's check allocates, given back before the next jump.
     var scratch = collections.SingleThreadArena.init(allocator);
     defer scratch.deinit();
+    var threaded = false;
     while (true) {
         _ = arena.reset(.retain_capacity);
         stats.rounds += 1;
@@ -165,7 +166,8 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
         }
         // A round that rewrote nothing leaves its analysis exact for the
         // body as it stands, so folding reads it instead of walking again.
-        if (!rewrote) return analysis.foldKnownSwitches(stats);
+        if (!rewrote) return try analysis.foldKnownSwitches(stats) or threaded;
+        threaded = true;
     }
 }
 
@@ -442,7 +444,9 @@ const Analysis = struct {
     /// also reaches is taken only when it is a bare jump, so no join
     /// declaration becomes reachable twice. Folding creates no tag, so the
     /// analysis it reads stays exact for every switch it folds.
-    fn foldKnownSwitches(self: *Analysis, stats: *WorkStats) ResourceError!void {
+    /// Returns whether any switch folded.
+    fn foldKnownSwitches(self: *Analysis, stats: *WorkStats) ResourceError!bool {
+        var folded = false;
         // In reverse walk order a switch inside a selected arm folds before
         // the switch above it copies that arm into its own place.
         var index = self.switches.items.len;
@@ -456,7 +460,9 @@ const Analysis = struct {
             const arm_stmt = self.store.getCFStmt(arm);
             if (arm_stmt != .jump and self.single_pred.get(arm) != switch_id) continue;
             try self.store.replaceCFStmt(switch_id, arm_stmt, self.store.stmtOrigin(arm));
+            folded = true;
         }
+        return folded;
     }
 
     fn intersectIdom(idom: []const u32, b1: u32, b2: u32) u32 {
@@ -1145,7 +1151,7 @@ const FlagLoop = struct {
         var joins = body_clone.JoinParamIndex.init(testing.allocator);
         defer joins.deinit();
         joins.next_join_point = self.first_fresh_join;
-        try runProc(&self.store, self.proc, testing.allocator, &joins);
+        _ = try runProc(&self.store, self.proc, testing.allocator, &joins);
     }
 
     /// The join the `Done` arm finally jumps to, and whether it still writes
@@ -1682,7 +1688,7 @@ const KnownSwitch = struct {
         var joins = body_clone.JoinParamIndex.init(testing.allocator);
         defer joins.deinit();
         joins.next_join_point = body_clone.firstFreshJoinPoint(&self.store);
-        try runProc(&self.store, self.proc, testing.allocator, &joins);
+        _ = try runProc(&self.store, self.proc, testing.allocator, &joins);
     }
 };
 
@@ -1792,7 +1798,7 @@ fn testThreadingWork(count: usize) (ResourceError || error{TestExpectedEqual})!W
     var loops = try FlagLoopSwitch.init(count, .steps);
     defer loops.deinit();
     var stats: WorkStats = .{};
-    try runProcWithStats(&loops.store, loops.proc, testing.allocator, &loops.joins, &stats);
+    _ = try runProcWithStats(&loops.store, loops.proc, testing.allocator, &loops.joins, &stats);
     // One round threads every loop's exit edge, and one finds nothing left.
     try testing.expectEqual(@as(usize, 2), stats.rounds);
     return stats;
@@ -1813,7 +1819,7 @@ fn testRejectingScratch(count: usize) ResourceError!usize {
     var loops = try FlagLoopSwitch.init(count, .done);
     defer loops.deinit();
     var peak: PeakBytesAllocator = .{ .child = testing.allocator };
-    try runProc(&loops.store, loops.proc, peak.allocator(), &loops.joins);
+    _ = try runProc(&loops.store, loops.proc, peak.allocator(), &loops.joins);
     return peak.peak_bytes;
 }
 
@@ -2224,7 +2230,7 @@ fn testNestedSwitchWork(depth: usize) ResourceError!WorkStats {
     try joins.record(&store, store.getCFStmtImmediate(header_join).join);
 
     var stats: WorkStats = .{};
-    try runProcWithStats(&store, proc, testing.allocator, &joins, &stats);
+    _ = try runProcWithStats(&store, proc, testing.allocator, &joins, &stats);
     return stats;
 }
 

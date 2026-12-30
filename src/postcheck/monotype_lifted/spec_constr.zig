@@ -4235,8 +4235,10 @@ const Pass = struct {
         for (pattern.args, args) |shape, arg| {
             const cloned = try cloner.cloneExprValue(arg);
             bindings.appendChain(cloned.bindings);
-            if (!try shapeMatchesValue(self.program, shape, cloned.value)) return false;
-            try cloner.appendExprsFromValue(shape, cloned.value, out);
+            var value = [_]Value{cloned.value};
+            try cloner.openCallArgs(&value);
+            if (!try shapeMatchesValue(self.program, shape, value[0])) return false;
+            try cloner.appendExprsFromValue(shape, value[0], out);
         }
         matched = true;
         return true;
@@ -5246,14 +5248,14 @@ const Cloner = struct {
     /// reads an emitted arm's structure looks through such a block to its
     /// tail value while keeping the block's statements as they stand.
     block_tail_values: collections.DenseMap(Ast.ExprId, Value),
-    /// Keys recorded into `arm_values`, `block_tail_values` and
-    /// `constructor_locals`, in order, for rejected loop attempt rollback. The
-    /// rewind reuses the attempt's expression and local ids, so values recorded during the attempt must not
-    /// outlive it.
+    /// Keys recorded into `arm_values`, `block_tail_values`,
+    /// `constructor_locals` and `constructor_reads`, in order, for rejected
+    /// loop attempt rollback. The rewind reuses the attempt's expression and
+    /// local ids, so values recorded during the attempt must not outlive it.
     recorded_value_keys: std.ArrayList(RecordedValueKey),
     /// The constructor each local this clone bound to one holds, for the
     /// queries that read what a value is known to be (`crossingKnownAt`,
-    /// `takenApart`).
+    /// `opened`).
     constructor_locals: collections.DenseMap(Ast.LocalId, Ast.ExprId),
     /// `constructorReads` for each emitted constructor asked about.
     constructor_reads: collections.DenseMap(Ast.ExprId, ConstructorReads),
@@ -6036,9 +6038,13 @@ const Cloner = struct {
     const constructed_expr_cursor: u8 = std.math.maxInt(u8);
 
     /// Finish a constructor. A value that can hold no callable is its
-    /// constructor expression.
+    /// constructor expression: the source's own where the clone changed no
+    /// part of it.
     fn finishConstructor(self: *Cloner, frame: *CloneFrame, task: *ExprValueTask, value: Value) Allocator.Error!CloneStep {
         if (try self.pass.holdsCallable(valueType(self.pass.program, value))) return self.finishExprValue(task, value);
+        if (self.canReuseOriginalExpr(task.expr) and try self.valueMatchesSourceExpr(value, task.expr, 0)) {
+            return self.finishExprValue(task, .{ .expr = task.expr });
+        }
         frame.cursor = constructed_expr_cursor;
         return .{ .call = .{ .materialize = .{ .value = value } } };
     }
@@ -7491,7 +7497,7 @@ const Cloner = struct {
                 return .{ .call = .{ .demanding = .{ .expr = task.value_expr, .bindings = task.chain } } };
             },
             1 => {
-                task.reusable = input.?.get(.value);
+                task.reusable = try self.opened(input.?.get(.value));
                 task.args = try self.arena.allocator().alloc(Ast.ExprId, selection.kept_indices.len);
                 if (task.reusable == .tuple and task.reusable.tuple.ty == selection.source_ty) {
                     if (task.reusable.tuple.items.len != selection.source_arity) {
@@ -9052,8 +9058,9 @@ const Cloner = struct {
                 self.nextBlockStatement(frame, task);
             },
             BlockValueCursor.expr_value => {
+                // The value is discarded, so only the work in it is kept.
                 frame.cursor = @backingInt(BlockValueCursor.expr_reusable);
-                return .{ .call = try self.makeReusableTask(input.?.get(.value), task.block_bindings) };
+                return .{ .call = try self.makeReusableTask(try self.openedDeep(input.?.get(.value), .unnamed), task.block_bindings) };
             },
             BlockValueCursor.expr_reusable => self.nextBlockStatement(frame, task),
             BlockValueCursor.stmt => {
@@ -9504,10 +9511,7 @@ const Cloner = struct {
             const callee_uses = self.pass.plans[raw].used_args;
             return .{ .call = .{ .expr_value_owned = .{ .expr = task.args[frame.index], .demand_shape = callee_uses[frame.index] } } };
         }
-        for (task.values) |*value| {
-            var budget: u32 = Pass.shape_work_budget;
-            value.* = try self.openedDeep(value.*, .{ .named = &budget });
-        }
+        try self.openCallArgs(task.values);
         try self.pass.ensureCallPatternForValues(Ast.localDirectCallee(call).?, task.values);
 
         // Every outcome below reads the argument values produced above
@@ -12056,6 +12060,7 @@ const Cloner = struct {
                     call.values[frame.index] = input.?.get(.cloned).value;
                     frame.index += 1;
                     if (frame.index < call.args.len) return self.collectCallArg(frame, call.callee, call.args);
+                    try self.openCallArgs(call.values);
                     try self.pass.recordCallPatternForValues(call.callee, call.values);
                     task.pending = null;
                 },
@@ -12512,9 +12517,18 @@ const Cloner = struct {
         }
     }
 
+    /// Take the constructors in a call's argument values into view, for the
+    /// call pattern they form.
+    fn openCallArgs(self: *Cloner, values: []Value) Allocator.Error!void {
+        for (values) |*value| {
+            var budget: u32 = Pass.shape_work_budget;
+            value.* = try self.openedDeep(value.*, .{ .named = &budget });
+        }
+    }
+
     /// Whether choosing a branch for `scrutinee` here, rather than in LIR,
     /// can put a callable in view: the scrutinee holds one, or the chosen
-    /// branch's body may be one. `ty` is the type of the match.
+    /// branch's body may be one.
     fn opensForMatch(self: *Cloner, scrutinee: Value, branches: Ast.Span(Ast.Branch)) Allocator.Error!bool {
         if (branches.len == 0) return false;
         return try self.pass.holdsCallable(valueType(self.pass.program, scrutinee)) or
@@ -17760,11 +17774,10 @@ test "static candidate match rebinding preserves the initializer and its private
     defer pass.deinit();
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
-    const cloned = try cloner.cloneExprValue(candidate);
-    try std.testing.expect(cloned.bindings.isEmpty());
-    try std.testing.expectEqual(private, itemFromValue(cloned.value, 0).?.expr);
+    const structure = (try pass.staticDataStructure(candidate)).*;
+    try std.testing.expectEqual(private, itemFromValue(structure, 0).?.expr);
     var bindings: BindingChain = .{};
-    const prepared = (try cloner.bindPatToMatchValue(pat, cloned.value, literal, &bindings)).?;
+    const prepared = (try cloner.bindPatToMatchValue(pat, structure, literal, &bindings)).?;
     try std.testing.expect(!bindings.isEmpty());
     // The rewrite writes a body that does not hold the candidate, so it
     // places a copy whose private scope binds a local of its own.
@@ -17775,7 +17788,7 @@ test "static candidate match rebinding preserves the initializer and its private
     const placed_local = program.getPat(placed_private.bind).data.bind;
     try std.testing.expect(placed_local != local);
     try std.testing.expectEqual(placed_local, program.getExpr(placed_private.rest).data.local);
-    try std.testing.expectEqual(private, itemFromValue(cloned.value, 0).?.expr);
+    try std.testing.expectEqual(private, itemFromValue(structure, 0).?.expr);
     const selected = try cloner.materialize(itemFromValue(prepared, 0).?);
     try std.testing.expect(program.getExpr(selected).data.local != local);
     try std.testing.expectEqual(tuple, program.getExpr(candidate).data.static_data_candidate.value.runtime);
@@ -17843,10 +17856,11 @@ test "only original-body rewrites reuse unchanged source expressions" {
     try std.testing.expectEqual(source_ref, try original_body.cloneExpr(source_ref));
     try std.testing.expectEqual(uninitialized, try original_body.cloneExpr(uninitialized));
     try std.testing.expectEqual(dbg, try original_body.cloneExpr(dbg));
-    // Symbolic consumers still receive an unevaluated constructor, while a
-    // non-demanding materialization can retain its complete source expression.
+    // A constructor that holds no callable is its complete source expression,
+    // which a consumer that wants its structure can take apart.
     const tuple_value = try original_body.cloneExprValue(tuple);
-    try std.testing.expect(tuple_value.value == .tuple);
+    try std.testing.expectEqual(tuple, tuple_value.value.expr);
+    try std.testing.expect(try original_body.opened(tuple_value.value) == .tuple);
     try std.testing.expectEqual(tuple, try original_body.cloneExpr(tuple));
     try std.testing.expectEqual(tuple_access, try original_body.cloneExpr(tuple_access));
 
@@ -17955,8 +17969,9 @@ test "SpecConstr preserves record update ordering while exposing its final shape
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
     const cloned = try cloner.cloneExprValue(update);
-    if (cloned.value != .record) return error.TestUnexpectedResult;
-    const record = cloned.value.record;
+    const structure = try cloner.opened(cloned.value);
+    if (structure != .record) return error.TestUnexpectedResult;
+    const record = structure.record;
     try std.testing.expectEqual(@as(usize, 2), record.fields.len);
 
     const base_binding = cloned.bindings.first orelse return error.TestUnexpectedResult;
@@ -18005,8 +18020,9 @@ test "SpecConstr record update permits an updated field representation to change
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
     const cloned = try cloner.cloneExprValue(update);
-    if (cloned.value != .record) return error.TestUnexpectedResult;
-    const record = cloned.value.record;
+    const structure = try cloner.opened(cloned.value);
+    if (structure != .record) return error.TestUnexpectedResult;
+    const record = structure.record;
     try std.testing.expectEqual(result_record_ty, record.ty);
 
     const base_binding = cloned.bindings.first orelse return error.TestUnexpectedResult;
@@ -18028,10 +18044,13 @@ test "SpecConstr keeps a transparent recursive anchor and its initializer bindin
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
 
-    const u8_ty = try program.types.add(.{ .primitive = .u8 });
+    const field_ty = try program.types.add(.{ .func = .{
+        .args = Type.Span.empty(),
+        .ret = try program.types.add(.zst),
+    } });
     const field = try program.names.internRecordFieldLabel("field");
     const record_ty = try program.types.add(.{ .record = try program.types.addRecordFields(&program.names, &.{
-        .{ .name = field, .ty = u8_ty, .default = .none },
+        .{ .name = field, .ty = field_ty, .default = .none },
     }) });
     const source_local = try program.addLocal(@fromBackingInt(@intCast(1)), record_ty);
     const source_pat = try program.addPat(.{ .ty = record_ty, .data = .{ .bind = source_local } });
@@ -18088,13 +18107,10 @@ test "SpecConstr keeps a transparent recursive anchor and its initializer bindin
     // from its initializer. Model such a leaf with an opaque block and verify
     // that reanchoring replaces it with a projection from the exact runtime
     // record instead.
-    const zero = try program.addExpr(.{ .ty = u8_ty, .data = .{ .int_lit = .{
-        .bytes = @bitCast(@as(i128, 0)),
-        .kind = .i128,
-    } } });
-    const opaque_field = try program.addExpr(.{ .ty = u8_ty, .data = .{ .block = .{
+    const absurd = try program.addExpr(.{ .ty = field_ty, .data = .@"unreachable" });
+    const opaque_field = try program.addExpr(.{ .ty = field_ty, .data = .{ .block = .{
         .statements = Ast.Span(Ast.StmtId).empty(),
-        .final_expr = zero,
+        .final_expr = absurd,
     } } });
     const synthetic_fields = [_]FieldValue{.{
         .name = field,
@@ -18308,8 +18324,9 @@ test "SpecConstr accepts a transparent alias record update base" {
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
     const cloned = try cloner.cloneExprValue(update);
-    try std.testing.expect(cloned.value == .record);
-    try std.testing.expectEqual(record_ty, cloned.value.record.ty);
+    const structure = try cloner.opened(cloned.value);
+    try std.testing.expect(structure == .record);
+    try std.testing.expectEqual(record_ty, structure.record.ty);
 }
 
 test "SpecConstr compares separately stored named types by representation" {
@@ -18648,8 +18665,9 @@ test "issue 13197: a specialization binds capture locals its source function doe
     try std.testing.expect(spec_capture.local != capture);
     try std.testing.expectEqual(str_ty, spec_capture.ty);
     try std.testing.expectEqual(capture_id, program.captureIdOfLocal(spec_capture.local));
+    // The argument the pattern describes is rebuilt ahead of the source body.
     const spec_body = switch (spec_fn.body) {
-        .roc => |body| program.getExpr(body),
+        .roc => |body| program.getExpr(program.getExpr(body).data.block.final_expr),
         .hosted => return error.TestUnexpectedResult,
     };
     if (spec_body.data != .local) return error.TestUnexpectedResult;
@@ -20037,8 +20055,8 @@ test "a direct call inlines only where its surroundings consume the result it co
 
     // A match selects its arm from the constructed tag, so either clone inlines.
     cloner.crossing_root_fn = matching;
-    try std.testing.expect((try cloner.cloneExprValueDemandingShape(matched_call)).value == .tag);
-    try std.testing.expect((try cloner.cloneExprValue(matched_call)).value == .tag);
+    try std.testing.expect(try cloner.opened((try cloner.cloneExprValueDemandingShape(matched_call)).value) == .tag);
+    try std.testing.expect(try cloner.opened((try cloner.cloneExprValue(matched_call)).value) == .tag);
 }
 
 test "whole-body normalization does not inline a recursive function into itself" {
@@ -20220,7 +20238,12 @@ test "field access folding preserves shared residual suffix spans" {
     const middle_name = try program.names.internRecordFieldLabel("middle");
     const leaf_name = try program.names.internRecordFieldLabel("leaf");
 
-    const leaf_ty = try program.types.add(.{ .primitive = .u8 });
+    // A record that holds a callable stays symbolic, so folding a read of it
+    // emits nothing but the read's result.
+    const leaf_ty = try program.types.add(.{ .func = .{
+        .args = Type.Span.empty(),
+        .ret = try program.types.add(.zst),
+    } });
     const inner_ty = try program.types.add(.{ .record = try program.types.addFields(&.{
         .{ .name = leaf_name, .ty = leaf_ty, .default = .none },
     }) });

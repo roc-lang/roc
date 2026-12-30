@@ -6173,8 +6173,11 @@ fn loopCarriedWrapperCount(lowered: *lir.CheckedPipeline.LoweredProgram) TestErr
     return count;
 }
 
-fn countLocalDecrefs(
+/// Count the releases of `target` in a loop's body that a later iteration can
+/// follow.
+fn countIteratingDecrefs(
     store: *lir.LirStore,
+    loop: LIR.JoinPointId,
     body: LIR.CFStmtId,
     target: LIR.LocalId,
 ) TestError!usize {
@@ -6184,7 +6187,8 @@ fn countLocalDecrefs(
     var count: usize = 0;
     while (try walk.next()) |stmt_id| {
         const stmt = store.getCFStmt(stmt_id);
-        if (stmt == .decref and stmt.decref.value == target) count += 1;
+        if (stmt != .decref or stmt.decref.value != target) continue;
+        if (try containsJumpTo(store, stmt.decref.next, loop)) count += 1;
     }
     return count;
 }
@@ -6240,11 +6244,12 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
             // The loop never reads `state.b`, so join-parameter pruning keeps
             // it out of the loop's params and it is released before entry.
             // Slack versioning adds a self-looping unchecked copy with the
-            // same params. In both versions no loop param is released in the
-            // body: `state.a` is loop-invariant and `acc` moves into the append.
+            // same params. In both versions no loop param is released on a
+            // path back to the loop: `state.a` is loop-invariant and `acc`
+            // moves into the append.
             for (0..GuardedList.borrowLen(loop_params)) |index| {
                 const param = GuardedList.at(loop_params, index);
-                try std.testing.expectEqual(@as(usize, 0), try countLocalDecrefs(store, loop_join.body, param));
+                try std.testing.expectEqual(@as(usize, 0), try countIteratingDecrefs(store, loop_join.id, loop_join.body, param));
             }
         }
         try std.testing.expectEqual(@as(usize, if (promote_loop_appends) 2 else 1), loop_count);

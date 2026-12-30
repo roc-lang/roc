@@ -187,6 +187,12 @@ pub const JoinParamIndex = struct {
         self.next_join_point = @max(self.next_join_point, joinPointAfter(@backingInt(join.id)));
     }
 
+    /// Drop every recorded join. Identities already reserved stay reserved.
+    pub fn forgetAll(self: *JoinParamIndex) void {
+        self.params.clearRetainingCapacity();
+        self.param_locals.clearRetainingCapacity();
+    }
+
     /// Drop a join the procedure no longer declares.
     pub fn forget(self: *JoinParamIndex, store: *const LirStore, id: LIR.JoinPointId) void {
         self.forgetParams(store, self.params.get(id).?);

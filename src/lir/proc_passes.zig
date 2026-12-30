@@ -23,6 +23,7 @@ const StaticReads = @import("static_reads.zig");
 const TagCaseFusion = @import("tag_case_fusion.zig");
 const BranchExpectation = @import("branch_expectation.zig");
 const KnownTagJump = @import("known_tag_jump.zig");
+const SingleJumpJoins = @import("single_jump_joins.zig");
 const PassDump = @import("pass_dump.zig");
 
 const Allocator = std.mem.Allocator;
@@ -282,10 +283,15 @@ const TaskContext = struct {
                 // parameters, and only a match uses them; known-tag jumps
                 // also fold a switch on a tag bound once, which needs no join.
                 const shapes = shard.getProcSpecImmediate(self.proc).shapes;
-                if (shapes.join_param and shapes.switch_stmt) {
+                const fuses = shapes.join_param and shapes.switch_stmt;
+                if (fuses) try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                while (try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins) and fuses) {
+                    // A folded switch can leave one jump to a join that
+                    // stood between a tag and the match on it.
+                    if (!try SingleJumpJoins.runProc(shard, self.proc, null, scratch_allocator)) break;
+                    joins.forgetAll();
                     try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
                 }
-                try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins);
                 next_join.* = joins.next_join_point;
             },
             .prune_join_params => try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),
