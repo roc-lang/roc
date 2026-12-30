@@ -102,6 +102,8 @@ const Pass = struct {
     open: std.ArrayList(LirProcSpecId) = .empty,
     /// The locals of the procedure being classified.
     values: collections.DenseMap(LocalId, Value),
+    /// How many of them hold a `built` value.
+    unplaced: u32 = 0,
     /// The calls of the procedure being classified, in order.
     calls: std.ArrayList(CFStmtId) = .empty,
     clones: BodyClone.CloneScratch,
@@ -157,6 +159,7 @@ const Pass = struct {
         if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(proc.ret_layout))) return .other;
 
         self.values.clearRetainingCapacity();
+        self.unplaced = 0;
         self.calls.clearRetainingCapacity();
         const params = store.getLocalSpan(proc.args);
         for (0..params.len) |index| {
@@ -174,7 +177,7 @@ const Pass = struct {
                         .given => .given,
                         .built => switch (ref.op.kind) {
                             .local, .nominal, .list_reinterpret => built: {
-                                try self.values.put(ref.op.source, .placed);
+                                _ = try self.place(ref.op.source);
                                 break :built .built;
                             },
                             .discriminant, .field, .tag_payload, .tag_payload_struct => return .other,
@@ -226,7 +229,7 @@ const Pass = struct {
                     next = call.next;
                 },
                 .ret => |ret| {
-                    if (!try self.place(ret.value)) return .other;
+                    if (!try self.place(ret.value) or self.unplaced != 0) return .other;
                     return if (builds or operations != 0 or self.calls.items.len > 1) .builder else .reader;
                 },
                 .switch_stmt => |branch| {
@@ -312,6 +315,7 @@ const Pass = struct {
     fn define(self: *Pass, local: LocalId, value: Value) Allocator.Error!bool {
         if (!self.isPlain(local)) return false;
         try self.values.put(local, value);
+        if (value == .built) self.unplaced += 1;
         return true;
     }
 
@@ -326,6 +330,7 @@ const Pass = struct {
             .given => return true,
             .built => {
                 try self.values.put(local, .placed);
+                self.unplaced -= 1;
                 return true;
             },
             .placed => return false,
@@ -531,6 +536,79 @@ test "a helper that decides something stays a call" {
     const d = try program.local(program.list);
     const result = try program.local(leaf);
     const caller = try program.proc(&.{ c, d }, try program.call(result, choose, &.{ c, d, d }, try program.ret(result)), leaf);
+    try run(std.testing.allocator, &program.store, &program.layouts);
+    try std.testing.expectEqual(1, try program.count(caller, .assign_call));
+}
+
+test "a helper that reads one tag and crashes on the others takes the place of its calls" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const outcome = try program.result(program.list);
+
+    // `|t| match t { Has(items) => items, Gone => crash "gone" }`
+    const given = try program.local(outcome);
+    const items = try program.local(program.list);
+    const message = try program.local(.str);
+    const crash = try program.add(.{ .assign_literal = .{
+        .target = message,
+        .value = .{ .str_literal = try program.store.insertStringView("gone", 0, 4) },
+        .next = try program.add(.{ .crash = .{ .msg = .{ .local = message } } }),
+    } });
+    const read = try program.proc(&.{given}, try program.match(given, try program.payload(items, given, try program.ret(items)), crash), program.list);
+
+    // A helper that reads what another one read is a reader too, and more than
+    // one statement may use what it returns.
+    const holder = try program.record(&.{ outcome, program.list });
+    const held = try program.local(holder);
+    const field = try program.local(outcome);
+    const read_field = try program.local(program.list);
+    const read_held = try program.proc(&.{held}, try program.field(field, held, 0, try program.call(read_field, read, &.{field}, try program.ret(read_field))), program.list);
+
+    const pair = try program.record(&.{ program.list, program.list });
+    const passed = try program.local(holder);
+    const found = try program.local(program.list);
+    const twice = try program.local(pair);
+    const caller = try program.proc(&.{passed}, try program.call(found, read_held, &.{passed}, try program.build(twice, &.{ found, found }, try program.ret(twice))), pair);
+    try run(std.testing.allocator, &program.store, &program.layouts);
+    try std.testing.expectEqual(0, try program.count(read_held, .assign_call));
+    try std.testing.expectEqual(0, try program.count(caller, .assign_call));
+    try std.testing.expectEqual(1, try program.count(caller, .crash));
+}
+
+test "a helper that drops what a helper returned stays a call" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const wrapped = try program.record(&.{program.list});
+    const from = try program.local(wrapped);
+    const items = try program.local(program.list);
+    // Each helper calls the one before twice and drops one result, so
+    // substituting them would double the code with every helper.
+    var step = try program.proc(&.{from}, try program.field(items, from, 0, try program.ret(items)), program.list);
+    for (0..4) |_| {
+        const given = try program.local(wrapped);
+        const dropped = try program.local(program.list);
+        const kept = try program.local(program.list);
+        step = try program.proc(&.{given}, try program.call(dropped, step, &.{given}, try program.call(kept, step, &.{given}, try program.ret(kept))), program.list);
+    }
+    try run(std.testing.allocator, &program.store, &program.layouts);
+    // The first two read a field once or twice. The third drops what a helper
+    // that made two reads returned.
+    try std.testing.expectEqual(2, try program.count(step, .assign_call));
+}
+
+test "a helper that chooses between two values stays a call" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    // `|t| match t { Has(items) => items, Gone => [] }`
+    const outcome = try program.result(program.list);
+    const given = try program.local(outcome);
+    const held = try program.local(program.list);
+    const empty = try program.local(program.list);
+    const none = try program.add(.{ .assign_list = .{ .target = empty, .elems = LIR.LocalSpan.empty(), .next = try program.ret(empty) } });
+    const choose = try program.proc(&.{given}, try program.match(given, try program.payload(held, given, try program.ret(held)), none), program.list);
+    const passed = try program.local(outcome);
+    const chosen = try program.local(program.list);
+    const caller = try program.proc(&.{passed}, try program.call(chosen, choose, &.{passed}, try program.ret(chosen)), program.list);
     try run(std.testing.allocator, &program.store, &program.layouts);
     try std.testing.expectEqual(1, try program.count(caller, .assign_call));
 }

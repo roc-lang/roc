@@ -16,7 +16,8 @@
 //! parameter it writes, and a returned value into the results of the calls
 //! returning it, when only direct calls enter the procedure. Every other use
 //! reads the local. `Use` says how each ownership slot is read, solved over
-//! those flows until nothing changes.
+//! those flows until nothing changes. It also says which slots a procedure may
+//! change, and which ones a caller may change once they come back in a result.
 //!
 //! Then each value stored in a slot that nothing reads is replaced. The value a
 //! caller passes in a parameter of its own is replaced only when it is also

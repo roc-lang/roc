@@ -7,6 +7,10 @@
 //! one union-valued join with one continuation per produced variant and passes
 //! only that variant's payload. No branch is predicted or deleted; the same
 //! producer control-flow edge selects the same consumer arm explicitly.
+//!
+//! Statements that leave the union alone can stand between the join and its
+//! match. Where that keeps one arm's data alive for another, the match is taken
+//! first, and each arm starts with a copy of them (`EarlierMatch`).
 
 const std = @import("std");
 const base = @import("base");

@@ -242,3 +242,73 @@ const OwnLocals = struct {
         return !self.own.contains(local);
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+/// `|items, fails|` that calls a fallible helper with `[items]` in a record or
+/// with `items` itself, and whose two failures share an exit. The exit makes an
+/// error, holding what each jump gives it where `with_payload` says so.
+fn sharedExit(program: *TestProgram, passes_record: bool, with_payload: bool) Allocator.Error!LIR.LirProcSpecId {
+    const pair = try program.record(&.{ program.list, program.list });
+    const helper = try program.fallible(if (passes_record) pair else program.list);
+    const items = try program.local(program.list);
+    const fails = try program.local(.u64);
+    const outcome = helper.result;
+    const failed = try program.local(outcome);
+    const payload = try program.local(program.list);
+    const params: []const LocalId = if (with_payload) &.{payload} else &.{};
+    const exit = try program.tag(failed, if (with_payload) payload else null, try program.ret(failed));
+    const early = if (with_payload) try program.set(payload, items, try program.jump(0)) else try program.jump(0);
+    const late = if (with_payload) try program.set(payload, items, try program.jump(0)) else try program.jump(0);
+
+    const called = try program.local(outcome);
+    const matched = try program.match(called, try program.ret(called), late);
+    const calls = if (passes_record) calls: {
+        const both = try program.local(pair);
+        break :calls try program.build(both, &.{ items, items }, try program.call(called, helper.proc, &.{ both, fails }, matched));
+    } else try program.call(called, helper.proc, &.{ items, fails }, matched);
+    const body = try program.join(0, params, exit, try program.branch(fails, early, calls));
+    return program.proc(&.{ items, fails }, body, outcome);
+}
+
+test "each failure after passing on a built record returns on its own" {
+    for ([_]bool{ false, true }) |with_payload| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const caller = try sharedExit(&program, true, with_payload);
+        try run(std.testing.allocator, &program.store);
+        try std.testing.expectEqual(1, try program.count(caller, .jump));
+        try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+        try std.testing.expectEqual(3, try program.count(caller, .ret));
+        // The jump that is left still writes the exit's parameter.
+        try std.testing.expectEqual(@intFromBool(with_payload), try program.count(caller, .set_local));
+    }
+}
+
+test "failures keep a shared exit where nothing built was passed on" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const caller = try sharedExit(&program, false, false);
+    try run(std.testing.allocator, &program.store);
+    try std.testing.expectEqual(2, try program.count(caller, .jump));
+    try std.testing.expectEqual(1, try program.count(caller, .assign_tag));
+}
+
+test "an exit that runs an operation stays shared" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const pair = try program.record(&.{ program.list, program.list });
+    const helper = try program.fallible(pair);
+    const items = try program.local(program.list);
+    const fails = try program.local(.u64);
+    const both = try program.local(pair);
+    const called = try program.local(helper.result);
+    const reversed = try program.local(program.list);
+    const failed = try program.local(helper.result);
+    const exit = try program.lowLevel(reversed, .list_reverse, &.{items}, try program.tag(failed, reversed, try program.ret(failed)));
+    const matched = try program.match(called, try program.ret(called), try program.jump(0));
+    const calls = try program.build(both, &.{ items, items }, try program.call(called, helper.proc, &.{ both, fails }, matched));
+    const caller = try program.proc(&.{ items, fails }, try program.join(0, &.{}, exit, try program.branch(fails, try program.jump(0), calls)), helper.result);
+    try run(std.testing.allocator, &program.store);
+    try std.testing.expectEqual(2, try program.count(caller, .jump));
+}

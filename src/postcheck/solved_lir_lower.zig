@@ -16433,9 +16433,9 @@ const Lowerer = struct {
     /// A local for all that a variant of `source` holds, to read payload
     /// `index` out of, where the variant holds counted data beside that
     /// payload's own. ARC takes a tag union apart through one view of
-    /// everything counted in it (design.md "Aggregate Dismantling"), so one
-    /// payload can then leave the union while another stays. Null where the
-    /// payload is read directly.
+    /// everything counted in it (design.md "Field Takes From Dying
+    /// Aggregates"), so one payload can then leave the union while another
+    /// stays. Null where the payload is read directly.
     fn payloadView(self: *Lowerer, source: LIR.LocalId, variant_index: layout.VariantIndex, index: u32) Common.LowerError!?LIR.LocalId {
         const layouts = &self.result.layouts;
         const held = self.tagUnionPayloadLayout(self.result.store.getLocal(source).layout_idx, variant_index);

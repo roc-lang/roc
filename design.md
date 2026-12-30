@@ -14290,6 +14290,14 @@ the call's own, which is what lets the call hand its arguments back per outcome
 across that call on the other arms. The arms are not copied, only the switch,
 one per edge. A split needs each edge to reach the join by a jump of its own, and
 each arm to use only the payload of its variant, never the union itself.
+The match need not come first in the join's body. Other statements can stand
+before it that leave the value alone, a loop or another match among them. Where
+some arm reads counted data that another arm does not, those statements are copied
+to the start of each arm, and the match is taken first. Every path then runs the
+same statements in the same order. A name one of them gives the value stays in front
+of the match, and so does a join only the arms jump to. A statement is copied for one match
+only, and never again once it is itself a copy or was made by a fusion, so a procedure
+grows by at most its own size for each arm of its widest match.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union
@@ -31001,8 +31009,9 @@ the list, and the procedure's update would copy it.
 
 After direct lowering's rewrites settle and before the bodies are compacted, one
 whole-program pass (`inline_builders.zig`) substitutes each *builder* at the
-direct calls of it, in every mode. A builder is a straight line of statements
-that ends in a return and is made only of reads of its parameters, literals,
+direct calls of it, in every mode. A builder goes one way from its entry to a
+return: every other arm of a branch in it only makes a message and crashes with
+it. On that way it has only reads of its parameters, literals,
 empty lists, at most one low-level operation, calls of other builders on values it
 was given, and records and tags each used exactly once, inside the next one built
 or as the result. Its result must be able to hold refcounted data, since nothing
@@ -31012,7 +31021,16 @@ part of the result of its own, and a builder's work is bounded by its result. A
 call may not take another call's result: in a chain of helpers that each apply the
 one before twice, `f(f(x))`, the code would double with every helper while the
 result stayed the same size. A second use
-of a built value, a branch, or a second operation makes a procedure no builder.
+of a built value, a built value that is dropped, a branch with two arms that go
+on, or a second operation makes a procedure no builder.
+
+A *reader* is a builder that builds nothing, such as `|t| match t { Has(items) =>
+items, Gone => crash "gone" }` or `|x| items(x.held)`. After `items(x.held)` a
+caller cannot tell that the list is one it holds inside `x`, so passing it to a
+procedure that can fail would need a second reference too. A reader calls at most
+one other reader, so a chain of readers grows by one body with every helper, and
+its result is a part of what its caller has: any number of statements may use it.
+A helper that chooses between two values, as with `Gone => []`, stays a call.
 So do a hosted, erased or static-initializer role, a descriptor-backed result,
 and a local whose layout only a descriptor knows.
 
@@ -31078,6 +31096,13 @@ the parameter's name in front of the join and the parameter leaves it. A list th
 loop only looks at is then one value inside the loop and after it, so an update
 after the loop is its last use. A parameter another join shares, or one also
 written between the entry and a jump back, stays.
+
+Several parameters can pass one value to each other and nothing else, as a loop's
+parameter and that of a `match` in its body do when every arm keeps the value.
+They all hold what the one write from outside the group stores. The parameter
+that write stores into stays, and each other one becomes an alias of it where its
+join's body begins. A group with two outside writes, a procedure argument, or a
+parameter that is maybe uninitialized stays as it is.
 
 ### Unread Procedure-Parameter Pruning
 
@@ -31190,6 +31215,25 @@ a second read of the same field of the same unchanged record takes the name of t
 first, and a read of the field out of the argument record becomes the value that
 was stored there, through as many nested records as were built for the call.
 
+### Own Exits
+
+A procedure's failures often share one exit, a join that makes an error and
+returns it. When the procedure passed a record or tag it built out of its own
+parameters to a callee that failed, that value holds what the procedure hands
+back ("Records Made Of Parameters"), while on another path to the same exit the
+parameters hold it themselves. A return can hand a parameter back only one way,
+so the shared exit could hand it back on neither path.
+
+After alias forwarding, in every mode, `own_exits.zig` gives each such path a
+return of its own. In a procedure that passes a value it built to a direct call, it
+finds the joins whose body is a straight line of reads, literals, records and tags
+ending in a return. Every jump to one takes a copy of the body, except one jump,
+which keeps the join. The writes of the exit's parameters that lead to a jump
+define the copy's own locals instead. An exit that is a lone return stays shared,
+because each jump to one already says what it hands back, and so does one that
+runs an operation or a call. Procedures that pass on nothing they built keep
+their shared exits.
+
 ### Unread Stores
 
 Storing a value in a record is a use of the value, whether or not anything
@@ -31253,7 +31297,11 @@ uses. A callee that can update only one list of a payload leaves the others as
 read, and their stores stay.
 
 The solved uses distinguish what a callee may *change*, an ownership slot some
-path of it consumes, from what it only stores or reads. The rest of the pass,
+path of it consumes, from what it only stores or reads. A callee can also hand a
+slot's value to its caller in its result, and the caller can change it there. So
+each slot also records whether its value may be in what its procedure returns, and
+an argument counts as changed where the callee returns it and something changes the
+call's result. The rest of the pass,
 which prepares calls whose callee can fail for ARC, needs that distinction. A
 published body-less procedure's read slots all count as changed. These steps run
 in the order below, before and after the stores themselves are rewritten.
@@ -31269,7 +31317,8 @@ switches on the result's discriminant and returns the same result from each arm,
 which gives ARC a place for each. That covers an argument that is a field of a
 parameter, an argument that is a whole parameter beside another parameter the
 callee is not given, and an argument record that holds some of a parameter's
-parts. A call given every refcounted parameter whole needs no switch, because
+parts, including a record that a store of an empty value left with only some of
+them. A call given every refcounted parameter whole needs no switch, because
 its callee's outcomes are its own.
 
 A call within a recursive group replaces its caller's frame, and an erased call
@@ -32797,7 +32846,12 @@ branches.
   immortal or borrows from its borrowed parameters returns a borrow whose
   lenders are those parameters (none, for a procedure that returns only
   immortal values). Every binding derived from a multi-anchor borrow
-  inherits the whole anchor set.
+  inherits the whole anchor set. When an owned value is taken apart, its unit moves
+  into the payload that holds all of it, and what borrowed from the value lives by
+  the payload instead (`Solution.adoptHeldBindings`). A join parameter can follow
+  only a payload read before its join, since a read inside the join reads another
+  value each time around. The anchors of everything that borrowed through the value
+  are then found again as that same fixpoint.
 
 Borrowing a single-unit aggregate, an erased frame's capture record, or a join
 parameter (a *merged borrow*) is an option, never an obligation, and the solver
@@ -33733,7 +33787,9 @@ base, and its owned variant takes the fields. The rows come from the solver that
 later commits them, and a parameter it once finds untouched on no outcome stays
 so, since demands only add consumptions. Components are counted through nested
 products and through the payload of a tag union, whose variant's components hold
-the union's one unit when they hold every unit of that payload.
+the union's one unit when they hold every unit of that payload. The body also
+consumes a component when it passes it to a position whose owned variant would take
+it, and when it consumes a result some callee lent out of that component.
 
 A borrowed position the procedure returns whole, under any name, is owned by
 the base signature when some caller consumes the result, or when another
@@ -34224,6 +34280,12 @@ spent. A name defined twice is none the solver follows, except that reading a
 part of a record back into the name it was stored under ("Outcome Rereads") gives
 that name no new value.
 
+A callee can lend a part of a parameter back, as `|x| x.items` does. The solver
+follows such a result to the parameter it was lent from: consuming it spends that
+parameter's components, as consuming a field read of it does. So does passing a
+component to a position the callee borrows but would take wherever its caller hands
+it over ("Mode Specialization").
+
 The callee must hand a parameter back whole. A helper with one outcome that
 updates one list of its record and another outcome that updates another leaves
 the record whole on neither, so its caller keeps a unit of what it still needs,
@@ -34238,7 +34300,14 @@ convention. These cases follow from that and are not gaps in the rules above:
 - The old contents are needed after a later failure: the first of two updates in
   `b = xs.append(1); if check(b) Ok(b) else Err(xs)`.
 - A value is chosen among several before the call and all of them are used after
-  it.
+  it. A helper that returns a list held in a tag, or an empty list where the tag
+  holds none, is such a choice.
+- Something reads the old list between the call and the match on its result, or
+  uses the list the call was given after the call succeeded.
+- A path leaves the procedure without matching on the call's result, so nothing on
+  that path says whether the callee handed the list back.
+- A second call changes another list of the same record while the first call's
+  result waits for its match.
 - A retry passes the lists it was given in each other's places, so each
   parameter's unit lies in another parameter on the next round.
 - A helper calls a method through a dictionary. That is an erased call, which owns
@@ -34249,15 +34318,21 @@ A caller uses restitution only when its instantiated result carries RC state
 (so the certifier can track the call receipt) and the result-control relation is explicit in
 LIR. Until that proof succeeds the call continues to target the unconditional
 base procedure, which releases every unreturned owned argument itself. The
-direct call result may pass through pure same-value aliases and join
-declarations, then one explicit discriminant read must feed a switch: a
+direct call result may pass through pure same-value aliases, join declarations,
+and any statements, branches and loops that do not use it otherwise. Every path
+from the call that goes on with the program must come to one explicit discriminant
+read, which feeds a switch (`result_walk.zig`): a
 `ref.discriminant` of the result, or a `dyn.tag_discriminant` of it where
-its layout is known only by descriptor. A descriptor read yields the same
+its layout is known only by descriptor. Nothing in between may use the argument. A descriptor read yields the same
 label-order position the callee's `dyn.tag` constructed with an immediate,
 and the caller's match switches on immediate positions only when the row is
 closed, so its switch values are exactly the callee's outcome discriminants.
 A join declaration executes only its remainder, so the walk continues there; a
 statement `match` over a call result declares its merge join before switching.
+Until the switch, a path does not know whether it holds the argument. The certifier
+therefore follows the outcomes that hand it back and those that do not separately
+from the call on, and each reaches only the arms its outcomes name. An arm for an
+outcome the callee never returns is reached by neither.
 Each explicit switch arm is
 matched by its integer value; the default arm denotes exactly the signature's
 outcome rows not named by explicit arms. For an argument position, an arm may
@@ -34677,7 +34752,11 @@ dispatch reads the discriminant into its own `u32` scratch local, the width of
 every LIR tag id, so a payload view with no guarding switch, because tag
 reachability removed it or because the union has a single tag, qualifies
 exactly like a guarded one. A second view, a second variant, or any other
-occurrence of the union keeps its whole release. The shape this serves is a
+occurrence of the union keeps its whole release. So lowering reads the payloads
+of a variant that holds counted data in more than one through a single view: it
+reads everything the variant holds into one local and each payload out of that
+(`payloadView`). One payload can then leave the union
+while another stays. The shape this serves is a
 call returning `Try` of a record whose fields are moved out under `Ok`:
 without it every such field pays a retain and the whole result a release, on
 every call.

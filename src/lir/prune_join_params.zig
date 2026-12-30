@@ -44,7 +44,9 @@
 //! written value, bound in front of the join. What the loop does with it is
 //! then done with a value the rest of the procedure can see, rather than with
 //! one the loop took over: a pass that prepares a loop's lists on entry does
-//! not copy a list the code after the loop still reads.
+//! not copy a list the code after the loop still reads. Parameters that only
+//! hand one value on to each other hold what the group's one write from outside
+//! stores, and all but the one it writes become aliases (`joinSteadyGroups`).
 
 const std = @import("std");
 const collections = @import("collections");
