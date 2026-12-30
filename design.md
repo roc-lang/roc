@@ -39143,14 +39143,6 @@ there is no redirection entrypoint, so diagnostics too call the symbols
 directly. An app that needs no adapter therefore takes no callback
 addresses merely to report a crash.
 
-For a final LLVM size link against a single wasm host object, the compiler
-can inline a `roc_crashed` definition consisting solely of `unreachable`.
-The proof requires the strong, non-COMDAT function definition with the host
-ABI, and the linker consumes the same bytes inspected for that proof.
-The transformation happens in LLVM IR, where every use of a message is
-explicit. A message with another use survives. No analysis of integer
-addresses in final wasm memory can establish that a data segment is dead.
-
 An isolated-effects link additionally resolves `roc_isolated_run`, which the
 compiler defines and the platform's isolated host calls once. It is the only
 symbol a host calls that is not an entrypoint the platform declared.

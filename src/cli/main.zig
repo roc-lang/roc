@@ -10283,7 +10283,6 @@ fn compileLlvmAppObject(
     // Whether the program is for a wasm platform that reserves low memory,
     // so generated code and the linked builtins check the stack bounds.
     stack_checks: bool,
-    wasm_crash_is_trap: bool,
     // When present, the caller has an active "LLVM IR Generation" phase covering
     // LIR-to-bitcode lowering; this transitions it to a distinct
     // "LLVM Optimize + Emit" phase at the point LLVM takes over the bitcode.
@@ -10413,7 +10412,6 @@ fn compileLlvmAppObject(
         .pic = true,
         .no_target_libcalls = noTargetLibcallsForLlvmBuild(target),
         .private_runtime = true,
-        .wasm_crash_is_trap = wasm_crash_is_trap,
         .time_report = if (reporter != null and args.timings) &time_report else null,
     };
 
@@ -10543,22 +10541,7 @@ fn rocBuildWasmLlvm(
     }
     try rejectWasmHostParameterOverflow(ctx, target, lowered, entrypoints);
 
-    var link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, link_type);
-    const stack_checks = wasmStackChecks(link_inputs.wasm);
-    // A final link with one ordinary host object has no archive selection or
-    // competing definitions. Pin the very bytes that prove a trap: a rebuild
-    // of the host during compilation must not change the selected handler.
-    const pre = link_inputs.platform_files_pre;
-    const post = link_inputs.platform_files_post;
-    const trap_host: ?[]const u8 = proof: {
-        if (!llvm_available or args.opt != .size or link_type == .archive or pre.len + post.len != 1) break :proof null;
-        const path = if (pre.len != 0) pre[0] else post[0];
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, path, ctx.gpa, .unlimited);
-        if (std.mem.startsWith(u8, bytes, "\x00asm") and builder.wasmCrashIsTrap(bytes)) break :proof bytes;
-        ctx.gpa.free(bytes);
-        break :proof null;
-    };
-    defer if (trap_host) |bytes| ctx.gpa.free(bytes);
+    const stack_checks = wasmStackChecks(if (targets_config.getLinkSpec(target)) |spec| spec.wasm else null);
     const app_object = try compileLlvmAppObject(
         ctx,
         args,
@@ -10569,7 +10552,6 @@ fn rocBuildWasmLlvm(
         false,
         false,
         stack_checks,
-        trap_host != null,
         reporter,
     );
     defer if (!args.keep_temp) std.Io.Dir.cwd().deleteTree(ctx.io.std_io, app_object.artifact_dir) catch {};
@@ -10580,12 +10562,7 @@ fn rocBuildWasmLlvm(
     var owned_inputs: std.ArrayList([]u8) = .empty;
     defer freeOwnedWasmInputs(ctx, &owned_inputs);
 
-    if (trap_host) |bytes| {
-        const snapshot = try std.fs.path.join(ctx.arena, &.{ app_object.artifact_dir, "host.o" });
-        backend.writeFileWindowsAvSafe(ctx.io.std_io, snapshot, bytes) catch return error.WasmOutputWriteFailed;
-        const paths = try ctx.arena.dupe([]const u8, &.{snapshot});
-        if (pre.len != 0) link_inputs.platform_files_pre = paths else link_inputs.platform_files_post = paths;
-    }
+    const link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, link_type);
     if (link_type == .archive) {
         // Archives package whatever inputs the platform declared (possibly
         // just the app); no platform wasm file is required.
@@ -11815,7 +11792,6 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
             static_data_exports,
             enable_default_platform_runtime,
             args.synthetic_default_platform,
-            false,
             false,
             &reporter,
         );

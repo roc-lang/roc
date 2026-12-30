@@ -1,5 +1,5 @@
-//! A host with a runtime input, no indirect calls, and a trap-only crash
-//! handler. Unlike test/wasm/platform, it cannot observe a crash message.
+//! A host with a runtime input and no indirect calls, so any callback table
+//! in the linked module must come from the program or its builtins.
 
 const std = @import("std");
 const host_alloc = @import("host_alloc");

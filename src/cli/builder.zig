@@ -136,9 +136,6 @@ pub const CompileConfig = struct {
     /// internal to the object. A target `llvmPrivateRuntimeTarget` names no
     /// runtime for composes its support elsewhere.
     private_runtime: bool = false,
-    /// The object pinned for the final wasm link defines `roc_crashed` as
-    /// a bare trap. Apply that definition to the app and builtins together.
-    wasm_crash_is_trap: bool = false,
     /// When non-null, LLVM times each pass and code generation stage, and its
     /// report is written here.
     time_report: ?*TimeReport = null,
@@ -341,8 +338,6 @@ const llvm_externs = if (llvm_available) struct {
     extern fn LLVMAddAttributeAtIndex(fn_val: ?*anyopaque, idx: c_uint, attr: ?*anyopaque) void;
     extern fn LLVMGetNamedFunction(module: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
     extern fn ZigLLVMRunGlobalDCE(module: ?*anyopaque) void;
-    extern fn ZigLLVMWasmDefinesTrap(bytes: [*]const u8, len: usize, name: [*:0]const u8) bool;
-    extern fn ZigLLVMInlineTrapCalls(module: ?*anyopaque, name: [*:0]const u8) void;
     extern fn ZigLLVMEnableBranchTargetEnforcement(module: ?*anyopaque) void;
     // The private runtime's routines are kept through `llvm.compiler.used`.
     extern fn LLVMGetNamedGlobalAlias(module: ?*anyopaque, name: [*]const u8, len: usize) ?*anyopaque;
@@ -648,12 +643,6 @@ fn valueName(value: ?*anyopaque) []const u8 {
     var name_len: usize = 0;
     const name_ptr = llvm_externs.LLVMGetValueName2(value, &name_len);
     return name_ptr[0..name_len];
-}
-
-/// Does the object itself supply an unconditional trap for `roc_crashed`?
-pub fn wasmCrashIsTrap(bytes: []const u8) bool {
-    if (comptime !llvm_available) unreachable; // rocBuildWasmLlvm checks LLVM availability before inspecting the host
-    return llvm_externs.ZigLLVMWasmDefinesTrap(bytes.ptr, bytes.len, builtins.shim_symbols.roc_crashed);
 }
 
 /// Initialize LLVM targets (must be called once before using LLVM)
@@ -966,11 +955,6 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
             std.log.err("Failed to parse builtin bitcode", .{});
             return false;
         }
-    }
-
-    if (config.wasm_crash_is_trap) {
-        std.debug.assert(config.optimization == .size and config.target.toCpuArch().isWasm());
-        externs.ZigLLVMInlineTrapCalls(module, builtins.shim_symbols.roc_crashed);
     }
 
     if (config.private_runtime) {

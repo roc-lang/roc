@@ -24,7 +24,6 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/OptBisect.h>
@@ -46,7 +45,6 @@
 #include <llvm/Object/COFF.h>
 #include <llvm/Object/COFFImportFile.h>
 #include <llvm/Object/COFFModuleDefinition.h>
-#include <llvm/Object/Wasm.h>
 #include <llvm/PassRegistry.h>
 #include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Support/CommandLine.h>
@@ -319,55 +317,6 @@ ZIG_EXTERN_C void ZigLLVMEnableBranchTargetEnforcement(LLVMModuleRef module_ref)
         function.addFnAttr("branch-target-enforcement");
     }
     llvm_module.setModuleFlag(Module::Min, "branch-target-enforcement", 1u);
-}
-
-// Only a strong, unconditionally selected definition whose entire body is
-// `unreachable; end` proves that neither argument can be observed. In
-// particular a function ending in unreachable may already have printed them.
-ZIG_EXTERN_C bool ZigLLVMWasmDefinesTrap(const char *bytes, size_t len, const char *name) {
-    auto result = object::ObjectFile::createWasmObjectFile(MemoryBufferRef(StringRef(bytes, len), "host"));
-    if (!result) {
-        // A malformed input is diagnosed by wasm-ld, not a proof.
-        consumeError(result.takeError());
-        return false;
-    }
-    const auto &host = **result;
-    if (!host.isRelocatableObject()) return false;
-    for (auto symbol : host.symbols()) {
-        const auto &sym = host.getWasmSymbol(symbol);
-        if (sym.Info.Name != name || !sym.isBindingGlobal() || !sym.isTypeFunction() || !sym.isDefined())
-            continue;
-        if (!sym.Signature || !sym.Signature->Returns.empty() || sym.Signature->Params.size() != 2 ||
-            sym.Signature->Params[0] != wasm::ValType::I32 || sym.Signature->Params[1] != wasm::ValType::I32)
-            return false;
-        const auto index = sym.Info.ElementIndex - host.getNumImportedFunctions();
-        if (index >= host.functions().size()) return false;
-        const auto &fn = host.functions()[index];
-        if (fn.Comdat != UINT32_MAX || fn.Body.size() != 2 || fn.Body[0] != 0 || fn.Body[1] != wasm::WASM_OPCODE_END)
-            return false;
-        for (auto section : host.sections()) {
-            const auto &code = host.getWasmSection(section);
-            if (code.Type != wasm::WASM_SEC_CODE) continue;
-            for (const auto &reloc : code.Relocations)
-                if (reloc.Offset >= fn.CodeSectionOffset && reloc.Offset - fn.CodeSectionOffset < fn.Size)
-                    return false;
-        }
-        return true;
-    }
-    return false;
-}
-
-// Inline the proven definition while literals still have IR use lists.
-// Address-taken references still resolve to the host at the final link.
-ZIG_EXTERN_C void ZigLLVMInlineTrapCalls(LLVMModuleRef module_ref, const char *name) {
-    Function *handler = unwrap(module_ref)->getFunction(name);
-    if (!handler || !handler->isDeclaration()) return;
-    for (User *user : make_early_inc_range(handler->users())) {
-        auto *call = dyn_cast<CallInst>(user);
-        if (!call || call->getCalledFunction() != handler) continue;
-        IRBuilder<>(call).CreateIntrinsic(Intrinsic::trap, ArrayRef<Type *>(), {});
-        call->eraseFromParent();
-    }
 }
 
 ZIG_EXTERN_C void ZigLLVMRunGlobalDCE(LLVMModuleRef module_ref) {
