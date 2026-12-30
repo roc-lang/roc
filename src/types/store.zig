@@ -223,6 +223,66 @@ const ClassWatch = struct {
     }
 };
 
+/// Classes the checker's effect solver holds a solved effect for. A write that
+/// can change what a recorded class says about its own effect moves the class
+/// to `changed`, which the solver drains before it answers again (see
+/// `effect_solver.Solver.resolveRecorded`).
+const EffectRecords = struct {
+    recorded: std.DynamicBitSetUnmanaged = .{},
+    /// How many bits of `recorded` are set. `changed` always has room for
+    /// them all, so noting a change cannot fail.
+    count: usize = 0,
+    changed: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
+    /// Whether a class was recorded since the last probe opened.
+    recorded_in_probe: bool = false,
+    /// Whether every record is out of date, those not in `changed` included.
+    all_changed: bool = false,
+
+    fn deinit(self: *EffectRecords, gpa: Allocator) void {
+        self.recorded.deinit(gpa);
+        self.changed.deinit(gpa);
+    }
+
+    fn contains(self: *const EffectRecords, desc_idx: DescStore.Idx) bool {
+        const index: u32 = @backingInt(desc_idx);
+        return index < self.recorded.bit_length and self.recorded.isSet(index);
+    }
+
+    fn insert(self: *EffectRecords, gpa: Allocator, desc_idx: DescStore.Idx) Allocator.Error!void {
+        const index: u32 = @backingInt(desc_idx);
+        if (index >= self.recorded.bit_length) try self.recorded.resize(gpa, @max(index + 1, self.recorded.bit_length * 2), false);
+        if (self.recorded.isSet(index)) return;
+        try self.changed.ensureTotalCapacity(gpa, self.changed.items.len + self.count + 1);
+        self.recorded.set(index);
+        self.count += 1;
+    }
+
+    fn noteChange(self: *EffectRecords, desc_idx: DescStore.Idx) void {
+        if (!self.contains(desc_idx)) return;
+        self.recorded.unset(@backingInt(desc_idx));
+        self.count -= 1;
+        self.changed.appendAssumeCapacity(desc_idx);
+    }
+
+    /// Whether two rows of one class say the same about its own effect: only
+    /// a function's dependencies and an alias's backing say more than a kind.
+    fn sameEffect(a: Desc.Row, b: Desc.Row) bool {
+        if (a.word.kind != b.word.kind) return false;
+        return switch (a.word.kind) {
+            .fn_unbound, .alias => DescStore.sameContent(a, b),
+            .flex, .rigid, .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .empty_record, .tag_union, .empty_tag_union => true,
+        };
+    }
+
+    /// Forget every record. The solver holding them forgets its results too.
+    fn clear(self: *EffectRecords) void {
+        self.recorded.unsetAll();
+        self.count = 0;
+        self.changed.clearRetainingCapacity();
+        self.all_changed = false;
+    }
+};
+
 /// Descriptors a scan recorded as settled: the content reachable from each
 /// one has been found to need no further work by that scan. Every descriptor
 /// reachable from a settled one is settled too, so the set stays exact as long
@@ -551,6 +611,10 @@ pub const Store = struct {
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
     class_watch: ClassWatch = .{},
+
+    /// Classes with a solved function effect (see `EffectRecords`).
+    /// Runtime-only: never serialized, cloned, or relocated.
+    effect_records: EffectRecords = .{},
 
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
@@ -1581,6 +1645,8 @@ pub const Store = struct {
         self.frozen_anchors = .init(self.gpa);
         self.class_watch.deinit(self.gpa);
         self.class_watch = .{};
+        self.effect_records.deinit(self.gpa);
+        self.effect_records = .{};
         self.settled_descs.deinit(self.gpa);
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
@@ -1789,6 +1855,9 @@ pub const Store = struct {
     /// appended since.
     fn restoreTo(self: *Self, mark: *const ProbeMark) void {
         self.class_watch.invalidateAll();
+        // A class recorded before the probe was noted by any write to it; one
+        // recorded during the probe may rest on what is being discarded.
+        if (self.effect_records.recorded_in_probe) self.effect_records.all_changed = true;
         self.settled_descs.clear();
         self.function_free_descs.clear();
         // Rows for classes appended since the probe began sort after every
@@ -1888,6 +1957,7 @@ pub const Store = struct {
         self.probe_baseline_nominal_decls = @intCast(self.nominal_decls.len());
         std.mem.swap(std.ArrayListUnmanaged(DescStore.Idx), &self.free_descs, &self.probe_free_descs);
         self.probe_open = true;
+        self.effect_records.recorded_in_probe = false;
         return mark;
     }
 
@@ -2096,6 +2166,7 @@ pub const Store = struct {
         switch (self.slots.get(idx)) {
             .root => |desc_idx| {
                 self.class_watch.noteWrite(desc_idx);
+                if (!std.meta.eql(val, Slot{ .root = desc_idx })) self.effect_records.noteChange(desc_idx);
                 // The slot's vars stop resolving to a settled descriptor.
                 if (!self.relinking_compared_classes and !std.meta.eql(val, Slot{ .root = desc_idx })) {
                     if (self.settled_descs.contains(desc_idx)) self.settled_descs.clear();
@@ -2104,7 +2175,10 @@ pub const Store = struct {
             },
             // A semantic rewrite of a non-root occurrence can detach just
             // that occurrence. Its old class need not otherwise be written.
-            .redirect => self.class_watch.invalidateAll(),
+            .redirect => {
+                self.class_watch.invalidateAll();
+                if (self.effect_records.count != 0) self.effect_records.noteChange(self.resolveDescIdx(Self.slotIdxToVar(idx)));
+            },
         }
         switch (val) {
             .root => |desc_idx| self.class_watch.noteWrite(desc_idx),
@@ -2153,6 +2227,7 @@ pub const Store = struct {
             if (self.settled_descs.contains(idx)) self.settled_descs.clear();
             if (self.function_free_descs.contains(idx)) self.function_free_descs.clear();
         }
+        if (self.effect_records.contains(idx) and !EffectRecords.sameEffect(self.descs.getRow(idx), row)) self.effect_records.noteChange(idx);
         self.descs.setRow(idx, row);
     }
 
@@ -2214,6 +2289,24 @@ pub const Store = struct {
     /// How many uncommitted tails boundaries have quantified while watched.
     pub fn watchedTailsQuantified(self: *const Self) u64 {
         return self.class_watch.tails_quantified;
+    }
+
+    /// Record that the effect solver holds a solved effect for `class`.
+    pub fn recordEffect(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        try self.effect_records.insert(self.gpa, class);
+        if (self.probe_open) self.effect_records.recorded_in_probe = true;
+    }
+
+    /// The recorded classes whose own effect may have changed since
+    /// `clearChangedEffects`, or null when every record is out of date.
+    pub fn changedEffects(self: *const Self) ?[]const DescStore.Idx {
+        return if (self.effect_records.all_changed) null else self.effect_records.changed.items;
+    }
+
+    /// Mark the changes `changedEffects` lists as handled.
+    pub fn clearChangedEffects(self: *Self) void {
+        if (self.effect_records.all_changed) self.effect_records.clear() else self.effect_records.changed.clearRetainingCapacity();
     }
 
     /// Whether a checking scan recorded `var_`'s class as settled (see
@@ -2334,8 +2427,8 @@ pub const Store = struct {
     }
 
     /// Put a dead descriptor on the free list, forgetting everything the
-    /// store itself remembers about it by index: a settled mark, a watch,
-    /// a derived map plan, and a tag tail closing. The caller has reserved the
+    /// store itself remembers about it by index: a settled mark, a watch, an
+    /// effect record, a derived map plan, and a tag tail closing. The caller has reserved the
     /// list's room.
     fn recycleDesc(self: *Self, desc_idx: DescStore.Idx) void {
         std.debug.assert(!self.probe_open);
@@ -2343,6 +2436,7 @@ pub const Store = struct {
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
+        self.effect_records.noteChange(desc_idx);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
         const closing_slot = self.tagTailClosingSlot(desc_idx);
@@ -6678,6 +6772,7 @@ test "sealing releases checker-only buffers and unused column capacity" {
         try store.markSettled(&.{value});
         try store.class_watch.watched.resize(gpa, 8, false);
         try store.class_watch.watched_list.ensureTotalCapacity(gpa, 8);
+        try store.recordEffect(store.resolveVar(value).desc_idx);
         inline for (.{ "detach_members_scratch", "undo_log", "free_descs", "pending_free_descs" }) |field| {
             try @field(store, field).ensureTotalCapacity(gpa, 8);
         }

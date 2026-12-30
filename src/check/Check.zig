@@ -2071,7 +2071,7 @@ function_effect_dependency_scope_start: usize = 0,
 /// The functions of the boundary being finalized whose formulas
 /// `reduceBoundaryEffectFormulas` reduces.
 boundary_effect_formulas: std.ArrayListUnmanaged(Var) = .empty,
-/// Reusable sparse directed solver. Sessions never cross source-store mutations.
+/// The directed solver that follows `types` as checking changes it.
 function_effect_resolution: effect_solver.Solver,
 /// True while an instantiating probe is open (`InstantiatingProbe`): the checker
 /// code that runs inside it, instantiation above all, runs as it does inside
@@ -25353,15 +25353,10 @@ fn finalizeExpectEffectSlots(self: *Self) Allocator.Error!void {
             successful_roots.putAssumeCapacity(self.types.resolveVar(fn_var).var_, {});
         }
 
-        // Finalization runs after the last type mutation, so one memo serves
-        // every watcher. Ordinary effect queries clear this cache because roots
-        // may change between calls; no such invalidation is possible here.
-        self.function_effect_resolution.reset();
-
         for (self.expect_dispatch_effect_watchers.items) |watcher| {
             const fn_root = self.types.resolveVar(watcher.fn_var).var_;
             if (!successful_roots.contains(fn_root)) continue;
-            if (try self.functionEffectStateHelp(fn_root) == .effectful) {
+            if (try self.functionEffectState(fn_root) == .effectful) {
                 const slot = &self.expect_effect_slots.items[@backingInt(watcher.slot)];
                 slot.cause = EffectCause.earlier(slot.cause, .{ .kind = .effectful_call, .region = watcher.region });
             }
@@ -25431,16 +25426,11 @@ fn varIsEffectfulFunction(self: *Self, var_: Var) Allocator.Error!bool {
     return try self.functionEffectState(var_) == .effectful;
 }
 
-/// Terminal effects need no graph allocation. A nonterminal query starts a
-/// fresh solver session because ordinary unification can change any dependency.
+/// The effect `var_`'s formula resolves to now. Terminal effects need no graph
+/// allocation, and a formula reuses every solved effect that no unification
+/// has changed since.
 fn functionEffectState(self: *Self, var_: Var) Allocator.Error!FunctionEffectState {
-    self.function_effect_resolution.reset();
-    return self.functionEffectStateHelp(var_);
-}
-
-/// Boundary consumers share one session only while the source graph is settled.
-fn functionEffectStateHelp(self: *Self, var_: Var) Allocator.Error!FunctionEffectState {
-    return self.function_effect_resolution.resolve(self.types, var_);
+    return self.function_effect_resolution.resolveRecorded(self.types, var_);
 }
 
 /// Calls retain unresolved effect formulas until their dispatch and arguments
@@ -25622,12 +25612,11 @@ fn exprFunctionEffectCause(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!
 fn lambdaBodyEffectCause(self: *Self, lambda_idx: CIR.Expr.Idx) Allocator.Error!?EffectCause {
     if (self.effectful_lambda_bodies.get(lambda_idx)) |cause| return cause;
     const pending = self.pending_lambda_effects.get(lambda_idx) orelse return null;
-    self.function_effect_resolution.reset();
     var fx: Fx = .none;
     for (self.lambda_effect_dependencies.items[pending.start..][0..pending.len]) |entry| {
         const candidate = Fx.effectfulCall(entry.call_region);
         if (fx.cause != null and std.meta.eql(fx.with(candidate), fx)) continue;
-        if (try self.functionEffectStateHelp(entry.dependency) == .effectful) fx = fx.with(candidate);
+        if (try self.functionEffectState(entry.dependency) == .effectful) fx = fx.with(candidate);
     }
     return fx.cause;
 }
@@ -29176,14 +29165,13 @@ fn stepBoundary(self: *Self, state: *BoundaryActivity, input: ?CheckActivityResu
 /// dependency formula is part of the generalized scheme and will be resolved
 /// after call-site arguments instantiate and unify it.
 fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) Allocator.Error!void {
-    self.function_effect_resolution.reset();
     // Solve the immutable boundary graph once before materializing any result.
     // Terminal kinds and formulas without dependencies need no sparse slots.
     for (roots) |root| {
         const content = self.types.resolveVar(root.interface).desc.content;
         if (content != .structure or content.structure != .fn_unbound) continue;
         if (content.structure.fn_unbound.effect_deps.len() == 0) continue;
-        _ = try self.functionEffectStateHelp(root.interface);
+        _ = try self.functionEffectState(root.interface);
     }
     for (roots) |root| {
         const resolved = self.types.resolveVar(root.interface);
@@ -29191,7 +29179,7 @@ fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) A
         if (content != .structure or content.structure != .fn_unbound) continue;
         const func = content.structure.fn_unbound;
         if (func.effect_deps.len() == 0) continue;
-        switch (self.function_effect_resolution.solvedState(resolved.var_)) {
+        switch (self.function_effect_resolution.solvedState(resolved.desc_idx)) {
             // An effectful function's effect is decided, so it keeps no
             // dependency formula.
             .effectful => try self.types.setVarContent(resolved.var_, .{ .structure = .{ .fn_effectful = .{ .args = func.args, .ret = func.ret } } }),
@@ -29202,7 +29190,6 @@ fn finalizeFunctionEffectsAtBoundary(self: *Self, roots: []const BoundaryRoot) A
             .pure => {},
         }
     }
-    self.function_effect_resolution.reset();
     if (self.boundary_effect_formulas.items.len != 0) try self.reduceBoundaryEffectFormulas(roots);
 }
 

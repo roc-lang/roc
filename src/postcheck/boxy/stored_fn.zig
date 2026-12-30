@@ -2846,10 +2846,10 @@ fn selectedCaptureMetadataForTest(allocator: Allocator, retained: *Retained) (Al
     // A descriptor's override captures a table which points back to both
     // itself and the descriptor. Shared roots remain shared after selection.
     try std.testing.expectEqual(@as(usize, 3), selected.nodes.items.len);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, inputs);
-    try std.testing.expectEqual(@as(?u32, 1), selected.nodes.items[0].desc.scoped[0].methods[0]);
-    try std.testing.expectEqualSlices(u32, &.{2}, selected.nodes.items[1].callable.captures);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, selected.nodes.items[2].table.inputs);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, inputs);
+    try std.testing.expectEqual(@as(?u32, 2), selected.nodes.items[0].desc.scoped[0].methods[0]);
+    try std.testing.expectEqualSlices(u32, &.{1}, selected.nodes.items[2].callable.captures);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, selected.nodes.items[1].table.inputs);
     var encoder = Encoder{ .allocator = allocator, .program = retained.program, .link_names = true };
     defer encoder.deinit();
     try encodeCaptureGraph(&encoder, selected.nodes.items);

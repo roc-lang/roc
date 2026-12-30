@@ -1587,6 +1587,16 @@ strongly connected groups can be condensed, marked effectful if any member is
 effectful, and then propagated to callers. Ordinary caller-to-callee edges must
 remain one-way.
 
+A solved effect, positive or not, is reused until something it rests on
+changes. The solver records each class it solves with the type store, and the
+store reports every recorded class whose own effect a write can have changed:
+one that changed kind, dependencies, or alias backing, one merged into another
+class, one an occurrence left, and, when a probe that recorded any class is
+discarded, all of them. Before it answers again, the solver forgets the reported
+classes and every caller that reaches them, and nothing else. A chain of nested
+lambdas, each depending on the one inside it, is therefore solved one step per
+lambda, not walked again for each.
+
 A call of a member of the recursive group still being checked answers two
 questions separately. What it adds to the enclosing body's fixpoint follows
 the rule above: a declared effect kind on the in-flight scheme seeds nothing,
