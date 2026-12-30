@@ -1480,7 +1480,9 @@ const Pass = struct {
     /// scalarization. Those analyses can all request the same clone, but the
     /// clone is one normalization pass and must run at most once per body.
     whole_body_cloned: []bool,
-    /// Every function `rewriteReachedBodies` reached from the program's roots.
+    /// Every function `rewriteReachedBodies` reached from the program's roots:
+    /// all those the rewritten program reaches, and any that only a body
+    /// rewritten again after a split named.
     reached: std.DynamicBitSetUnmanaged = .{},
     /// One rewritten callable body per stable Monotype template identity,
     /// exact callable-use ABI, and exact capture ABI. Lifted FnIds are transient
@@ -1672,6 +1674,7 @@ const Pass = struct {
                 const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(next_fn))));
                 const body = if (phase == .unused_loop_results) self.program.getFn(fn_id).body else self.sourceBody(fn_id);
                 if (body == .hosted) continue;
+                if (phase == .unused_loop_results and !self.isReached(fn_id)) continue;
                 const admitted = self.phaseAdmits(phase, fn_id);
                 if (!admitted and builtin.mode != .debug) continue;
                 work[count] = .{ .source = self, .fn_id = fn_id, .phase = phase, .discovery_admission = admission, .verify_only = !admitted };
@@ -3858,8 +3861,7 @@ const Pass = struct {
     ///
     /// A body is rewritten once a root or an already-final body names its
     /// function, so a function whose every use was inlined or redirected to a
-    /// worker keeps its source body and adds no rows. `self.reached` ends as
-    /// the functions the roots reach through final bodies.
+    /// worker keeps its source body and adds no rows.
     fn rewriteReachedBodies(self: *Pass, original_fn_count: usize) Common.LowerError!void {
         var pending: std.ArrayList(Ast.FnId) = .empty;
         defer pending.deinit(self.allocator);
@@ -3888,8 +3890,7 @@ const Pass = struct {
             workers.clearRetainingCapacity();
             // A worker written again names the prefix functions of the split.
             for (self.split_workers.items) |fn_id| {
-                const index = @backingInt(fn_id);
-                if (index < self.reached.bit_length and self.reached.isSet(index)) try self.reachBodyUses(fn_id, &pending, &stack);
+                if (self.isReached(fn_id)) try self.reachBodyUses(fn_id, &pending, &stack);
             }
             self.split_workers.clearRetainingCapacity();
             if (pending.items.len != 0) continue;
@@ -3924,11 +3925,16 @@ const Pass = struct {
         }
     }
 
+    fn isReached(self: *const Pass, fn_id: Ast.FnId) bool {
+        const index = @backingInt(fn_id);
+        return index < self.reached.bit_length and self.reached.isSet(index);
+    }
+
     /// Queue `fn_id` in `pending` the first time anything reaches it.
     fn reachFn(self: *Pass, fn_id: Ast.FnId, pending: *std.ArrayList(Ast.FnId)) Allocator.Error!void {
+        if (self.isReached(fn_id)) return;
         const index = @backingInt(fn_id);
         if (index >= self.reached.bit_length) try self.reached.resize(self.allocator, self.program.fnCount(), false);
-        if (self.reached.isSet(index)) return;
         self.reached.set(index);
         try pending.append(self.allocator, fn_id);
     }
