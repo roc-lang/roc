@@ -1262,7 +1262,10 @@ const Lowerer = struct {
         param_tys: []const Type.TypeId,
         result_target: LIR.LocalId,
         result_ty: Type.TypeId,
-        after_loop: LIR.CFStmtId,
+        /// Where each `break` delivers the loop's value.
+        exit: ValueJoin,
+        /// Whether a `break` does.
+        exits: bool = false,
     };
 
     const PayloadCondition = struct {
@@ -7001,6 +7004,9 @@ const Lowerer = struct {
         entered: bool = false,
         active_param_count: usize = 0,
         loop_pushed: bool = false,
+        exit: ValueJoin = undefined,
+        exits: bool = false,
+        consumer_pushed: bool = false,
         param_tys: []Type.TypeId = &.{},
         param_span: LIR.LocalSpan = undefined,
         maybe_uninitialized_span: LIR.LocalSpan = undefined,
@@ -7884,8 +7890,9 @@ const Lowerer = struct {
             } } },
             .break_ => |value| blk: {
                 const loop = self.currentLoop();
-                const expr = value orelse break :blk .{ .ret = try self.assignZst(where, loop.result_target, loop.after_loop) };
-                break :blk .{ .tail = exprTask(where, loop.result_target, expr, loop.result_ty, loop.after_loop) };
+                self.loop_stack.items[self.loop_stack.items.len - 1].exits = true;
+                const expr = value orelse break :blk .{ .ret = try self.assignZst(where, loop.result_target, try self.valueArrival(where, loop.exit, loop.result_target)) };
+                break :blk .{ .tail = try self.valueDeliveryTask(where, loop.result_target, expr, loop.result_ty, loop.exit) };
             },
             .continue_ => |continue_| try self.continueStep(where, continue_.values),
             .join_point => |join_point| .{ .tail = .{ .join_point = .{ .where = where, .target = target, .result_ty = expr_ty, .join_point = join_point, .next = next } } },
@@ -10126,6 +10133,7 @@ const Lowerer = struct {
                 task.maybe_uninitialized_span = try self.result.store.addLocalSpan(maybe_uninitialized_params.items);
                 task.maybe_uninitialized_conditions_span = try self.result.store.addLocalSpan(maybe_uninitialized_conditions.items);
                 task.maybe_uninitialized_condition_masks_span = try self.result.store.addU64Span(maybe_uninitialized_condition_masks.items);
+                task.exit = self.valueJoinFor(task.next, task.target);
                 task.join_id = self.freshJoinPointId();
 
                 try self.loop_stack.append(self.allocator, .{
@@ -10134,14 +10142,18 @@ const Lowerer = struct {
                     .param_tys = task.param_tys,
                     .result_target = task.target,
                     .result_ty = task.result_ty,
-                    .after_loop = task.next,
+                    .exit = task.exit,
                 });
                 task.loop_pushed = true;
+                task.consumer_pushed = try self.enterValueJoin(task.exit, task.target);
                 frame.cursor = 1;
-                return .{ .call = exprTask(task.where, task.target, task.body, task.result_ty, task.next) };
+                if (try self.exprDiverges(task.body)) return .{ .call = exprTask(task.where, task.target, task.body, task.result_ty, task.next) };
+                self.loop_stack.items[self.loop_stack.items.len - 1].exits = true;
+                return .{ .call = try self.valueDeliveryTask(task.where, task.target, task.body, task.result_ty, task.exit) };
             },
             1 => {
                 task.body_stmt = input.?;
+                task.exits = self.currentLoop().exits;
                 const initial_values = self.solved.lifted.exprSpan(task.initial_values);
                 const jump_args = try self.lowerExprsToJoinTempsAtTypes(task.param_span, task.param_tys, initial_values);
                 defer jump_args.deinit(self.allocator);
@@ -10167,14 +10179,20 @@ const Lowerer = struct {
                         .maybe_uninitialized_condition_masks = task.maybe_uninitialized_condition_masks_span,
                     }),
                 } }, task.where.glue());
+                const where = task.where;
+                const target = task.target;
+                const next = task.next;
+                const exit = task.exit;
+                const exits = task.exits;
                 self.leaveLoop(task);
-                return .{ .ret = stmt };
+                return .{ .ret = if (exits) try self.declareValueJoin(where, exit, target, next, stmt) else stmt };
             },
         }
     }
 
     /// Remove the loop's lowerer state. Idempotent.
     fn leaveLoop(self: *Lowerer, task: *LoopTask) void {
+        self.leaveValueJoin(&task.consumer_pushed);
         if (task.loop_pushed) _ = self.loop_stack.pop();
         task.loop_pushed = false;
         const params = self.solved.lifted.typedLocalSpan(task.params);

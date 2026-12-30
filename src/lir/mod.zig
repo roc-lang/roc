@@ -42,6 +42,10 @@ pub const LocalWrites = @import("LocalWrites.zig");
 /// Struct-typed join parameters split into per-field parameters before ARC.
 pub const PruneJoinParams = @import("prune_join_params.zig");
 pub const ScalarizeJoins = @import("scalarize_joins.zig");
+/// Bodies of joins that one jump enters, placed at that jump.
+pub const SingleJumpJoins = @import("single_jump_joins.zig");
+/// Literals in place of reads that static data decides.
+pub const StaticReads = @import("static_reads.zig");
 pub const TagCaseFusion = @import("tag_case_fusion.zig");
 pub const KnownTagJump = @import("known_tag_jump.zig");
 pub const LoopAppendPromote = @import("loop_append_promote.zig");
@@ -200,6 +204,8 @@ test "lir tests" {
     std.testing.refAllDecls(DynMetadata);
     std.testing.refAllDecls(PruneJoinParams);
     std.testing.refAllDecls(ScalarizeJoins);
+    std.testing.refAllDecls(SingleJumpJoins);
+    std.testing.refAllDecls(StaticReads);
     std.testing.refAllDecls(ComptimeValueGuards);
     std.testing.refAllDecls(RangeProve);
     std.testing.refAllDecls(TagReachability);

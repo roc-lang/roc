@@ -2756,8 +2756,9 @@ test "scalarize keeps parameters with whole-value uses" {
 }
 
 test "scalarize keeps procedure parameters that hold a demand hole" {
-    // The same loop, which swaps its two parameters, with and without a hole
-    // in them: only the parameters without one are split.
+    // The same loop, which swaps its two parameters and reads a field of one
+    // when it ends, with and without a hole in them: only the parameters
+    // without one are split.
     for ([_]bool{ true, false }) |holds_hole| {
         var f = try ScalarizeTest.init(testing.allocator);
         defer f.deinit();
@@ -2772,8 +2773,14 @@ test "scalarize keeps procedure parameters that hold a demand hole" {
         const right = try store.addLocal(.{ .layout_idx = record });
         const saved = try store.addLocal(.{ .layout_idx = record });
         const again = try store.addLocal(.{ .layout_idx = .i64 });
+        const text = try store.addLocal(.{ .layout_idx = .str });
         const join_id = f.freshJoinPointId();
-        const ret = try store.addCFStmt(.{ .ret = .{ .value = again } }, .test_fixture);
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = text } }, .test_fixture);
+        const read_text = try store.addCFStmt(.{ .assign_ref = .{
+            .target = text,
+            .op = .field(left, 1),
+            .next = ret,
+        } }, .test_fixture);
         const back = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
         const write_right = try store.addCFStmt(.{ .set_local = .{
             .target = right,
@@ -2795,7 +2802,7 @@ test "scalarize keeps procedure parameters that hold a demand hole" {
         const body = try store.addCFStmt(.{ .switch_stmt = .{
             .cond = again,
             .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = save_left }}),
-            .default_branch = ret,
+            .default_branch = read_text,
         } }, .test_fixture);
         const enter = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
         const join = try store.addCFStmt(.{ .join = .{
@@ -2809,7 +2816,7 @@ test "scalarize keeps procedure parameters that hold a demand hole" {
             .identity = LIR.ProcIdentity.forTest(10),
             .args = try store.addLocalSpan(&.{ left, right, again }),
             .body = .some(join),
-            .ret_layout = .i64,
+            .ret_layout = .str,
         }, .none);
 
         try run(store, &f.layouts);

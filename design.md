@@ -13821,8 +13821,12 @@ destination, and `local.dyn == null and local.product == .none`):
    `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
    `join`-parameter collapse, and worklist dead pure-definition / unreachable
    `join` / dead `join`-parameter elimination (pinning guarded `static_data`
-   reads, `Local.dyn.?.desc`, `ProductShape.descriptors`, `JoinExtra`,
+   reads, `Local.dyn.?.desc`, `ProductShape.descriptors`, the
+   maybe-uninitialized locals of `JoinExtra`,
    `switch_initialized_payload.payload`, and hidden ABI parameters).
+   `JoinExtra.retained` states where ARC releases a value and is no use of it:
+   a pure definition that only such lists name is dead, and leaves them. A
+   record whose fields were all forwarded out of it is one.
 Follow-up rounds repeat strictly when a switch folds, a single-jump join is
 inlined, or a uniform join parameter collapses, guaranteeing finite monotonic
 termination with zero heuristic caps.
@@ -14135,8 +14139,8 @@ once per type, is an ordinary expression to it: it is built where the source
 builds it and named by one local, and reads and matches of that local are
 emitted as they stand. LIR folds them, on every path and in every mode, with
 the passes it already has: tag-case fusion and known-switch folding resolve
-matches, scoped value numbering forwards fields of known aggregates, and join
-scalarization splits loop state. A `Stream` or `Iter` record, or any other
+matches, static data reads become literals, scoped value numbering forwards
+fields of known aggregates, and join scalarization splits loop state. A `Stream` or `Iter` record, or any other
 value on the path to a callable, is still taken apart, carried through loops
 in parts, and pushed into the arms that build it, because which function a
 later call reaches depends on it.
@@ -14215,12 +14219,11 @@ the variant owns nothing. A fused arm copies exactly the statements its
 variant rewrite changes, together with what copying them forces: their
 predecessors, readers of locals they define, and jumps to joins they declare,
 where a jump reads its target's parameters. Copied definitions are renamed,
-and a copied jump bridges a renamed parameter of the join it leaves for. A
-join the arm jumps to may also read a local the arm defines without taking it
-as a parameter (a `.boxy` or-pattern's shared body reads the binders each
-alternative writes), so a copied definition of a local that a statement
-outside the arm reads, other than a join parameter, keeps its local: the copy
-defines it as the original arm does, and exactly one of the two runs on any
+except where a statement outside the arm depends on the local: a parameter of
+a join the arm does not declare, and any other local a statement outside the
+arm reads (a `.boxy` or-pattern's shared body reads the binders each
+alternative writes without taking them as parameters). The copy defines such
+a local as the original arm does, and exactly one of the two runs on any
 path into the join. Every other arm statement is shared with the original
 arm, which partial fusion retains for opaque producers; copying unchanged statements would
 duplicate every later candidate they contain, growing a procedure
@@ -14228,6 +14231,40 @@ exponentially in its number of sequential matches. Join scalarization then remov
 aggregate fixed points when every initializer, field read, and tag payload
 read is explicit. Every mutation plan requires disjoint statement roles before
 it changes the graph.
+
+A join that one jump enters can stand between a tag and the match on it.
+Lowering declares one for every nested expression whose alternatives all but
+one leave, and fusion leaves one for each variant a single edge builds. The
+tag-case fusion phase therefore first puts the body of each such join where
+its jump is (`src/lir/single_jump_joins.zig`): the declaration becomes the
+join's remainder, the jump becomes its body, and the write that initialized a
+parameter becomes that parameter's definition. After fusion it does so again,
+and fusion then decides the joins from which a changed statement is reachable,
+until neither changes anything. The join must have no parameter that may be
+uninitialized or has a second write, and each statement involved must be
+reached in exactly one way. The jump must also be in the same arm as the
+declaration, for a match in the body of a join that several jumps enter and
+that is no loop: fusion copies such an arm, and the join declared outside it
+is what keeps the rest of the procedure from being copied too.
+
+Lowering gives a loop's value a join of its own, as it does an `if` or a
+`match`: each `break` writes the join's parameter and jumps to it. The match
+on a loop's value therefore starts a join's body whose every edge comes from
+one `break`, and a `break` that builds a tag fuses with its arm. When a loop
+has one `break`, the step above puts what follows the loop there.
+
+Before that phase, `StaticReads` (`src/lir/static_reads.zig`) decides matches
+on static data. The initializer of a constant record, tuple or tag is
+straight-line LIR that names every tag, field and number in it, so reading a
+discriminant, a number or a payload-free tag out of the constant is a literal,
+and a switch on such a discriminant takes its one arm. It looks through the
+records and tags the procedure itself puts the constant in, as a call with
+defaulted options does. The shapes of all static data are computed once from
+the initializers, which no pass rewrites, before the procedures are
+dispatched, so the phase reads nothing outside its own procedure. A selected
+root's value is what compile-time evaluation produced rather than what its
+initializer states, and evaluating it can fail, so it has no shape and its
+reads and matches stay.
 
 Tag-case fusion inventories join identities once and shares monotonic fresh-ID
 allocation with its branch clones. Candidate-local region and binder inventories
@@ -30397,7 +30434,7 @@ regression fails loudly instead of shipping.
 
 ### Procedure-Local LIR Rewrites
 
-TRMC, tag-case fusion and known-tag jump threading,
+TRMC, static data reads, tag-case fusion and known-tag jump threading,
 join scalarization, loop append promotion, range proving, and box reuse
 preserve their pipeline order and existing procedure eligibility. Within one phase, procedure bodies own disjoint
 writable rows: the rows of their body chunks ("Statement Storage"). A rewrite

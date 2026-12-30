@@ -15,6 +15,7 @@ const core = @import("lir_core");
 const collections = @import("collections");
 const layout_mod = @import("layout");
 const body_clone = @import("body_clone.zig");
+const SingleJumpJoins = @import("single_jump_joins.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -464,7 +465,7 @@ pub fn runWithStats(store: *LirStore, layouts: *const layout_mod.Store) Resource
     stats.global_statement_visits = store.cfStmtCount();
     for (0..store.procSpecCount()) |proc_index| {
         const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
-        try runProcWithStats(store, layouts, proc, store.allocator, &join_params, &stats, &analysis);
+        _ = try runProcWithStats(store, layouts, proc, store.allocator, &join_params, null, &stats, &analysis);
     }
     return stats;
 }
@@ -486,11 +487,13 @@ pub fn runProc(
 ) ResourceError!void {
     var analysis = body_clone.AnalysisScratch.init(scratch_allocator);
     defer analysis.deinit();
-    try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, &analysis);
+    _ = try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, null, &analysis);
 }
 
-/// Keep region inventories independent while reusing empty lane-owned storage.
-pub fn runProcWithScratch(
+/// Fuse, and put the body of every join that one jump enters where that jump
+/// is, until neither finds more. Such a join can stand between a tag and the
+/// match on it, and fusion leaves one for each variant a single edge builds.
+pub fn runProcInliningJoins(
     store: *LirStore,
     layouts: *const layout_mod.Store,
     proc: LIR.LirProcSpecId,
@@ -498,8 +501,33 @@ pub fn runProcWithScratch(
     join_params: *body_clone.JoinParamIndex,
     analysis: *body_clone.AnalysisScratch,
 ) ResourceError!void {
+    _ = try SingleJumpJoins.runProc(store, proc, null, scratch_allocator);
+    if (!try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, null, analysis)) return;
+    var changed = collections.DenseMap(LIR.CFStmtId, void).init(scratch_allocator);
+    defer changed.deinit();
+    while (true) {
+        const followers: SingleJumpJoins.Followers = .{ .changed = &changed, .join_params = join_params };
+        if (!try SingleJumpJoins.runProc(store, proc, followers, scratch_allocator)) return;
+        if (!try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, &changed, analysis)) return;
+        changed.clearRetainingCapacity();
+    }
+}
+
+/// Keep region inventories independent while reusing empty lane-owned storage.
+/// With `changed`, the procedure was at its fixed point, with `join_params`
+/// naming its joins, until exactly those statements changed in place. Returns
+/// whether anything was rewritten.
+pub fn runProcWithScratch(
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    proc: LIR.LirProcSpecId,
+    scratch_allocator: Allocator,
+    join_params: *body_clone.JoinParamIndex,
+    changed: ?*const collections.DenseMap(LIR.CFStmtId, void),
+    analysis: *body_clone.AnalysisScratch,
+) ResourceError!bool {
     var stats: WorkStats = .{};
-    try runProcWithStats(store, layouts, proc, scratch_allocator, join_params, &stats, analysis);
+    return try runProcWithStats(store, layouts, proc, scratch_allocator, join_params, changed, &stats, analysis);
 }
 
 fn runProcWithStats(
@@ -508,11 +536,12 @@ fn runProcWithStats(
     proc: LIR.LirProcSpecId,
     allocator: Allocator,
     join_params: *body_clone.JoinParamIndex,
+    changed: ?*const collections.DenseMap(LIR.CFStmtId, void),
     stats: *WorkStats,
     analysis: *body_clone.AnalysisScratch,
-) ResourceError!void {
-    const body = rewritableProcBody(store, proc) orelse return;
-    var indexed = false;
+) ResourceError!bool {
+    const body = rewritableProcBody(store, proc) orelse return false;
+    var indexed = changed != null;
     var new_locals: NewLocals = .{ .allocator = allocator };
     defer new_locals.deinit();
     // Statements a round's rewrites replaced in place. Every statement a
@@ -530,9 +559,10 @@ fn runProcWithStats(
     defer graph.deinit();
     var changes = std.ArrayList(ProcGraph.Change).empty;
     defer changes.deinit(allocator);
-    var first_round = true;
+    var rewritten = changed;
+    var rewrote_any = false;
     while (true) {
-        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, &graph, stats, allocator, analysis);
+        var discovery = try Discovery.init(store, layouts, proc, body, rewritten, &graph, stats, allocator, analysis);
         defer discovery.deinit();
         mutated.clearRetainingCapacity();
         var rewrote = false;
@@ -571,9 +601,10 @@ fn runProcWithStats(
         // decided: one whose statements reach the rewritten ones. The next
         // round decides exactly those joins again.
         if (!rewrote) break;
-        first_round = false;
+        rewrote_any = true;
+        rewritten = &mutated;
     }
-    if (new_locals.locals.items.len == 0) return;
+    if (new_locals.locals.items.len == 0) return rewrote_any;
     const old_frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
     var frame = try std.ArrayList(LIR.LocalId).initCapacity(allocator, old_frame.len + new_locals.locals.items.len);
     defer frame.deinit(allocator);
@@ -585,6 +616,7 @@ fn runProcWithStats(
     const updated = store.getProcSpecPtr(proc);
     updated.frame_locals = frame_locals;
     if (store.procNeedsStackProbe(layouts, updated.*)) updated.stack_probe = .required;
+    return true;
 }
 
 /// Debug-only invariant: after a fusion, every jump in the procedure still
@@ -1278,11 +1310,13 @@ const ConsumerRewriter = struct {
     defs: *const body_clone.ReadCounts,
     outside: *const OutsideReads,
     body_reads: *const body_clone.ReadCounts,
+    /// The parameters of the joins the consumer declares.
+    body_params: *const body_clone.ReadCounts,
 
     /// A local the consumer does not define, or one whose binder the copy
     /// keeps, is the same local in the copy.
     pub fn preserveLocal(self: *ConsumerRewriter, local: LIR.LocalId) bool {
-        return self.defs.get(local) == 0 or self.outside.keepsBinder(self.body_reads, local);
+        return self.defs.get(local) == 0 or self.outside.keepsBinder(self.body_reads, self.body_params, local);
     }
 
     pub fn cloneRet(_: *ConsumerRewriter, cloner: anytype, value: LIR.LocalId, origin: LIR.StmtOrigin) ResourceError!LIR.CFStmtId {
@@ -1304,10 +1338,16 @@ fn cloneSharedConsumer(
     const outside: OutsideReads = .{ .proc_reads = &graph.reads, .join_params = join_params };
     var body_reads = try body_clone.countReachableReadsWithAllocator(store, body, allocator);
     defer body_reads.deinit();
+    var body_params: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+    defer body_params.deinit();
+    var walk = try body_clone.ReachableStmts.initWithAllocator(store, body, allocator);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| try noteDeclaredParams(store, &body_params, stmt_id);
     var cloner = try body_clone.BodyCloner(ConsumerRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{
         .defs = &defs,
         .outside = &outside,
         .body_reads = &body_reads,
+        .body_params = &body_params,
     }, body, join_params, allocator);
     defer cloner.deinit();
     const cloned = try cloner.cloneStmt(body);
@@ -1539,11 +1579,14 @@ const ArmCopyPlan = struct {
         errdefer copied_defs.deinit();
         var arm_reads: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
         defer arm_reads.deinit();
+        var arm_params: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+        defer arm_params.deinit();
         var walk = try body_clone.ReachableStmts.initWithAllocator(store, arm, allocator);
         defer walk.deinit();
         while (try walk.next()) |stmt_id| {
             body_clone.forEachStmtRead(store, store.getCFStmt(stmt_id), &arm_reads, RegionFacts.noteRead);
             if (arm_reads.failure) |failure| return failure;
+            try noteDeclaredParams(store, &arm_params, stmt_id);
             if (copied.contains(stmt_id)) {
                 try body_clone.markStmtDefinitionsSparse(store, &copied_defs, stmt_id);
             } else {
@@ -1554,7 +1597,7 @@ const ArmCopyPlan = struct {
         defer kept.deinit(allocator);
         var defined = copied_defs.counts.keyIterator();
         while (defined.next()) |local| {
-            if (outside.keepsBinder(&arm_reads, local.*)) try kept.append(allocator, local.*);
+            if (outside.keepsBinder(&arm_reads, &arm_params, local.*)) try kept.append(allocator, local.*);
         }
         for (kept.items) |local| _ = copied_defs.counts.remove(local);
         return .{ .copied = copied, .shared = shared, .copied_defs = copied_defs };
@@ -1574,19 +1617,28 @@ const OutsideReads = struct {
     join_params: *const body_clone.JoinParamIndex,
 
     /// Whether a copy of a region keeps `local` rather than renaming it,
-    /// given the region's reads: a statement outside the region reads it
-    /// (the procedure reads it more often than the region does), and it is
-    /// no join parameter, which a copied jump bridges into the join it
-    /// leaves for (`BodyCloner.cloneJump`). A join the region jumps to may
-    /// read a local the region defines without taking it as a parameter, as
-    /// a `.boxy` or-pattern's shared body reads the binders each alternative
-    /// writes. The copy then defines that local itself, as the original
-    /// does, and exactly one of the two runs on any path into the join.
-    fn keepsBinder(self: *const OutsideReads, region_reads: *const body_clone.ReadCounts, local: LIR.LocalId) bool {
-        if (self.join_params.isParam(local)) return false;
+    /// given what the region reads and the parameters of the joins it
+    /// declares: a statement outside the region reads the local (the
+    /// procedure reads it more often than the region does), or a join
+    /// outside the region takes it as a parameter. The copy then defines
+    /// that same local, as the original does, and exactly one of the two
+    /// runs on any path into the join. A join the region jumps to may read a
+    /// local the region defines without taking it as a parameter, as a
+    /// `.boxy` or-pattern's shared body reads the binders each alternative
+    /// writes. An edge of an outer join that writes a tag into the join's
+    /// parameter still writes it there in the copy, where fusion of that
+    /// join looks for it.
+    fn keepsBinder(self: *const OutsideReads, region_reads: *const body_clone.ReadCounts, region_params: *const body_clone.ReadCounts, local: LIR.LocalId) bool {
+        if (self.join_params.isParam(local)) return region_params.get(local) == 0;
         return self.proc_reads.get(local) != region_reads.get(local);
     }
 };
+
+/// Count the parameters `stmt_id` declares, when it is a join.
+fn noteDeclaredParams(store: *const LirStore, params: *body_clone.ReadCounts, stmt_id: LIR.CFStmtId) ResourceError!void {
+    const stmt = store.getCFStmtImmediate(stmt_id);
+    if (stmt.* == .join) try body_clone.addStmtDefs(store, params, stmt.*);
+}
 
 fn namesLocal(locals: []const LIR.LocalId, local: LIR.LocalId) bool {
     for (locals) |candidate| {
@@ -3828,4 +3880,59 @@ test "tag case fusion builds what precedes the match in the arm that reads it" {
 test "tag case fusion builds what a continuation reads before the producers when it holds no counts" {
     try testPrefixedMatch(true, false);
     try testPrefixedMatch(true, true);
+}
+
+test "tag case fusion fuses a match fed by the arms of a match it already fused" {
+    // `match (match u { None => None, Some(n) => Some(n) }) { None => zero, Some(n) => n }`:
+    // copying the inner match's `Some` arm keeps its write to the outer
+    // join's parameter, so the outer match still sees a tag on every edge.
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var graph: TestGraph = .{ .store = &store };
+    defer graph.deinit();
+
+    const option = try layouts.putTagUnion(&.{ try layouts.ensureZstLayout(), .u64 });
+    const selector = try graph.local(.u8);
+    const number = try graph.local(.u64);
+    const params = [2]LIR.LocalId{ try graph.local(option), try graph.local(option) };
+    const reads = [2]LIR.LocalId{ try graph.local(.u64), try graph.local(.u64) };
+    const ids = [2]LIR.JoinPointId{ graph.freshJoin(), graph.freshJoin() };
+    // Index 0 is the inner match's union, 1 the outer's.
+    const outer_match = try graph.consumer(params[1], .{
+        try store.addCFStmt(.{ .ret = .{ .value = number } }, .test_fixture),
+        try store.addCFStmt(.{ .assign_ref = .{
+            .target = reads[1],
+            .op = .tagPayloadStruct(params[1], 1, 1),
+            .next = try store.addCFStmt(.{ .ret = .{ .value = reads[1] } }, .test_fixture),
+        } }, .test_fixture),
+    });
+    var edges: [2][2]LIR.CFStmtId = undefined;
+    for (&edges, params, ids, [2]LIR.LocalId{ number, reads[0] }) |*pair, param, id, payload| {
+        const none = try graph.tag(param, 0, try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture));
+        const some = try graph.tag(param, 1, try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture));
+        store.getCFStmtPtr(some).assign_tag.payload = payload;
+        pair.* = .{ none, some };
+    }
+    const inner_match = try graph.consumer(params[0], .{ edges[1][0], try store.addCFStmt(.{ .assign_ref = .{
+        .target = reads[0],
+        .op = .tagPayloadStruct(params[0], 1, 1),
+        .next = edges[1][1],
+    } }, .test_fixture) });
+    const choose = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = edges[0][0] }}),
+        .default_branch = edges[0][1],
+    } }, .test_fixture);
+    const inner = try store.addCFStmt(.{ .join = .{ .id = ids[0], .params = try store.addLocalSpan(params[0..1]), .body = inner_match, .remainder = choose } }, .test_fixture);
+    const outer = try store.addCFStmt(.{ .join = .{ .id = ids[1], .params = try store.addLocalSpan(params[1..2]), .body = outer_match, .remainder = inner } }, .test_fixture);
+    const proc = try graph.proc(outer);
+    const stats = try runWithStats(&store, &layouts);
+
+    try testing.expectEqual(@as(usize, 2), stats.fusions);
+    var walk = try body_clone.ReachableStmts.init(&store, store.getProcSpecImmediate(proc).body.get().?);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| try testing.expect(store.getCFStmtImmediate(stmt_id).* != .assign_tag);
 }

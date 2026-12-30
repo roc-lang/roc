@@ -51,6 +51,17 @@ fn fusionFixture(phase: passes.Phase) std.mem.Allocator.Error!Fixture {
             .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } },
             .next = internal_jump,
         } }, .test_fixture);
+        // A join only one jump enters would be inlined, so the nested join has
+        // two entries.
+        const initialize_either = if (phase == .tag_fusion) try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = selector,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 7, .body = try store.addCFStmt(.{ .assign_literal = .{
+                .target = result,
+                .value = .{ .i64_literal = .{ .value = 43, .layout_idx = .u64 } },
+                .next = try store.addCFStmt(.{ .jump = .{ .target = joins.nested } }, .test_fixture),
+            } }, .test_fixture) }}),
+            .default_branch = initialize,
+        } }, .test_fixture) else initialize;
         // Tag fusion copies only arm statements that depend on the matched
         // union. Releasing it makes each fused variant copy the nested join;
         // neither variant has a payload, so the copies drop the release.
@@ -58,8 +69,8 @@ fn fusionFixture(phase: passes.Phase) std.mem.Allocator.Error!Fixture {
             .value = outer,
             .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .bool } }),
             .atomicity = .single_thread,
-            .next = initialize,
-        } }, .test_fixture) else initialize;
+            .next = initialize_either,
+        } }, .test_fixture) else initialize_either;
         const arm = try store.addCFStmt(.{ .join = .{
             .id = joins.nested,
             .params = try store.addLocalSpan(&.{result}),
@@ -176,9 +187,17 @@ fn expectFusionJoins(fixture: *Fixture, phase: passes.Phase) TestError!void {
             const params = fixture.store.getLocalSpan(stmt.join.params);
             if (params.len == 0) continue;
             nested += 1;
-            const initialized = fixture.store.getCFStmtImmediate(stmt.join.remainder).assign_literal;
-            try testing.expectEqual(core.LirStore.GuardedList.at(params, 0), initialized.target);
-            try testing.expectEqual(stmt.join.id, fixture.store.getCFStmtImmediate(initialized.next).jump.target);
+            const remainder = fixture.store.getCFStmtImmediate(stmt.join.remainder);
+            var initializers: [2]core.LIR.CFStmtId = @splat(stmt.join.remainder);
+            if (phase == .tag_fusion) initializers = .{
+                core.LirStore.GuardedList.at(fixture.store.getCFSwitchBranches(remainder.switch_stmt.branches), 0).body,
+                remainder.switch_stmt.default_branch,
+            };
+            for (initializers) |initializer| {
+                const initialized = fixture.store.getCFStmtImmediate(initializer).assign_literal;
+                try testing.expectEqual(core.LirStore.GuardedList.at(params, 0), initialized.target);
+                try testing.expectEqual(stmt.join.id, fixture.store.getCFStmtImmediate(initialized.next).jump.target);
+            }
             const bridge = fixture.store.getCFStmtImmediate(stmt.join.body).set_local;
             try testing.expectEqual(core.LirStore.GuardedList.at(params, 0), bridge.value);
             try testing.expectEqual(joins.external, fixture.store.getCFStmtImmediate(bridge.next).jump.target);

@@ -31,6 +31,7 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
+const StaticReads = @import("static_reads.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
@@ -2255,7 +2256,7 @@ fn runProcedurePass(
     phase: ProcPasses.Phase,
     timing: ?*ProcPasses.Timing,
 ) Allocator.Error!void {
-    try runProcedureSegment(allocator, result, target, &.{phase}, timing, null);
+    try runProcedureSegment(allocator, result, target, &.{phase}, timing, null, null);
 }
 
 fn runProcedureSegment(
@@ -2265,6 +2266,7 @@ fn runProcedureSegment(
     phases: []const ProcPasses.Phase,
     timing: ?*ProcPasses.Timing,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+    static_shapes: ?*const StaticReads.Shapes,
 ) Allocator.Error!void {
     if (phases.len == 0) return;
     try ProcPasses.runSegmentTimed(
@@ -2277,6 +2279,7 @@ fn runProcedureSegment(
         timing,
         if (target.work_metrics) |metrics| &metrics.range_prove else null,
         guarded_reads,
+        static_shapes,
     );
 }
 
@@ -2294,12 +2297,13 @@ const PendingSegment = struct {
     }
 
     /// Run the gathered phases as one segment; its `prune_join_params`
-    /// phase, if any, keeps the reads of `guarded_reads`
+    /// phase, if any, keeps the reads of `guarded_reads`, and its
+    /// `static_reads` phase reads `static_shapes`
     /// (`ProcPasses.runSegmentTimed`).
-    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged, static_shapes: ?*const StaticReads.Shapes) Allocator.Error!void {
         const len = self.len;
         self.len = 0;
-        try runProcedureSegment(allocator, result, target, self.phases[0..len], timing, guarded_reads);
+        try runProcedureSegment(allocator, result, target, self.phases[0..len], timing, guarded_reads, static_shapes);
     }
 };
 
@@ -2337,6 +2341,12 @@ fn finishLoweredOutput(
     var segment_guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
     defer if (segment_guarded_reads) |*set| set.deinit(allocator);
     const guarded: ?*const std.DynamicBitSetUnmanaged = if (segment_guarded_reads) |*set| set else null;
+    var segment_static_shapes: ?StaticReads.Shapes = if (target.fuse_tag_cases)
+        try StaticReads.Shapes.compute(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, lowered.lir_result.static_data_values.items)
+    else
+        null;
+    defer if (segment_static_shapes) |*shapes| shapes.deinit(allocator);
+    const static_shapes: ?*const StaticReads.Shapes = if (segment_static_shapes) |*shapes| shapes else null;
     // Branch expectations are read off the lowered switches before any
     // rewrite reshapes them.
     if (target.reads_branch_expectations) segment.add(.branch_expectation);
@@ -2349,7 +2359,12 @@ fn finishLoweredOutput(
     // sites in `.wrappers`, whose `Try` results the caller matches
     // immediately, every inlined call that returns a tag, and a flag loop's
     // merge join under either strategy, whose header switches on the flag.
-    if (target.fuse_tag_cases) segment.add(.tag_fusion);
+    if (target.fuse_tag_cases) {
+        // Before fusion, so an edge or switch that static data decides is a
+        // literal one by the time fusion looks for it.
+        segment.add(.static_reads);
+        segment.add(.tag_fusion);
+    }
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
     // first gives each variable carried out of a construct with its result
@@ -2359,14 +2374,14 @@ fn finishLoweredOutput(
     // Loop append promotion reads the bodies of the procedures a loop calls,
     // so it runs after every procedure's earlier phases committed.
     if (target.promote_loop_appends.enabled()) {
-        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded, static_shapes);
         PassDump.program(&lowered.lir_result, "after_prune_segment");
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
         PassDump.program(&lowered.lir_result, "after_loop_append");
     }
     if (target.prove_ranges) segment.add(.range);
     if (target.reuse_boxes) segment.add(.box_reuse);
-    try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+    try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded, static_shapes);
     PassDump.program(&lowered.lir_result, "after_proc_passes");
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.

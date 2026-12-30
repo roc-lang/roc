@@ -21744,6 +21744,7 @@ fn lirPassParallelCounters(parallel: lir.CheckedPipeline.LirPassParallelMetrics)
         const name = comptime switch (phase) {
             .branch_expectation => "Branch expectation",
             .trmc => "TRMC",
+            .static_reads => "Static data reads",
             .tag_fusion => "Tag-case fusion",
             .prune_join_params => "Join parameter pruning",
             .scalarize => "Join scalarization",
@@ -21884,8 +21885,8 @@ test "post-check diagnostics preserve labeled LIR pass counts" {
         .prepared_statement_rows = 100,
         .appended_statements = 30,
         .peak_retained_shards = 8,
-        .committed_by_phase = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
-        .changed_by_phase = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .committed_by_phase = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+        .changed_by_phase = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8 },
     });
     try std.testing.expectEqualStrings("Tasks submitted", rows[0].name);
     try std.testing.expectEqual(@as(u64, 10), rows[0].count);
@@ -21894,6 +21895,7 @@ test "post-check diagnostics preserve labeled LIR pass counts" {
     const phase_names = .{
         "Branch expectation",
         "TRMC",
+        "Static data reads",
         "Tag-case fusion",
         "Join parameter pruning",
         "Join scalarization",

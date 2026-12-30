@@ -19,6 +19,7 @@ const LoopAppendPromote = @import("loop_append_promote.zig");
 const OwnedQueryGate = @import("owned_query_gate.zig");
 const RangeProve = @import("range_prove.zig");
 const BoxReuse = @import("box_reuse.zig");
+const StaticReads = @import("static_reads.zig");
 const TagCaseFusion = @import("tag_case_fusion.zig");
 const BranchExpectation = @import("branch_expectation.zig");
 const KnownTagJump = @import("known_tag_jump.zig");
@@ -33,6 +34,7 @@ const TaskExecutor = base.post_check_task_executor;
 pub const Phase = enum {
     branch_expectation,
     trmc,
+    static_reads,
     tag_fusion,
     prune_join_params,
     scalarize,
@@ -52,7 +54,7 @@ pub const phase_count = @typeInfo(Phase).@"enum".field_names.len;
 /// one of them, whichever phase allocated it.
 pub fn fusible(phase: Phase) bool {
     return switch (phase) {
-        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .range, .box_reuse => true,
+        .branch_expectation, .trmc, .static_reads, .tag_fusion, .scalarize, .prune_join_params, .range, .box_reuse => true,
         .loop_append => false,
     };
 }
@@ -61,7 +63,7 @@ pub fn fusible(phase: Phase) bool {
 fn allocatesJoins(phase: Phase) bool {
     return switch (phase) {
         .trmc, .tag_fusion, .range => true,
-        .branch_expectation, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
+        .branch_expectation, .static_reads, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
     };
 }
 
@@ -174,7 +176,7 @@ fn phaseBody(store: *const LirStore, phase: Phase, proc: LIR.LirProcSpecId) ?LIR
     return switch (phase) {
         .tag_fusion => TagCaseFusion.rewritableProcBody(store, proc),
         .scalarize => ScalarizeJoins.rewritableProcBody(store, proc),
-        .branch_expectation, .trmc, .prune_join_params, .loop_append, .range, .box_reuse => BodyClone.rewritableProcBody(store, proc),
+        .branch_expectation, .trmc, .static_reads, .prune_join_params, .loop_append, .range, .box_reuse => BodyClone.rewritableProcBody(store, proc),
     };
 }
 
@@ -191,6 +193,8 @@ const TaskContext = struct {
     /// Static data reads the compile-time value guards will guard; see
     /// `runSegmentTimed`.
     guarded_reads: ?*const std.DynamicBitSetUnmanaged = null,
+    /// What the program's static data holds; see `runSegmentTimed`.
+    static_shapes: ?*const StaticReads.Shapes = null,
     /// Shared bottom-up call-graph summary for `list_owned_unique` gating
     /// during `.loop_append`.
     owned_gate_callees: ?*const OwnedQueryGate.CalleeSummary = null,
@@ -264,20 +268,22 @@ const TaskContext = struct {
     fn runPhase(self: *TaskContext, shard: *LirStore, phase: Phase, next_join: *u32, scratch_allocator: Allocator, lane: *TaskExecutor.LaneState) Allocator.Error!void {
         const analysis = switch (phase) {
             .tag_fusion, .loop_append, .range, .box_reuse => try laneScratch(BodyClone.AnalysisScratch, lane),
-            .branch_expectation, .trmc, .prune_join_params, .scalarize => null,
+            .branch_expectation, .trmc, .static_reads, .prune_join_params, .scalarize => null,
         };
         switch (phase) {
             .branch_expectation => try BranchExpectation.runProc(shard, self.proc, scratch_allocator),
             .trmc => self.trmc_report = try Trmc.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(Trmc.LaneScratch, lane), next_join),
+            .static_reads => if (self.static_shapes) |shapes| try StaticReads.runProc(shard, shapes, self.proc, scratch_allocator),
             .tag_fusion => {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
                 joins.next_join_point = next_join.*;
                 // Fusion rewrites tags that jumps carry into joins with
-                // parameters; known-tag jumps also fold a switch on a tag
-                // bound once, which needs no join.
-                if (shard.getProcSpecImmediate(self.proc).shapes.join_param) {
-                    try TagCaseFusion.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                // parameters, and only a match uses them; known-tag jumps
+                // also fold a switch on a tag bound once, which needs no join.
+                const shapes = shard.getProcSpecImmediate(self.proc).shapes;
+                if (shapes.join_param and shapes.switch_stmt) {
+                    try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
                 }
                 try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins);
                 next_join.* = joins.next_join_point;
@@ -329,7 +335,7 @@ pub fn run(
     executor: ?TaskExecutor.Executor,
     metrics: ?*ParallelMetrics,
 ) Allocator.Error!void {
-    return runSegmentTimed(allocator, store, layouts, &.{phase}, executor, metrics, null, null, null);
+    return runSegmentTimed(allocator, store, layouts, &.{phase}, executor, metrics, null, null, null, null);
 }
 
 /// `run`, recording the phase's durations and procedure counts in `timing`
@@ -346,7 +352,7 @@ pub fn runTimed(
     timing: ?*Timing,
     range_work: ?*RangeProve.WorkStats,
 ) Allocator.Error!void {
-    return runSegmentTimed(allocator, store, layouts, &.{phase}, executor, metrics, timing, range_work, null);
+    return runSegmentTimed(allocator, store, layouts, &.{phase}, executor, metrics, timing, range_work, null, null);
 }
 
 /// Apply a segment of phases in order: one task per procedure clones it once,
@@ -361,6 +367,9 @@ pub fn runTimed(
 /// `comptime_value_guards.insert` will guard: such a read fails when the
 /// value's evaluation failed, so it is never a pure definition to delete.
 ///
+/// `static_shapes`, for a segment holding `static_reads`, says what the
+/// program's static data holds; without it that phase rewrites nothing.
+///
 /// `range_work` receives what the range prover's work on each procedure the
 /// range phase admits cost (`runTimed`).
 pub fn runSegmentTimed(
@@ -373,6 +382,7 @@ pub fn runSegmentTimed(
     timing: ?*Timing,
     range_work: ?*RangeProve.WorkStats,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+    static_shapes: ?*const StaticReads.Shapes,
 ) Allocator.Error!void {
     std.debug.assert(phases.len != 0);
     if (phases.len > 1) for (phases) |phase| std.debug.assert(fusible(phase));
@@ -384,7 +394,7 @@ pub fn runSegmentTimed(
     for (phases) |phase| switch (phase) {
         .trmc => try Trmc.prepareLayouts(store, layouts),
         .box_reuse => try BoxReuse.prepareLayouts(store, layouts),
-        .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .loop_append, .range => {},
+        .branch_expectation, .static_reads, .tag_fusion, .prune_join_params, .scalarize, .loop_append, .range => {},
     };
     var contexts = std.ArrayList(TaskContext).empty;
     defer {
@@ -417,6 +427,7 @@ pub fn runSegmentTimed(
             .verify_only = !admitted,
             .timing = timing,
             .guarded_reads = guarded_reads,
+            .static_shapes = static_shapes,
         });
     }
     if (timing) |active| active.prepare_ns[leader] +|= active.since(segment_started);
@@ -570,6 +581,7 @@ fn shapesAdmit(shapes: LIR.ProcShapes, phase: Phase) bool {
     return switch (phase) {
         .branch_expectation => shapes.switch_stmt,
         .trmc => shapes.self_call,
+        .static_reads => shapes.static_literal,
         .loop_append => shapes.loop,
         .prune_join_params => shapes.join_param,
         .tag_fusion => shapes.switch_stmt and (shapes.join_param or shapes.tag_build),

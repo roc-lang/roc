@@ -183,16 +183,24 @@ pub const JoinParamIndex = struct {
         const entry = try self.params.getOrPut(join.id);
         const replaced: ?LIR.LocalSpan = if (entry.found_existing) entry.value_ptr.* else null;
         entry.value_ptr.* = join.params;
-        if (replaced) |span| {
-            const old = store.getLocalSpan(span);
-            for (0..old.len) |index| {
-                const local = GuardedList.at(old, index);
-                const count = self.param_locals.getPtr(local).?;
-                count.* -= 1;
-                if (count.* == 0) _ = self.param_locals.remove(local);
-            }
-        }
+        if (replaced) |span| self.forgetParams(store, span);
         self.next_join_point = @max(self.next_join_point, joinPointAfter(@backingInt(join.id)));
+    }
+
+    /// Drop a join the procedure no longer declares.
+    pub fn forget(self: *JoinParamIndex, store: *const LirStore, id: LIR.JoinPointId) void {
+        self.forgetParams(store, self.params.get(id).?);
+        _ = self.params.remove(id);
+    }
+
+    fn forgetParams(self: *JoinParamIndex, store: *const LirStore, span: LIR.LocalSpan) void {
+        const params = store.getLocalSpan(span);
+        for (0..params.len) |index| {
+            const local = GuardedList.at(params, index);
+            const count = self.param_locals.getPtr(local).?;
+            count.* -= 1;
+            if (count.* == 0) _ = self.param_locals.remove(local);
+        }
     }
 
     /// Whether some recorded join takes `local` as a parameter.

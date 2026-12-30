@@ -32,8 +32,10 @@
 //!   struct never holds a value its forwarded read also owns.
 //! - Compile-time value guards & `.boxy` metadata: guarded `static_data`
 //!   literals (`guarded_static_slots`), `Local.dyn.?.desc`,
-//!   `ProductShape.descriptors` and `positions`, `JoinExtra` locals, `switch_initialized_payload`
-//!   payloads, and hidden ABI locals are pinned and never deleted.
+//!   `ProductShape.descriptors` and `positions`, maybe-uninitialized `JoinExtra` locals,
+//!   `switch_initialized_payload` payloads, and hidden ABI locals are pinned and never
+//!   deleted. `JoinExtra.retained` only says where ARC releases a value, so a local that
+//!   nothing else names is deleted and dropped from it.
 //! - Strictly monotonic termination: a follow-up round runs only when a
 //!   `switch_stmt` was folded, a single-jump non-loop `join` was inlined, or a
 //!   uniform `join` parameter was collapsed and pruned, strictly decreasing
@@ -317,6 +319,8 @@ const Scratch = struct {
     orphans: std.ArrayList(LocalId) = .empty,
     kept_params: std.ArrayList(LocalId) = .empty,
     updated_join_params: collections.DenseMap(JoinPointId, LIR.LocalSpan),
+    /// Locals some join retains, true once the local's definition is deleted.
+    retained_locals: collections.DenseMap(LocalId, bool),
     surviving_joins: collections.DenseMap(JoinPointId, void),
     kept_join_points: std.ArrayList(LIR.JoinPoint) = .empty,
 
@@ -346,6 +350,7 @@ const Scratch = struct {
             .first_write = collections.DenseMap(LocalId, u32).init(allocator),
             .pruned_params = collections.DenseMap(LocalId, void).init(allocator),
             .updated_join_params = collections.DenseMap(JoinPointId, LIR.LocalSpan).init(allocator),
+            .retained_locals = collections.DenseMap(LocalId, bool).init(allocator),
             .surviving_joins = collections.DenseMap(JoinPointId, void).init(allocator),
         };
     }
@@ -407,6 +412,7 @@ const Scratch = struct {
         self.orphans.deinit(alloc);
         self.kept_params.deinit(alloc);
         self.updated_join_params.deinit();
+        self.retained_locals.deinit();
         self.surviving_joins.deinit();
         self.kept_join_points.deinit(alloc);
     }
@@ -467,6 +473,7 @@ const Scratch = struct {
         self.orphans.clearRetainingCapacity();
         self.kept_params.clearRetainingCapacity();
         self.updated_join_params.clearRetainingCapacity();
+        self.retained_locals.clearRetainingCapacity();
         self.surviving_joins.clearRetainingCapacity();
         self.kept_join_points.clearRetainingCapacity();
     }
@@ -1930,7 +1937,10 @@ fn runDeadCodeAndPatch(
                 }
                 if (j.extra != .none) {
                     const extra = store.stmtRowOrDefault(j.extra);
-                    try pinSpan(s, store, extra.retained);
+                    const retained = store.getLocalSpan(extra.retained);
+                    for (0..GuardedList.borrowLen(retained)) |ri| {
+                        try s.retained_locals.put(GuardedList.at(retained, ri), false);
+                    }
                     try pinSpan(s, store, extra.maybe_uninitialized_params);
                     try pinSpan(s, store, extra.maybe_uninitialized_conditions);
                 }
@@ -2041,7 +2051,10 @@ fn runDeadCodeAndPatch(
         }
     }
 
-    // 5. Prune `join.params` on surviving joins and sync `proc.join_points`.
+    // 5. Drop deleted locals from the joins that retain them.
+    try forgetDeletedRetained(s, store);
+
+    // 6. Prune `join.params` on surviving joins and sync `proc.join_points`.
     var pruned_count: usize = 0;
     if (s.pruned_params.count() > 0) {
         for (s.idx_to_id.items) |stmt_id| {
@@ -2076,14 +2089,44 @@ fn tryDeletePureDef(s: *Scratch, store: *const LirStore, local: LocalId, stats: 
     const stmt = store.getCFStmt(def_id);
     const next = BodyClone.linearNext(stmt);
     try s.redirects.put(def_id, next);
+    if (s.retained_locals.getPtr(local)) |deleted| deleted.* = true;
     stats.deleted_stmts += 1;
     var orphan_ctx = OrphanCtx{ .s = s };
     BodyClone.forEachStmtRead(store, stmt, &orphan_ctx, appendOrphan);
     if (orphan_ctx.failure) |err| return err;
 }
 
+/// A join retains a local so that ARC releases it once, in the join's body.
+/// That is no use of the value: one that nothing reads has no definition left
+/// to release.
+fn forgetDeletedRetained(s: *Scratch, store: *LirStore) Allocator.Error!void {
+    var any_deleted = false;
+    var retained_it = s.retained_locals.iterator();
+    while (retained_it.next()) |entry| {
+        if (entry.value_ptr.*) any_deleted = true;
+    }
+    if (!any_deleted) return;
+    for (s.idx_to_id.items) |stmt_id| {
+        if (s.redirects.contains(stmt_id)) continue;
+        const stmt = store.getCFStmt(stmt_id);
+        if (stmt != .join or stmt.join.extra == .none) continue;
+        var extra = store.stmtRow(stmt.join.extra);
+        const retained = store.getLocalSpan(extra.retained);
+        const len = GuardedList.borrowLen(retained);
+        s.tmp_locals.clearRetainingCapacity();
+        for (0..len) |i| {
+            const local = GuardedList.at(retained, i);
+            if (!s.retained_locals.get(local).?) try s.tmp_locals.append(s.allocator, local);
+        }
+        if (s.tmp_locals.items.len == len) continue;
+        extra.retained = try store.addLocalSpan(s.tmp_locals.items);
+        const row = try store.addOptionalStmtRow(LIR.JoinExtra, extra);
+        store.getCFStmtPtr(stmt_id).join.extra = row;
+    }
+}
+
 fn qualifyDeadParam(s: *Scratch, store: *const LirStore, param: LocalId) Allocator.Error!void {
-    if (s.pinned_local.contains(param)) return;
+    if (s.pinned_local.contains(param) or s.retained_locals.contains(param)) return;
     const binding = s.join_params_set.get(param) orelse return;
     const join_stmt_id = switch (binding) {
         .single => |id| id,
@@ -3210,6 +3253,65 @@ test "ScopedGvn handles shared-parameter versioned loops without hanging or undo
     try testing.expectEqual(@as(usize, 0), stats.collapsed_join_params);
     try testing.expectEqual(k, store.getCFStmt(ret_k1).ret.value);
     try testing.expectEqual(k, store.getCFStmt(ret_k2).ret.value);
+    _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
+}
+
+test "ScopedGvn drops a value that only a join's retained list names" {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    // `own := lowercase(text); names := (own, own);
+    //  join done [] retained=[names, own] { name := names.0; ret len(name) } in jump done`
+    const names_layout = try layouts.putCaptureStruct(&.{ .str, .str });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    const own = try store.addLocal(.{ .layout_idx = .str });
+    const names = try store.addLocal(.{ .layout_idx = names_layout });
+    const name = try store.addLocal(.{ .layout_idx = .str });
+    const size = try store.addLocal(.{ .layout_idx = .u64 });
+    const done: JoinPointId = @fromBackingInt(@as(u32, 1));
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = size } }, .test_fixture);
+    const measure = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = size,
+        .op = .str_count_utf8_bytes,
+        .rc_effect = try store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+        .args = try store.addLocalSpan(&.{name}),
+        .next = ret,
+    } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_ref = .{ .target = name, .op = .field(names, 0), .next = measure } }, .test_fixture);
+    const enter = try store.addCFStmt(.{ .jump = .{ .target = done } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = done,
+        .params = LIR.LocalSpan.empty(),
+        .body = body,
+        .remainder = enter,
+        .extra = try store.addStmtRow(LIR.JoinExtra, .{ .retained = try store.addLocalSpan(&.{ names, own }) }),
+    } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{ .target = names, .fields = try store.addLocalSpan(&.{ own, own }), .next = join } }, .test_fixture);
+    const read_text = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = own,
+        .op = .str_with_ascii_lowercased,
+        .rc_effect = try store.addRcEffect(LIR.LowLevel.str_with_ascii_lowercased.rcEffect()),
+        .args = try store.addLocalSpan(&.{text}),
+        .next = build,
+    } }, .test_fixture);
+    const proc_id = try addProc(
+        &store,
+        &.{text},
+        &.{ text, own, names, name, size },
+        &.{.{ .id = done, .params = LIR.LocalSpan.empty(), .body = body }},
+        read_text,
+        .u64,
+    );
+
+    _ = try run(testing.allocator, &store, &layouts, null);
+    try testing.expectEqual(own, GuardedList.at(store.getLocalSpan(store.getCFStmt(measure).assign_low_level.args), 0));
+    try testing.expectEqual(join, store.getCFStmt(read_text).assign_low_level.next);
+    const retained = store.getLocalSpan(store.stmtRow(store.getCFStmt(join).join.extra).retained);
+    try testing.expectEqual(@as(usize, 1), GuardedList.borrowLen(retained));
+    try testing.expectEqual(own, GuardedList.at(retained, 0));
     _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
 }
 

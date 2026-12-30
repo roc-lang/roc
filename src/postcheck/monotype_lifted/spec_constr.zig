@@ -5748,7 +5748,7 @@ const Cloner = struct {
     }
 
     fn bindPatToMatchValue(self: *Cloner, pat_id: Ast.PatId, value: Value, body: Ast.ExprId, bindings: *BindingChain) Common.LowerError!?Value {
-        return (try self.runClone(.{ .bind_pat_to_match_value = .{ .pat = pat_id, .value = value, .body = body, .bindings = bindings } })).get(.maybe_value);
+        return (try self.runClone(.{ .bind_pat_to_match_value = .{ .pat = pat_id, .value = value, .body = body, .bindings = bindings, .open = true } })).get(.maybe_value);
     }
 
     fn callableValueFromRef(
