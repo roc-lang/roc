@@ -393,7 +393,7 @@ const Pass = struct {
             if (region.arms.items[read.arm].needs_record) continue;
             if (!try self.canPrecede(&region, record, result_switch, read.stmt)) region.arms.items[read.arm].needs_record = true;
         }
-        const can_hand_back = self.canHandBack(record.place.root);
+        const can_hand_back = self.canHandBack(record);
         var uses_record = false;
         const gains = for (region.arms.items) |arm| {
             uses_record = uses_record or arm.uses_record;
@@ -509,14 +509,41 @@ const Pass = struct {
         }
     }
 
-    /// Whether `local` is a parameter the procedure can hand back on some of
-    /// its outcomes, which are the variants of the tag union it returns.
-    fn canHandBack(self: *const Pass, local: LocalId) bool {
+    /// Whether the procedure can hand something the callee may update back to
+    /// its own caller on some of its outcomes, which are the variants of the tag
+    /// union it returns: the record lies in one of its parameters, or was built
+    /// of them.
+    fn canHandBack(self: *const Pass, record: Record) bool {
         const proc = self.store.getProcSpec(self.proc);
         if (!BodyClone.returnsVariants(self.layouts, proc)) return false;
+        return self.isParam(proc, record.place.root) or
+            (record.place.len == 0 and self.isBuiltOfParams(proc, record.place.root, record.changed));
+    }
+
+    fn isParam(self: *const Pass, proc: LIR.LirProcSpec, local: LocalId) bool {
         const params = self.store.getLocalSpan(proc.args);
         for (0..GuardedList.borrowLen(params)) |index| {
             if (GuardedList.at(params, index) == local) return true;
+        }
+        return false;
+    }
+
+    /// Whether the one statement that defines `local` builds a record that
+    /// holds a parameter in one of its ownership slots `slots`.
+    fn isBuiltOfParams(self: *const Pass, proc: LIR.LirProcSpec, local: LocalId, slots: u64) bool {
+        const definitions = self.order.topology.defs_of.row(local);
+        if (definitions.len != 1) return false;
+        const build = self.store.getCFStmtImmediate(@fromBackingInt(definitions[0]));
+        if (build.* != .assign_struct) return false;
+        const product = ProductFields.of(self.store, self.layouts, local) orelse return false;
+        if (product.shape != null) return false;
+        const fields = self.store.getLocalSpan(build.assign_struct.fields);
+        for (0..GuardedList.borrowLen(fields)) |index| {
+            const field = GuardedList.at(fields, index);
+            if (!self.countsValue(field)) continue;
+            const count = self.layouts.ownershipSlotCount(self.store.getLocal(field).layout_idx);
+            const within = (slots >> @intCast(product.slotBase(@intCast(index)))) & arc_read_slots.allSlots(count);
+            if (within != 0 and (self.isParam(proc, field) or self.isBuiltOfParams(proc, field, within))) return true;
         }
         return false;
     }

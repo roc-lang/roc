@@ -57,6 +57,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         .sources = .init(allocator),
         .deleted = .init(allocator),
         .parts = .init(allocator),
+        .unread = .init(allocator),
         .own_reads = .init(allocator, store, layouts),
     };
     defer pass.deinit();
@@ -112,6 +113,8 @@ const Pass = struct {
     has_parts: bool = false,
     /// The writes that store in a join parameter what it holds.
     handed_on: std.ArrayList(CFStmtId) = .empty,
+    /// How often each value only such a write may have read is still read.
+    unread: collections.DenseMap(LocalId, u32),
     operands: std.ArrayList(LocalId) = .empty,
 
     fn deinit(self: *Pass) void {
@@ -128,6 +131,7 @@ const Pass = struct {
         self.deleted.deinit();
         self.parts.deinit();
         self.handed_on.deinit(self.allocator);
+        self.unread.deinit();
         self.operands.deinit(self.allocator);
     }
 
@@ -148,6 +152,8 @@ const Pass = struct {
         }
         self.sources.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
+        self.handed_on.clearRetainingCapacity();
+        self.has_parts = false;
         try self.defineParams(proc_id);
         self.snapshots.clearRetainingCapacity();
         for (self.aliases.items) |stmt_id| {
@@ -159,6 +165,7 @@ const Pass = struct {
                 .pinned => {},
             }
         }
+        try self.dropUnread();
         try self.rewrite(proc_id);
         try self.forwardSnapshots(proc_id);
         try self.readAtUses(proc_id);
@@ -210,8 +217,6 @@ const Pass = struct {
             const alias = store.getCFStmtImmediate(stmt_id).assign_ref;
             if (self.writes[@backingInt(alias.target)] == .once) try self.sources.put(alias.target, alias.op.source);
         }
-        self.handed_on.clearRetainingCapacity();
-        self.has_parts = false;
         for (self.stmts.items) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .join) continue;
@@ -255,6 +260,63 @@ const Pass = struct {
                 if (point.id == stmt.join.id) point.params = stmt.join.params;
             }
         }
+    }
+
+    /// Drop the reads and records that only the writes in `handed_on` read, so
+    /// that nothing holds what those would have read.
+    fn dropUnread(self: *Pass) Allocator.Error!void {
+        if (!self.has_parts or self.handed_on.items.len == 0) return;
+        self.unread.clearRetainingCapacity();
+        self.operands.clearRetainingCapacity();
+        for (self.handed_on.items) |stmt_id| {
+            if (self.deleted.contains(stmt_id)) try self.noteUnread(self.store.getCFStmtImmediate(stmt_id).set_local.value);
+        }
+        var noted: usize = 0;
+        while (noted < self.operands.items.len) : (noted += 1) {
+            const definition = self.store.getCFStmtImmediate(self.parts.get(self.operands.items[noted]).?);
+            if (definition.* == .assign_ref) {
+                try self.noteUnread(definition.assign_ref.op.source);
+                continue;
+            }
+            const fields = self.store.getLocalSpan(definition.assign_struct.fields);
+            for (0..fields.len) |index| try self.noteUnread(GuardedList.at(fields, index));
+        }
+        if (self.operands.items.len == 0) return;
+        for (self.stmts.items) |stmt_id| {
+            if (!self.deleted.contains(stmt_id)) BodyClone.forEachStmtRead(self.store, self.store.getCFStmtImmediate(stmt_id).*, self, countRead);
+        }
+        // Each value was noted after one that reads it, except where it is read
+        // out of a record noted before.
+        var dropped = true;
+        while (dropped) {
+            dropped = false;
+            for (self.operands.items) |local| {
+                if (self.unread.get(local).? != 0) continue;
+                const definition = self.parts.get(local).?;
+                if (self.deleted.contains(definition)) continue;
+                const stmt = self.store.getCFStmtImmediate(definition).*;
+                try self.deleted.put(definition, BodyClone.linearNext(stmt));
+                BodyClone.forEachStmtRead(self.store, stmt, self, uncountRead);
+                dropped = true;
+            }
+        }
+    }
+
+    fn noteUnread(self: *Pass, local: LocalId) Allocator.Error!void {
+        const name = self.named(local);
+        if (!self.parts.contains(name)) return;
+        const entry = try self.unread.getOrPut(name);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = 0;
+        try self.operands.append(self.allocator, name);
+    }
+
+    fn countRead(self: *Pass, local: LocalId) void {
+        if (self.unread.getPtr(self.named(local))) |count| count.* += 1;
+    }
+
+    fn uncountRead(self: *Pass, local: LocalId) void {
+        if (self.unread.getPtr(self.named(local))) |count| count.* -= 1;
     }
 
     /// Whether `value` names what `param` holds, as an alias of it or a field
