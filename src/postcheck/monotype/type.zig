@@ -2520,7 +2520,7 @@ pub const Store = struct {
 
     /// The representative with exactly `candidate`'s content, by child ids.
     fn internedContent(self: *const Store, candidate: TypeId) ?TypeId {
-        return self.content_interned.getKeyContext(candidate, .{ .store = self });
+        return (self.content_interned.getKeyContext(.{ .ty = candidate }, .{ .store = self }) orelse return null).ty;
     }
 
     /// Room in both intern indexes for `additional` more representatives.
@@ -2532,14 +2532,18 @@ pub const Store = struct {
 
     /// Index `ty`, which `full_digest_interned` now names, by its content.
     fn indexInternedContent(self: *Store, ty: TypeId) void {
-        self.content_interned.putAssumeCapacityNoClobberContext(ty, {}, .{ .store = self });
+        self.content_interned.putAssumeCapacityNoClobberContext(.{ .ty = ty }, {}, .{ .store = self });
         const index = @backingInt(ty);
         var cache = self.type_cache.get(index);
         cache.interned = true;
         self.type_cache.set(index, cache);
     }
 
-    const ContentInterned = std.HashMapUnmanaged(TypeId, void, ContentContext, std.hash_map.default_max_load_percentage);
+    /// A type's content, named by a type in the store that has it. Two keys are
+    /// equal when their contents are, whichever types name them.
+    const ContentKey = struct { ty: TypeId };
+
+    const ContentInterned = std.HashMapUnmanaged(ContentKey, void, ContentContext, std.hash_map.default_max_load_percentage);
 
     /// Hashes and compares nodes by their own content, with children by id.
     /// Label, name and module ids are interned in the program's name store,
@@ -2547,9 +2551,9 @@ pub const Store = struct {
     const ContentContext = struct {
         store: *const Store,
 
-        pub fn hash(self: ContentContext, ty: TypeId) u64 {
+        pub fn hash(self: ContentContext, key: ContentKey) u64 {
             const store = self.store;
-            const content = store.get(ty);
+            const content = store.get(key.ty);
             var hasher: ContentHasher = .{};
             hasher.word(@backingInt(std.meta.activeTag(content)));
             switch (content) {
@@ -2579,10 +2583,10 @@ pub const Store = struct {
             return hasher.state;
         }
 
-        pub fn eql(self: ContentContext, lhs: TypeId, rhs: TypeId) bool {
+        pub fn eql(self: ContentContext, lhs: ContentKey, rhs: ContentKey) bool {
             const store = self.store;
-            const left = store.get(lhs);
-            const right = store.get(rhs);
+            const left = store.get(lhs.ty);
+            const right = store.get(rhs.ty);
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             return switch (left) {
                 .primitive => |primitive| primitive == right.primitive,
