@@ -393,7 +393,7 @@ const FnSpec = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnSpec) == 52);
+    std.debug.assert(@sizeOf(FnSpec) == 48);
 }
 
 const FnSpecContext = struct {
@@ -448,7 +448,7 @@ const FnEntry = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnEntry) == 84);
+    std.debug.assert(@sizeOf(FnEntry) == 80);
 }
 
 const LoweredFnBody = struct {
