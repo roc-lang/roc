@@ -3795,11 +3795,12 @@ const ForwardScratch = struct {
 /// (a pure alias or an ownership-complete projection), read a discriminant,
 /// or consume a member carrying the parameter's whole unit
 /// (`carriesReadValue`): at a callee position its signature owns or takes
-/// totally, at a consumed low-level position, into an aggregate, or as an
-/// owned return. Every path from the procedure's body to a return must then
-/// pass such a consuming mention. The borrowed base retains the parameter's
-/// unit at each of those mentions, so an owned base, which moves it at the
-/// last one, costs no caller more and spares the dying argument's release.
+/// totally, at a consumed low-level position, into an aggregate, into an
+/// owned join parameter the statement binds directly, or as an owned return.
+/// Every path from the procedure's body to a return must then pass such a
+/// consuming mention. The borrowed base retains the parameter's unit at each
+/// of those mentions, so an owned base, which moves it at the last one, costs
+/// no caller more and spares the dying argument's release.
 fn forwardsWholeOnEveryReturn(
     gpa: Allocator,
     store: *const LirStore,
@@ -3828,6 +3829,14 @@ fn forwardsWholeOnEveryReturn(
             switch (store.getCFStmtImmediate(stmt_id).*) {
                 .assign_ref => |stmt| {
                     if (stmt.op.kind == .discriminant) continue;
+                    if (stmt.op.kind == .local and !solution.isBorrowed(stmt.target)) {
+                        // The parameter lent this binding nothing, so the
+                        // binding is one several statements write, such as a
+                        // loop's join parameter, and it owns what it holds.
+                        if (!carriesReadValue(analysis, solution, stmt.op.source, root, .unboxed)) return false;
+                        try scratch.forwards.append(gpa, mention);
+                        continue;
+                    }
                     const defines_member = forest_mark[@backingInt(stmt.target)] and switch (stmt.op.kind) {
                         .local => true,
                         .field, .tag_payload, .tag_payload_struct => analysis.projection_source[@backingInt(stmt.target)] != .none,

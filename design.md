@@ -32197,15 +32197,22 @@ exactly as before these rules, when:
   argument it lent, where an owned return takes the argument's unit through
   the merged borrow, as before these rules;
 - it, or a borrowed binding that borrows through it, is an argument at a
-  borrowed position of a procedure in the caller's emission unit that consumes
-  the parameter there. A procedure consumes a parameter that a demanded
-  binding reads through (the procedure retains a field or payload it reads out
-  of the parameter), and one that it passes on, whole or by a borrow through
-  it, at a position that is consumed in this same sense or that is a worker
-  position of the next rule. Dismantle analysis may give that call an owned
-  variant that takes the read, or forwards the unit to a variant that does
-  (see "Mode Specialization"), and that variant takes the unit its argument
-  holds. So a list wrapped in a record is appended to in place however many
+  borrowed position that the callee consumes and may own, of a call that is
+  its last use. A procedure consumes a parameter that a demanded binding reads
+  through (the procedure retains a field or payload it reads out of the
+  parameter), and one that it passes on, whole or by a borrow through it, at a
+  position that is consumed in this same sense. Dismantle analysis may give a
+  call within the caller's emission unit an owned variant that takes the read,
+  or forwards the unit to a variant that does, and it may commit such a
+  position owned in the base signature of a worker another module can call,
+  other than a borrowed return's lender or a demand hole (see "Mode
+  Specialization"). Either one takes the unit its argument holds. A worker
+  that only reads its parameter owns it in neither, so its arguments stay
+  borrowed whichever modules can call it. The call is the argument's last use
+  when nothing reads the argument's place whole after it: a value still needed
+  whole keeps its unit at the call whatever the callee owns, and a call hands
+  over the rest of a value of which only a part is read afterwards. So a list
+  wrapped in a record is appended to in place however many
   procedures only pass the record along before one of them appends. None of
   the borrows this rule follows is an item of a list or the payload of a box:
   those stay in their lender's allocation, so whoever consumes one retains it
@@ -32234,13 +32241,6 @@ exactly as before these rules, when:
   when any of them passes this test: the procedure takes the unit on those
   paths, and every other path pays one retain whether the parameter owns or
   borrows;
-- it, or a borrowed binding that borrows through it, is an argument at a
-  borrowed position of a worker another module may call, other than a
-  borrowed return's lender or a demand hole: dismantle analysis selects that
-  worker's cross-unit convention after this solve and may commit the
-  position owned (see "Mode Specialization"), and an owned position
-  takes the unit an owned merged borrow holds, exactly as an importer that
-  sees the committed signature gives it that unit;
 - its single lender is an owned local whose place is not read after some
   read of the aggregate, the dead-lender rule that slices follow: the borrow
   would keep the lender alive past its own last use, where an owned
@@ -32258,14 +32258,20 @@ A demand can flip a parameter to owned and so make another procedure's return
 owned in turn, so the solver settles these demands to a fixpoint before it
 decides which returns borrow. Each round is one worklist over the bindings a
 consumed value borrows through, and a consumed parameter adds the arguments of
-the calls that may select its owned variant, so a chain of forwarding
-procedures costs one visit per binding, not one round per call. A join
+the calls that may hand it a unit, so a chain of forwarding procedures costs
+one visit per binding and one last-use question per call, not one round per
+call. These rules decide from the unsolved callee which calls could take a
+unit; dismantle analysis makes the final choice after the solve, and nothing
+feeds that choice back into another solve. A join
 parameter's demand flows only through the values that jumps write into it: each
 written value supplies the unit, as an owned join parameter's incoming values
 always have. A parameter the join binds directly, by an operation such as a
 copy of a procedure parameter, passes no demand to that operation's input: the
 binding retains its input instead, so a loop that owns what it carries does not
-make its procedure's callers give up their own units.
+by itself make its procedure's callers give up their own units. Where that
+binding is the procedure parameter's only use on every returning path, the base
+signature owns the parameter and the binding moves its unit (see "Mode
+Specialization").
 
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an
@@ -33067,6 +33073,15 @@ adapt to the owned position as to any other, retaining an argument they keep
 and moving one that dies. A position that lends a borrowed return, or holds a
 demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
+
+A borrowed position whose parameter is handed on whole on every returning path,
+and is used for nothing else, is owned by the base signature for the same
+reason. The parameter is handed on to a position its callee owns, to a consuming
+operation, into an aggregate, as an owned return, or into an owned join
+parameter that a statement binds directly (a loop's initial state). A parameter
+that some returning path does not hand on stays borrowed: owning it would cost a
+caller that keeps its argument a retain on that path, where the borrowed base
+pays none.
 
 A borrowed position that a same-SCC tail call reaches with an argument that
 does not outlive frame replacement in its caller's base emission is owned by

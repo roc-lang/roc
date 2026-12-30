@@ -9668,6 +9668,204 @@ test "RC join param passed to a cross-unit field-take convention owns the unit i
     }
 }
 
+test "RC join param passed to a field-taking call and read afterwards hands over only the parts nothing reads" {
+    const Reads = enum { whole, other_field };
+    const Boundary = enum { private, program_worker };
+    for (std.enums.values(Boundary)) |boundary| for (std.enums.values(Reads)) |reads| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const pair_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        // worker(pair): changed = mutate(pair.0); ret changed
+        const pair = try f.local(pair_layout);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const worker = try f.addProc(&.{pair}, try f.assignRefField(field, pair, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        )), f.list_i64);
+        f.store.getProcSpecPtr(worker).module_worker = boundary == .program_worker;
+
+        // choose(left, right, cond):
+        //   join j(chosen) {
+        //     result = worker(chosen)
+        //     whole: read(chosen)    other_field: other = chosen.1; read(other)
+        //     ret result
+        //   }
+        //   remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+        const left = try f.local(pair_layout);
+        const right = try f.local(pair_layout);
+        const cond = try f.local(.i64);
+        const chosen = try f.local(pair_layout);
+        const result = try f.local(f.list_i64);
+        const join_id = f.freshJoinPointId();
+        const ret = try f.ret(result);
+        const other = try f.local(f.list_i64);
+        const read = switch (reads) {
+            .whole => try f.assignLowLevel(try f.local(.i64), &.{chosen}, .{}, ret),
+            .other_field => try f.assignRefField(other, chosen, 1, try f.assignLowLevel(try f.local(.i64), &.{other}, .{}, ret)),
+        };
+        const body = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = worker,
+            .target = result,
+            .args = try f.span(&.{chosen}),
+            .next = read,
+        } }, .test_fixture);
+        const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+        const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{chosen}),
+            .body = body,
+            .remainder = try f.switchStmt(cond, init_left, init_right, null),
+        } }, .test_fixture);
+        const choose = try f.addProc(&.{ left, right, cond }, join, f.list_i64);
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        // A value read whole after the call keeps its unit there whatever the
+        // worker owns, so it borrows from `left` or `right`. One whose other
+        // field is all that is read afterwards can still hand the mutated
+        // list over, so it owns the unit of the pair its path chose.
+        const borrowed: u64 = switch (reads) {
+            .whole => 0b11,
+            .other_field => 0,
+        };
+        try testing.expectEqual(borrowed, f.store.getProcSpecImmediate(choose).rc_borrowed_params);
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13894
+test "RC join param passed to a cross-unit worker whose position stays borrowed borrows its sources" {
+    const Boundary = enum { private, program_worker, exported };
+    for (std.enums.values(Boundary)) |boundary| {
+        for ([_]bool{ false, true }) |read_after| {
+            var f = try ArcTest.init(testing.allocator);
+            defer f.deinit();
+            // worker(text): length = read(text); ret length
+            const text = try f.local(.str);
+            const length = try f.local(.i64);
+            const worker = try f.addProc(&.{text}, try f.assignLowLevel(length, &.{text}, .{}, try f.ret(length)), .i64);
+            f.store.getProcSpecPtr(worker).exported = boundary == .exported;
+            f.store.getProcSpecPtr(worker).module_worker = boundary != .private;
+
+            // choose(left, right, cond):
+            //   join j(chosen) { result = worker(chosen); [read(left); read(right);] ret result }
+            //   remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+            const left = try f.local(.str);
+            const right = try f.local(.str);
+            const cond = try f.local(.i64);
+            const chosen = try f.local(.str);
+            const result = try f.local(.i64);
+            const join_id = f.freshJoinPointId();
+            var after_call = try f.ret(result);
+            if (read_after) {
+                after_call = try f.assignLowLevel(try f.local(.i64), &.{right}, .{}, after_call);
+                after_call = try f.assignLowLevel(try f.local(.i64), &.{left}, .{}, after_call);
+            }
+            const body = try f.store.addCFStmt(.{ .assign_call = .{
+                .proc = worker,
+                .target = result,
+                .args = try f.span(&.{chosen}),
+                .next = after_call,
+            } }, .test_fixture);
+            const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+            const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+            const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+            const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+            const join = try f.store.addCFStmt(.{ .join = .{
+                .id = join_id,
+                .params = try f.span(&.{chosen}),
+                .body = body,
+                .remainder = try f.switchStmt(cond, init_left, init_right, null),
+            } }, .test_fixture);
+            const choose = try f.addProc(&.{ left, right, cond }, join, .i64);
+            _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+            // The worker only reads its parameter, so that position is
+            // borrowed whichever modules may call it. The joined string then
+            // borrows from `left` or `right`, both of which the caller of
+            // `choose` keeps alive, and nothing is retained or released.
+            try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(worker).rc_borrowed_params);
+            try testing.expectEqual(@as(usize, 0), f.countAllRc());
+            try testing.expectEqual(@as(u64, 0b11), f.store.getProcSpecImmediate(choose).rc_borrowed_params);
+        }
+    }
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13894
+test "RC join param passed to a field-taking position whose owned variant is not selected borrows its sources" {
+    const EmissionUnit = enum { shared, isolated };
+    for (std.enums.values(EmissionUnit)) |unit| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const wrapped_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = .i64 },
+        });
+        // take(wrapped, condition):
+        //   switch condition { field = wrapped.0; changed = mutate(field); taken = 1; ret taken } default { untaken = 0; ret untaken }
+        const wrapped = try f.local(wrapped_layout);
+        const condition = try f.local(.i64);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const taken = try f.local(.i64);
+        const untaken = try f.local(.i64);
+        const consuming = try f.assignRefField(field, wrapped, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.assignI64(taken, 1, try f.ret(taken)),
+        ));
+        const untouched = try f.assignI64(untaken, 0, try f.ret(untaken));
+        const take = try f.addProc(&.{ wrapped, condition }, try f.switchStmt(condition, consuming, untouched, null), .i64);
+
+        // choose(left, right, cond):
+        //   join j(chosen) { result = take(chosen, cond); read(chosen); ret result }
+        //   remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+        const left = try f.local(wrapped_layout);
+        const right = try f.local(wrapped_layout);
+        const cond = try f.local(.i64);
+        const chosen = try f.local(wrapped_layout);
+        const result = try f.local(.i64);
+        const join_id = f.freshJoinPointId();
+        const read = try f.assignLowLevel(try f.local(.i64), &.{chosen}, .{}, try f.ret(result));
+        const body = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = take,
+            .target = result,
+            .args = try f.span(&.{ chosen, cond }),
+            .next = read,
+        } }, .test_fixture);
+        const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+        const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{chosen}),
+            .body = body,
+            .remainder = try f.switchStmt(cond, init_left, init_right, null),
+        } }, .test_fixture);
+        const choose = try f.addProc(&.{ left, right, cond }, join, .i64);
+        if (unit == .isolated) f.store.getProcSpecPtr(choose).emission_unit = .isolated;
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        // `chosen` is read after the call, so the call keeps it and selects
+        // no owned variant of `take`, even where `choose` shares its unit.
+        // Nothing takes a unit of `chosen`, so it borrows from `left` or
+        // `right`, and only `take` retains the field it consumes.
+        try testing.expectEqual(@as(usize, 2), f.store.procSpecCount());
+        try testing.expectEqual(@as(usize, 1), f.countRc(field, .incref));
+        for ([_]LIR.LocalId{ chosen, left, right }) |local| try f.expectRc(local, 0, 0, 0);
+        try testing.expectEqual(@as(u64, 0b11), f.store.getProcSpecImmediate(choose).rc_borrowed_params);
+    }
+}
+
 test "RC wrapper returned to a caller that consumes it owns its operand's unit" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -14431,7 +14629,7 @@ test "RC join param merging two owned strings keeps an anchor consumed before it
     try testing.expectEqual(@as(usize, 1), f.countRc(right, .incref) + f.countRc(alias, .incref));
 }
 
-test "RC loop join param bound from a parameter and consumed in its body leaves the parameter borrowed" {
+test "RC loop join param bound from a parameter on every path takes the parameter's unit" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const text = try f.local(.str);
@@ -14465,11 +14663,64 @@ test "RC loop join param bound from a parameter and consumed in its body leaves 
 
     const proc = try f.addProc(&.{text}, join, .i64);
     try f.run();
-    // The loop owns what it carries. Its parameter is bound directly from
-    // the procedure's parameter, which it retains rather than making every
-    // caller hand over its unit.
-    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(proc).rc_borrowed_params);
-    try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref) + f.countRc(chosen, .incref));
+    // The loop owns what it carries, and binding it from the procedure's
+    // parameter is that parameter's only use on every path that returns. The
+    // procedure owns the parameter, so the binding moves its unit, and a
+    // caller whose argument dies at the call hands that unit over.
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(proc).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 0), f.countRc(text, .incref) + f.countRc(chosen, .incref));
+}
+
+test "RC loop join param bound from a parameter that is not always handed over leaves the parameter borrowed" {
+    const Keeps = enum { returns_early, reads_after_binding };
+    for (std.enums.values(Keeps)) |keeps| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const text = try f.local(.str);
+        const chosen = try f.local(.str);
+        const consumed = try f.local(.i64);
+        const cond = try f.local(.i64);
+        const next = try f.local(.str);
+        const join_id = f.freshJoinPointId();
+
+        // proc(text, cond):
+        //   returns_early: switch cond { loop } default { ret cond }
+        //   loop: join j(chosen) {
+        //     consumed = consume(chosen)
+        //     [reads_after_binding: read(text)]
+        //     switch cond { next = make(); chosen = next; jump j } default { ret consumed }
+        //   }
+        //   remainder: chosen = ref text; jump j
+        const ret = try f.ret(consumed);
+        const jump_back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_next = try f.setLocal(chosen, next, .initialize_join_param, jump_back);
+        const make_next = try f.assignFreshStr(next, init_next);
+        var after_consume = try f.switchStmt(cond, make_next, ret, null);
+        if (keeps == .reads_after_binding) after_consume = try f.assignLowLevel(try f.local(.i64), &.{text}, .{}, after_consume);
+        const body = try f.assignLowLevel(consumed, &.{chosen}, LIR.LowLevel.RcEffect.consumesArgsRetainingArgs(1, 0), after_consume);
+        const jump_in = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const remainder = try f.assignRefLocal(chosen, text, jump_in);
+        const loop = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{chosen}),
+            .body = body,
+            .remainder = remainder,
+        } }, .test_fixture);
+        const start = switch (keeps) {
+            .returns_early => try f.switchStmt(cond, loop, try f.ret(cond), null),
+            .reads_after_binding => loop,
+        };
+
+        const proc = try f.addProc(&.{ text, cond }, start, .i64);
+        try f.run();
+        // Owning the parameter would cost a caller that keeps its argument a
+        // retain on the early return too, and would save nothing where the
+        // procedure reads the parameter after the loop takes its value. The
+        // binding's retain is the unit the loop consumes, so dropping it
+        // without owning the parameter would release the caller's string.
+        try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(proc).rc_borrowed_params);
+        try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref) + f.countRc(chosen, .incref));
+    }
 }
 
 test "RC join param borrowing a field of an owned struct releases only the unread field early" {
