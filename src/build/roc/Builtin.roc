@@ -26313,6 +26313,7 @@ sort_merge = |items, scratch, start, left_len, len, compare_items| {
 	end = plus_infallible(start, len)
 	# The next slot to fill comes before `$right` by as many items as the left run
 	# has left, so an item of the right run is never overwritten before its turn.
+	# `$left + $right` is at most twice the length of the list.
 	while $left < left_len and $right < end {
 		take_right = if (compare_items(list_get_unsafe(left_items, $left), list_get_unsafe($items, $right)) == After) 1 else 0
 		least = if (take_right == 1) list_move_out_unsafe($items, $right) else list_move_out_unsafe(left_items, $left)
