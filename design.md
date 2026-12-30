@@ -8175,7 +8175,9 @@ neither a variable nor such a tail. The tail itself instantiates to a variable t
 empty tag union by default, not to a finished empty tag union: a captured
 interface relation keeps an undecided type's cells apart, but copies a
 finished type as one shared cell, which two requirements could then lift into
-two nominal types. The tail is no identity variable of a
+two nominal types. A body can be lowered while a tail in it is still open, so
+Monotype types the match of a derived `map` with graph nodes, as it does a
+checked match (`lowerStructuralMapAtNode`). The tail is no identity variable of a
 scheme, so a worker takes no descriptor for it under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value
@@ -18995,7 +18997,8 @@ yet, because whatever inference learns about one applies to the other. It closes
 when the target's evidence parameters are all determined by its callable. A parameter is determined when its receiver has a
 path over the callable, or over the callable of a requirement whose receiver is
 itself determined: at the concrete repeated state, selecting that requirement's
-target is deterministic and fixes its callable, and with it the receiver. So a
+target is deterministic, and the target's signature together with its own
+requirements fixes the callable, and with it the receiver. So a
 method that recurses by dispatching on another method's result
 (`x.pred().is_odd()`) closes, because `pred`'s selected target fixes the
 receiver of `is_odd`. The edge reuses the ancestor's selected method instance; it
@@ -19006,7 +19009,8 @@ the edge instantiates no alias scheme, naming the node whose evidence it
 repeats (Recursive Dispatch Evidence). Monotype derives the target's evidence
 from the concrete callable, relating each selected requirement target to its
 constraint callable to a fixpoint, which binds the receivers reached through
-those callables. The ancestor's other requirements must still check successfully. A
+those callables (Compiler-generated edges, under Static Dispatch In Monotype).
+The ancestor's other requirements must still check successfully. A
 state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
 on the deferred queue: once they resolve, it is a new state or a concrete
@@ -19021,7 +19025,10 @@ callable, remains a recursive-dispatch error: `settleDispatchRepeats` rejects
 each repeat still waiting and each closed state with a variable neither concrete
 nor quantified. A quantified variable needs no more inference, since each
 instantiation supplies it, so a method that never returns closes with its result
-quantified, as a plain `loop = |x| loop(x)` does. Target selection is also rejected when it re-enters an
+quantified, as a plain `loop = |x| loop(x)` does. Inspection's use of an override
+(Inspect Overrides) is a function `T -> Str` called at every instantiation of
+its owner, so every variable a requirement of that use exposes counts as
+quantified, as it would in the body of a function making the same call. Target selection is also rejected when it re-enters an
 ancestor edge's exact binding with a settled receiver that strictly structurally
 contains that ancestor's settled receiver. Every child constraint minted by
 selecting a target records its parent edge, so the parent graph is
@@ -28590,13 +28597,47 @@ owner selects its target through the exact registry lookup, and that target's
 callable is related to the constraint's callable type (recorded on every
 evidence parameter) instantiated over the substitution, which binds the
 quantified variables only that callable reaches—the receivers of later
-requirements. A receiver still open after the fixpoint forwards to the
-enclosing frame's requirement on the cell it shares with an enclosing quantified
-variable, derives on a detached literal-default cell, or resolves structurally
-or vacuously for an ownerless shape. Because target relations and literal
-defaults are deterministic, the substitution is a function of the request
-interface; the specialization identity of a checked callable and its request
-type therefore already names the substitution.
+requirements. The selected target's signature need not state all of that
+callable: `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns, so
+its result is fixed by its own requirement. What a target's signature leaves
+open, its own requirements therefore determine the same way
+(`TargetRequirementRelation`). They relate only once every selected signature
+has, and only where a requirement whose receiver is known, or can become
+known, names a variable of a position still open (`requirementsMayDetermine`):
+signatures decide most substitutions, and those consult no requirement. Where
+every such receiver is itself an open argument or result, as for
+`last = |_, x| x.stop()` called with what another method returns, the target
+waits, and relates once another relation has determined the receiver
+(`OpenTargetRelations`). That relation is over instances, each a target
+and the callable a requirement reached it at, solved once however many
+requirements reach it; an instance that determines more relates its readers
+again, and a recursion among methods is an instance that reads itself. A
+requirement that a generated equality or hash answers relates to that method's
+type: equality compares two operands of one type to a `Bool`, and a hash
+returns the hasher it is given (`relateGeneratedMethod`). The work is bounded
+by the instances, not by the paths between them, and it ends as soon as the
+requested callable is determined. An argument or result that is a variable of
+the scheme and the receiver of none of its requirements enters the relation as
+an unconstrained variable, whatever type the caller has there, so calls that
+differ only in such types share one relation, and what it determines unifies
+with the caller's type afterwards. That loses nothing unless a requirement's
+receiver is still open and reached from that variable, since only a receiver
+selects a method: a relation that comes to rest waiting for such a receiver is
+discarded before any literal takes its default, and the scheme's relations take
+the caller's type there from then on (`RequirementVariables.opaque_positions`).
+When nothing determines more, a literal that
+an instance's callable does not name takes checking's default, after those of
+the instances it reads (`instance_order.zig`); so does a literal of the
+requested scheme that neither its callable nor an enclosing scheme names
+(`defaultOwnLiteral`). A target whose callable is still open after
+its relation relates again once another requirement's target has determined
+more of the substitution. A receiver still open after the fixpoint forwards to
+the enclosing frame's requirement on the cell it shares with an enclosing
+quantified variable, derives on a detached literal-default cell, or resolves
+structurally or vacuously for an ownerless shape. Because target relations and
+literal defaults are deterministic, the substitution is a function of the
+request interface; the specialization identity of a checked callable and its
+request type therefore already names the substitution.
 
 Each checked evidence param also carries the label-addressed PATH from its
 scheme's callable to the dispatcher's first occurrence (argument positions,
