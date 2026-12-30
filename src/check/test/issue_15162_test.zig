@@ -91,18 +91,22 @@ test "issue 15162: a tuple holding a record compared in a nested function can st
 
 test "issue 15162: a record read in a nested function can still gain a field" {
     var env = try TestEnv.init("Test",
-        \\f = |s| {
+        \\pick : List(a) -> a
+        \\pick = |list| match list.first() {
+        \\    Ok(x) => x
+        \\    Err(ListWasEmpty) => {
+        \\        crash "empty"
+        \\    }
+        \\}
+        \\
+        \\f = || {
         \\    r = []
         \\    encoded = Json.to_str({ z: r })
-        \\    first_k = |d| match r.first() {
-        \\        Ok(x) => x.k
-        \\        Err(ListWasEmpty) => d
-        \\    }
-        \\    k = first_k(s)
-        \\    j = match r.first() {
-        \\        Ok(x) => x.j
-        \\        Err(ListWasEmpty) => s
-        \\    }
+        \\    first_k = |_| pick(r).k
+        \\    k : Str
+        \\    k = first_k({})
+        \\    j : Str
+        \\    j = pick(r).j
         \\    (encoded, k, j)
         \\}
     );

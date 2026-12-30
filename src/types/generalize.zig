@@ -1089,7 +1089,7 @@ test "generalize - effect cycles inherit the enclosing traversal rank" {
         var gen = try Generalizer.init(gpa, &store);
         defer gen.deinit(gpa);
 
-        const captured = try store.freshFromContentWithRank(.{ .flex = @import("types.zig").Flex.init() }, outer);
+        const captured = try store.freshFromContentWithRank(.{ .flex = @import("types.zig").Flex.init() }, inner);
         const result = try store.freshFromContentWithRank(.{ .flex = @import("types.zig").Flex.init() }, inner);
         const independent = try store.freshFromContentWithRank(.{ .flex = @import("types.zig").Flex.init() }, inner);
         const cycle = try gpa.alloc(Var, depth);
@@ -1104,7 +1104,9 @@ test "generalize - effect cycles inherit the enclosing traversal rank" {
             try pool.addVarToRank(node, inner);
         }
         try store.setVarContent(captured, try store.mkFuncUnboundWithEffectDeps(&.{}, result, &.{cycle[0]}));
-        // The captured root was unified into this pool from an outer scope.
+        // The captured root belongs to an outer scope, and so does everything
+        // its type reaches.
+        try store.lowerClassRank(store.resolveDescIdx(captured), outer);
         try pool.addVarToRank(captured, outer);
         try pool.addVarToRank(captured, inner);
         try pool.addVarToRank(result, inner);

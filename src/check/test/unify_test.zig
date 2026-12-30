@@ -488,10 +488,9 @@ test "unify - a row created at generalized rank leaves a shared child at its own
     }
 }
 
-test "unify - a nested younger payload under a created row is reached through its lowered parent" {
-    // Only the created row's direct children are lowered: a younger payload
-    // nested inside one keeps its rank, and the generalization that visits
-    // the lowered child lowers it in turn.
+test "unify - a nested younger payload under a created row is lowered with its parent" {
+    // A created row belongs to the older scope, and so does everything its
+    // type reaches, however deep (design.md "Def Checking Order").
     for ([_]RowShape{ .tag_union, .record }) |shape| {
         var env = try TestEnv.init(std.testing.allocator);
         defer env.deinit();
@@ -502,7 +501,7 @@ test "unify - a nested younger payload under a created row is reached through it
         const rows = try mkRankedRows(&env, shape, .young_extends_old, payload, young_ext);
         try std.testing.expectEqual(.unified, try env.unify(rows[0], rows[1]));
         try std.testing.expectEqual(old_rank, rankOf(&env, payload));
-        try std.testing.expectEqual(young_rank, rankOf(&env, nested));
+        try std.testing.expectEqual(old_rank, rankOf(&env, nested));
     }
 }
 
