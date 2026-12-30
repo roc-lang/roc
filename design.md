@@ -7370,10 +7370,11 @@ when it destructures a value alias (`{ c, .. } = rec`), and a child at an
 ordinary rank is a variable the scheme shares with every use of it, such as a
 weak constant's numeral. Generalized rank is not an outer rank, so making that
 child generalized would quantify a variable no generalization chose, and the
-numeral would then never default with the constant. Pinned by `src/compile/test/issue_13760_test.zig`. The
-younger-child rule is pinned by `src/check/test/issue_13011_test.zig`,
-`src/check/test/issue_15073_test.zig`, the rank tests in
-`src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
+numeral would then never default with the constant. Pinned by
+`src/compile/test/issue_13760_test.zig`. The younger-child rule is pinned by
+`src/check/test/issue_13011_test.zig`, `src/check/test/issue_15073_test.zig`,
+the rank tests in `src/check/test/unify_test.zig`, and
+`test/cli/Issue13011StoreWrites.roc`.
 
 ### Type Store Pools
 
@@ -17887,6 +17888,10 @@ for the tag (`TagRepeats.cells`), and the relation that decides the tag for one
 tail settles every tail that lists the cell. So related rows reach the same
 solution in every order, because no relation decides a tag that it does not
 determine.
+
+Two rows whose tails are both still open end in one tail beyond the tags they
+name, as their variables do in checking, which made one class of them when it
+related the same two rows.
 
 Two rows that end in one tail name together what that tail holds: relating
 `[A, ..e]` to `[B, ..e]` gives `e` both tags and an open rest. A tail related to
