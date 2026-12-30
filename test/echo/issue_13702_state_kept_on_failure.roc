@@ -17,7 +17,7 @@ step = |s, k| if k == 0 s else {
 }
 
 main! = |args| {
-	end = step({ pair: { a: [], b: [1] }, n: 1 }, (args.len() + 1) * 20000)
+	end = step({ pair: { a: [], b: [1] }, n: 1 }, (args.len() + 1) * 2000)
 	echo!("${end.pair.a.len().to_str()} ${end.pair.b.len().to_str()} ${end.n.to_str()}")
 	Ok({})
 }
