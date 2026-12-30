@@ -23302,6 +23302,53 @@ fn componentMoveOutcomeRows(shape: enum { into_result, then_whole, on_every_outc
     try solvedOutcomeRows(&f, proc, rows);
 }
 
+test "outcomes that share a return hand back the same there" {
+    // `match choose { 1 => A(..), 0 => B, _ => C(items) }`, where the first two
+    // go on to one return, or to one jump to a return. `A` holds `items` only
+    // in one version, and `B` cannot hand back what `A` used up.
+    for ([_]bool{ false, true }) |jumps| for ([_]bool{ false, true }) |spends| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const outcome_layout = try f.layouts.putTagUnion(&.{ f.list_i64, try f.layouts.ensureZstLayout(), f.list_i64 });
+        const items = try f.local(f.list_i64);
+        const choose = try f.local(.i64);
+        const again = try f.local(.i64);
+        const other = try f.local(f.list_i64);
+        const result = try f.local(outcome_layout);
+        const join_id = f.freshJoinPointId();
+        const returns = try f.ret(result);
+        const shared = if (jumps) try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture) else returns;
+        const first = if (spends)
+            try f.assignTag(result, 0, items, shared)
+        else
+            try f.assignList(other, &.{}, try f.assignTag(result, 0, other, shared));
+        const second = try f.assignTag(result, 1, null, shared);
+        const third = if (spends)
+            try f.assignList(other, &.{}, try f.assignTag(result, 2, other, try f.ret(result)))
+        else
+            try f.assignTag(result, 2, items, try f.ret(result));
+        var body = try f.switchStmt(choose, first, try f.switchStmt(again, second, third, null), null);
+        if (jumps) body = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = .empty(), .body = returns, .remainder = body } }, .test_fixture);
+        const proc = try f.addProc(&.{ items, choose, again }, body, outcome_layout);
+
+        const rc = try testing.allocator.alloc(bool, f.store.localCount());
+        defer testing.allocator.free(rc);
+        for (rc, 0..) |*is_rc, index| {
+            is_rc.* = f.layouts.layoutContainsRefcounted(f.layouts.getLayout(f.store.getLocal(@fromBackingInt(@intCast(index))).layout_idx));
+        }
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+        const span = solution.availableOutcomeSpanOf(proc);
+        const kept: arc_sig.ParamMask = @intFromBool(!spends);
+        try testing.expectEqualSlices(arc_sig.Outcome, &.{
+            .{ .discriminant = 0, .restituted_params = kept },
+            .{ .discriminant = 1, .restituted_params = kept },
+            .{ .discriminant = 2, .restituted_params = 1 - kept },
+        }, solution.outcomes[span.start..][0..span.len]);
+        try testing.expectEqual(kept, solution.restitutionParamsAt(shared));
+    };
+}
+
 test "ARC outcome capability spends a record whose field moves into the result" {
     var rows = std.ArrayList(arc_sig.Outcome).empty;
     defer rows.deinit(testing.allocator);

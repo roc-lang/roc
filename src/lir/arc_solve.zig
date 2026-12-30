@@ -2141,6 +2141,9 @@ const OutcomeWalkState = struct {
     /// The returned local `discriminant` describes. Meaningful only while
     /// `discriminant` is present, and zero otherwise.
     witness: u32,
+    /// Whether the statement is entered from a jump that hands back what is
+    /// left itself.
+    handed_back: bool = false,
 
     /// The returned local `result` holds variant `variant` from here on.
     fn witnessResult(self: *OutcomeWalkState, result: LIR.LocalId, variant: u32) void {
@@ -2176,6 +2179,7 @@ pub fn soleDefaultVariant(allocator: Allocator, layouts: *const layout_mod.Store
 const OutcomeSeenState = struct {
     unit: EntryUnit,
     record: OptionalU32,
+    handed_back: bool,
     discriminant: OptionalU32,
     witness: u32,
     next: OptionalU32,
@@ -2214,11 +2218,11 @@ fn enterOutcomeWalk(
     var next = head;
     while (next) |cursor| {
         const state = states.items[cursor];
-        if (state.unit == walk.unit and state.record == walk.record and state.discriminant == walk.discriminant and state.witness == walk.witness) return true;
+        if (state.unit == walk.unit and state.record == walk.record and state.handed_back == walk.handed_back and state.discriminant == walk.discriminant and state.witness == walk.witness) return true;
         next = state.next.get();
     }
     const position = try collections.nextBiasedId(states.items.len);
-    try states.append(allocator, .{ .unit = walk.unit, .record = walk.record, .discriminant = walk.discriminant, .witness = walk.witness, .next = .of(head) });
+    try states.append(allocator, .{ .unit = walk.unit, .record = walk.record, .handed_back = walk.handed_back, .discriminant = walk.discriminant, .witness = walk.witness, .next = .of(head) });
     heads.set(index, position);
     return false;
 }
@@ -2291,6 +2295,16 @@ const RecordEscape = struct {
     discriminant: u32,
     record: LIR.LocalId,
     params: arc_sig.ParamMask,
+};
+
+/// An outcome that reaches the return or jump `stmt` beside another one, or
+/// with a parameter in more than one value. Nothing there says which path was
+/// taken, so each outcome hands back the same parameters.
+const SharedEscape = struct {
+    stmt: LIR.CFStmtId,
+    discriminant: u32,
+    /// The parameters some path to it holds in a record.
+    carried: arc_sig.ParamMask = 0,
 };
 
 const OutcomeAccum = struct {
@@ -2761,6 +2775,9 @@ const OutcomeSolver = struct {
     records: ParamRecords,
     /// The returns and jumps that would hand such a record back.
     record_escapes: std.ArrayList(RecordEscape) = .empty,
+    shared_escapes: std.ArrayList(SharedEscape) = .empty,
+    /// By statement, whether it is a return some path comes to without a jump.
+    is_direct_return: std.ArrayList(bool) = .empty,
     stack: std.ArrayList(OutcomeWalkState) = .empty,
     /// The walk states each statement was entered with, chained from that
     /// statement's position in the procedure inventory.
@@ -2813,6 +2830,8 @@ const OutcomeSolver = struct {
         self.forwards.deinit(self.allocator);
         self.records.deinit();
         self.record_escapes.deinit(self.allocator);
+        self.shared_escapes.deinit(self.allocator);
+        self.is_direct_return.deinit(self.allocator);
         self.bit_escape_records.deinit(self.allocator);
         self.unkept_discriminants.deinit(self.allocator);
         self.stack.deinit(self.allocator);
@@ -2912,6 +2931,10 @@ const OutcomeSolver = struct {
             const outcome = self.accum.get(@intCast(discriminant)) orelse
                 solveInvariant("ARC outcome escape named an unreturned discriminant");
             solution.restitution_params_by_stmt[@backingInt(proc_stmts[stmt_index])] = self.escape_masks.items[stmt_index] & outcome.remaining_on_all_paths;
+        }
+        for (self.shared_escapes.items) |escape| {
+            if (!self.isBoundary(escape.stmt)) continue;
+            solution.restitution_params_by_stmt[@backingInt(escape.stmt)] = self.accum.get(escape.discriminant).?.remaining_on_all_paths;
         }
         for (self.record_escapes.items) |escape| {
             const kept = escape.params & self.accum.get(escape.discriminant).?.remaining_on_all_paths;
@@ -3137,14 +3160,43 @@ const OutcomeSolver = struct {
         return changed;
     }
 
-    /// Whether the statement `ret` is the whole body of a join, so that every
-    /// path to it comes from a jump that hands back what the return does.
-    fn isJoinBody(self: *OutcomeSolver, ret: LIR.CFStmtId) bool {
-        var bodies = self.joins.valueIterator();
-        while (bodies.next()) |body| {
-            if (body.* == ret) return true;
+    /// The outcomes that share a return or a jump hand back the same
+    /// parameters there. Returns whether one lost a parameter.
+    fn settleSharedEscapes(self: *OutcomeSolver) bool {
+        var changed = false;
+        for (self.shared_escapes.items) |escape| {
+            if (!self.isBoundary(escape.stmt)) continue;
+            const remaining = &self.accum.getPtr(escape.discriminant).?.remaining_on_all_paths;
+            var on_all = remaining.*;
+            for (self.shared_escapes.items) |other| {
+                if (other.stmt == escape.stmt) on_all &= self.accum.get(other.discriminant).?.remaining_on_all_paths & ~other.carried;
+            }
+            if (on_all == remaining.*) continue;
+            remaining.* = on_all;
+            changed = true;
         }
-        return false;
+        return changed;
+    }
+
+    /// Whether the shared return or jump `stmt` hands parameters back itself: a
+    /// return does unless every path to it is a jump, which has done so.
+    fn isBoundary(self: *const OutcomeSolver, stmt: LIR.CFStmtId) bool {
+        if (self.store.getCFStmtImmediate(stmt).* == .jump) return true;
+        return self.is_direct_return.items[self.statement_indices.get(stmt).?];
+    }
+
+    fn settleEscapes(self: *OutcomeSolver) bool {
+        const lost_beside = self.settleSharedEscapes();
+        return self.settleRecordEscapes() or lost_beside;
+    }
+
+    fn addSharedEscape(self: *OutcomeSolver, stmt: LIR.CFStmtId, discriminant: u32, carried: arc_sig.ParamMask) SolveError!void {
+        for (self.shared_escapes.items) |*escape| {
+            if (escape.stmt != stmt or escape.discriminant != discriminant) continue;
+            escape.carried |= carried;
+            return;
+        }
+        try self.shared_escapes.append(self.allocator, .{ .stmt = stmt, .discriminant = discriminant, .carried = carried });
     }
 
     fn addRecordEscape(self: *OutcomeSolver, stmt: LIR.CFStmtId, discriminant: u32, record: LIR.LocalId, param: arc_sig.ParamMask) SolveError!void {
@@ -3162,6 +3214,13 @@ const OutcomeSolver = struct {
     /// beside it the same parameters whatever the outcome is. False when it
     /// cannot.
     fn settleForwards(self: *OutcomeSolver) bool {
+        for (self.forwards.items, 0..) |*forward, index| {
+            if (!forward.reached) continue;
+            // What the callee handed back is not there to hand back at a return
+            // that other paths come to as well.
+            if (self.escape_discriminants.items[self.statement_indices.get(forward.ret).?] != .none) return false;
+            for (self.forwards.items[0..index]) |other| if (other.reached and other.ret == forward.ret) return false;
+        }
         var changed = true;
         while (changed) {
             changed = false;
@@ -3183,7 +3242,7 @@ const OutcomeSolver = struct {
                 for (rows) |row| self.accum.getPtr(row.discriminant).?.remaining_on_all_paths &= ~ends;
                 changed = true;
             }
-            while (self.settleRecordEscapes()) changed = true;
+            while (self.settleEscapes()) changed = true;
         }
         for (self.forwards.items) |*forward| {
             if (!forward.reached) continue;
@@ -3290,6 +3349,7 @@ const OutcomeSolver = struct {
         try self.bit_escape_discriminants.resize(allocator, proc_stmts.len);
         try self.bit_escape_units.resize(allocator, proc_stmts.len);
         try self.bit_escape_records.resize(allocator, proc_stmts.len);
+        try self.is_direct_return.resize(allocator, proc_stmts.len);
         try seen_heads.ensureLen(allocator, proc_stmts.len);
         const escape_discriminants = self.escape_discriminants.items;
         const escape_masks = self.escape_masks.items;
@@ -3299,7 +3359,8 @@ const OutcomeSolver = struct {
         // Per-procedure scratch over its own statements, read by full scans.
         @memset(escape_discriminants, .none);
         @memset(escape_masks, 0);
-        if (@import("builtin").mode == .debug) outcome_scratch_entries += proc_stmts.len + escape_discriminants.len + escape_masks.len;
+        @memset(self.is_direct_return.items, false);
+        if (@import("builtin").mode == .debug) outcome_scratch_entries += proc_stmts.len + escape_discriminants.len + escape_masks.len + self.is_direct_return.items.len;
 
         joins.clearRetainingCapacity();
         view_source.clearRetainingCapacity();
@@ -3370,6 +3431,7 @@ const OutcomeSolver = struct {
         }
 
         self.record_escapes.clearRetainingCapacity();
+        self.shared_escapes.clearRetainingCapacity();
         try self.records.collect(store, layouts, proc_stmts, proc.args, rc_local);
 
         accum.clearRetainingCapacity();
@@ -3708,9 +3770,12 @@ const OutcomeSolver = struct {
                                     bit_escape_records[stmt_index] != next_state.record) try self.unkept_discriminants.append(allocator, discriminant);
                                 bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
                             } else {
+                                if (old.single()) |other| try self.addSharedEscape(current, other, if (bit_escape_units[stmt_index] == .carried) param_bit else 0);
+                                try self.addSharedEscape(current, discriminant, if (next_state.unit == .carried) param_bit else 0);
                                 bit_escape_discriminants[stmt_index] = .ambiguous;
                                 bit_escape_units[stmt_index] = .spent;
                             }
+                            next_state.handed_back = true;
                         }
                         try pushNext(stack, allocator, next_state, target);
                     },
@@ -3734,23 +3799,20 @@ const OutcomeSolver = struct {
                         }
                         const stmt_index = statement_indices.get(current) orelse
                             solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
+                        if (!walk.handed_back) self.is_direct_return.items[stmt_index] = true;
                         const old = bit_escape_discriminants[stmt_index];
                         if (old == .none) {
                             bit_escape_discriminants[stmt_index] = .of(discriminant);
                             bit_escape_units[stmt_index] = next_state.unit;
                             bit_escape_records[stmt_index] = next_state.record;
                         } else if (old == EscapeDiscriminant.of(discriminant) and
-                            bit_escape_units[stmt_index].handedBack() and next_state.unit.handedBack() and
-                            bit_escape_records[stmt_index] != next_state.record)
+                            !(bit_escape_units[stmt_index].handedBack() and next_state.unit.handedBack() and
+                                bit_escape_records[stmt_index] != next_state.record))
                         {
-                            // Paths that keep the unit in different values
-                            // each hand it back at their own jump.
-                            if (!self.isJoinBody(current)) try self.unkept_discriminants.append(allocator, discriminant);
-                            bit_escape_discriminants[stmt_index] = .ambiguous;
-                            bit_escape_units[stmt_index] = .spent;
-                        } else if (old == EscapeDiscriminant.of(discriminant)) {
                             bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
                         } else {
+                            if (old.single()) |other| try self.addSharedEscape(current, other, if (bit_escape_units[stmt_index] == .carried) param_bit else 0);
+                            try self.addSharedEscape(current, discriminant, if (next_state.unit == .carried) param_bit else 0);
                             bit_escape_discriminants[stmt_index] = .ambiguous;
                             bit_escape_units[stmt_index] = .spent;
                         }
@@ -3818,17 +3880,20 @@ const OutcomeSolver = struct {
         }
 
         if (!valid or accum.count() == 0) return null;
-        if (self.forwards.items.len != 0 or self.record_escapes.items.len != 0) {
-            // A return more than one outcome reaches hands nothing back itself:
-            // the jumps to it do.
+        if (self.forwards.items.len != 0 or self.record_escapes.items.len != 0 or self.shared_escapes.items.len != 0) {
+            // Where paths come together with a parameter in different values,
+            // no record is handed back.
             var kept: usize = 0;
             for (self.record_escapes.items) |escape| {
-                if (escape_discriminants[statement_indices.get(escape.stmt).?].single() == null) continue;
+                if (escape_discriminants[statement_indices.get(escape.stmt).?].single() == null) {
+                    try self.addSharedEscape(escape.stmt, escape.discriminant, escape.params);
+                    continue;
+                }
                 self.record_escapes.items[kept] = escape;
                 kept += 1;
             }
             self.record_escapes.shrinkRetainingCapacity(kept);
-            while (self.settleRecordEscapes()) {}
+            while (self.settleEscapes()) {}
             if (!self.settleForwards()) return null;
             untouched = 0;
             var outcomes = accum.valueIterator();

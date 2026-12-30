@@ -2460,7 +2460,7 @@ fn finishLoweredOutput(
     // Every mode: what a failing path hands back can lie in a value it built,
     // and each value needs a return of its own (design.md "Own Exits").
     var own_exits_scope = PassStepScope.begin(target.timing, .own_exits);
-    try OwnExits.run(allocator, &lowered.lir_result.store);
+    try OwnExits.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
     own_exits_scope.end();
     PassDump.program(&lowered.lir_result, "after_own_exits");
     if (target.sink_pure) {

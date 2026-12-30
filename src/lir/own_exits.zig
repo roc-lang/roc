@@ -15,7 +15,11 @@
 //! keeps the join. Paths can also come together without a jump, where two
 //! branches or a branch and a join's body lead to one statement. What is left
 //! from there to the return, or to the jump to an exit, is copied for each of
-//! them but one in the same way. Every other procedure keeps its shared exits.
+//! them but one in the same way.
+//!
+//! Every other procedure keeps its shared exits. But one path may hand back what
+//! another used up, so where paths come together at a lone return, or at a jump
+//! to one, each gets its own if the procedure returns more than one outcome.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -30,8 +34,9 @@ const Allocator = std.mem.Allocator;
 const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 
-/// Copy the shared exits of every procedure that passes on a value it built.
-pub fn run(allocator: Allocator, store: *LirStore) Allocator.Error!void {
+/// Copy the shared exits of every procedure that passes on a value it built, and
+/// the shared returns of every one with more than one outcome.
+pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store) Allocator.Error!void {
     var walks = BodyClone.AnalysisScratch.init(allocator);
     defer walks.deinit();
     var pass: Pass = .{
@@ -48,9 +53,18 @@ pub fn run(allocator: Allocator, store: *LirStore) Allocator.Error!void {
     for (0..store.procSpecCount()) |proc_index| {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
         const body = BodyClone.rewritableProcBody(store, proc_id) orelse continue;
-        try pass.runProc(proc_id, body, &walks);
+        const ways: SharedWays = if (BodyClone.returnsVariants(layouts, store.getProcSpec(proc_id))) .returns else .none;
+        try pass.runProc(proc_id, body, ways, &walks);
     }
 }
+
+/// Which shared ways out of a procedure are split.
+const SharedWays = enum {
+    none,
+    /// The returns and the jumps to one, but not what is made in front of them.
+    returns,
+    all,
+};
 
 const Pass = struct {
     allocator: Allocator,
@@ -66,6 +80,10 @@ const Pass = struct {
     writes: collections.DenseMap(CFStmtId, ?CFStmtId),
     /// The direct calls of the procedure.
     calls: std.ArrayList(CFStmtId) = .empty,
+    /// How many returns and jumps the procedure has, and how many edges lead to
+    /// them.
+    end_count: u32 = 0,
+    end_entries: u32 = 0,
     /// How many edges lead to each statement of the procedure, and then how many
     /// of those to each shared way out have been settled.
     entries: collections.DenseMap(CFStmtId, u32),
@@ -112,12 +130,16 @@ const Pass = struct {
         self.run_writes.deinit(self.allocator);
     }
 
-    fn runProc(self: *Pass, proc_id: LIR.LirProcSpecId, body: CFStmtId, walks: *BodyClone.AnalysisScratch) Allocator.Error!void {
+    fn runProc(self: *Pass, proc_id: LIR.LirProcSpecId, body: CFStmtId, unbuilt_ways: SharedWays, walks: *BodyClone.AnalysisScratch) Allocator.Error!void {
         const store = self.store;
         try self.collect(body, walks);
-        if (!self.passesBuiltValue()) return;
         self.added.clearRetainingCapacity();
-        if (try self.splitSharedTails(body, walks)) try self.collect(body, walks);
+        if (!self.passesBuiltValue()) {
+            // A return without a value made in front of it adds no locals.
+            if (unbuilt_ways != .none and self.end_entries > self.end_count) _ = try self.splitSharedTails(body, unbuilt_ways, walks);
+            return;
+        }
+        if (try self.splitSharedTails(body, .all, walks)) try self.collect(body, walks);
         for (self.jumps.items) |jump| {
             const exit = self.exits.getPtr(store.getCFStmtImmediate(jump).jump.target) orelse continue;
             exit.jumps += 1;
@@ -136,9 +158,30 @@ const Pass = struct {
         self.jumps.clearRetainingCapacity();
         self.writes.clearRetainingCapacity();
         self.calls.clearRetainingCapacity();
+        self.end_count = 0;
+        self.end_entries = 0;
         var reachable = try BodyClone.ReachableStmts.initWithScratch(store, body, walks);
         defer reachable.deinit();
-        while (try reachable.next()) |stmt_id| switch (store.getCFStmtImmediate(stmt_id).*) {
+        while (try reachable.next()) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            BodyClone.forEachSuccessor(store, stmt, arrivals, self, countEndEntry);
+            try self.collectStmt(stmt_id);
+        }
+    }
+
+    fn countEndEntry(self: *Pass, follower: CFStmtId) void {
+        self.end_entries += @intFromBool(isEnd(self.store.getCFStmtImmediate(follower).*));
+    }
+
+    fn isEnd(stmt: LIR.CFStmt) bool {
+        return stmt == .ret or stmt == .jump;
+    }
+
+    fn collectStmt(self: *Pass, stmt_id: CFStmtId) Allocator.Error!void {
+        const store = self.store;
+        const stmt = store.getCFStmtImmediate(stmt_id).*;
+        self.end_count += @intFromBool(isEnd(stmt));
+        switch (stmt) {
             .assign_struct => |record| if (record.fields.len != 0) try self.built.put(record.target, {}),
             .assign_tag => |tag| if (tag.payload != null) try self.built.put(tag.target, {}),
             .assign_call => try self.calls.append(self.allocator, stmt_id),
@@ -177,16 +220,13 @@ const Pass = struct {
             .ret,
             .crash,
             => {},
-        };
+        }
     }
 
     /// Give each statement that leads to a shared way out a copy of its own,
     /// except the first. Returns whether anything was copied.
-    fn splitSharedTails(self: *Pass, body: CFStmtId, walks: *BodyClone.AnalysisScratch) Allocator.Error!bool {
+    fn splitSharedTails(self: *Pass, body: CFStmtId, ways: SharedWays, walks: *BodyClone.AnalysisScratch) Allocator.Error!bool {
         const store = self.store;
-        // A switch's continuation is where its branches come together, which
-        // they reach on their own.
-        const order: BodyClone.EdgeOrder = .{ .switch_edges = .arms_only };
         self.entries.clearRetainingCapacity();
         self.shared.clearRetainingCapacity();
         {
@@ -194,7 +234,7 @@ const Pass = struct {
             defer reachable.deinit();
             while (try reachable.next()) |stmt_id| {
                 self.follows.clearRetainingCapacity();
-                try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, order);
+                try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, arrivals);
                 for (self.follows.items) |follower| {
                     const entry = try self.entries.getOrPut(follower);
                     entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
@@ -204,7 +244,12 @@ const Pass = struct {
         }
         self.entries.clearRetainingCapacity();
         for (self.shared.items) |shared| {
-            if (self.isWayOut(shared)) try self.entries.put(shared, 0);
+            const splits = switch (ways) {
+                .none => false,
+                .returns => self.isLoneReturn(shared),
+                .all => self.isWayOut(shared),
+            };
+            if (splits) try self.entries.put(shared, 0);
         }
         if (self.entries.count() == 0) return false;
 
@@ -214,7 +259,7 @@ const Pass = struct {
             defer reachable.deinit();
             while (try reachable.next()) |stmt_id| {
                 self.follows.clearRetainingCapacity();
-                try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, order);
+                try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, arrivals);
                 for (self.follows.items) |follower| {
                     if (!self.entries.contains(follower)) continue;
                     try self.before_shared.append(self.allocator, stmt_id);
@@ -225,7 +270,7 @@ const Pass = struct {
         for (self.before_shared.items) |stmt_id| {
             self.follows.clearRetainingCapacity();
             self.redirects.clearRetainingCapacity();
-            try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, order);
+            try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, arrivals);
             for (self.follows.items) |follower| {
                 const seen = self.entries.getPtr(follower) orelse continue;
                 seen.* += 1;
@@ -294,6 +339,14 @@ const Pass = struct {
             .crash,
             => return false,
         };
+    }
+
+    /// Whether `stmt` is a return, or a jump to a join that only returns.
+    fn isLoneReturn(self: *const Pass, stmt: CFStmtId) bool {
+        const content = self.store.getCFStmtImmediate(stmt).*;
+        if (content != .jump) return content == .ret;
+        const exit = self.exits.get(content.jump.target) orelse return false;
+        return exit.only_returns;
     }
 
     /// Whether the code from `start` only makes values on the way to a return,
@@ -407,6 +460,10 @@ const Pass = struct {
     }
 };
 
+/// The edges along which paths come to a statement. A switch's continuation is
+/// where its branches come together, which they reach on their own.
+const arrivals: BodyClone.EdgeOrder = .{ .switch_edges = .arms_only };
+
 /// Gives a copy of an exit its own version of every local the exit defines.
 const OwnLocals = struct {
     own: *const collections.DenseMap(LocalId, void),
@@ -449,7 +506,7 @@ test "each failure after passing on a built record returns on its own" {
         var program = try TestProgram.init();
         defer program.deinit();
         const caller = try sharedExit(&program, true, with_payload);
-        try run(std.testing.allocator, &program.store);
+        try run(std.testing.allocator, &program.store, &program.layouts);
         try std.testing.expectEqual(1, try program.count(caller, .jump));
         try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
         try std.testing.expectEqual(3, try program.count(caller, .ret));
@@ -462,7 +519,7 @@ test "failures keep a shared exit where nothing built was passed on" {
     var program = try TestProgram.init();
     defer program.deinit();
     const caller = try sharedExit(&program, false, false);
-    try run(std.testing.allocator, &program.store);
+    try run(std.testing.allocator, &program.store, &program.layouts);
     try std.testing.expectEqual(2, try program.count(caller, .jump));
     try std.testing.expectEqual(1, try program.count(caller, .assign_tag));
 }
@@ -482,7 +539,7 @@ test "an exit that runs an operation stays shared" {
     const matched = try program.match(called, try program.ret(called), try program.jump(0));
     const calls = try program.build(both, &.{ items, items }, try program.call(called, helper.proc, &.{ both, fails }, matched));
     const caller = try program.proc(&.{ items, fails }, try program.join(0, &.{}, exit, try program.branch(fails, try program.jump(0), calls)), helper.result);
-    try run(std.testing.allocator, &program.store);
+    try run(std.testing.allocator, &program.store, &program.layouts);
     try std.testing.expectEqual(2, try program.count(caller, .jump));
 }
 
@@ -520,7 +577,7 @@ const SharedWayOut = struct {
 
     fn finish(self: SharedWayOut, program: *TestProgram, start: CFStmtId) Allocator.Error!LIR.LirProcSpecId {
         const caller = try program.proc(&.{ self.items, self.fails }, start, self.helper.result);
-        try run(std.testing.allocator, &program.store);
+        try run(std.testing.allocator, &program.store, &program.layouts);
         return caller;
     }
 };
@@ -589,4 +646,30 @@ test "a switch whose branches shared a way out keeps its continuation" {
     const caller = try way.finish(&program, start);
     try std.testing.expectEqual(@as(?CFStmtId, failing), program.store.getCFStmt(start).switch_stmt.continuation);
     try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+}
+
+test "outcomes that come to one return each get their own" {
+    // `match call(items, fails) { Ok(x) => Ok(x), Err(_) => Err(..) }`, whose
+    // arms write one local and go on to one return, or to one jump to a return.
+    for ([_]bool{ false, true }) |jumps| for ([_]bool{ false, true }) |one_outcome| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const helper = try program.fallible(program.list);
+        const items = try program.local(program.list);
+        const fails = try program.local(.u64);
+        const result = if (one_outcome) try program.record(&.{program.list}) else helper.result;
+        const called = try program.local(helper.result);
+        const made = try program.local(result);
+        const changed = try program.local(program.list);
+        const returns = try program.ret(made);
+        const end = if (jumps) try program.jump(0) else returns;
+        const succeeded = if (one_outcome) try program.build(made, &.{changed}, end) else try program.tag(made, changed, end);
+        const failed = if (one_outcome) try program.build(made, &.{items}, end) else try program.tag(made, null, end);
+        const matched = try program.match(called, try program.payload(changed, called, succeeded), failed);
+        const calls = try program.call(called, helper.proc, &.{ items, fails }, matched);
+        const caller = try program.proc(&.{ items, fails }, if (jumps) try program.join(0, &.{}, returns, calls) else calls, result);
+        try run(std.testing.allocator, &program.store, &program.layouts);
+        const ends = try program.count(caller, if (jumps) .jump else .ret);
+        try std.testing.expectEqual(@as(usize, if (one_outcome) 1 else 2), ends);
+    };
 }
