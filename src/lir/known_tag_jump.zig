@@ -177,6 +177,7 @@ fn knownDiscriminant(known: *const collections.DenseMap(LocalId, KnownDef), defs
     }
 }
 
+/// Where `switch_stmt` goes when its condition is `discriminant`.
 pub fn selectedArmOf(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) CFStmtId {
     const branches = store.getCFSwitchBranches(switch_stmt.branches);
     for (0..branches.len) |index| {
