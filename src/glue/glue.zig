@@ -349,7 +349,6 @@ fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, 
     // 6. Construct List(Types) at the boundary's committed layout and call the generator.
     const glue_result = try runGenerator(gpa, stderr, generator, &runtime_env, collected_modules.items, provides_entries.items, &type_table);
     defer glue_result.deinit();
-    try writeHostEvents(stderr, &runtime_env);
 
     if (glue_result.err_msg) |err_msg| {
         stderr.print("Glue spec error: {s}\n", .{err_msg}) catch {};
@@ -697,7 +696,8 @@ const BuiltGluePlugin = struct {
 };
 
 /// Marshal the collected platform types across `generator`'s boundary, call
-/// it, and copy the files it returns: Roc results can borrow immutable bytes
+/// it, report its `dbg` and failed `expect` output and any crash to `stderr`,
+/// and copy the files it returns: Roc results can borrow immutable bytes
 /// from the generator's image, whereas the caller owns the extracted files.
 fn runGenerator(
     gpa: Allocator,
@@ -744,6 +744,8 @@ fn runGenerator(
     var glue_call: GlueCall = .{ .entry = generator.entry, .result = result_buf.ptr, .types = @ptrCast(&types_list) };
     _ = try crash_boundary.run(GlueCall, &glue_call, GlueCall.call);
 
+    // What the spec reported before it crashed is reported too.
+    try writeHostEvents(stderr, runtime_env);
     switch (runtime_env.crashState()) {
         .did_not_crash => {},
         .crashed => |message| {
@@ -1080,16 +1082,6 @@ fn targetPtrWidthBits(target_usize: base.target.TargetUsize) u8 {
     return @intCast(target_usize.size() * 8);
 }
 
-fn gluePluginOutputHash(executable_identity: [32]u8, stamp: GluePluginStampV1) [32]u8 {
-    var hasher = std.crypto.hash.Blake3.init(.{});
-    hashTaggedBytes(&hasher, "purpose", "roc-glue-plugin-object-v1");
-    hashTaggedBytes(&hasher, "executable-identity", &executable_identity);
-    hashTaggedBytes(&hasher, "stamp", std.mem.asBytes(&stamp));
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    return digest;
-}
-
 fn gluePluginStamp(
     executable_identity: [32]u8,
     specialization_strategy: base.SpecializationStrategy,
@@ -1105,13 +1097,6 @@ fn gluePluginStamp(
         .glue_platform_hash = compile.compiler_platforms.sourceHash(.glue),
         .artifact_input_hash = executable_identity,
     };
-}
-
-test "glue plugin output hash includes specialization strategy" {
-    const executable_identity: [32]u8 = @splat(0x5a);
-    const lss_hash = gluePluginOutputHash(executable_identity, gluePluginStamp(executable_identity, .lss));
-    const boxy_hash = gluePluginOutputHash(executable_identity, gluePluginStamp(executable_identity, .boxy));
-    try std.testing.expect(!std.mem.eql(u8, &lss_hash, &boxy_hash));
 }
 
 // A plugin's stamp is data outside its code, so a plugin built for another
@@ -5471,6 +5456,34 @@ test "Str.from_utf8 in a dev glue plugin accepts well-formed text and rejects il
     var expected: [9 * "ok ok err\n".len]u8 = undefined;
     for (0..9) |line| @memcpy(expected[line * "ok ok err\n".len ..][0.."ok ok err\n".len], "ok ok err\n");
     try std.testing.expectEqualStrings(&expected, result);
+}
+
+test "glue reports what a spec debugged before it crashed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(out_dir);
+
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+    var stdout = std.Io.Writer.Allocating.init(gpa);
+    defer stdout.deinit();
+    try std.testing.expectError(error.CompilationFailed, rocGlue(gpa, &stderr.writer, &stdout.writer, .{
+        .glue_spec = "test/glue-spec-errors/crash.roc",
+        .output_dir = out_dir,
+        .platform_path = "test/fx/platform/main.roc",
+        .report_config = reporting.ReportingConfig.initMarkdown(),
+        .opt = .dev,
+        .no_cache = true,
+    }, io));
+    try std.testing.expectEqualStrings(
+        "[dbg] \"before the crash\"\n" ++
+            "Error running glue spec: crashed with message: the spec crashed\n" ++
+            "Error: Compilation failed\n",
+        stderr.written(),
+    );
 }
 
 // A `File` names a file to create in the output directory, so a name that
