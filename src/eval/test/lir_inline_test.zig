@@ -157,6 +157,7 @@ const LowerModuleOptions = struct {
     promote_loop_appends: bool = true,
     prove_ranges: bool = false,
     list_in_place_map: bool = false,
+    scoped_gvn: bool = false,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     imports: []const helpers.ModuleSource = &.{},
 };
@@ -222,6 +223,7 @@ fn lowerModuleWithOptions(
             .promote_loop_appends = .{ .value = options.promote_loop_appends },
             .prove_ranges = options.prove_ranges,
             .list_in_place_map = options.list_in_place_map,
+            .scoped_gvn = options.scoped_gvn,
             .tag_reachability = options.tag_reachability,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
         },
@@ -7623,7 +7625,7 @@ fn branchJoinedRecordStateWorkerIsGeneric(shape: ProcShape) bool {
 fn expectRangeMapCollectUsesDirectListLoop(source: []const u8) TestError!void {
     const allocator = std.testing.allocator;
 
-    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .scoped_gvn = true });
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableIterCollectShape(allocator, &optimized.lowered, .specialized));
@@ -7634,6 +7636,8 @@ fn expectRangeMapCollectUsesDirectListLoop(source: []const u8) TestError!void {
     // length as its fill cursor: it reads the length on entry to each loop, and
     // at each site at the grow guard and after reserve to establish the new
     // fill limit. The known-length append bumps the cursor and keeps the limit.
+    // Scoped GVN deletes the lengths each loop's exit writes for a cursor
+    // nothing reads after the loop.
     try std.testing.expectEqual(@as(usize, 2 + 4 * 2), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_len_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_get_unsafe_count"));
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_with_capacity_count"));
