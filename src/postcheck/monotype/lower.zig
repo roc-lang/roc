@@ -3701,19 +3701,20 @@ fn isBareTagRowNode(graph: *InstGraph, node: NodeId) Allocator.Error!bool {
     };
 }
 
-/// Whether `request_row` lists every label of the closed `own_row` at the same
-/// payload arity: the labels alone, or those plus others. Null when it does
-/// not, or when either node is no bare tag row. Nothing is related here.
+/// Whether `request_row` lists every label of `own_row` at the same payload
+/// arity. `within_own` when the request's labels are all `own_row`'s, or are
+/// ones its open tail can take; `beyond_own` when `own_row` is closed and the
+/// request lists others. Null when the request lacks a label, or when either
+/// node is no bare tag row. Nothing is related here.
 fn requestRowInclusion(
     graph: *InstGraph,
     own_row: NodeId,
     request_row: NodeId,
-) Allocator.Error!?enum { same_labels, more_labels } {
+) Allocator.Error!?enum { within_own, beyond_own } {
     if (!(try isBareTagRowNode(graph, own_row)) or !(try isBareTagRowNode(graph, request_row))) return null;
     const own = (try graph.tagRowNodesOrNull(own_row)) orelse return null;
     const request = (try graph.tagRowNodesOrNull(request_row)) orelse return null;
     if (request.tags.len < own.tags.len) return null;
-    if (!try graph.tagRowIsClosed(own_row)) return null;
     // Both rows list their tags in label order.
     var request_tags = request.tags;
     for (own.tags) |own_tag| {
@@ -3721,7 +3722,8 @@ fn requestRowInclusion(
         if (request_tags.len == 0 or request_tags[0].payloads.len != own_tag.payloads.len) return null;
         request_tags = request_tags[1..];
     }
-    return if (request.tags.len == own.tags.len) .same_labels else .more_labels;
+    if (request.tags.len == own.tags.len) return .within_own;
+    return if (try graph.tagRowIsClosed(own_row)) .beyond_own else .within_own;
 }
 
 /// The row a result node presents for widening: a bare tag row itself; a
@@ -3748,7 +3750,7 @@ const ResultRowPairs = struct {
     const Pair = struct {
         key: Key,
         /// Whether the request's row here, or at a payload row under it, lists
-        /// more tags than the function's own.
+        /// tags the function's own closed row there does not.
         wider: bool = false,
         /// Whether the request's row includes the function's own, so payloads
         /// under it are paired.
@@ -3776,15 +3778,15 @@ const ResultRowPairs = struct {
         const request_result = (try resultRowNodeOrNull(graph, request_ret)) orelse return false;
         if (graph.sameClass(own_result, request_result)) return false;
         const result_key = keyOf(graph, own_result, request_result);
-        // Most results hold the function's own labels and no payload rows.
+        // Most results fit the function's own row and hold no payload rows.
         switch ((try requestRowInclusion(graph, own_result, request_result)) orelse return false) {
-            .same_labels => {
+            .within_own => {
                 var payloads = try PayloadIterator.init(graph, result_key);
                 while (payloads.next()) |payload| {
                     if (try payloadIsRowPair(graph, payload)) break;
                 } else return false;
             },
-            .more_labels => {},
+            .beyond_own => {},
         }
         try self.pairs.put(graph.allocator, result_key, .{ .key = result_key });
 
@@ -3795,7 +3797,7 @@ const ResultRowPairs = struct {
             const key = self.pairs.values()[index].key;
             const inclusion = (try requestRowInclusion(graph, key.own, key.request)) orelse continue;
             self.pairs.values()[index].includes = true;
-            if (inclusion == .more_labels) {
+            if (inclusion == .beyond_own) {
                 self.pairs.values()[index].wider = true;
                 try pending.append(graph.allocator, index);
             }
@@ -3822,9 +3824,10 @@ const ResultRowPairs = struct {
         return self.pairs.values()[0].wider;
     }
 
-    /// Relate every payload the wider rows share that is not itself wider. The
-    /// payloads are gathered first, since relating one can join classes that
-    /// name others.
+    /// Relate every component the wider rows share that is not itself wider:
+    /// each payload, and the tail of an own row that is open, which takes the
+    /// tags only the request lists. The components are gathered first, since
+    /// relating one can join classes that name others.
     fn relateSharedPayloads(self: *const ResultRowPairs, graph: *InstGraph) Allocator.Error!void {
         var shared: std.ArrayList(Key) = .empty;
         defer shared.deinit(graph.allocator);
@@ -3837,8 +3840,39 @@ const ResultRowPairs = struct {
                 }
                 try shared.append(graph.allocator, payload);
             }
+            if (!try graph.tagRowIsClosed(pair.key.own)) try shared.append(graph.allocator, try openTail(graph, pair.key));
         }
         for (shared.items) |payload| try relateRequestComponent(graph, payload.own, payload.request);
+    }
+
+    /// The tail of an open own row, and the request's row without the own
+    /// row's labels, which that tail stands for.
+    fn openTail(graph: *InstGraph, key: Key) Allocator.Error!Key {
+        const own = try tagRowHeadAndTail(graph, key.own);
+        const request = try tagRowHeadAndTail(graph, key.request);
+        if (own.tags.len == request.tags.len) return .{ .own = own.ext, .request = request.ext };
+        const rest = try graph.arena().alloc(InstTag, request.tags.len - own.tags.len);
+        var own_index: usize = 0;
+        var rest_index: usize = 0;
+        // Both rows list their tags in label order, and the request includes
+        // every label of the function's own.
+        for (request.tags) |tag| {
+            if (own_index < own.tags.len and own.tags[own_index].name == tag.name) {
+                own_index += 1;
+                continue;
+            }
+            rest[rest_index] = tag;
+            rest_index += 1;
+        }
+        return .{ .own = own.ext, .request = try graph.newNode(.{ .tag_union = .{ .tags = rest, .ext = request.ext } }) };
+    }
+
+    fn tagRowHeadAndTail(graph: *InstGraph, row: NodeId) Allocator.Error!@FieldType(InstNode, "tag_union") {
+        try graph.normalizeTagRow(row);
+        return switch (try graph.content(row)) {
+            .tag_union => |tag_union| tag_union,
+            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => Common.invariant("an open result row paired as wider held no tags"),
+        };
     }
 
     fn payloadIsRowPair(graph: *InstGraph, payload: Key) Allocator.Error!bool {
@@ -3882,8 +3916,8 @@ const ResultRowPairs = struct {
     };
 };
 
-/// Whether a request's result row is wider than a function's own closed one,
-/// at the row itself or at a payload row under it (design.md "Closed Result
+/// Whether a request's result row is wider than a function's own, at the row
+/// itself or at a payload row under it (design.md "Closed Result
 /// Rows At Template Boundaries"). Nothing is related here.
 fn requestResultIsWider(graph: *InstGraph, own_ret: NodeId, request_ret: NodeId) Allocator.Error!bool {
     var rows: ResultRowPairs = .{};
@@ -3907,7 +3941,7 @@ fn resultCanBeTagRow(view: ModuleView, checked_fn_root: checked.CheckedTypeId) b
 }
 
 /// The function node `own_fn` is requested at when `request_ret` is wider than
-/// its own closed result row: its own arguments, and the request's result. The
+/// its own result row: its own arguments, and the request's result. The
 /// two results stay two rows, because the function's own row can be a row its
 /// arguments or its body use elsewhere; every component they share outside the
 /// wider rows is related. Null, relating nothing, when the request's result is
