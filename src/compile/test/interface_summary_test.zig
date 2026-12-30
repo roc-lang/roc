@@ -346,17 +346,19 @@ test "interface summaries of local functions inside a recursive component replay
     try std.testing.expect(diagnostics.specialization.interface_summary_hits > 0);
 }
 
+// `measure` is generic, so its summary, which holds what `depth` relates at each
+// type it recurs at, is replayed for its second instantiation.
 test "interface summaries of an annotated local function recurring at another type replay like a fresh expansion" {
     var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
     try harness.expectInterfaceSummaryReplayFaithfulLirWithDiagnostics(
-        \\measure = |seed| {
+        \\measure = |seed, label| {
         \\    depth : a, U64 -> U64
         \\    depth = |_, left| if left == 0 seed else depth("again", left - 1)
-        \\    depth(1.U8, 2) + depth("text", 3) + depth([1.I64], 1)
+        \\    (depth(1.U8, 2) + depth("text", 3) + depth([1.I64], 1) + depth(label, 2), label)
         \\}
         \\main! = |args| {
-        \\    echo!(measure(args.len()).to_str())
-        \\    echo!(measure(4).to_str())
+        \\    echo!(measure(args.len(), "first").0.to_str())
+        \\    echo!(measure(4, 2.U8).0.to_str())
         \\    Ok({})
         \\}
     , &diagnostics);

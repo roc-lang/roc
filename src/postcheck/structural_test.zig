@@ -524,7 +524,7 @@ test "Monotype gates divergent relations and crash dispatches before type instan
     try expectNotContains(before_closed_arm, "plan.callable_ty");
     try expectNotContains(after_closed_arm, "plan.callable_ty");
     const closed_procedure_arm = sourceSliceBetween(crash_dispatch, ".procedure => {", ".intrinsic => {},");
-    try expectContains(closed_procedure_arm, "self.closedCallRepresentation(plan.callable_ty, true)");
+    try expectContains(closed_procedure_arm, "self.closedCallRepresentation(self.view, plan.callable_ty, true)");
     const crash_reason = sourceSliceBetween(
         lower_source,
         "fn dispatchCrashReason(",
