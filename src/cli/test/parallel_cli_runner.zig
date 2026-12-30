@@ -15065,6 +15065,7 @@ fn customBoxyTestOutcomes(io: std.Io, allocator: Allocator, env: *const CaseEnv,
         return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
     const cases = [_]struct { roc_file: []const u8, exit: ExitExpectation, contains: []const OutputNeedle }{
         .{ .roc_file = "test/cli/BoxyRowAtBool.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }} },
+        .{ .roc_file = "test/cli/BoxySealedRowInRowNode.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (18) tests passed" }} },
         .{ .roc_file = "test/cli/BoxyNominalBoxField.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }} },
         .{ .roc_file = "test/cli/BoxyLiteralThroughProcedureAlias.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }} },
         .{ .roc_file = "test/cli/BoxyRowAtBoolFails.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "Ran 2 tests" }, .{ .stream = .stderr, .text = "1 passed" }, .{ .stream = .stderr, .text = "1 failed" }, .{ .stream = .stderr, .text = "BoxyRowAtBoolFails.roc:17:1" } } },

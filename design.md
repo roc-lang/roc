@@ -18627,7 +18627,18 @@ tag union does.
 
 A call fills a row node with the type at its position of
 its actual function type (Bool, primitive or builtin nominal, as
-`[False, True]` for a tag union, whose tags the body builds by position). A
+`[False, True]` for a tag union, whose tags the body builds by position),
+with each row the worker sealed inside it at the worker's own tags
+(`Program.wholeValueAt`). A row node can hold a sealed row on the result's
+conversion reach (Sealed Result Rows): with `c : [Red, Blue]`, a function
+returning `One(c)` has the result `[One([Red, Blue, ..b]), ..a]`, whose outer
+row is a row node and whose inner row is sealed. A use at `[One([Red, Blue,
+Green])]` fills the node with `[One([Red, Blue])]`, the value the worker
+builds, and converts the result to its own type as it converts any sealed
+result. When such a use made the node a nominal type whose declaration holds
+the widened row, the worker's value is not one of that type's, so the node
+takes the tag union, and the use's conversion makes it the nominal type's
+value. A
 use through an exact procedure alias has one too: an alias has the type of
 its forwarded lookup, so the alias's type at the use is the procedure's
 there, whether the use is a call, a value, or a dispatch edge whose
