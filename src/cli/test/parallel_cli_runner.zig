@@ -2061,7 +2061,12 @@ const issue_15073_shared_error_rows_stdout =
     "method: Failed(\"h\")\n" ++
     "same row: NoContext\n";
 
+const issue_15303_recursive_method_errors_stdout = "Ok(1)\nOk(5)\nErr(Odd)\nErr(Odd)\nErr(Long)\n";
+
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 15303: a recursive unannotated method passes on its callees' errors (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_15303_recursive_method_errors.roc", .stdout_exact = issue_15303_recursive_method_errors_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15303: a recursive unannotated method passes on its callees' errors (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_15303_recursive_method_errors.roc", .stdout_exact = issue_15303_recursive_method_errors_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15303: a recursive unannotated method passes on its callees' errors (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_15303_recursive_method_errors.roc", .stdout_exact = issue_15303_recursive_method_errors_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
