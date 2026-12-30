@@ -5220,7 +5220,7 @@ pub const Store = struct {
         const merged_rank = Rank.min(other_word.rank, frozen_word.rank);
         if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
             return self.setDesc(family, other.desc_idx, .{
-                .content = try self.rowHoldingPartsOf(other.storage_var, frozen_root, merged_content.decode(self), merged_rank),
+                .content = try self.rowHoldingPartsOf(family, other.storage_var, frozen_root, merged_content.decode(self), merged_rank),
                 .rank = merged_rank,
                 .flags = merged,
             });
@@ -5230,8 +5230,8 @@ pub const Store = struct {
             // has decided.
             const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
             const frozen_func = self.resolveVar(frozen_root).desc.content.unwrapFunc() orelse unreachable; // `frozen_word.kind` is a function's
-            const args = try self.namedOwnParts(func.args, frozen_func.args, merged_rank);
-            const ret = try self.namedOwnPart(func.ret, frozen_func.ret, merged_rank);
+            const args = try self.namedOwnParts(family, func.args, frozen_func.args, merged_rank);
+            const ret = try self.namedOwnPart(family, func.ret, frozen_func.ret, merged_rank);
             const decided: types.Func = .{ .args = args, .ret = ret };
             return self.setDesc(family, other.desc_idx, .{
                 .content = .{
@@ -5247,7 +5247,7 @@ pub const Store = struct {
             });
         }
         const frozen_idx = if (b_frozen) b.desc_idx else a.desc_idx;
-        var row = if (own_parts) try self.rowNamingOwnParts(other, frozen_root, merged_rank) else self.descs.getRow(frozen_idx);
+        var row = if (own_parts) try self.rowNamingOwnParts(family, other, frozen_root, merged_rank) else self.descs.getRow(frozen_idx);
         row.word.setFlags(merged);
         row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
         row.word.rank = merged_rank;
@@ -5259,7 +5259,9 @@ pub const Store = struct {
     /// the class names it as the frozen class does (design.md "Type Alias
     /// Invariant"): where only `frozen_part` names an alias, the result is
     /// that alias over `own`, which keeps the marks that hold the two apart.
-    fn namedOwnPart(self: *Self, own: Var, frozen_part: Var, rank: Rank) Allocator.Error!Var {
+    /// The alias is created at `rank`, and `own` is lowered to it: ranks never
+    /// increase going deeper (design.md "Def Checking Order").
+    fn namedOwnPart(self: *Self, comptime family: WriteFamily, own: Var, frozen_part: Var, rank: Rank) Allocator.Error!Var {
         if (!self.aliasNamesWholeType(frozen_part)) return own;
         switch (self.kindOf(own)) {
             .alias, .flex, .rigid, .field_presence, .err => return own,
@@ -5275,25 +5277,29 @@ pub const Store = struct {
         try self.minted_alias_views.ensureUnusedCapacity(self.gpa, 1);
         const view = try self.register(.{ .content = .{ .alias = alias }, .rank = rank });
         self.minted_alias_views.appendAssumeCapacity(view);
+        const own_class = self.resolveVarWord(own);
+        if (rank != .generalized and @backingInt(own_class.word.rank) > @backingInt(rank)) {
+            try self.setDescRankWith(family, own_class.desc_idx, rank);
+        }
         return view;
     }
 
     /// `namedOwnPart` for each position of two ranges of the same length; the
     /// result is `own` itself when no part gains a name.
-    fn namedOwnParts(self: *Self, own: Var.SafeList.Range, frozen_parts: Var.SafeList.Range, rank: Rank) Allocator.Error!Var.SafeList.Range {
+    fn namedOwnParts(self: *Self, comptime family: WriteFamily, own: Var.SafeList.Range, frozen_parts: Var.SafeList.Range, rank: Rank) Allocator.Error!Var.SafeList.Range {
         std.debug.assert(own.len() == frozen_parts.len());
         for (self.sliceVars(own), self.sliceVars(frozen_parts)) |own_part, frozen_part| {
             if (self.kindOf(own_part) != .alias and self.aliasNamesWholeType(frozen_part)) break;
         } else return own;
         const vars = try self.gpa.dupe(Var, self.sliceVars(own));
         defer self.gpa.free(vars);
-        for (vars, 0..) |*part, index| part.* = try self.namedOwnPart(part.*, self.getVarAt(frozen_parts, @intCast(index)), rank);
+        for (vars, 0..) |*part, index| part.* = try self.namedOwnPart(family, part.*, self.getVarAt(frozen_parts, @intCast(index)), rank);
         return self.appendVars(vars);
     }
 
     /// The stored row of the unfrozen class `own`, naming its parts as the
     /// frozen class `frozen_root` of the same kind does.
-    fn rowNamingOwnParts(self: *Self, own: StorageRoot, frozen_root: Var, rank: Rank) Allocator.Error!Desc.Row {
+    fn rowNamingOwnParts(self: *Self, comptime family: WriteFamily, own: StorageRoot, frozen_root: Var, rank: Rank) Allocator.Error!Desc.Row {
         const row = self.descs.getRow(own.desc_idx);
         var content = self.resolveVar(own.storage_var).desc.content;
         const frozen_content = self.resolveVar(frozen_root).desc.content;
@@ -5308,7 +5314,7 @@ pub const Store = struct {
             .alias => |*alias| .{ &alias.vars.nonempty, frozen_content.alias.vars.nonempty },
             .flex, .rigid, .field_presence, .err => return row,
         };
-        const named = try self.namedOwnParts(parts.*, frozen_parts, rank);
+        const named = try self.namedOwnParts(family, parts.*, frozen_parts, rank);
         if (named.start == parts.start) return row;
         parts.* = named;
         return self.rowOfContent(content);
@@ -5417,7 +5423,7 @@ pub const Store = struct {
     /// says which field kinds and tag marks the two sides came to agree on,
     /// and `own`'s parts keep the marks that hold the two rows apart, named as
     /// the frozen row `frozen` names them.
-    fn rowHoldingPartsOf(self: *Self, own: Var, frozen: Var, merged: Content, rank: Rank) Allocator.Error!Content {
+    fn rowHoldingPartsOf(self: *Self, comptime family: WriteFamily, own: Var, frozen: Var, merged: Content, rank: Rank) Allocator.Error!Content {
         switch (merged.structure) {
             .record => |record| {
                 var fields: std.ArrayListUnmanaged(RecordField) = .empty;
@@ -5426,7 +5432,7 @@ pub const Store = struct {
                 try fields.ensureTotalCapacityPrecise(self.gpa, slice.len);
                 for (slice.items(.name), slice.items(.presence)) |name, presence| {
                     const type_var = if (self.rowFieldVar(own, name)) |own_part|
-                        if (self.rowFieldVar(frozen, name)) |frozen_part| try self.namedOwnPart(own_part, frozen_part, rank) else own_part
+                        if (self.rowFieldVar(frozen, name)) |frozen_part| try self.namedOwnPart(family, own_part, frozen_part, rank) else own_part
                     else
                         presence.typeVar();
                     fields.appendAssumeCapacity(.{ .name = name, .presence = switch (presence.decode()) {
@@ -5443,7 +5449,7 @@ pub const Store = struct {
                 try tags.ensureTotalCapacityPrecise(self.gpa, slice.len);
                 for (slice.items(.name), slice.items(.args), slice.items(.pattern_only)) |name, args, pattern_only| {
                     const held_args = if (self.rowTagArgs(own, name)) |own_args|
-                        if (self.rowTagArgs(frozen, name)) |frozen_args| try self.namedOwnParts(own_args, frozen_args, rank) else own_args
+                        if (self.rowTagArgs(frozen, name)) |frozen_args| try self.namedOwnParts(family, own_args, frozen_args, rank) else own_args
                     else
                         args;
                     tags.appendAssumeCapacity(.{ .name = name, .args = held_args, .pattern_only = pattern_only });

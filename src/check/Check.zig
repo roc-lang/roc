@@ -10571,8 +10571,8 @@ fn setPendingUnifyFreshRegions(self: *Self) Allocator.Error!void {
     const fresh_vars = self.unify_scratch.fresh_vars.items();
     if (fresh_vars.len == 0) return;
     const region = self.getRegionAt(region_var);
-    for (fresh_vars) |fresh_var| {
-        if (!self.var_regions.isCovered(fresh_var)) try self.setVarRegion(fresh_var, region);
+    for (fresh_vars) |created| {
+        if (!self.var_regions.isCovered(created.var_)) try self.setVarRegion(created.var_, region);
     }
 }
 
@@ -10593,14 +10593,15 @@ fn adoptUnifyScratch(self: *Self, env: *Env, actual: Var, owner: DeferredDispatc
     const fresh_vars = self.unify_scratch.fresh_vars.items();
     if (fresh_vars.len != 0) {
         const region = self.getRegionAt(actual);
-        for (fresh_vars) |fresh_var| {
-            // Set the rank
-            const fresh_rank = self.types.resolveVar(fresh_var).desc.rank;
-            try env.var_pool.addVarToRank(fresh_var, fresh_rank);
+        for (fresh_vars) |created| {
+            // The generalization of the rank the variable was created at
+            // visits it, whatever class this unification left it in: that
+            // class can be older while the variable's children are not.
+            try env.var_pool.addVarToRank(created.var_, created.rank);
 
             // Set the region, unless a link the unification ran already
             // set it (`setPendingUnifyFreshRegions`).
-            if (!self.var_regions.isCovered(fresh_var)) try self.setVarRegion(fresh_var, region);
+            if (!self.var_regions.isCovered(created.var_)) try self.setVarRegion(created.var_, region);
         }
     }
 

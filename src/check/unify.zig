@@ -31,8 +31,8 @@
 //! ```zig
 //! const result = unify(&types_store, &scratch, a_var, b_var);
 //! if (result == .unified) {
-//!     for (scratch.fresh_vars.items) |v| {
-//!         // handle fresh type variable `v`
+//!     for (scratch.fresh_vars.items()) |fresh| {
+//!         // handle fresh type variable `fresh.var_`, created at `fresh.rank`
 //!     }
 //! }
 //! ```
@@ -774,8 +774,13 @@ const Unifier = struct {
     fn takeAliasViews(self: *Self) std.mem.Allocator.Error!void {
         const views = &self.types_store.minted_alias_views;
         if (views.items.len == 0) return;
-        for (views.items) |view| _ = try self.scratch.fresh_vars.append(self.scratch.gpa, view);
+        for (views.items) |view| try self.noteFresh(view, self.types_store.rankOf(view));
         views.clearRetainingCapacity();
+    }
+
+    /// Hand a variable created at `rank` to the caller of `unify`.
+    fn noteFresh(self: *Self, var_: Var, rank: Rank) std.mem.Allocator.Error!void {
+        _ = try self.scratch.fresh_vars.append(self.scratch.gpa, .{ .var_ = var_, .rank = rank });
     }
 
     /// Create a new type variable *in this pool*
@@ -789,7 +794,7 @@ const Unifier = struct {
             .content = new_content,
             .rank = rank,
         });
-        _ = try self.scratch.fresh_vars.append(self.scratch.gpa, var_);
+        try self.noteFresh(var_, rank);
         return var_;
     }
 
@@ -2723,7 +2728,8 @@ const Unifier = struct {
         try self.scratch.fresh_vars.ensureUnusedCapacity(self.scratch.gpa, now - baseline);
         var fresh_int: u32 = baseline;
         while (fresh_int < now) : (fresh_int += 1) {
-            _ = self.scratch.fresh_vars.appendAssumeCapacity(@fromBackingInt(@intCast(fresh_int)));
+            const minted: Var = @fromBackingInt(@intCast(fresh_int));
+            _ = self.scratch.fresh_vars.appendAssumeCapacity(.{ .var_ = minted, .rank = self.types_store.rankOf(minted) });
         }
         try self.scratch.opened_applications.append(self.scratch.gpa, .{
             .minted_start = baseline,
@@ -3691,16 +3697,17 @@ const Unifier = struct {
                     if (owner) |whole| try self.recordAbsorbedRecordDefaults(whole, record.fields, record.ext);
                 }
                 try self.recordDeferredConstraintOn(tail_var, constraints);
+                const rank = Rank.min(vars.a.desc.rank, vars.b.desc.rank);
                 const rest = try self.types_store.register(.{
                     .content = .{ .flex = Flex.init() },
-                    .rank = Rank.min(vars.a.desc.rank, vars.b.desc.rank),
+                    .rank = rank,
                     .flags = .{
                         .uncommitted_record_tail = true,
                         .uncommitted_copy = tail.desc.flags.uncommitted_copy,
                         .record_pattern_tail = tail.desc.flags.record_pattern_tail,
                     },
                 });
-                _ = try self.scratch.fresh_vars.append(self.scratch.gpa, rest);
+                try self.noteFresh(rest, rank);
                 try self.merge(vars, .{ .structure = .{ .record = record } });
                 try self.unifyGuarded(record.ext, rest);
             },
@@ -6382,6 +6389,18 @@ const PureDemand = struct {
     next: u32 = 0,
 };
 
+/// A type variable a unification created, and the rank it was created at.
+/// The same unification can lower the variable, or merge it into an older
+/// class, while its children stay at the rank it was created at, so the
+/// generalization of that rank is the one that has to visit it (design.md
+/// "Def Checking Order").
+pub const FreshVar = struct {
+    var_: Var,
+    rank: Rank,
+
+    pub const SafeList = collections.SafeList(FreshVar);
+};
+
 /// The contents of a reported mismatch's root operands before poisoning.
 pub const RejectedRoots = struct {
     expected: Content,
@@ -6429,7 +6448,7 @@ pub const Scratch = struct {
     gpa: std.mem.Allocator,
 
     // used by caller of unify
-    fresh_vars: VarSafeList,
+    fresh_vars: FreshVar.SafeList,
 
     /// Linear, merge-local union of directed effect formulas.
     effect_dependency_seen: collections.DenseMap(Var, void),
@@ -6672,7 +6691,7 @@ pub const Scratch = struct {
         // Future optimization: profile real codebases to tune these values.
         return .{
             .gpa = gpa,
-            .fresh_vars = try VarSafeList.initCapacity(gpa, 8),
+            .fresh_vars = try FreshVar.SafeList.initCapacity(gpa, 8),
             .determined_literals = try VarSafeList.initCapacity(gpa, 2),
             .effect_dependency_seen = collections.DenseMap(Var, void).init(gpa),
             .unify_work_stack = try WorkFrame.SafeList.initCapacity(gpa, 32),
