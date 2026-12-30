@@ -28609,10 +28609,10 @@ either: each branch writes the result local and returns it, exactly as an early
 `return` does, so a by-memory result is never built in a join parameter and
 copied out again. Every such branch returns the same local, so the procedure's
 returns still name one local, as outcome restitution requires. A loop whose
-result is a struct is one of these forms too: its `break`s deliver through a
-value join around the loop (see "Loop Results"). The `break`s of any other loop
-all continue at the statement after the loop, so a join
-declared for one `break`'s value and another `break` may enter one LIR
+result is a struct holding a refcounted component is one of these forms too: its
+`break`s deliver through a value join around the loop (see "Loop Results"). The
+`break`s of any other loop all continue at the statement after the loop, so a
+join declared for one `break`'s value and another `break` may enter one LIR
 statement: LIR consumers treat such a statement as a merge of every edge into
 it, not as a body entered only through one join's jumps. These forms express
 shared control only; they do not choose layouts or ownership.
@@ -30675,26 +30675,30 @@ chain.
 ### Loop Results
 
 A loop is left by any number of `break`s, each building its own result. When
-the result's layout is a struct, direct LIR lowering delivers it like any other
-branching form's: one value join around the loop has the result as its
-parameter and the statement after the loop as its body, and every `break`
-initializes the parameter and jumps. Join scalarization then splits a result
-the continuation only takes apart into one parameter per field, each exit
-writing its fields directly, and unread join-parameter pruning removes the
-fields nothing reads together with the work only they needed. A field read by
-the continuation is moved out of the exit that built it, so no exit retains or
-releases a refcounted component just to pass it on.
+the result's layout is a struct that holds a refcounted component, direct LIR
+lowering delivers it like any other branching form's: one value join around the
+loop has the result as its parameter and the statement after the loop as its
+body, and every `break` initializes the parameter and jumps. Join scalarization
+then splits a result the continuation only takes apart into one parameter per
+field, each exit writing its fields directly, and unread join-parameter pruning
+removes the fields nothing reads together with the work only they needed. A
+field read by the continuation is moved out of the exit that built it, so no
+exit retains or releases a refcounted component just to pass it on.
 
-This is one rule for every loop: it applies whether the source took the result
-apart with a pattern, read its fields, or ignored some of them, and whether an
-exit builds the result in place or receives it from a call. An exit whose value
-is a runtime aggregate supplies its fields by reading them once. Strict work in
-an unread component is a statement of the exit like any other, so it runs in
-source order; only a definition with no effect is removed with its field.
+The rule applies whether the source took the result apart with a pattern, read
+its fields, or ignored some of them, and whether an exit builds the result in
+place or receives it from a call. An exit whose value is a runtime aggregate
+supplies its fields by reading them once. Strict work in an unread component is
+a statement of the exit like any other, so it runs in source order; only a
+definition with no effect is removed with its field.
 
-A result of any other layout has no components to split. Its `break`s write the
-result local and continue at the statement after the loop, and a loop no
-`break` leaves with a value declares no join.
+A result of any other layout has no reference count to move. Its `break`s write
+the result local and continue at the statement after the loop, so an optimizing
+backend may give each exit its own copy of the continuation, in which the values
+that exit fixed are constants and no value is copied to meet the other exits. A
+struct of scalars costs that backend nothing to build and take apart, and it
+drops a component nothing reads. A loop no `break` leaves with a value declares
+no join.
 
 ### Unread Join-Parameter Pruning
 

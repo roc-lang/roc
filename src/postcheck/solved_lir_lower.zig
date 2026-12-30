@@ -1263,7 +1263,7 @@ const Lowerer = struct {
         result_target: LIR.LocalId,
         result_ty: Type.TypeId,
         after_loop: LIR.CFStmtId,
-        /// How a `break` delivers an aggregate result (see `loopValueJoin`);
+        /// How a `break` delivers a refcounted aggregate result (see `loopValueJoin`);
         /// null when it writes `result_target` and continues at `after_loop`.
         done: ?ValueJoin,
         /// Some lowered `break` delivers a value through `done`.
@@ -7007,7 +7007,7 @@ const Lowerer = struct {
         active_param_count: usize = 0,
         loop_pushed: bool = false,
         /// How each `break` delivers the loop's result to `next`, when the
-        /// result is an aggregate and some `break` delivers one (see
+        /// result is a refcounted aggregate and some `break` delivers one (see
         /// `loopValueJoin`).
         done: ?ValueJoin = null,
         consumer_pushed: bool = false,
@@ -10195,16 +10195,17 @@ const Lowerer = struct {
         }
     }
 
-    /// The join a loop's exits deliver an aggregate result through. A loop is
-    /// left by any number of `break`s, each building its own result, so an
-    /// aggregate result is a join parameter like any other branching form's:
-    /// `scalarize_joins` splits one the continuation only takes apart, and
-    /// `prune_join_params` drops the components it never reads. Any other
-    /// result has no components, so each exit writes it and falls through to
-    /// the continuation.
+    /// The join a loop's exits deliver a refcounted aggregate result through.
+    /// A loop is left by any number of `break`s, each building its own result,
+    /// so such a result is a join parameter like any other branching form's:
+    /// `scalarize_joins` splits one the continuation only takes apart, so no
+    /// exit retains a component to pass it on, and `prune_join_params` drops
+    /// the components it never reads. Any other result has no reference count
+    /// to move, so each exit writes it and continues at the statement after
+    /// the loop, where the values that exit fixed are still known.
     fn loopValueJoin(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ?ValueJoin {
         const result_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
-        if (result_layout.tag != .struct_) return null;
+        if (result_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(result_layout)) return null;
         return self.valueJoinFor(next, target);
     }
 

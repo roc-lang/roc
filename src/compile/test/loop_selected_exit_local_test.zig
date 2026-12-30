@@ -114,6 +114,14 @@ test "a loop left by break hands every variable its continuation reads to it dir
 /// Lower `app_body` as `--opt=speed` does and require that the procedure
 /// containing `marker` neither builds a struct nor retains anything.
 fn expectDirectExits(marker: []const u8, app_body: []const u8) harness.LowerToLirHarnessError!void {
+    try inspectExitShape(marker, app_body);
+    try std.testing.expectEqual(@as(usize, 0), exit_shape.structs);
+    try std.testing.expectEqual(@as(usize, 0), exit_shape.increfs);
+}
+
+/// Lower `app_body` as `--opt=speed` does and record the shape of the
+/// procedure containing `marker` in `exit_shape`.
+fn inspectExitShape(marker: []const u8, app_body: []const u8) harness.LowerToLirHarnessError!void {
     exit_shape_marker = marker;
     try harness.expectLirInspectionWithOptions(
         app_body,
@@ -121,8 +129,6 @@ fn expectDirectExits(marker: []const u8, app_body: []const u8) harness.LowerToLi
         countExitShape,
     );
     try std.testing.expect(exit_shape.found);
-    try std.testing.expectEqual(@as(usize, 0), exit_shape.structs);
-    try std.testing.expectEqual(@as(usize, 0), exit_shape.increfs);
 }
 
 test "a fold's tuple result with a component bound and unread is delivered by field" {
@@ -176,8 +182,11 @@ test "a loop exit whose tuple comes from a function is delivered by field" {
     );
 }
 
-test "a loop result of scalars is delivered by field" {
-    try expectDirectExits("list_get_unsafe",
+// Both exits of `scan` build the same two scalars. There is no reference count
+// to move, so each exit builds its own result and continues after the loop,
+// rather than copying its variables to meet the other exit.
+test "each exit of a loop with a scalar result continues on its own" {
+    try inspectExitShape("list_get_unsafe",
         \\scan : List(U8), U64 -> U64
         \\scan = |bytes, start| {
         \\    var $i = start
@@ -199,6 +208,8 @@ test "a loop result of scalars is delivered by field" {
         \\    Ok({})
         \\}
     );
+    try std.testing.expectEqual(@as(usize, 2), exit_shape.structs);
+    try std.testing.expectEqual(@as(usize, 0), exit_shape.increfs);
 }
 
 test "a fused stream left by break delivers its loop's variables by field" {
