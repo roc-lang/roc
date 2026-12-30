@@ -139,6 +139,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_9709_test.zig"));
     std.testing.refAllDecls(@import("test/issue_9710_test.zig"));
     std.testing.refAllDecls(@import("test/issue_9711_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_9728_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10093_test.zig"));
     std.testing.refAllDecls(@import("test/generalization_nesting_limit_test.zig"));
     std.testing.refAllDecls(@import("test/repros_test.zig"));
@@ -239,6 +240,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
     std.testing.refAllDecls(@import("test/generic_derived_codec_forwarding_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
+    std.testing.refAllDecls(@import("test/derived_method_needs_test.zig"));
     std.testing.refAllDecls(@import("test/where_clause_erroneous_type_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12999_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12587_test.zig"));
@@ -265,6 +267,8 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/builtin_published_alias_test.zig"));
     std.testing.refAllDecls(@import("test/alias_of_nominal_test.zig"));
     std.testing.refAllDecls(@import("test/default_cycle_alias_test.zig"));
+    std.testing.refAllDecls(@import("test/defaulted_number_report_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14182_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12919_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12965_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12994_test.zig"));
@@ -305,6 +309,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_14330_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14176_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14556_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14357_test.zig"));
 
     // Cross-module monomorphization tests
     std.testing.refAllDecls(@import("test/cross_module_mono_test.zig"));

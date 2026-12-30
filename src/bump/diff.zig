@@ -7,7 +7,10 @@
 //!
 //! Item equality is byte-equality of canonical S-expressions (see
 //! `PackageApi`), so alpha-renaming of type variables is patch-level and any
-//! other signature difference—loosening or tightening alike—is major.
+//! other signature difference—loosening or tightening alike—is major. The
+//! two kinds of item whose changes can be proven harmless to consumers are
+//! minor when they are: non-exhaustive nominal types and derived methods
+//! (see `PackageApi.compareItems`).
 
 const std = @import("std");
 const base = @import("base");
@@ -233,22 +236,21 @@ fn diffModule(
                 new_i += 1;
             },
             .eq => {
-                const old_canonical = try old.itemCanonicalString(gpa, old_items[old_i]);
-                defer gpa.free(old_canonical);
-                const new_canonical = try new.itemCanonicalString(gpa, new_items[new_i]);
-                defer gpa.free(new_canonical);
-
-                if (!std.mem.eql(u8, old_canonical, new_canonical)) {
-                    const change_magnitude: Magnitude = if (try old.keepsNonExhaustiveTags(gpa, old_items[old_i], new, new_items[new_i])) .minor else .major;
+                const change_magnitude: ?Magnitude = switch (try old.compareItems(gpa, old_items[old_i], new, new_items[new_i])) {
+                    .none => null,
+                    .compatible => .minor,
+                    .breaking => .major,
+                };
+                if (change_magnitude) |item_magnitude| {
                     try changes.append(alloc, .{
-                        .magnitude = change_magnitude,
+                        .magnitude = item_magnitude,
                         .kind = .item_changed,
                         .module = module_name,
                         .path = try alloc.dupe(u8, new_items[new_i].path),
                         .old_rendered = try renderItem(gpa, alloc, old, old_items[old_i]),
                         .new_rendered = try renderItem(gpa, alloc, new, new_items[new_i]),
                     });
-                    magnitude = magnitude.combine(change_magnitude);
+                    magnitude = magnitude.combine(item_magnitude);
                 }
                 old_i += 1;
                 new_i += 1;
