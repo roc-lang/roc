@@ -171,22 +171,41 @@ const Node = struct {
     /// Hold `shape`, which this node does not. `shape_count` is how many
     /// shapes there are.
     fn add(self: *Node, arena: Allocator, shape: ShapeId, shape_count: usize) Allocator.Error!void {
-        try self.shapes.append(arena, shape);
         const count = self.shapes.items.len;
-        if (count <= few_shapes) return;
-        const bit = @backingInt(shape);
-        if (bit / 64 >= self.members.len) {
-            const members = try arena.alloc(u64, shape_count / 64 * 3 / 2 + 1);
+        if (count >= few_shapes) try self.countMembers(arena, shape_count);
+        try self.shapes.append(arena, shape);
+        if (count >= few_shapes) self.members[@backingInt(shape) / 64] |= @as(u64, 1) << @intCast(@backingInt(shape) % 64);
+    }
+
+    /// Hold everything `from`, which has `members`, holds.
+    fn addAll(self: *Node, arena: Allocator, from: *const Node, shape_count: usize) Allocator.Error!void {
+        try self.countMembers(arena, shape_count);
+        // Either may have room for shapes there are not yet.
+        const words = @min(from.members.len, self.members.len);
+        for (from.members[0..words], 0..) |word, index| {
+            var added = word & ~self.members[index];
+            self.members[index] |= added;
+            while (added != 0) : (added &= added - 1) {
+                try self.shapes.append(arena, @fromBackingInt(@intCast(index * 64 + @ctz(added))));
+            }
+        }
+    }
+
+    /// Give `members` a bit for each of `shape_count` shapes.
+    fn countMembers(self: *Node, arena: Allocator, shape_count: usize) Allocator.Error!void {
+        const needed = shape_count / 64 + 1;
+        if (self.members.len >= needed) {
+            if (self.shapes.items.len > few_shapes) return;
+        } else {
+            const members = try arena.alloc(u64, needed + needed / 2);
             @memcpy(members[0..self.members.len], self.members);
             @memset(members[self.members.len..], 0);
             arena.free(self.members);
             self.members = members;
         }
-        if (count > few_shapes + 1) {
-            self.members[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
-        } else for (self.shapes.items) |held| {
+        if (self.shapes.items.len <= few_shapes) for (self.shapes.items) |held| {
             self.members[@backingInt(held) / 64] |= @as(u64, 1) << @intCast(@backingInt(held) % 64);
-        }
+        };
     }
 };
 
@@ -475,6 +494,18 @@ const Solver = struct {
     fn passOn(self: *Solver, node: NodeId, target: NodeId, start: u32, end: u32) Allocator.Error!void {
         const to = self.find(target);
         if (to == node) return;
+        const from = &self.nodes.items[@backingInt(node)];
+        if (end - start > from.members.len and from.shapes.items.len > Node.few_shapes) {
+            // Looking at every shape there is, a word of them at a time, is
+            // less work. `to` holds the ones outside `start..end` already, or
+            // is about to.
+            self.passed_on += from.members.len;
+            const entry = &self.nodes.items[@backingInt(to)];
+            const settled = entry.applied == entry.shapes.items.len;
+            try entry.addAll(self.arena, from, self.shapes.items.len);
+            if (settled and entry.applied != entry.shapes.items.len) try self.pending.append(self.arena, to);
+            return;
+        }
         self.passed_on += end - start;
         for (start..end) |index| try self.hold(to, self.nodes.items[@backingInt(node)].shapes.items[index]);
     }

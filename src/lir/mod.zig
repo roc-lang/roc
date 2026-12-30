@@ -52,6 +52,7 @@ pub const RangeProve = @import("range_prove.zig");
 pub const BranchExpectation = @import("branch_expectation.zig");
 /// Switch branch pruning from explicit possible-tag analysis.
 pub const TagReachability = @import("tag_reachability.zig");
+/// Dropping the bodies of `.boxy` function values no call can reach.
 pub const UncalledCallables = @import("uncalled_callables.zig");
 /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
 pub const ScopedGvn = @import("scoped_gvn.zig");
