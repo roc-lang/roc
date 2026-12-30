@@ -5301,25 +5301,31 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
     }
 }
 
-/// A borrow of a component of an owned lender (an item of a list, the
-/// payload of a box) keeps the lender live, and so shared, across every
-/// statement up to the borrow's last read. When the lender's unit is
-/// consumed at an operand that may check its count at runtime and only such
-/// borrows are read afterwards, the borrow forces the check down its copy
-/// path. Each such borrow is demanded: it retains its component, which
-/// leaves the lender's own count untouched, and the lender's unit reaches
-/// the check unshared. A borrow is detachable when the link of its lender
-/// chain nearest the lender is a component borrow; a member of the lender's
-/// place that is not (the lender, a pure alias of it, a slice sharing its
-/// allocation, a borrow from a call, a borrow merging several lenders), or a
-/// borrow with the lender among its further anchors, pins the lender, and
+/// A borrow keeps its owned lender live, and so shared, across every
+/// statement up to the borrow's last read. When the lender's unit is consumed
+/// at an operand that may check its count at runtime and only detachable
+/// borrows are read afterwards, those borrows force the check down its copy
+/// path. Two kinds of borrow are detachable:
+///
+/// - one read through a component of the lender (an item of a list, the
+///   payload of a box): demanded, the component is retained, which leaves the
+///   lender's own count untouched;
+/// - one read through a borrowed join parameter: demanded, the parameter owns
+///   what each path into its join writes, so a path that wrote another value
+///   leaves the lender unshared. A path that wrote the lender's value retains
+///   it at the write in place of the retain the consume would need, and a path
+///   that wrote another live value retains that one instead, so no path to the
+///   consume pays more retains than the borrow costs it.
+///
+/// Any other member of the lender's place (the lender, a pure alias of it, a
+/// slice sharing its allocation, a borrow from a call) pins the lender, and
 /// when one is read after the check nothing is demanded, since the check
 /// copies either way.
 /// Demands only flip false to true and every demanded local leaves its
 /// lender's place, so the demands are settled to a fixpoint. Returns whether
 /// any was demanded.
 fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
-    if (solver.component_borrow.count() == 0) return false;
+    if (solver.component_borrow.count() == 0 and solver.join_param.count() == 0) return false;
     const allocator = solver.allocator;
     var sites = std.ArrayList(CheckedConsume).empty;
     defer sites.deinit(allocator);
@@ -5354,13 +5360,19 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
     defer demanded.deinit(allocator);
     var any = false;
     while (true) {
-        // Only a lender some borrowed component is anchored on can have a
-        // detachable member; a site whose alias chain reaches none is
-        // skipped without building the places.
+        // Only a lender some borrowed component or join parameter is
+        // anchored on can have a detachable member; a site whose alias chain
+        // reaches none is skipped without building the places.
         anchors.unsetAll();
         var components = solver.component_borrow.iterator(.{});
         while (components.next()) |component| {
             if (binding.borrowed.isSet(component) and !solver.demand[component]) anchors.set(binding.leader[component]);
+        }
+        var merges = solver.join_param.iterator(.{});
+        while (merges.next()) |merge| {
+            if (!detachableMerge(solver, binding, @intCast(merge))) continue;
+            anchors.set(binding.leader[merge]);
+            for (binding.extrasOf(@intCast(merge))) |anchor| anchors.set(anchor);
         }
         var candidate = false;
         for (sites.items) |site| {
@@ -5392,13 +5404,19 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
                 try pinned_members.append(allocator, lender);
                 for (places.row(lender)) |member| {
                     if (member == lender) continue;
-                    if (detachRoot(solver, member, lender)) |root| {
+                    if (detachRoot(solver, binding, member, lender)) |root| {
                         try detachable.append(allocator, .{ .root = root, .member = member });
                     } else {
                         try pinned_members.append(allocator, member);
                     }
                 }
-                try pinned_members.appendSlice(allocator, further.row(lender));
+                for (further.row(lender)) |member| {
+                    if (detachRoot(solver, binding, member, lender)) |root| {
+                        try detachable.append(allocator, .{ .root = root, .member = member });
+                    } else {
+                        try pinned_members.append(allocator, member);
+                    }
+                }
                 lender = solver.alias_source[lender].get() orelse break;
                 if (binding.borrowed.isSet(lender)) break;
             }
@@ -5414,8 +5432,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
                 if (solver.demand[entry.root]) continue;
                 const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(entry.member)));
                 if (!try order.?.usesAfter(@backingInt(site.stmt), local)) continue;
-                solver.demand[entry.root] = true;
-                try demanded.append(allocator, entry.root);
+                try demandDetached(solver, binding, entry.root, &demanded);
             }
         }
         if (demanded.items.len == 0) return any;
@@ -5486,16 +5503,16 @@ fn anchoredAlongChain(solver: *const Solver, binding: *const BindingResult, anch
     return false;
 }
 
-/// The link of `member`'s lender chain nearest `lender` that is a
-/// detachable component borrow, or null when the chain has none or merges
-/// several lenders (a borrowed join parameter or a several-lender call
-/// result) before reaching `lender`, since such a borrow reads more than one
-/// component.
-fn detachRoot(solver: *const Solver, member: u32, lender: u32) ?u32 {
+/// The link of `member`'s lender chain that a demand can detach from
+/// `lender`: the borrowed join parameter the chain reads through first, or,
+/// when it reads through none, the component borrow nearest `lender`. Null
+/// when the chain has neither, or reads a call result that borrows from
+/// several lenders.
+fn detachRoot(solver: *const Solver, binding: *const BindingResult, member: u32, lender: u32) ?u32 {
     var root: ?u32 = null;
     var cursor = member;
     while (cursor != lender) {
-        if (solver.join_param.isSet(cursor)) return null;
+        if (solver.join_param.isSet(cursor)) return if (detachableMerge(solver, binding, cursor)) cursor else null;
         if (solver.component_borrow.isSet(cursor) and !isDynamicView(solver, cursor)) root = cursor;
         cursor = switch (solver.defs[cursor]) {
             .borrow_capable => |source| source,
@@ -5504,6 +5521,53 @@ fn detachRoot(solver: *const Solver, member: u32, lender: u32) ?u32 {
         };
     }
     return root;
+}
+
+/// Whether a demand can make the borrowed `local` own what it holds because
+/// it is a join parameter: each path into its join then retains only the
+/// lender whose value it writes.
+fn detachableMerge(solver: *const Solver, binding: *const BindingResult, local: u32) bool {
+    return solver.join_param.isSet(local) and binding.borrowed.isSet(local) and
+        !solver.demand[local] and !paramIsBorrowed(solver, local) and !isDynamicView(solver, local);
+}
+
+/// Demands the detachable borrow `root`. A component retains itself. A join
+/// parameter takes the unit of each value written into it, so the demand
+/// passes to the join parameters, single-unit aggregates and pure aliases
+/// those values borrow through, and stops at an owned lender, which gives its
+/// unit up or is retained where it is written, and at a parameter its
+/// signature borrows and every other borrow, which is retained there.
+fn demandDetached(solver: *Solver, binding: *const BindingResult, root: u32, demanded: *std.ArrayList(u32)) Allocator.Error!void {
+    const allocator = solver.allocator;
+    const first = demanded.items.len;
+    solver.demand[root] = true;
+    try demanded.append(allocator, root);
+    if (!solver.join_param.isSet(root)) return;
+    var sources = std.ArrayList(u32).empty;
+    defer sources.deinit(allocator);
+    var next = first;
+    while (next < demanded.items.len) : (next += 1) {
+        const holder = demanded.items[next];
+        if (!binding.borrowed.isSet(holder)) continue;
+        try appendDefSources(solver, holder, &sources);
+        while (sources.pop()) |source| {
+            if (solver.demand[source] or paramIsBorrowed(solver, source)) continue;
+            if (binding.borrowed.isSet(source) and !holdsSourceUnit(solver, source)) continue;
+            solver.demand[source] = true;
+            try demanded.append(allocator, source);
+        }
+    }
+}
+
+/// Whether `local` holds the unit of what it is defined from: a join
+/// parameter, a pure same-value alias, or a single-unit aggregate.
+fn holdsSourceUnit(solver: *const Solver, local: u32) bool {
+    if (solver.join_param.isSet(local) or solver.alias_source[local] != .none) return true;
+    const stmt = solver.def_stmt[local].get() orelse return false;
+    return switch (solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*) {
+        .assign_struct, .assign_tag => true,
+        else => false,
+    };
 }
 
 fn flipParamIfRequired(solver: *Solver, local_index: u32, work: *std.ArrayList(u32)) SolveError!void {
@@ -10080,6 +10144,64 @@ test "binding: a parameter two separate loops share owns the lists either loop's
             try listLoop(&f, flag, state, rebinds[1], 1, list),
         );
         try std.testing.expectEqual(!rebinds[0] and !rebinds[1], try solvesBorrowed(&f, flag, list, body, state));
+    }
+}
+
+/// Solves a procedure that chooses, by a flag, between a list it made and its
+/// parameter, each inside `depth` nested one-field aggregates, then reverses
+/// the list it made and reads the choice. `rereads` also reads the reversed
+/// list's operand after the reversal. Returns whether the choice borrows.
+fn choiceBorrowsAcrossMutation(depth: usize, rereads: bool) (SolveError || error{TestUnexpectedResult})!bool {
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const flag = try f.local(.u64);
+    const param = try f.local(f.list);
+    const made = try f.local(f.list);
+    const reversed = try f.local(f.list);
+    const wrapper = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+    const choice = try f.local(wrapper);
+    const join_id: LIR.JoinPointId = @fromBackingInt(0);
+
+    var body = try f.ret(flag);
+    if (rereads) body = try f.store.addCFStmt(.{ .expect = .{ .condition = made, .next = body } }, .test_fixture);
+    body = try f.store.addCFStmt(.{ .expect = .{ .condition = choice, .next = body } }, .test_fixture);
+    body = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = reversed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reverse.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{made}),
+        .next = body,
+    } }, .test_fixture);
+
+    var edges: [2]LIR.CFStmtId = undefined;
+    for (&edges, [_]LIR.LocalId{ made, param }) |*edge, list| {
+        edge.* = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        var target = choice;
+        for (0..depth) |level| {
+            const field = if (level + 1 == depth) list else try f.local(wrapper);
+            edge.* = try f.store.addCFStmt(.{ .assign_struct = .{
+                .target = target,
+                .fields = try f.store.addLocalSpan(&.{field}),
+                .next = edge.*,
+            } }, .test_fixture);
+            target = field;
+        }
+    }
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{choice}),
+        .body = body,
+        .remainder = try listSwitch(&f, flag, edges[0], edges[1]),
+    } }, .test_fixture);
+    const start = try f.store.addCFStmt(.{ .assign_list = .{ .target = made, .elems = LIR.LocalSpan.empty(), .next = join } }, .test_fixture);
+    return solvesBorrowed(&f, flag, param, start, choice);
+}
+
+test "binding: a choice held across an in-place mutation of one of its lists owns what it holds" {
+    for (1..4) |depth| {
+        try std.testing.expect(!try choiceBorrowsAcrossMutation(depth, false));
+        // The list is shared at the reversal whatever the choice does.
+        try std.testing.expect(try choiceBorrowsAcrossMutation(depth, true));
     }
 }
 

@@ -31878,17 +31878,26 @@ generates constraints per statement:
   records), so a call into another unit is weighed exactly as a call into
   this one. At a checked consume of an owned local, the lender's place is the
   local and the owned locals its pure alias chain leads back to, with every
-  member anchored on them. A member is detachable when the link of its
+  member anchored on them, further anchors included. A member is detachable
+  when it reads through a borrowed join parameter, or when the link of its
   lender chain nearest the lender is a component borrow; every other member
   (the lender, a pure alias of it, a slice sharing its allocation, a borrow
-  from a call's borrowed return, a dynamic view, a borrow merging several
-  lenders, a borrow with the lender among its further anchors) pins the
-  lender. When no
+  from a call's borrowed return, a dynamic view) pins the lender. When no
   pinning member is read after the consume, each detachable link with a
-  member read after it is demanded: the component pays one retain and one
+  member read after it is demanded: a component pays one retain and one
   release in place of the lender's, and the lender's unit reaches the check
   unshared, so the mutation happens in place instead of copying the whole
-  allocation. When a pinning member is read after the consume, the check sees
+  allocation. A demanded join parameter owns what each path into its join
+  writes, and the demand passes to the join parameters, single-unit
+  aggregates and pure aliases those values are read through, stopping at an
+  owned lender and at a parameter its signature borrows. So in
+  `kept = if c Kept({ old: xs }) else Nothing` followed by an append to `xs`
+  and a `match kept`, only the `Kept` path retains `xs`, and the append copies
+  on that path alone. A closure chosen by an `if` and called with an argument
+  that updates a list one of its variants captures has the same shape. No path
+  to the consume pays more retains than the borrow would cost it: the borrow
+  retains the lender at the consume on every path, where the owned parameter
+  retains at most the one value the path wrote. When a pinning member is read after the consume, the check sees
   a shared allocation whatever the borrows do, and nothing is demanded. A
   demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
