@@ -9864,8 +9864,12 @@ pub const Builder = struct {
             .structural => |structural| return .some(try self.convert(structural.callable_ty)),
             .constraint => |constraint| {
                 // A literal chain enters no scope its literal's type is
-                // independent of.
-                if (!self.chainHoldsScope(constraint.index.depth)) return .none;
+                // independent of. Which scopes it entered depends on where
+                // the evidence is read.
+                if (!self.chainHoldsScope(constraint.index.depth)) {
+                    self.alias_scopes.noteRead(.worker);
+                    return .none;
+                }
                 if (self.enteredScope(constraint.index.depth) == null and self.currentWorker().key == .codec) {
                     const ref_index = self.checkedEvidenceRefIndex(evidence) orelse return .none;
                     const slot = Codec.codecDictSlot(self.program, self.currentWorker().key.codec, ref_index) orelse return .none;
