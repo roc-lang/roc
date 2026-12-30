@@ -3264,6 +3264,75 @@ test "capture graph propagates recursive captures with a worklist" {
     try std.testing.expectEqual(@as(usize, 1), program.captureOperandSpan(finalized_second.captures).len);
 }
 
+/// Bytes `run` requests to lift one top-level definition whose body is a
+/// tuple of `items` expressions: direct calls to another top-level definition
+/// when `calls` is set, unit values otherwise.
+fn topLevelBodyLiftBytes(items: usize, calls: bool) (Common.LowerError || error{TestExpectedEqual})!usize {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counting.allocator();
+    var mono = Mono.Program.init(allocator);
+    var mono_owned = true;
+    defer if (mono_owned) mono.deinit();
+
+    const ty = try mono.types.add(.zst);
+    const fn_ty = try mono.types.add(.{ .func = .{ .args = .empty(), .ret = ty } });
+    const callee = try mono.addFn(.{
+        .fn_def = .{ .local_template = .{
+            .proc_base = @fromBackingInt(@intCast(0)),
+            .template = @fromBackingInt(@intCast(0)),
+        } },
+        .source_fn_ty = @fromBackingInt(@intCast(0)),
+        .source_fn_key = .{},
+        .mono_fn_ty = fn_ty,
+    });
+    _ = try mono.addDef(.{
+        .symbol = @fromBackingInt(@intCast(1)),
+        .fn_id = .some(callee),
+        .decl_loc = base.SourceLoc.none,
+        .args = .empty(),
+        .body = .{ .roc = try mono.addExpr(.{ .ty = ty, .data = .unit }) },
+        .ret = ty,
+    });
+
+    const values = try std.testing.allocator.alloc(Mono.ExprId, items);
+    defer std.testing.allocator.free(values);
+    for (values) |*value| value.* = try mono.addExpr(.{ .ty = ty, .data = if (calls) .{ .call_proc = .{
+        .callee = .{ .func = .{ .local = callee } },
+        .args = .empty(),
+    } } else .unit });
+    _ = try mono.addDef(.{
+        .symbol = @fromBackingInt(@intCast(2)),
+        .decl_loc = base.SourceLoc.none,
+        .args = .empty(),
+        .body = .{ .roc = try mono.addExpr(.{ .ty = ty, .data = .{ .tuple = try mono.addExprSpan(values) } }) },
+        .ret = ty,
+    });
+    mono.next_symbol = 3;
+    mono.freeze();
+
+    const before = counting.allocated_bytes;
+    mono_owned = false; // run consumes the program on success and failure.
+    var lifted = try run(allocator, mono);
+    defer lifted.deinit();
+    try std.testing.expectEqual(@as(usize, 2), lifted.fnCount());
+    return counting.allocated_bytes - before;
+}
+
+// Regression test for https://github.com/roc-lang/roc/issues/13183. A
+// top-level definition has no captures, so a direct call to one carries none
+// and lifting records nothing for it: a body of such calls takes no more
+// memory to lift than a body of as many unit values.
+test "issue 13183: lifting records no capture edge for a call to a top-level definition" {
+    const items = 4096;
+    const units = try topLevelBodyLiftBytes(items, false);
+    const calls = try topLevelBodyLiftBytes(items, true);
+    // Allow a byte per call for bookkeeping that is not a record per call.
+    if (calls > units + items) {
+        std.debug.print("lifting {d} unit values requested {d} bytes, and {d} direct calls {d}\n", .{ items, units, items, calls });
+        return error.TopLevelCallsRecordedInCaptureGraph;
+    }
+}
+
 /// The capture slots of `fn_id`, as `(local, CaptureId)` pairs in slot order.
 fn testCaptureSlots(allocator: Allocator, program: *const Ast.Program, fn_id: Ast.FnId) Allocator.Error![]struct { Ast.LocalId, checked.CaptureId } {
     const slots = program.typedLocalSpan(program.getFn(fn_id).captures);
