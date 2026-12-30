@@ -2366,7 +2366,7 @@ const CaptureDependencyGraph = struct {
         for (self.edges.items, 0..) |edge, raw| {
             for (edge.supplies.items) |supply| {
                 if (!self.states[@backingInt(edge.target)].by_id.contains(supply.id)) {
-                    try dropped.append(self.allocator, .{ .owner = edge.owner, .value = supply.value });
+                    try dropped.append(self.backing_allocator, .{ .owner = edge.owner, .value = supply.value });
                 }
             }
             const edge_id: CaptureEdgeId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));

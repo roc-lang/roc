@@ -21356,3 +21356,69 @@ test "moving a body that drops its only reference to a recursive pair unreaches 
 test "moving a body that keeps its reference to a recursive pair keeps the pair reached" {
     try movedBodyReachForTest(true);
 }
+
+test "a capture operand its callee no longer declares takes its procedure uses with it" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const unit_ty = try program.types.add(.zst);
+    const slot = try program.addLocal(@fromBackingInt(@intCast(10)), unit_ty);
+    const capture_id = program.ensureLiftCaptureId(slot);
+    var fns: [3]Ast.FnId = undefined;
+    for (&fns, 0..) |*fn_id, index| {
+        fn_id.* = try program.addFn(.{
+            .shapes = program.finishFnShapes(.{}),
+            .symbol = @fromBackingInt(@intCast(1 + index)),
+            .args = Ast.Span(Ast.TypedLocal).empty(),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = try program.addExpr(.{ .ty = unit_ty, .data = .unit }) },
+            .ret = unit_ty,
+        });
+    }
+    // `closure` declares a capture its body no longer reads, and `root`
+    // supplies it by calling `supplier`.
+    const root, const closure, const supplier = fns;
+    var closure_fn = program.getFn(closure);
+    closure_fn.captures = try program.addTypedLocalSpan(&.{.{ .local = slot, .ty = unit_ty }});
+    program.setFn(closure, closure_fn);
+    const supplied = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = supplier },
+        .args = Ast.Span(Ast.ExprId).empty(),
+    } } });
+    var root_fn = program.getFn(root);
+    root_fn.body = .{ .roc = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = closure },
+        .args = Ast.Span(Ast.ExprId).empty(),
+        .captures = try program.addCaptureOperandSpan(&.{.{ .id = capture_id, .value = supplied }}),
+    } } }) };
+    program.setFn(root, root_fn);
+    try program.addRoot(.{
+        .fn_id = root,
+        .request = .{
+            .order = 0,
+            .module_idx = 0,
+            .kind = .dev_expr,
+            .source = undefined, // Use counting never reads a root's checked source.
+            .checked_type = undefined, // Use counting never reads a root's checked type.
+            .abi = .roc,
+            .exposure = .private,
+        },
+        .owner = .first,
+    });
+
+    var usage = try ProgramProcedureUsage.collect(allocator, &program);
+    defer usage.deinit();
+    try std.testing.expectEqual(@as(usize, 1), usage.use(&program, supplier).external_calls);
+
+    var dropped: std.ArrayList(Lift.DroppedOperand) = .empty;
+    defer dropped.deinit(allocator);
+    try Lift.recomputeCapturesNotingDropped(allocator, &program, &dropped);
+    try std.testing.expectEqual(@as(usize, 1), dropped.items.len);
+    try usage.removeOperands(&program, dropped.items);
+    try usage.verifyFresh(&program);
+
+    try std.testing.expectEqual(@as(usize, 0), usage.use(&program, supplier).external_calls);
+    try std.testing.expect(!usage.reached.isSet(@backingInt(supplier)));
+    try std.testing.expect(usage.reached.isSet(@backingInt(closure)));
+}
