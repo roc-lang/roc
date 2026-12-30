@@ -1264,6 +1264,9 @@ const Lowerer = struct {
         result_ty: Type.TypeId,
         /// Where a `break` delivers the loop's result.
         done: ValueJoin,
+        /// Whether a `break` of this loop has been lowered. Nothing reaches
+        /// what follows a loop that has none.
+        has_break: bool = false,
     };
 
     const PayloadCondition = struct {
@@ -7946,6 +7949,7 @@ const Lowerer = struct {
             } } },
             .break_ => |value| blk: {
                 const loop = self.currentLoop();
+                self.loop_stack.items[self.loop_stack.items.len - 1].has_break = true;
                 const expr = value orelse break :blk .{ .ret = try self.assignZst(where, loop.result_target, try self.valueArrival(where, loop.done, loop.result_target)) };
                 break :blk .{ .tail = try self.valueDeliveryTask(where, loop.result_target, expr, loop.result_ty, loop.done) };
             },
@@ -10263,7 +10267,11 @@ const Lowerer = struct {
                 const done = task.done;
                 const target = task.target;
                 const next = task.next;
+                // A loop without a `break` never ends, so a join around what
+                // follows it would hold only code that nothing reaches.
+                const has_break = self.currentLoop().has_break;
                 self.leaveLoop(task);
+                if (!has_break) return .{ .ret = stmt };
                 return .{ .ret = try self.declareValueJoin(where, done, target, next, stmt) };
             },
         }
