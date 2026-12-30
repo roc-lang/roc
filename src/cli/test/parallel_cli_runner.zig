@@ -2043,7 +2043,30 @@ const issue_13911_shared_closures_in_nominal_stdout =
     "second at 1: [True, False, False]\n" ++
     "second at 6: [False, False, True]\n";
 
+const issue_15073_shared_error_rows_stdout =
+    "call: ok\n" ++
+    "stored: ok\n" ++
+    "method: ok\n" ++
+    "same row: ok\n" ++
+    "call: NoContext\n" ++
+    "stored: ok\n" ++
+    "method: NoContext\n" ++
+    "same row: NoContext\n" ++
+    "call: BadSpec\n" ++
+    "stored: ok\n" ++
+    "method: BadSpec\n" ++
+    "same row: ok\n" ++
+    "call: Failed(\"h\")\n" ++
+    "stored: Failed(\"h\")\n" ++
+    "method: Failed(\"h\")\n" ++
+    "same row: NoContext\n";
+
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15073: functions share an argument's error row that already names their errors (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_15073_shared_error_rows.roc", .stdout_exact = issue_15073_shared_error_rows_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15103: echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .echo_releases_strings } },
     .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stdout keeps the program's output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stderr keeps the program's dbg output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stderr } },
