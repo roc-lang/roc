@@ -701,6 +701,15 @@ binding_scheme_classification_stack: std.ArrayListUnmanaged(Var) = .empty,
 /// evidence of discharge: an unrelated error can poison the receiver, and a
 /// relation may be concrete before its place in the worklist is visited.
 settled_static_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// The settled callables whose scheme requirements are still to be retired
+/// (`retireResolvedTypeSchemeRequirements`).
+unretired_settled_constraint_fns: std.ArrayListUnmanaged(Var) = .empty,
+/// For each callable of a requirement that settling retires, the first of its
+/// links in `settling_requirement_links`: the schemes that can hold it.
+settling_requirement_schemes: collections.DenseMapUnmanaged(Var, u32) = .empty,
+settling_requirement_links: std.ArrayListUnmanaged(SettlingRequirementLink) = .empty,
+/// Reused indices of the schemes a retirement pass visits.
+scratch_retiring_schemes: std.ArrayListUnmanaged(u32) = .empty,
 /// The context each waiting obligation was last re-deferred in (see
 /// `waitingObligationUnchanged`).
 waiting_obligations: std.AutoHashMapUnmanaged(WaitingObligationKey, WaitingObligationContext) = .empty,
@@ -2277,6 +2286,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .synthetic_binding_schemes = .keyed,
     .binding_scheme_classification_stack = .scratch,
     .settled_static_dispatch_constraint_fns = .keyed,
+    .unretired_settled_constraint_fns = .keyed,
+    .settling_requirement_schemes = .keyed,
+    .settling_requirement_links = .keyed,
+    .scratch_retiring_schemes = .scratch,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
     .waiting_context_epoch = .keyed,
@@ -2998,6 +3011,13 @@ const InstantiatedSchemeDispatchRequirement = struct {
     /// (`SchemeDispatchRequirement.holds_unrooted_var`).
     carried_by_receiver: bool,
     structural_origin: StructuralSchemeRequirementOrigin,
+};
+
+/// A scheme that can hold a requirement of the callable whose chain in
+/// `settling_requirement_schemes` the link is in.
+const SettlingRequirementLink = struct {
+    scheme_root: Var,
+    next: collections.OptionalU32,
 };
 
 /// A requirement before its owning definition reaches generalization.
@@ -54832,48 +54852,123 @@ fn unifyEquivalentGeneralizedCallables(self: *Self, retained_fn_var: Var, duplic
     return self.unifyIfRelates(.equivalent_callables, retained_fn_var, duplicate_fn_var, env, .{});
 }
 
+/// Record that static-dispatch checking consumed the relation of `fn_var`.
+fn settleStaticDispatchConstraint(self: *Self, fn_var: Var) Allocator.Error!void {
+    const settled = try self.settled_static_dispatch_constraint_fns.getOrPut(self.gpa, fn_var);
+    if (settled.found_existing) return;
+    try self.unretired_settled_constraint_fns.append(self.gpa, fn_var);
+}
+
+/// Record that the scheme rooted at `scheme_root` holds a requirement of
+/// `fn_var` that is retired once `fn_var` settles.
+fn recordSettlingRequirement(self: *Self, scheme_root: Var, fn_var: Var) Allocator.Error!void {
+    const link: u32 = @intCast(self.settling_requirement_links.items.len);
+    const first = try self.settling_requirement_schemes.getOrPut(self.gpa, fn_var);
+    const next: collections.OptionalU32 = if (first.found_existing) .some(first.value_ptr.*) else .none;
+    first.value_ptr.* = link;
+    try self.settling_requirement_links.append(self.gpa, .{ .scheme_root = scheme_root, .next = next });
+    if (self.settled_static_dispatch_constraint_fns.contains(fn_var)) try self.unretired_settled_constraint_fns.append(self.gpa, fn_var);
+}
+
 /// Retire side-table requirements only after their exact deferred callable was
 /// consumed or rejected. A receiver becoming concrete, rigid, aliased, or
 /// erroneous is not by itself evidence that this relation was visited.
+///
+/// While the module has no rejected dispatch, only a callable that settled
+/// since the previous pass can retire a requirement, so only the schemes
+/// recorded for one are visited. A rejection reaches every callable of its
+/// class and every relation derived from it, so once there is one every scheme
+/// is. Schemes are visited in index order either way.
 fn retireResolvedTypeSchemeRequirements(self: *Self) Allocator.Error!void {
-    var scheme_idx: usize = 0;
-    while (scheme_idx < self.type_schemes.items.len) {
-        const scheme = &self.type_schemes.items[scheme_idx];
-        std.debug.assert(self.type_scheme_by_var.get(scheme.root_var) == @as(?u32, @intCast(scheme_idx)));
-
-        var write: usize = 0;
-        for (scheme.dispatch_requirements.items) |requirement| {
-            // A successfully validated generated codec still belongs to the
-            // scheme: a later instantiation, including one in another module,
-            // can substitute a nested generalized variable and change the
-            // receiver's concrete shape. Checked-module finalization publishes
-            // this relation instead of retiring it as locally settled.
-            if (requirement.isPublishedWithScheme() and
-                !self.types.varStaticDispatchRejected(requirement.constraint.fn_var))
-            {
-                scheme.dispatch_requirements.items[write] = requirement;
-                write += 1;
-                continue;
-            }
-            const settled = self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var);
-            const still_pending = !settled and
-                !self.staticDispatchConstraintIsInactive(requirement.constraint);
-            if (!still_pending) {
-                if (settled and scheme.requirements_copied) {
-                    try self.late_settled_scheme_requirements.append(self.gpa, requirement.constraint.fn_var);
-                }
-                continue;
-            }
-            scheme.dispatch_requirements.items[write] = requirement;
-            write += 1;
+    if (self.cir.rejected_static_dispatches.items().len != 0) {
+        self.unretired_settled_constraint_fns.clearRetainingCapacity();
+        var scheme_idx: usize = 0;
+        while (scheme_idx < self.type_schemes.items.len) {
+            if (try self.retireSchemeRequirements(scheme_idx)) scheme_idx += 1;
         }
-        scheme.dispatch_requirements.shrinkRetainingCapacity(write);
-        if (write == 0) {
-            self.removeTypeSchemeAt(scheme_idx);
-        } else {
-            scheme_idx += 1;
+        return;
+    }
+
+    const visited = &self.scratch_retiring_schemes;
+    visited.clearRetainingCapacity();
+    for (self.unretired_settled_constraint_fns.items) |fn_var| {
+        var next: collections.OptionalU32 = .some(self.settling_requirement_schemes.get(fn_var) orelse continue);
+        _ = self.settling_requirement_schemes.remove(fn_var);
+        while (next.get()) |link_idx| {
+            const link = self.settling_requirement_links.items[link_idx];
+            next = link.next;
+            if (self.type_scheme_by_var.get(link.scheme_root)) |scheme_idx| try visited.append(self.gpa, scheme_idx);
         }
     }
+    self.unretired_settled_constraint_fns.clearRetainingCapacity();
+    std.mem.sort(u32, visited.items, {}, std.sort.asc(u32));
+    var distinct: usize = 0;
+    for (visited.items) |scheme_idx| {
+        if (distinct != 0 and visited.items[distinct - 1] == scheme_idx) continue;
+        visited.items[distinct] = scheme_idx;
+        distinct += 1;
+    }
+    visited.shrinkRetainingCapacity(distinct);
+
+    var next_visit: usize = 0;
+    while (next_visit < visited.items.len) {
+        if (!try self.retireSchemeRequirements(visited.items[next_visit])) {
+            // The last scheme took the removed one's index, so it is visited
+            // there when it was still to be visited.
+            const last = visited.items.len - 1;
+            if (next_visit != last and visited.items[last] == self.type_schemes.items.len) {
+                visited.items.len = last;
+                continue;
+            }
+        }
+        next_visit += 1;
+    }
+
+    if (std.debug.runtime_safety) {
+        for (self.type_schemes.items) |scheme| for (scheme.dispatch_requirements.items) |requirement| {
+            if (!requirement.isPublishedWithScheme() and self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var)) {
+                base.invariant("a settled scheme requirement was not retired", .{});
+            }
+        };
+    }
+}
+
+/// Retire the resolved requirements of one scheme, and the scheme itself when
+/// it has no others. Returns whether the scheme stays.
+fn retireSchemeRequirements(self: *Self, scheme_idx: usize) Allocator.Error!bool {
+    const scheme = &self.type_schemes.items[scheme_idx];
+    std.debug.assert(self.type_scheme_by_var.get(scheme.root_var) == @as(?u32, @intCast(scheme_idx)));
+
+    var write: usize = 0;
+    for (scheme.dispatch_requirements.items) |requirement| {
+        // A successfully validated generated codec still belongs to the
+        // scheme: a later instantiation, including one in another module,
+        // can substitute a nested generalized variable and change the
+        // receiver's concrete shape. Checked-module finalization publishes
+        // this relation instead of retiring it as locally settled.
+        if (requirement.isPublishedWithScheme() and
+            !self.types.varStaticDispatchRejected(requirement.constraint.fn_var))
+        {
+            scheme.dispatch_requirements.items[write] = requirement;
+            write += 1;
+            continue;
+        }
+        const settled = self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var);
+        const still_pending = !settled and
+            !self.staticDispatchConstraintIsInactive(requirement.constraint);
+        if (!still_pending) {
+            if (settled and scheme.requirements_copied) {
+                try self.late_settled_scheme_requirements.append(self.gpa, requirement.constraint.fn_var);
+            }
+            continue;
+        }
+        scheme.dispatch_requirements.items[write] = requirement;
+        write += 1;
+    }
+    scheme.dispatch_requirements.shrinkRetainingCapacity(write);
+    if (write != 0) return true;
+    self.removeTypeSchemeAt(scheme_idx);
+    return false;
 }
 
 /// Whether a requirement's own callable is attached to its published,
@@ -57359,6 +57454,7 @@ fn captureSchemeDispatchRequirements(
                 .failure_expr = candidate.failure_expr,
                 .structural_origin = candidate.structural_origin,
             });
+            if (!scheme_codec) try self.recordSettlingRequirement(self.type_schemes.items[scheme_idx].root_var, candidate.constraint.fn_var);
         }
         if (undecided) |chain| {
             self.scheme_requirement_candidates.items[chain.last].next_of_owner = .none;
@@ -57896,7 +57992,7 @@ fn quiesceSchemeRequirementsAtBoundary(
             while (boundary_codecs.pop()) |codec| {
                 try self.validateBoundaryCodec(codec, env);
                 _ = self.final_codec_dispatch_constraint_fns.remove(codec.constraint.fn_var);
-                try self.settled_static_dispatch_constraint_fns.put(self.gpa, codec.constraint.fn_var, {});
+                try self.settleStaticDispatchConstraint(codec.constraint.fn_var);
                 try self.retireResolvedTypeSchemeRequirements();
             }
             try self.checkStaticDispatchConstraints(env, false);
@@ -65563,7 +65659,7 @@ fn recordSettledDeferredDispatchRelation(
         {
             continue;
         }
-        try self.settled_static_dispatch_constraint_fns.put(self.gpa, constraint.fn_var, {});
+        try self.settleStaticDispatchConstraint(constraint.fn_var);
         try self.waiting_trigger_log.append(self.gpa, WaitingTrigger.fnVar(constraint.fn_var));
         const failure_expr = try self.settled_static_dispatch_failure_exprs.getOrPut(self.gpa, constraint.fn_var);
         if (!failure_expr.found_existing) failure_expr.value_ptr.* = self.recordedFailureExpr(deferred, constraint);
@@ -71984,12 +72080,12 @@ test "finalization re-enqueue identifies relations by callable and measures only
     // A callable minted and settled by an in-drain scheme instantiation is
     // not one of this loop's relations, so it is no reason to re-drive.
     const instantiated_fn_var = try checker.types.fresh();
-    try checker.settled_static_dispatch_constraint_fns.put(checker.gpa, instantiated_fn_var, {});
+    try checker.settleStaticDispatchConstraint(instantiated_fn_var);
     try std.testing.expectEqual(@as(usize, 0), checker.dischargedDispatchRelationCount(&enqueued_fn_vars));
 
     // Discharging one of the loop's own relations is progress, by settling or
     // by rejection—the two permanent outcomes the measure rides on.
-    try checker.settled_static_dispatch_constraint_fns.put(checker.gpa, stored_fn_var, {});
+    try checker.settleStaticDispatchConstraint(stored_fn_var);
     try std.testing.expectEqual(@as(usize, 1), checker.dischargedDispatchRelationCount(&enqueued_fn_vars));
     try checker.markStaticDispatchFnRejected(other_stored_fn_var);
     try std.testing.expectEqual(@as(usize, 2), checker.dischargedDispatchRelationCount(&enqueued_fn_vars));
