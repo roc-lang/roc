@@ -14609,8 +14609,9 @@ the inventory reaches it. Lambda Solved solves every function, reached or not,
 so once workers are localized, every function SpecConstr wrote or requested that
 nothing reaches is left with a one-expression body that never runs. No unused
 body it wrote then costs a later stage work or calls a worker that was never
-written. Only a body replaced after it was counted, by a prefix split or a loop
-result projection, has its old uses removed and its new ones counted.
+written. Only a body replaced after it was counted, by a prefix split or the
+removal of an unused loop result, has its old uses removed and its new ones
+counted.
 Debug builds compare the inventory with a fresh count of the output. No routing
 scan guesses which bodies contain shape demand, recursive workers, or loops.
 Known loop state is handled by the loop clone's explicit fixed-point shapes.

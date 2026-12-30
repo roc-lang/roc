@@ -1480,8 +1480,9 @@ const Pass = struct {
     /// scalarization. Those analyses can all request the same clone, but the
     /// clone is one normalization pass and must run at most once per body.
     whole_body_cloned: []bool,
-    /// The use inventory `run` keeps while it rewrites bodies, for the loop
-    /// projection to skip the functions the rewritten program never reaches.
+    /// The use inventory `run` keeps while it rewrites bodies, so the
+    /// removal of unused loop results skips the functions the rewritten program
+    /// never reaches.
     program_usage: ?*const ProgramProcedureUsage = null,
     /// One rewritten callable body per stable Monotype template identity,
     /// exact callable-use ABI, and exact capture ABI. Lifted FnIds are transient
@@ -5564,10 +5565,6 @@ const Cloner = struct {
 
     fn collectCallPatternsInExpr(self: *Cloner, owner: Ast.FnId, expr_id: Ast.ExprId) Common.LowerError!void {
         _ = (try self.runClone(.{ .collect = .{ .owner = owner, .expr = expr_id } })).get(.none);
-    }
-
-    fn appendExprsFromValue(self: *Cloner, shape: Shape, value: Value, out: *std.ArrayList(Ast.ExprId)) Common.LowerError!void {
-        _ = (try self.runClone(.{ .append_exprs_from_value = .{ .shape = shape, .value = value, .out = out } })).get(.none);
     }
 
     fn bindPatToMatchValue(self: *Cloner, pat_id: Ast.PatId, value: Value, body: Ast.ExprId, bindings: *BindingChain) Common.LowerError!?Value {
@@ -15495,7 +15492,7 @@ const ProgramProcedureUsage = struct {
     /// calls. Afterwards it equals a fresh count of the program.
     fn finishRewriting(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
         try self.recountChangedBodies(program);
-        if (self.pending.items.len != 0) Common.invariant("a loop result projection reached a function nothing else reached");
+        if (self.pending.items.len != 0) Common.invariant("removing an unused loop result reached a function nothing else reached");
         try self.coverFns(program);
         self.recording = null;
         if (builtin.mode == .debug) try self.verifyFresh(program);

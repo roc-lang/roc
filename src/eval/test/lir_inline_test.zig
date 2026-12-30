@@ -16246,9 +16246,8 @@ test "MyIter lambda sets: opaque chain" {
 // worker's own source. Here `alt_a`'s step builds its rest with `alt_b` and
 // `alt_b`'s with `alt_a`, so the loop's set genuinely holds both steps. No
 // worker's rest call builds its source, so at `.wrappers` those calls stay
-// calls and the alternating steps' workers share sets with the original
-// steps (two sets, the larger with three members). The `from_list_at`
-// worker's rest still closes.
+// calls and the alternating steps' workers share one set with the original
+// steps (three members). The `from_list_at` worker's rest still closes.
 test "MyIter lambda sets: a worker's rest built by another adapter stays a call" {
     try expectUserIterCases(&.{.{
         .name = "alternating adapters",
@@ -16276,7 +16275,7 @@ test "MyIter lambda sets: a worker's rest built by another adapter stays a call"
         ,
         .dbg = "6",
         .none = .{ .multi_member_sets = 1, .max_members = 2, .self_containing_sets = 0, .box_box_count = 0 },
-        .wrappers = .{ .multi_member_sets = 2, .max_members = 3, .self_containing_sets = 0, .box_box_count = 0 },
+        .wrappers = .{ .multi_member_sets = 1, .max_members = 3, .self_containing_sets = 0, .box_box_count = 0 },
     }});
 }
 
