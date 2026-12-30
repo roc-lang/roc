@@ -2039,7 +2039,7 @@ const issue_13702_state_loop_parts_stderr =
 const issue_13702_state_loop_chains_stderr =
     "a 0/3666, b 0/1833, c 0/1976, d 0/1911, e 0/2093, f 0/1963, g 0/2028, h 0/1833, " ++
     "i 0/1898, j 0/1963, k 0/3731, l 0/1833, m 0/2093, n 0/2028, o 0/1898, p 0/3731, " ++
-    "q 0/1833, r 0/138, s 0/216, t 0/480, u 0/2158, v 0/1833";
+    "q 0/1833, r 0/138, s 0/216, t 0/480, u 0/2158, v 0/1833, w 0/1833";
 
 const issue_13702_unread_record_fields_stdout = "{ n: 35, rec: { a: [0, 1, 2, 8, 9, 10, 11, 12], b: [10, 11, 12, 5, 4, 4, 6, 3, 8, 2, 10, 1, 12], c: Some([1]), n: 12, t: \"a string that is stored on the heap!!!!!\" } } same";
 const issue_13702_shared_outcomes_stdout =

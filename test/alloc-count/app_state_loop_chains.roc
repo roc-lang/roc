@@ -1336,6 +1336,31 @@ v_t4 = |xa, xb, xc, k| if (k == 998) v_t4(xa, xb, xc, k + 1) else match v_t5({ a
 v_t5 : { a : List(U64), b : U64, c : List(U64) }, U64 -> Try({ a : List(U64), b : U64, c : List(U64) }, [Full, Bad(U64)])
 v_t5 = |x, k| if (List.len(x.a) > 900) Err(Bad(k)) else if (k > 1000) Err(Full) else Ok({ ..x, a: x.a.append(k) })
 
+# The list a round adds to comes out of a tag, and goes back into one.
+w_case! : { a : List(U64), c : [Has(List(U64)), Gone] } => Str
+w_case! = |s| {
+	var $s = s
+	before = Host.alloc_count!()
+	for _i in [4, 5, 6] {
+		$s = match w_t1($s, 1) {
+			Ok(w2) => { ..$s, c: Has(w2) }
+			Err(_) => $s
+		}
+	}
+	allocs = Host.alloc_count!() - before
+	check = sum($s.a) + sum(w_held($s.c))
+	"w ${allocs.to_str()}/${check.to_str()}"
+}
+
+w_held : [Has(List(U64)), Gone] -> List(U64)
+w_held = |t| match t {
+	Has(v) => v
+	Gone => []
+}
+
+w_t1 : { a : List(U64), c : [Has(List(U64)), Gone] }, U64 -> Try(List(U64), [Full])
+w_t1 = |x, k| if (k > 1000) Err(Full) else Ok(w_held(x.c).append(k))
+
 run! : Str => Str
 run! = |input| {
 	n = Str.count_utf8_bytes(input)
@@ -1362,6 +1387,7 @@ run! = |input| {
 		t_case!({ w: { w: { a: { a: fresh(n + 14), b: fresh(n + 15), c: fresh(n + 16) }, b: fresh(n + 17), c: n }, o: n }, o: fresh(n + 18) }),
 		u_case!({ w: { w: { a: { a: fresh(n), b: fresh(n), c: n, d: fresh(n) }, b: { a: fresh(n), b: fresh(n), c: fresh(n) } }, o: fresh(n) }, o: n }),
 		v_case!({ w: { w: { a: fresh(n), b: n, c: fresh(n) }, o: n } }),
+		w_case!({ a: fresh(n), c: Has(fresh(n)) }),
 	]
 	Str.join_with(cases, ", ")
 }
