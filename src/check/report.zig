@@ -136,6 +136,7 @@ const LiteralDefaulted = problem_mod.LiteralDefaulted;
 const VarWithSnapshot = problem_mod.VarWithSnapshot;
 const LocalTypeEscape = problem_mod.LocalTypeEscape;
 const RowLabelConflict = problem_mod.types.RowLabelConflict;
+const RestFieldTaken = problem_mod.types.RestFieldTaken;
 
 // Context types for precise error reporting
 const Context = problem_mod.Context;
@@ -1114,6 +1115,9 @@ pub const ReportBuilder = struct {
             },
             .row_label_conflict => |data| {
                 return self.buildRowLabelConflictReport(data);
+            },
+            .rest_field_taken => |data| {
+                return self.buildRestFieldTakenReport(data);
             },
             .polymorphic_value => |data| {
                 return self.buildPolymorphicValueReport(data);
@@ -5807,9 +5811,9 @@ pub const ReportBuilder = struct {
 
     /// Build a report for infinite type recursion (e.g., `func = |a| func([a])` creates `a = List(a)`)
     fn buildRowLabelConflictReport(self: *Self, data: RowLabelConflict) Allocator.Error!Report {
-        const title, const noun, const payload, const rule = switch (data.row_kind) {
-            .tag_union => .{ "Conflicting Tag", "tag", "payloads", "A tag union has each tag once, so every occurrence of a tag must have the same payload." },
-            .record => .{ "Conflicting Field", "field", "types", "A record has each field once, so every occurrence of a field must have the same type." },
+        const title, const noun, const conflict, const rule = switch (data.row_kind) {
+            .tag_union => .{ "Conflicting Tag", "tag", "comes from two places with different payloads.", "A tag union has each tag once, so every occurrence of a tag must have the same payload." },
+            .record => .{ "Conflicting Field", "field", "would be in the same record twice.", "A record has each field once. When a type or a pattern names a field next to `..`, the `..` part holds only the record's other fields." },
         };
         var report = try Report.init(self.gpa, title, "", .runtime_error, .source);
         errdefer report.deinit();
@@ -5817,9 +5821,7 @@ pub const ReportBuilder = struct {
             D.bytes("The"),
             D.ident(data.label).withAnnotation(.inline_code),
             D.bytes(noun),
-            D.bytes("comes from two places with different"),
-            D.bytes(payload),
-            D.bytes(".").withNoPrecedingSpace(),
+            D.bytes(conflict),
         }, self, &report, &report.headline);
 
         // The first source region is the report's location: the value whose
@@ -5852,6 +5854,59 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
 
         try D.renderSlice(&.{D.bytes(rule)}, self, &report);
+        return report;
+    }
+
+    /// Build a report for a use, on a record pattern's rest binder, of a field
+    /// the pattern takes out.
+    fn buildRestFieldTakenReport(self: *Self, data: RestFieldTaken) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Missing Field", "", .runtime_error, .source);
+        errdefer report.deinit();
+        const field = D.ident(data.field_name).withAnnotation(.inline_code);
+        const rest = D.ident(data.rest_name).withAnnotation(.inline_code);
+        try D.renderSliceInto(&.{
+            D.bytes("The"),
+            rest,
+            D.bytes("record does not have a field named"),
+            field,
+            D.bytes(".").withNoPrecedingSpace(),
+        }, self, &report, &report.headline);
+
+        try self.addSourceHighlightRegion(&report, data.field_region);
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes("This pattern takes"),
+            field,
+            D.bytes("out of the record, so"),
+            rest,
+            D.bytes("holds only the other fields:"),
+        }, self, &report);
+        try report.document.addLineBreak();
+        try self.addSourceHighlightRegion(&report, data.pattern_region);
+        try report.document.addLineBreak();
+        switch (data.use) {
+            .access => try D.renderSlice(&.{
+                D.bytes("Hint:").withAnnotation(.emphasized),
+                D.bytes("Get"),
+                field,
+                D.bytes("from the pattern instead of from"),
+                rest,
+                D.bytes(".").withNoPrecedingSpace(),
+            }, self, &report),
+            .update => {
+                try D.renderSlice(&.{
+                    D.bytes("Note:").withAnnotation(.underline),
+                    D.bytes("You cannot add new fields to a record with the record update syntax."),
+                }, self, &report);
+                try report.document.addLineBreaks(2);
+                try D.renderSlice(&.{
+                    D.bytes("Hint:").withAnnotation(.emphasized),
+                    D.bytes("To change"),
+                    field,
+                    D.bytes("and keep the other fields, give the whole record a name and update that."),
+                }, self, &report);
+            },
+        }
         return report;
     }
 

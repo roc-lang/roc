@@ -13,12 +13,17 @@ const layout = @import("layout");
 const harness = @import("lower_to_lir_harness.zig");
 
 fn source(comptime push: []const u8) []const u8 {
+    return loopSource(push, "$r");
+}
+
+/// `source` with the loop passing `push` the record `arg`.
+fn loopSource(comptime push: []const u8, comptime arg: []const u8) []const u8 {
     return "push = " ++ push ++ "\n" ++
         \\build : U64 -> U64
         \\build = |n| {
         \\    var $r = { tag: "plans", items: [] }
         \\    for _ in List.from_iter(U64.until(0, n)) {
-        \\        $r = push($r, "Hello")
+    ++ "\n        $r = push(" ++ arg ++ ", \"Hello\")\n" ++
         \\    }
         \\    $r.items.len()
         \\}
@@ -88,9 +93,9 @@ test "issue 13489 boxy push via record update on an open row moves the list out"
     );
 }
 
-test "issue 13489 boxy push via a rest pattern on an open row moves the list out" {
+test "issue 13489 boxy push onto a list held in a pattern's rest moves the list out" {
     try harness.expectLirInspectionWithOptions(
-        source("|{ items, ..rest }, x| { ..rest, items: items.append(x) }"),
+        loopSource("|{ count: _, ..rest }, x| { ..rest, items: rest.items.append(x) }", "{ count: 1.U64, tag: $r.tag, items: $r.items }"),
         .{ .specialization_strategy = .boxy },
         inspect,
     );

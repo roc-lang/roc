@@ -16822,8 +16822,9 @@ is built from its program type and its static type together
 only the variants the static type names, each at its discriminant in the
 joined row. Every const plan therefore names a label once, and storing,
 re-encoding or restoring a value matches tags by name. A program without a
-repeated label plans every type alone. `.boxy` never meets a repeated label: a checked row lists a
-label once, and Boxy's rows are checked rows, so its descriptors and its
+repeated label plans every type alone. `.boxy` never meets a repeated label: a
+checked row lists a label once, and Boxy merges a row with the row it
+substitutes for its variable (Hidden Row Instances), so its descriptors and its
 runtime treat a label named twice in one row as a compiler bug.
 
 **The host boundary.** A host is compiled before the Roc program against the
@@ -17726,34 +17727,58 @@ builds with runtime safety while a checker writes to the store
 
 ### Row Union Normalization
 
-A tag union or record row denotes the union of its labels. When a label occurs more than
-once along one row's extension chain, the occurrences name one tag or field:
-tag payloads are equal (same count, pairwise), and a field's value types and
-kinds are equal exactly, with a required occurrence making the field
-required. The row means what it would mean with only the innermost
-occurrence. Occurrences whose relation fails, or would make the row
-anonymously recursive, are a type error.
+A tag union or record row denotes the union of its labels. When a tag occurs
+more than once along one row's extension chain, the occurrences name one tag:
+their payloads are equal (same count, pairwise). The row means what it would
+mean with only the innermost occurrence. Occurrences whose relation fails, or
+would make the row anonymously recursive, are a type error.
+
+A record row names each field once. A field that occurs more than once along
+one record row's extension chain is a type error whatever the occurrences'
+types are: `{ items : a, ..r }` says that `r` stands for the record's other
+fields, so `r` never stands for a record that has `items`.
+
+A record pattern's rest binder has the type of the matched row's extension, so
+it holds the fields the pattern does not name and never gains one the pattern
+does. `|{ items, ..rest }| { ..rest, items: [] }` is rejected, as an update
+that names any other missing field is. A read, update, or unset of a taken-out
+field on the binder itself is reported where it is written, and relates
+nothing (`Check.reportFieldTakenFromRest`). Every other way the rest could gain
+the field, such as passing it to a function that reads the field, or updating
+the result of a function that returns it, makes the matched record's row repeat
+the field, which is that row's conflict. For the same reason a record row that
+names a field never ends in itself: `r = { items : a, ..r }`, as when a function
+passes its own rest to itself, is a mismatch of the relation that would make it
+so (`Unifier.refuseRecordInOwnTail`). A tag row ending in itself is the row of
+its own tags (`rowForMerge`).
 
 A chain can repeat a label only when a row's tail is shared with a type that
 is not unified with the row itself; `?` composition's residual tails are one
 producer, a nominal backing opened with a row argument that its declaration
-extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and any future
-record composition would be a third. Ordinary
+extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and a record
+pattern's rest, or a row variable an annotation names twice, is a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
-Five consumers keep the rule exact:
+Five consumers keep the rule exact, and instances keep it after checking:
 
-- Unification relates every repeated occurrence it gathers to the first one
-  (`relateChainDuplicateTags` / `relateChainDuplicateFields`), so a relation
-  that flattens a chain never discards a repeated occurrence's payload. When
-  occurrences fail to relate, the conflict belongs to the row, not to the
-  relation: the unifier stops and names the row (`Scratch.repeatedLabelRow`),
-  and the checker, outside speculative probes, normalizes that row and relates
-  the operands again. A conflicting repeat is reported once, as the row's
-  conflicting-label report, never also as a mismatch of the relation that
-  found it.
-- `normalizeRowUnion` relates each repeated occurrence to the next one out,
+- Unification relates every repeated tag it gathers to the first one
+  (`relateChainDuplicateTags`), so a relation that flattens a chain never
+  discards a repeated occurrence's payload, and rejects every repeated field
+  (`rejectChainDuplicateFields`). When occurrences fail to relate, or are a
+  field's, the conflict belongs to the row, not to the relation: the unifier
+  stops and names the row (`Scratch.repeatedLabelRow`), and the checker, outside
+  speculative probes, normalizes that row and relates the operands again.
+  Repeated tags relate before the two rows merge, since the merged row keeps one
+  occurrence of each. When the row is one the relation minted by opening a
+  nominal application's backing, the unifier names the application instead:
+  every relation of it opens a row that repeats the label, so the checker
+  validates the application's opening (`validateSettledNominalBackings`) and the
+  application becomes `err`. A conflicting repeat is reported once, as the row's
+  conflicting-label report, never also as a mismatch of the relation that found
+  it.
+- `normalizeRowUnion` returns a record row's first repeated field as the row's
+  conflict. In a tag row it relates each repeated occurrence to the next one out,
   then rewrites the row part that holds the outer copy to omit it. Inner
   parts may be shared by other types (a callback's own error row) and keep
   their labels; the outer part's meaning is unchanged by the omission. The
@@ -17784,9 +17809,37 @@ Five consumers keep the rule exact:
   source tail it gathers after relating heads, which those relations can
   expose. A conflict is reported at the contribution. A projected row never
   holds a label twice.
+- Substituting a row for a row's variable after checking lists each label
+  once (Hidden Row Instances, below).
 - Type rendering (`TypeWriter`, and the snapshot diff's row gatherers) shows
   each label once, with its innermost occurrence, since that is what the row
   means. A conflicting repeat is the conflicting-label report's to show.
+
+**Hidden Row Instances.** Checking relates the types a use can see. A generic
+body can build a row its own signature does not show: with
+`strips : r -> List({ items : a, ..r } -> r)`, the type of
+`|{ n: _, ..rest }| strips(rest).len()` says nothing about `items`, so a caller
+may pass a record that has it, and the instance of the body then substitutes
+`{ items : U64 }` for the variable of `{ items : a, ..r }`. No value has that
+row's type, since no record names a field twice, so such an instance holds no
+record of it and never runs a function that takes one; but the instance is
+compiled, and its rows still name each label once. The checked store's
+substitution omits the outer copy (`CheckedTypeSubstitution`), and Boxy's type
+rewrite and conversion merge the two rows' fields into one run. Monotype solves
+an instance's row variables by relating rows, so it keeps both occurrences: a
+relation of `{ items : a, ..r }` to a row that had forgotten the inner `items`
+would solve `r` without it. A flattened row shadows the label of each inner
+occurrence by the number of outer ones
+(`NameStore.internShadowedRecordFieldLabel`), so every label in it is distinct.
+The name store records which label each one is shadowed by
+(`shadowed_record_fields`), and copying a label to another store copies that
+too. So relating rows matches the occurrences in order, and a field that a
+relation moves into a row's tail loses the shadows of that row's own fields
+(`InstGraph.rowTailField`). A record pattern in such an instance takes out the
+outer occurrence and its rest holds the inner one. Later stages see an ordinary
+record whose labels are distinct. A tag row's occurrences are one tag when their
+payloads agree, and otherwise two variants of one label (One label, two payload
+types).
 
 Before checking seals the solver store, every tag and record row reachable
 from a type the checked module provides is checked once; rows that repeat a label
@@ -21014,7 +21067,7 @@ site to any family below must classify it here.
   determines the row exactly, so the marker redirects to the empty tag
   union—the same outcome instantiation's `.close` behavior produces.
 - `redirectEmptiedRowPart` (`RedirectRule.row_union_normalization`)—policy:
-  Row Union Normalization (above). A row part every one of whose labels also
+  Row Union Normalization (above). A tag row part every one of whose tags also
   occurs further along its chain denotes its extension once the occurrences
   are related, so it redirects there with the lower of the two ranks.
 - `linkUseCallables` (`RedirectRule.deferred_requirement_callable`)—
@@ -21371,13 +21424,15 @@ Other solved-graph mutations:
   labels (`validateSettledNominalBackings`): `T([B(U8)])` with
   `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and
   `T({ a : U8 })` builds a tag row ending in a record, invalid content; either
-  way the application becomes `err`. Alias declarations, which no
+  way the application becomes `err`. A record row that extends its
+  argument conflicts with any argument naming one of its fields: `T({ a : U8 })`
+  with `T(r) := { a : U8, ..r }`. Alias declarations, which no
   value reaches, apply the same rule in `validateAliasRows`. A requirement the
   shared row variable states on such a tag row asks for a method of a type that
   does not exist, so it is dropped with the row; the variable's requirements on
   its record rows stay.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
-  (above). Rewrites the row part holding an outer copy of a repeated label to
+  (above). Rewrites the tag row part holding an outer copy of a repeated tag to
   omit it, after relating the occurrences through ordinary unification.
 - `recordInspectOverrideInstances`—policy: Inspect Overrides (above). One
   probe per `to_inspect` declaration instantiates the method's scheme as
@@ -30533,7 +30588,8 @@ which stops at the first differing chunk.
 Named record-rest binders are derived values, not durable pattern decisions.
 Monotype pattern lowering removes the rest binder from the record pattern,
 captures that exact record occurrence in a compiler-generated local, and
-constructs the remainder record explicitly from the solved field cells. When
+constructs the remainder record explicitly from the solved field cells: the
+fields the pattern does not destructure. When
 the guard uses the remainder, the match branch owns an irrefutable statement
 span that runs after the structural pattern succeeds and before the guard; its
 locals remain in scope for the branch body. A remainder used only by the body
@@ -31900,17 +31956,18 @@ record reads the named fields it keeps and the rest, and builds from the
 rest by a plan over the record's own fields, so a dying record gives its
 fields to the update instead of retaining each of them.
 
-A `..rest` pattern binds a record of the row's remaining fields of its own
-type, which `adapt` copies out of the record: its descriptor can box a
-field the record stores inline, or the reverse, and the plan moves the
-value out of or into the box (`AdaptKind.unbox`, `AdaptKind.rebox`). The
-copy reads the record whole, so lowering reads it before any named field of
-the same record, leaving each named field's last read its own. A `..rest`
-pattern of the record's own structure (an update of `rest` that replaces
-the fields the pattern names gives it their types) binds the record itself,
-never a copy that would retain the named fields twice.
+A `..rest` pattern binds a record of the row's remaining fields of its own type.
+A pattern that names no field gives the rest the record's own structure, and it
+binds the record itself. Otherwise the rest is built as an update is
+(`Builder.emitRecordRest`): from one read of each field the row names that the
+pattern does not, and from the rest of the record. A dying record thus gives its
+fields to the rest instead of sharing them with it. A record without a product
+shape is read whole by `adapt`, whose plan copies a value out of or into a
+recursion box where the two descriptors box a field differently
+(`AdaptKind.unbox`, `AdaptKind.rebox`). Lowering reads the rest before any named
+field of the same record, leaving each named field's last read its own.
 `{ ..r, items: r.items.append(x) }` and
-`|{ items, ..rest }, x| { ..rest, items: items.append(x) }` on unannotated
+`|{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }` on unannotated
 parameters thus append in place. An update copies a kept field between two
 records that box it differently the same way (`compiled.shareComponent`).
 
