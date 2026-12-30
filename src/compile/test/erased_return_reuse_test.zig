@@ -9,6 +9,12 @@ const layout = @import("layout");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
+/// Only optimized builds overwrite a dying closure's allocation.
+const optimized: harness.LirLoweringOptions = .{
+    .inline_mode = .wrappers,
+    .optimized_lir = true,
+};
+
 /// How many procedures other than erased entrypoints take an allocation to
 /// repack.
 fn reuseVariantCount(store: *const lir.LirStore) usize {
@@ -42,7 +48,7 @@ fn expectOneVariantThatRepacks(store: *const lir.LirStore, _: *const layout.Stor
 
 test "a procedure whose closures do not fit the offered allocation gets no reuse variant" {
     // `step`'s closure holds one U64, and `rebuild`'s holds two.
-    try harness.expectLirInspection(
+    try harness.expectLirInspectionWithOptions(
         \\rebuild : U64, U64, U64 -> Box((U64 -> U64))
         \\rebuild = |a, b, k| if k > 0 rebuild(a + 1, b, k - 1) else Box.box(|x| x + a * b)
         \\
@@ -54,12 +60,12 @@ test "a procedure whose closures do not fit the offered allocation gets no reuse
         \\    next = (Box.unbox(step(n)))(n + 1)
         \\    if (Box.unbox(next))(2) == 0 Err(Exit(1)) else Ok({})
         \\}
-    , expectNoVariant);
+    , optimized, expectNoVariant);
 }
 
 test "a procedure whose closure fits the offered allocation gets a reuse variant that repacks it" {
     // `step`'s and `rebuild`'s closures both hold two U64s.
-    try harness.expectLirInspection(
+    try harness.expectLirInspectionWithOptions(
         \\rebuild : U64, U64, U64 -> Box((U64 -> U64))
         \\rebuild = |a, b, k| if k > 0 rebuild(a + 1, b, k - 1) else Box.box(|x| x + a * b)
         \\
@@ -71,5 +77,5 @@ test "a procedure whose closure fits the offered allocation gets a reuse variant
         \\    next = (Box.unbox(step(n, n + 3)))(n + 1)
         \\    if (Box.unbox(next))(2) == 0 Err(Exit(1)) else Ok({})
         \\}
-    , expectOneVariantThatRepacks);
+    , optimized, expectOneVariantThatRepacks);
 }
