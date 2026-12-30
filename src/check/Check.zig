@@ -523,6 +523,8 @@ bool_var: Var = undefined,
 str_var: Var = undefined,
 /// Copied U64 type from Builtin module (for generated structural metadata counts, etc.)
 u64_var: Var = undefined,
+/// Copied Hasher type from Builtin module (the argument and result of a derived `to_hash`)
+hasher_var: Var = undefined,
 /// Builtin type vars are initialized during Check.init and may be reused by later entrypoints.
 builtin_types_copied: bool = false,
 /// Map representation of Ident -> Var, used in checking static dispatch constraints
@@ -2209,6 +2211,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .bool_var = .input,
     .str_var = .input,
     .u64_var = .input,
+    .hasher_var = .input,
     .builtin_types_copied = .input,
     .ident_to_var_map = .scratch,
     .int_unbound_vars = .keyed,
@@ -16736,6 +16739,12 @@ fn freshU64(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
     return try self.freshBuiltinTypeInstance(self.u64_var, env, new_region);
 }
 
+/// Create a Hasher var
+fn freshHasher(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
+    // Use the copied Hasher type from the type store (set by copyBuiltinTypes)
+    return try self.freshBuiltinTypeInstance(self.hasher_var, env, new_region);
+}
+
 /// An instance of a builtin type `copyBuiltinTypes` set up. Each is a
 /// generalized nominal application with no arguments and no scheme, so its
 /// instantiation is exactly one fresh node carrying the same application:
@@ -18326,6 +18335,16 @@ fn copyBuiltinTypes(self: *Self) Allocator.Error!void {
         };
         break :blk indices.u64_type;
     };
+    const hasher_stmt_idx = if (checking_builtin_directly)
+        self.findLocalTypeDeclByName(self.cir.idents.builtin_hasher) orelse {
+            base.invariant("type checker invariant violated: local Builtin.Hasher declaration not found while checking Builtin", .{});
+        }
+    else blk: {
+        const indices = self.builtin_ctx.builtin_indices orelse {
+            base.invariant("type checker invariant violated: builtin indices missing while copying Builtin.Hasher", .{});
+        };
+        break :blk indices.hasher_type;
+    };
 
     if (!checking_builtin_directly and self.builtin_ctx.builtin_module != null) {
         const builtin_env = self.builtin_ctx.builtin_module.?;
@@ -18340,12 +18359,17 @@ fn copyBuiltinTypes(self: *Self) Allocator.Error!void {
         // Copy U64 type from Builtin module using the direct reference
         const u64_type_var = ModuleEnv.varFrom(u64_stmt_idx);
         self.u64_var = try self.copyVar(u64_type_var, builtin_env, Region.zero());
+
+        // Copy Hasher type from Builtin module using the direct reference
+        const hasher_type_var = ModuleEnv.varFrom(hasher_stmt_idx);
+        self.hasher_var = try self.copyVar(hasher_type_var, builtin_env, Region.zero());
     } else {
         // If Builtin module reference is null, use the statement from the current module
         // This happens when compiling the Builtin module itself
         self.bool_var = ModuleEnv.varFrom(bool_stmt_idx);
         self.str_var = ModuleEnv.varFrom(str_stmt_idx);
         self.u64_var = ModuleEnv.varFrom(u64_stmt_idx);
+        self.hasher_var = ModuleEnv.varFrom(hasher_stmt_idx);
     }
 
     // Try type is accessed via external references, no need to copy it here
@@ -19563,15 +19587,6 @@ fn collectDerivedMapNeeds(
     }
     if (open_ext) |ext| try run.needs.append(self.gpa, .{ .kind = .payload_row, .subject = ext });
     if (run.needs.items.len == 0) run.unavailable = true;
-}
-
-/// The hasher every `to_hash` takes and gives back, as `Str`'s declares it.
-fn freshHasher(self: *Self, env: *Env, region: Region) Allocator.Error!Var {
-    const str_type = self.types.resolveVar(self.str_var).desc.content.unwrapNominalType().?;
-    const method = self.nominalEqHashMethod(str_type, .hash) orelse
-        base.invariant("type checker invariant violated: the builtin Str declares no to_hash", .{});
-    const to_hash = try self.instantiateVar(try self.importedMethodScheme(method), env, .{ .explicit = region }, .none);
-    return self.types.resolveVar(to_hash).desc.content.unwrapFunc().?.ret;
 }
 
 /// Publish the interface before any body that cannot decide it is checked.
@@ -66776,6 +66791,13 @@ fn relateInterpolationPartsToItem(
 
 const EqHashDerivation = enum { equality, hash };
 
+/// One selected derived `is_eq` or `to_hash`. A hash carries the instance of
+/// the Builtin `Hasher` that its own signature and every component's share.
+const EqHashRelation = union(EqHashDerivation) {
+    equality,
+    hash: Var,
+};
+
 /// The component of a structural type's shape that keeps it from supporting
 /// `is_eq` or `to_hash` at all, or null when nothing does: this classifies
 /// only the leaves that can never qualify (functions, and nominals that
@@ -67369,7 +67391,7 @@ fn nominalStructuralDeriveBlocker(
 fn deriveStructuralEqHashComponentObligations(
     self: *Self,
     dispatcher_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     owner: DeferredDispatchObligationOwner,
@@ -67384,7 +67406,7 @@ fn deriveStructuralEqHashComponentObligations(
     const saved_scheme_root = self.active_scheme_root;
     self.active_scheme_root = self.dispatchRelationOwner(parent_constraint.fn_var);
     defer self.active_scheme_root = saved_scheme_root;
-    try self.varDeriveComponentObligations(dispatcher_var, derivation, env, parent_constraint, owner);
+    try self.varDeriveComponentObligations(dispatcher_var, relation, env, parent_constraint, owner);
 }
 
 /// Whether a derived `is_eq` or `to_hash` of `nominal`'s declaration
@@ -67473,7 +67495,7 @@ fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivat
 fn varDeriveComponentObligations(
     self: *Self,
     root: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     env: *Env,
     root_constraint: StaticDispatchConstraint,
     owner: DeferredDispatchObligationOwner,
@@ -67483,20 +67505,20 @@ fn varDeriveComponentObligations(
 
     // The relation holds the components of its own receiver, unless the
     // lineage already has them.
-    if (try self.dispatchingApplication(root, derivation)) |nominal| {
-        if (try self.findDerivedApplication(nominal, derivation, root_constraint.fn_var)) |earlier| {
-            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = root_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
+    if (try self.dispatchingApplication(root, relation)) |nominal| {
+        if (try self.findDerivedApplication(nominal, relation, root_constraint.fn_var)) |earlier| {
+            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = root_constraint.fn_var, .derivation = relation, .kind = .repeated_application });
             return;
         }
-        try self.recordDerivedApplication(nominal, derivation, root_constraint.fn_var);
+        try self.recordDerivedApplication(nominal, relation, root_constraint.fn_var);
         try applications.append(self.gpa, .{ .nominal = nominal, .constraint = root_constraint });
     } else {
-        try self.deriveComponentsWithin(.{ .value = root }, derivation, env, root_constraint, owner, &applications);
+        try self.deriveComponentsWithin(.{ .value = root }, relation, env, root_constraint, owner, &applications);
     }
     var next: usize = 0;
     while (next < applications.items.len) : (next += 1) {
         const application = applications.items[next];
-        try self.deriveComponentsWithin(.{ .application = application.nominal }, derivation, env, application.constraint, owner, &applications);
+        try self.deriveComponentsWithin(.{ .application = application.nominal }, relation, env, application.constraint, owner, &applications);
     }
 }
 
@@ -67567,7 +67589,7 @@ fn recordDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivat
 fn deriveComponentsWithin(
     self: *Self,
     source: union(enum) { value: Var, application: types_mod.NominalType },
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     env: *Env,
     parent_constraint: StaticDispatchConstraint,
     owner: DeferredDispatchObligationOwner,
@@ -67619,7 +67641,7 @@ fn deriveComponentsWithin(
                     // A record or tag union whose row ends in a row variable
                     // is answered as a whole by the value each call supplies
                     // (design.md "Methods On Open Rows").
-                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                 } else {
                     // Compared as the plain type: its uncommitted tail commits.
                     if (self.openRowOf(resolved.var_) == null) try self.commitComparedRowTail(resolved.var_, env);
@@ -67665,23 +67687,23 @@ fn deriveComponentsWithin(
                     }
                 },
                 .nominal_type => |nominal| blk: {
-                    const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
+                    const method_lookup = self.nominalEqHashMethod(nominal, relation) orelse break :blk;
                     if (self.methodUse(method_lookup) != .derived_method) {
                         if (admit_rigids) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
-                        _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                        _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                         break :blk;
                     }
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
-                    if (try self.derivedBackingDispatches(nominal, derivation)) {
+                    if (try self.derivedBackingDispatches(nominal, relation)) {
                         std.debug.assert(!admit_rigids);
-                        if (try self.findDerivedApplication(nominal, derivation, parent_constraint.fn_var)) |earlier| {
-                            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
+                        if (try self.findDerivedApplication(nominal, relation, parent_constraint.fn_var)) |earlier| {
+                            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = parent_constraint.fn_var, .derivation = relation, .kind = .repeated_application });
                             break :blk;
                         }
-                        const constraint = try self.mkComponentRelation(resolved.var_, derivation, parent_constraint, env, .application);
-                        try self.recordDerivedApplication(nominal, derivation, constraint.fn_var);
+                        const constraint = try self.mkComponentRelation(resolved.var_, relation, parent_constraint, env, .application);
+                        try self.recordDerivedApplication(nominal, relation, constraint.fn_var);
                         try applications.append(self.gpa, .{ .nominal = nominal, .constraint = constraint });
                         break :blk;
                     }
@@ -67698,7 +67720,7 @@ fn deriveComponentsWithin(
             },
             .flex, .rigid => {
                 if (!admit_rigids) {
-                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                 }
             },
             .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .admit_rigids = admit_rigids }),
@@ -67724,13 +67746,13 @@ fn deriveComponentsWithin(
 fn mkDerivedComponentConstraint(
     self: *Self,
     component_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     owner: DeferredDispatchObligationOwner,
     position: AmbiguityCandidate.Position,
 ) Allocator.Error!Var {
-    const constraint = try self.mkComponentRelation(component_var, derivation, parent_constraint, env, .dispatch);
+    const constraint = try self.mkComponentRelation(component_var, relation, parent_constraint, env, .dispatch);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
     const constrained_var = try self.freshFromContent(
@@ -67750,31 +67772,21 @@ fn mkDerivedComponentConstraint(
 fn mkComponentRelation(
     self: *Self,
     component_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     kind: ComponentDerivation.Kind,
 ) Allocator.Error!StaticDispatchConstraint {
-    const method_name = switch (derivation) {
+    const method_name = switch (relation) {
         .equality => self.cir.idents.is_eq,
         .hash => self.cir.idents.to_hash,
     };
     const region = self.getRegionAt(parent_constraint.fn_var);
-    const arg1_var = switch (derivation) {
+    const arg1_var = switch (relation) {
         .equality => component_var,
-        // The component is hashed with the parent comparison's own hasher: share
-        // the hasher argument from the parent's `to_hash : _, Hasher -> Hasher`
-        // signature when it has one, so the child contract is the real one.
-        .hash => blk: {
-            const resolved_parent = self.types.resolveThroughAliases(parent_constraint.fn_var);
-            if (resolved_parent.desc.content.unwrapFunc()) |parent_func| {
-                const parent_args = self.types.sliceVars(parent_func.args);
-                if (parent_args.len == 2) break :blk parent_args[1];
-            }
-            break :blk try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
-        },
+        .hash => |hasher_var| hasher_var,
     };
-    const ret_var = switch (derivation) {
+    const ret_var = switch (relation) {
         .equality => try self.freshBool(env, region),
         // `to_hash` threads its Hasher argument straight through to the return.
         .hash => arg1_var,
@@ -67795,7 +67807,7 @@ fn mkComponentRelation(
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
     try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
-    self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = kind });
+    self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var, .derivation = relation, .kind = kind });
     return constraint;
 }
 
@@ -69091,8 +69103,12 @@ fn satisfyDerivedEqHashForShape(
         }
         return;
     }
-    try self.deriveStructuralEqHashComponentObligations(receiver, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
-    try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
+    const relation: EqHashRelation = switch (derivation) {
+        .equality => .equality,
+        .hash => .{ .hash = try self.freshHasher(env, region) },
+    };
+    try self.deriveStructuralEqHashComponentObligations(receiver, relation, constraint, env, .{ .recorded = deferred.owner_group_index });
+    try self.satisfyDerivedStructuralConstraint(relation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
 /// A nominal or var-shaped receiver relates the codec's expected shape and
@@ -72196,11 +72212,11 @@ fn satisfyDerivedMapConstraint(
 
 /// Satisfy a derived `is_eq` or `to_hash` constraint for an anonymous
 /// structural type. `is_eq : self, self -> Bool`. `to_hash : self, Hasher ->
-/// Hasher`—the receiver is the dispatcher, and the Hasher argument is threaded
-/// straight through to the return type.
+/// Hasher`—the receiver is the dispatcher, and the argument and the return
+/// type are the Builtin `Hasher`.
 fn satisfyDerivedStructuralConstraint(
     self: *Self,
-    comptime derivation: EqHashDerivation,
+    relation: EqHashRelation,
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     constraint_fn_var: Var,
@@ -72216,20 +72232,17 @@ fn satisfyDerivedStructuralConstraint(
 
     const args = self.types.sliceVars(resolved_func.args);
     if (args.len != 2) {
-        const expected_content = switch (derivation) {
+        const expected_content = switch (relation) {
             .equality => blk: {
                 const bool_var = try self.freshBool(env, region);
                 break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, dispatcher_var }, bool_var);
             },
-            .hash => blk: {
-                const hasher_var = try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
-                break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var);
-            },
+            .hash => |hasher_var| try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var),
         };
         const expected_fn_var = try self.freshFromContent(expected_content, env, region);
 
         _ = try self.unifyInContext(expected_fn_var, constraint_fn_var, env, .{ .fn_call_arity = .{
-            .fn_name = switch (derivation) {
+            .fn_name = switch (relation) {
                 .equality => self.cir.idents.is_eq,
                 .hash => self.cir.idents.to_hash,
             },
@@ -72247,17 +72260,20 @@ fn satisfyDerivedStructuralConstraint(
     const arg1 = args[1];
     const ret = resolved_func.ret;
     const arg0_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, dispatcher_var, arg0, true);
-    const rest_related = switch (derivation) {
+    const rest_related = switch (relation) {
         .equality => blk: {
             const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, dispatcher_var, arg1, arg0_related);
             const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, try self.freshBool(env, region), ret, arg0_related and arg1_related);
             break :blk arg1_related and ret_related;
         },
-        // The Hasher argument is threaded through unchanged to the return type.
-        .hash => try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, arg1, ret, arg0_related),
+        .hash => |hasher_var| blk: {
+            const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, arg1, arg0_related);
+            const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, ret, arg0_related and arg1_related);
+            break :blk arg1_related and ret_related;
+        },
     };
     if (!(arg0_related and rest_related)) return;
-    try self.recordDerivedComparisonExpr(derivation, constraint);
+    try self.recordDerivedComparisonExpr(relation, constraint);
 }
 
 /// Relate one operand or the result of a derived structural dispatch. They are
@@ -72265,7 +72281,8 @@ fn satisfyDerivedStructuralConstraint(
 /// of poisoning them, and is reported once per requirement like any
 /// other dispatch failure. Every relation still runs after a mismatch, so the
 /// dispatch's result keeps its type; only the first mismatch reports, which
-/// `report_mismatch` selects. Returns whether this relation was accepted.
+/// `report_mismatch` selects, at the operand, or at the use when the dispatch
+/// is a copy that use instantiated. Returns whether this relation was accepted.
 fn relateDerivedDispatchOperand(
     self: *Self,
     dispatcher_var: Var,
@@ -72280,7 +72297,14 @@ fn relateDerivedDispatchOperand(
     if (!result.isProblem()) return true;
     if (!report_mismatch) return false;
     if (!try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) {
-        _ = try self.appendTypeMismatch(expected, actual, self.mismatchContext(.none, actual));
+        const problem_idx = try self.appendTypeMismatch(expected, actual, self.mismatchContext(.none, actual));
+        // An operand of a copy a use made out of a definition's scheme has the
+        // definition's region; the use is what fails.
+        if (self.constraintWasInstantiated(constraint)) {
+            if (self.constraintOwnerRegion(failure_expr)) |region| {
+                self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = region;
+            }
+        }
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
         try self.markStaticDispatchRejected(constraint);
     }
