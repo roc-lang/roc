@@ -394,21 +394,25 @@ const Pass = struct {
             if (!try self.canPrecede(&region, record, result_switch, read.stmt)) region.arms.items[read.arm].needs_record = true;
         }
         const can_hand_back = self.canHandBack(record.place.root);
-        for (region.arms.items) |arm| {
-            if (arm.needs_record or (can_hand_back and !arm.uses_record)) break;
-        } else return false;
+        var uses_record = false;
+        const gains = for (region.arms.items) |arm| {
+            uses_record = uses_record or arm.uses_record;
+            if (arm.needs_record or (can_hand_back and !arm.uses_record)) break true;
+        } else false;
+        if (!gains and !uses_record) return false;
         const reads_record = try self.sharesRecord(record, call.call);
+        if (!gains and !reads_record) return false;
 
         var moving = std.ArrayList(u32).empty;
         defer moving.deinit(self.allocator);
         region.entries.clearRetainingCapacity();
         region.entry_order.clearRetainingCapacity();
-        for ([_][]const PartRead{ region.reads.items, region.nested.items }) |reads| {
+        if (gains) for ([_][]const PartRead{ region.reads.items, region.nested.items }) |reads| {
             for (reads) |read| {
                 if (region.arms.items[read.arm].needs_record) continue;
                 if (try self.canPrecede(&region, record, result_switch, read.stmt)) try moving.append(self.allocator, read.stmt);
             }
-        }
+        };
         for (moving.items) |read| {
             if (try self.targetIsFree(&region, call.call, read)) continue;
             moving.clearRetainingCapacity();
