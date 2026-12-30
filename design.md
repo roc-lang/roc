@@ -18631,7 +18631,14 @@ its actual function type (Bool, primitive or builtin nominal, as
 use through an exact procedure alias has one too: an alias has the type of
 its forwarded lookup, so the alias's type at the use is the procedure's
 there, whether the use is a call, a value, or a dispatch edge whose
-instantiation went through the alias (see "Procedure Aliases"). Only a use
+instantiation went through the alias (see "Procedure Aliases"). A node only a
+method requirement of the scheme mentions, as `ss.map(show)` alone mentions
+the item of `ss`, is no part of that function type: a use of any scheme with
+row nodes, a template's, a generalized local's or a procedure alias's, fills it
+from the requirement's own callable type at the use, which the use's checked
+evidence records (`CheckedEvidence.resolution`), and a use checking recorded no
+evidence for relates each requirement to the method its receiver's type has
+there. Only a use
 with no actual type there fills it with the node over the use's other
 bindings, the plain value: a dispatch edge checking instantiated no callable
 for (`EvidenceTargetInstantiation.monomorphic`), whose use is the target's
