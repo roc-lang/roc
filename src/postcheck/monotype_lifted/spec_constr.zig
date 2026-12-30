@@ -5444,6 +5444,17 @@ const Cloner = struct {
         try self.recorded_value_keys.append(self.pass.allocator, .{ .block_tail = emitted });
     }
 
+    /// Remember the value an emitted expression computes, for an expression
+    /// that is a case leaf without being a case itself. An expression that is
+    /// its own value, and a source expression reused unchanged, have nothing
+    /// to remember, and a block keeps the value recorded when it was built.
+    fn recordLeafValue(self: *Cloner, emitted: Ast.ExprId, value: Value) Allocator.Error!void {
+        if (value == .expr and value.expr == emitted) return;
+        if (@backingInt(emitted) < self.output_start) return;
+        if (self.block_tail_values.contains(emitted)) return;
+        try self.recordBlockTailValue(emitted, value);
+    }
+
     /// The structure an emitted arm contributes to a rewrite: its recorded
     /// value, read through an emitted block to the tail value recorded for
     /// that block.
@@ -8131,12 +8142,12 @@ const Cloner = struct {
                         }
                         for (locals, task.values) |local, value| try self.subst.put(self.pass.program, local, value);
                         frame.cursor = 2;
-                        return .{ .call = .{ .expr = join.body } };
+                        return .{ .call = .{ .keeping = .{ .expr = join.body } } };
                     },
                     .pattern => |binding| {
                         if (try self.bindPatToFlowValue(binding.pat, task.values[0])) {
                             frame.cursor = 2;
-                            return .{ .call = .{ .expr = join.body } };
+                            return .{ .call = .{ .keeping = .{ .expr = join.body } } };
                         }
                         // The pattern could not consume the value's structure; keep
                         // an ordinary let of the materialized value at the site.
@@ -8147,9 +8158,10 @@ const Cloner = struct {
                 }
             },
             2 => blk: {
-                const body = input.?.get(.expr);
+                const arm = input.?.get(.arm);
                 self.subst.restore(task.change_start);
-                break :blk body;
+                try self.recordLeafValue(arm.body, arm.value);
+                break :blk arm.body;
             },
             3 => {
                 task.value_expr = input.?.get(.expr);
@@ -8171,12 +8183,16 @@ const Cloner = struct {
         };
         const wrapped = try self.wrapBindings(task.bindings.*, body);
         try self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
+        // The site holds the wrapped body's data, so its value is the body's.
+        const site_value: Value = if (wrapped == body) self.emittedArmStructure(body, .{ .expr = body }) else .{ .expr = body };
+        try self.recordLeafValue(task.site.expr, site_value);
         return .{ .ret = .none };
     }
 
     const LetCaseJoinPieces = struct {
         params: Ast.Span(Ast.TypedLocal),
         body: Ast.ExprId,
+        body_value: Value,
     };
 
     /// Decompose a join's incoming values into shared parameters, clone the
@@ -8197,6 +8213,7 @@ const Cloner = struct {
         param_local: Ast.LocalId = undefined,
         bind: Ast.PatId = undefined,
         body: Ast.ExprId = undefined,
+        body_value: Value = undefined,
     };
 
     fn stepFinalizeLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *FinalizeLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -8230,7 +8247,9 @@ const Cloner = struct {
             },
             // The continuation body cloned against the rebuilt values.
             3 => {
-                task.body = input.?.get(.expr);
+                const arm = input.?.get(.arm);
+                task.body = arm.body;
+                task.body_value = arm.value;
                 self.subst.restore(task.change_start);
                 return .{ .ret = .{ .pieces = try self.patchLetCaseJoinSites(task) } };
             },
@@ -8250,6 +8269,7 @@ const Cloner = struct {
                     .rest = rest,
                     .comptime_site = join.binding.pattern.comptime_site,
                 } } });
+                task.body_value = .{ .expr = task.body };
                 return .{ .ret = .{ .pieces = try self.patchLetCaseJoinSites(task) } };
             },
         }
@@ -8274,12 +8294,12 @@ const Cloner = struct {
             .locals => |locals| {
                 for (locals, task.rebuilt) |local, value| try self.subst.put(self.pass.program, local, value);
                 frame.cursor = 3;
-                return .{ .call = .{ .expr = join.body } };
+                return .{ .call = .{ .keeping = .{ .expr = join.body } } };
             },
             .pattern => |binding| {
                 if (try self.bindPatToFlowValue(binding.pat, task.rebuilt[0])) {
                     frame.cursor = 3;
-                    return .{ .call = .{ .expr = join.body } };
+                    return .{ .call = .{ .keeping = .{ .expr = join.body } } };
                 }
                 // The pattern could not consume the rebuilt structure; fall
                 // back to one opaque parameter bound by an ordinary let.
@@ -8319,11 +8339,13 @@ const Cloner = struct {
             } } });
             const wrapped = try self.wrapBindings(site.bindings, jump);
             try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
+            if (wrapped != jump) try self.recordLeafValue(site.expr, .{ .expr = jump });
         }
 
         return .{
             .params = try self.pass.program.addTypedLocalSpan(task.params.items),
             .body = task.body,
+            .body_value = task.body_value,
         };
     }
 
@@ -10288,22 +10310,34 @@ const Cloner = struct {
         if_branches: []const Ast.IfBranch = &.{},
         if_rewritten: []Ast.IfBranch = &.{},
         values: []Value = &.{},
+        join_body: Ast.ExprId = undefined,
+        /// Whether the scrutinee is a leaf with a recorded value.
+        leaf: bool = false,
         /// The type of a row coercion of the scrutinee, which distribution
         /// reads each inner arm's value at (`widenedValue`).
         widen_to: ?Type.TypeId = null,
     };
+
+    /// The arms recorded for an emitted join point, which computes its body's
+    /// value or its remainder's.
+    const join_arm_body: usize = 0;
+    const join_arm_remainder: usize = 1;
 
     fn stepCaseOfCase(self: *Cloner, frame: *CloneFrame, task: *CaseOfCaseTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const arena = self.arena.allocator();
         // A finalized join.
         if (frame.cursor == 2) {
             if (input.?.get(.pieces)) |pieces| {
+                const values = try arena.alloc(Value, 2);
+                values[join_arm_body] = pieces.body_value;
+                values[join_arm_remainder] = .{ .expr = task.result };
                 task.result = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = .{
                     .id = task.joins[frame.index].id,
                     .params = pieces.params,
                     .body = pieces.body,
                     .remainder = task.result,
                 } } });
+                try self.recordArmValues(task.result, values);
             }
             return self.nextCaseOfCaseJoin(frame, task);
         }
@@ -10316,6 +10350,7 @@ const Cloner = struct {
                 if (task.widen_to == null) task.widen_to = scrutinee.ty;
                 task.scrutinee_expr = scrutinee.data.row_widen.value;
             }
+            task.leaf = self.block_tail_values.contains(task.scrutinee_expr);
         }
         const scrutinee_data = self.pass.program.getExpr(task.scrutinee_expr).data;
         if (frame.cursor == 0) {
@@ -10325,17 +10360,42 @@ const Cloner = struct {
                 if (branch.guard != .none or branch.bindings.len != 0) return .{ .ret = .{ .maybe_value = null } };
             }
 
-            const branch_work = switch (scrutinee_data) {
+            if (!task.arms_planned and !task.leaf and scrutinee_data == .jump) return .{ .ret = .{ .maybe_value = null } };
+            const branch_work = if (task.leaf) 1 else switch (scrutinee_data) {
+                .join_point => 2,
+                // A jump leaves the scrutinee without computing its value, so it
+                // crosses the outer match unchanged. A jump whose join is still
+                // collecting sites is the site itself and cannot be rebuilt.
+                .jump => |jump| {
+                    if (self.letCaseJoinFor(jump.target) != null) return .{ .ret = .{ .maybe_value = null } };
+                    return .{ .ret = .{ .maybe_value = .{ .expr = try self.addExpr(.{ .ty = task.ty, .data = .{ .jump = jump } }) } } };
+                },
                 .match_ => |inner_match| self.pass.program.branchSpan(inner_match.branches).len,
                 .if_ => |inner_if| self.pass.program.ifBranchSpan(inner_if.branches).len + 1,
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return .{ .ret = .{ .maybe_value = null } },
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return .{ .ret = .{ .maybe_value = null } },
             };
             task.recorded = self.arm_values.get(task.scrutinee_expr);
-            if (task.recorded == null and @backingInt(task.scrutinee_expr) >= self.output_start) return .{ .ret = .{ .maybe_value = null } };
+            if (task.recorded == null and !task.leaf and
+                (scrutinee_data == .join_point or @backingInt(task.scrutinee_expr) >= self.output_start))
+            {
+                return .{ .ret = .{ .maybe_value = null } };
+            }
             if (self.case_of_case_growth.admit(@max(branch_work, 1)) != .admitted) return .{ .ret = .{ .maybe_value = null } };
             if (!task.arms_planned and !try self.planCaseOfCaseArms(task)) return .{ .ret = .{ .maybe_value = null } };
 
+            if (task.leaf) {
+                frame.cursor = 3;
+                return .{ .call = .{ .distribute_arm = .{
+                    .ty = task.ty,
+                    .arm_body = task.scrutinee_expr,
+                    .recorded_value = .{ .expr = task.scrutinee_expr },
+                    .source_scope = null,
+                    .outer_branches = task.outer_branches,
+                    .widen_to = task.widen_to,
+                } } };
+            }
             switch (scrutinee_data) {
+                .join_point => task.values = try arena.alloc(Value, 2),
                 .match_ => |inner_match| {
                     task.match_branches = try walkRows(self.pass.program, arena, Ast.Branch, inner_match.branches);
                     task.match_rewritten = try arena.alloc(Ast.Branch, task.match_branches.len);
@@ -10346,7 +10406,7 @@ const Cloner = struct {
                     task.if_rewritten = try arena.alloc(Ast.IfBranch, task.if_branches.len);
                     task.values = try arena.alloc(Value, task.if_branches.len + 1);
                 },
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every non-case scrutinee
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every scrutinee without arms
             }
             frame.cursor = 1;
         } else {
@@ -10354,8 +10414,27 @@ const Cloner = struct {
                 if (task.joins.len != 0) self.let_case_builds.shrinkRetainingCapacity(task.frame_index);
                 return .{ .ret = .{ .maybe_value = null } };
             };
+            if (frame.cursor == 3) {
+                try self.recordLeafValue(arm.body, arm.value);
+                task.result = arm.body;
+                frame.index = task.joins.len;
+                return self.nextCaseOfCaseJoin(frame, task);
+            }
             const index = frame.index;
             switch (scrutinee_data) {
+                .join_point => |join_point| if (index == join_arm_body) {
+                    task.join_body = arm.body;
+                } else {
+                    task.values[index] = arm.value;
+                    var distributed_join = join_point;
+                    distributed_join.body = task.join_body;
+                    distributed_join.remainder = arm.body;
+                    const distributed = try self.addExpr(.{ .ty = task.ty, .data = .{ .join_point = distributed_join } });
+                    try self.recordArmValues(distributed, task.values);
+                    task.result = distributed;
+                    frame.index = task.joins.len;
+                    return self.nextCaseOfCaseJoin(frame, task);
+                },
                 .match_ => {
                     const inner_branch = task.match_branches[index];
                     task.match_rewritten[index] = .{
@@ -10381,13 +10460,21 @@ const Cloner = struct {
                     frame.index = task.joins.len;
                     return self.nextCaseOfCaseJoin(frame, task);
                 },
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every non-case scrutinee
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every scrutinee without arms
             }
             task.values[index] = arm.value;
             frame.index += 1;
         }
         const index = frame.index;
         switch (scrutinee_data) {
+            .join_point => |join_point| return .{ .call = .{ .distribute_arm = .{
+                .ty = task.ty,
+                .arm_body = if (index == join_arm_body) join_point.body else join_point.remainder,
+                .recorded_value = task.recorded.?[index],
+                .source_scope = null,
+                .outer_branches = task.outer_branches,
+                .widen_to = task.widen_to,
+            } } },
             .match_ => |inner_match| {
                 if (index < task.match_branches.len) {
                     const recorded_value: ?Value = if (task.recorded) |arm_values| arm_values[index] else null;
@@ -10419,7 +10506,7 @@ const Cloner = struct {
                 .outer_branches = task.outer_branches,
                 .widen_to = task.widen_to,
             } } },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every non-case scrutinee
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => unreachable, // the branch_work switch returned for every scrutinee without arms
         }
     }
 
@@ -10506,8 +10593,27 @@ const Cloner = struct {
             while (self.pass.program.getExpr(case_expr).data == .row_widen) {
                 case_expr = self.pass.program.getExpr(case_expr).data.row_widen.value;
             }
+            if (self.block_tail_values.get(case_expr)) |value| {
+                if (value == .expr) {
+                    try work.append(self.pass.allocator, value.expr);
+                } else {
+                    const selected = (try self.selectedBranch(branches, value)) orelse return false;
+                    reach[selected] +|= 1;
+                }
+                continue;
+            }
             var arms: std.ArrayList(Ast.ExprId) = .empty;
             switch (self.pass.program.getExpr(case_expr).data) {
+                .join_point => |join_point| {
+                    if (!self.arm_values.contains(case_expr)) return false;
+                    try arms.append(arena, join_point.body);
+                    try arms.append(arena, join_point.remainder);
+                },
+                // A jump computes no value, so it selects no branch.
+                .jump => |jump| {
+                    if (self.letCaseJoinFor(jump.target) != null) return false;
+                    continue;
+                },
                 .match_ => |match| {
                     const rows = try walkRows(self.pass.program, arena, Ast.Branch, match.branches);
                     for (rows) |row| try arms.append(arena, row.body);
@@ -10517,7 +10623,7 @@ const Cloner = struct {
                     for (rows) |row| try arms.append(arena, row.body);
                     try arms.append(arena, if_.final_else);
                 },
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return false,
+                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return false,
             }
             const recorded = self.arm_values.get(case_expr);
             if (recorded == null and @backingInt(case_expr) >= self.output_start) return false;

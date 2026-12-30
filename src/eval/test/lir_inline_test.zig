@@ -18036,3 +18036,212 @@ test "List.keep_if over a unique seamless slice keeps its list_owned_unique quer
     try std.testing.expect(check_free >= 1);
     try std.testing.expectEqual(@as(usize, 0), checked);
 }
+
+/// How many reachable switches a loop pays for on every pass: the switches on
+/// a control-flow cycle, and every switch in a procedure called from one. A
+/// recursive procedure is a loop too, so all of its switches count. A switch
+/// that only runs before, between, or after loops does not count.
+fn perPassSwitchCount(
+    allocator: Allocator,
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+) TestError!usize {
+    const store = &lowered.lir_result.store;
+
+    var reachable = try procsReachableFrom(allocator, lowered, &.{try rootProc(lowered)});
+    defer reachable.deinit(allocator);
+
+    var per_pass_switches = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer per_pass_switches.deinit();
+    var per_pass_calls = std.ArrayList(LIR.LirProcSpecId).empty;
+    defer per_pass_calls.deinit(allocator);
+
+    for (reachable.items) |proc_id| {
+        const calls = try collectAssignCallProcs(allocator, lowered, proc_id);
+        defer allocator.free(calls);
+        var callees = try procsReachableFrom(allocator, lowered, calls);
+        defer callees.deinit(allocator);
+        if (std.mem.findScalar(LIR.LirProcSpecId, callees.items, proc_id) != null) {
+            try per_pass_calls.append(allocator, proc_id);
+        }
+
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var join_bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator);
+        defer join_bodies.deinit();
+        var joins = try lir.BodyClone.ReachableStmts.initWithAllocator(store, body, allocator);
+        defer joins.deinit();
+        while (try joins.next()) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt == .join) try join_bodies.put(stmt.join.id, stmt.join.body);
+        }
+
+        var stmts = try lir.BodyClone.ReachableStmts.initWithAllocator(store, body, allocator);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            switch (store.getCFStmt(stmt_id)) {
+                .switch_stmt, .switch_initialized_payload => if (try stmtCanRunAgain(allocator, store, &join_bodies, stmt_id)) {
+                    try per_pass_switches.put(stmt_id, {});
+                },
+                .assign_call => |call| if (try stmtCanRunAgain(allocator, store, &join_bodies, stmt_id)) {
+                    try per_pass_calls.append(allocator, call.proc);
+                },
+                else => {},
+            }
+        }
+    }
+
+    var per_pass_procs = try procsReachableFrom(allocator, lowered, per_pass_calls.items);
+    defer per_pass_procs.deinit(allocator);
+    for (per_pass_procs.items) |proc_id| {
+        const body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
+        var stmts = try lir.BodyClone.ReachableStmts.initWithAllocator(store, body, allocator);
+        defer stmts.deinit();
+        while (try stmts.next()) |stmt_id| {
+            switch (store.getCFStmt(stmt_id)) {
+                .switch_stmt, .switch_initialized_payload => try per_pass_switches.put(stmt_id, {}),
+                else => {},
+            }
+        }
+    }
+    return per_pass_switches.count();
+}
+
+/// `roots` and every procedure they call, directly or not, each once.
+fn procsReachableFrom(
+    allocator: Allocator,
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+    roots: []const LIR.LirProcSpecId,
+) TestError!std.ArrayList(LIR.LirProcSpecId) {
+    var work = std.ArrayList(LIR.LirProcSpecId).empty;
+    defer work.deinit(allocator);
+    try work.appendSlice(allocator, roots);
+    var visited = collections.DenseMap(LIR.LirProcSpecId, void).init(allocator);
+    defer visited.deinit();
+
+    var reachable = std.ArrayList(LIR.LirProcSpecId).empty;
+    errdefer reachable.deinit(allocator);
+    while (work.pop()) |proc_id| {
+        const entry = try visited.getOrPut(proc_id);
+        if (entry.found_existing) continue;
+        try reachable.append(allocator, proc_id);
+        const calls = try collectAssignCallProcs(allocator, lowered, proc_id);
+        defer allocator.free(calls);
+        try work.appendSlice(allocator, calls);
+    }
+    return reachable;
+}
+
+/// Whether control can return to `start` after running it, following each jump
+/// into the body of the join it names.
+fn stmtCanRunAgain(
+    allocator: Allocator,
+    store: *const lir.LirStore,
+    join_bodies: *const collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
+    start: LIR.CFStmtId,
+) TestError!bool {
+    var work = std.ArrayList(LIR.CFStmtId).empty;
+    defer work.deinit(allocator);
+    var visited = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer visited.deinit();
+
+    var current = start;
+    while (true) {
+        const stmt = store.getCFStmt(current);
+        if (stmt == .jump) {
+            try work.append(allocator, join_bodies.get(stmt.jump.target) orelse return error.TestUnexpectedResult);
+        } else {
+            // A join's body runs only when something jumps to it, and a
+            // switch's continuation only when an arm reaches it.
+            try lir.BodyClone.appendSuccessorsInOrder(store, &work, current, allocator, .{
+                .switch_edges = .arms_only,
+                .join_body = false,
+            });
+        }
+        current = while (work.pop()) |next| {
+            const entry = try visited.getOrPut(next);
+            if (!entry.found_existing) break next;
+        } else return false;
+        if (current == start) return true;
+    }
+}
+
+/// Require that `source`'s loop branches no more often per pass than
+/// `stateless_source`'s, a loop over the same list that carries no state tag.
+fn expectNoPerPassStateTests(name: []const u8, source: []const u8, stateless_source: []const u8) TestError!void {
+    const allocator = std.testing.allocator;
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
+    defer optimized.deinit(allocator);
+    var stateless = try lowerModuleWithOptions(allocator, stateless_source, .wrappers, .{ .tag_reachability = true });
+    defer stateless.deinit(allocator);
+
+    try expectLoweredIterChainAllocatesNothing(allocator, &optimized.lowered);
+
+    // The stateless loop's one switch per pass is its end-of-list test.
+    try std.testing.expectEqual(@as(usize, 1), try perPassSwitchCount(allocator, &stateless.lowered));
+    const actual = try perPassSwitchCount(allocator, &optimized.lowered);
+    if (actual > 1) {
+        std.debug.print("{s}: {d} switches per pass, expected at most 1\n", .{ name, actual });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const issue_13164_stateless_loop =
+    \\main : List(I64) -> I64
+    \\main = |list| {
+    \\    var $sum = 0
+    \\    for x in list {
+    \\        $sum = $sum * 10 + x
+    \\    }
+    \\    $sum
+    \\}
+;
+
+// Repro for https://github.com/roc-lang/roc/issues/13164: every jump back to
+// the top of a fused `Iter.append` loop knows which phase the iterator is in,
+// so the loop over the list tests only for the end of the list, and each
+// appended item runs the body once after it.
+test "issue 13164 a fused Iter.append loop tests no iterator phase per pass" {
+    try expectNoPerPassStateTests("one append",
+        \\main : List(I64) -> I64
+        \\main = |list| {
+        \\    var $sum = 0
+        \\    for x in list.iter().append(2) {
+        \\        $sum = $sum * 10 + x
+        \\    }
+        \\    $sum
+        \\}
+    , issue_13164_stateless_loop);
+}
+
+test "issue 13164 a fused chain of two Iter.append calls tests no iterator phase per pass" {
+    try expectNoPerPassStateTests("two appends",
+        \\main : List(I64) -> I64
+        \\main = |list| {
+        \\    var $sum = 0
+        \\    for x in list.iter().append(2).append(7) {
+        \\        $sum = $sum * 10 + x
+        \\    }
+        \\    $sum
+        \\}
+    , issue_13164_stateless_loop);
+}
+
+// The same rule applies to state no iterator carries: a "first time through"
+// flag is known at every jump, so the loop is a first pass and then the rest.
+test "issue 13164 a first-pass flag is not tested on every pass" {
+    try expectNoPerPassStateTests("first-pass flag",
+        \\main : List(I64) -> I64
+        \\main = |list| {
+        \\    var $sum = 0
+        \\    var $first = True
+        \\    for x in list {
+        \\        if $first {
+        \\            $first = False
+        \\        } else {
+        \\            $sum = $sum * 10
+        \\        }
+        \\        $sum = $sum + x
+        \\    }
+        \\    $sum
+        \\}
+    , issue_13164_stateless_loop);
+}
