@@ -763,6 +763,7 @@ const CustomCase = enum {
     issue_13028_wasm_size_small_copy_is_memory_copy,
     issue_13028_wasm_speed_small_copy_is_scalar,
     issue_13029_wasm_size_static_data_segments_merged,
+    issue_14480_wasm_size_builtins,
     boxy_recursive_method_dispatch_wasm_dev,
     boxy_recursive_method_dispatch_wasm_size,
     boxy_padded_records_wasm_dev,
@@ -1034,6 +1035,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_13028_wasm_size_small_copy_is_memory_copy,
         .issue_13028_wasm_speed_small_copy_is_scalar,
         .issue_13029_wasm_size_static_data_segments_merged,
+        .issue_14480_wasm_size_builtins,
         .boxy_recursive_method_dispatch_wasm_dev,
         .boxy_recursive_method_dispatch_wasm_size,
         .boxy_padded_records_wasm_dev,
@@ -7147,6 +7149,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13028: a twelve-byte copy is one memory.copy on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13028_wasm_size_small_copy_is_memory_copy } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13028: a twelve-byte copy stays loads and stores on wasm32 (speed)", .timeout_ms = 600_000, .backend = .speed, .body = .{ .custom = .issue_13028_wasm_speed_small_copy_is_scalar } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13029: static data is a few merged segments on wasm32 and unused constants are dropped (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13029_wasm_size_static_data_segments_merged } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14480: compact wasm builtins without lookup or callback tables (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_14480_wasm_size_builtins } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12741: generic tail calls run in constant stack on wasm32 (speed)", .timeout_ms = 600_000, .backend = .speed, .body = .{ .custom = .issue_12741_wasm_generic_tail_calls_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "Boxy composes the dictionaries of a method whose scheme requires itself on wasm32 (dev)", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .boxy_recursive_method_dispatch_wasm_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "Boxy composes the dictionaries of a method whose scheme requires itself on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .boxy_recursive_method_dispatch_wasm_size } },
@@ -8993,6 +8996,7 @@ fn runCustomCase(
         .issue_13028_wasm_size_small_copy_is_memory_copy => customIssue13028WasmSizeSmallCopyIsMemoryCopy(io, allocator, &env, &timer, timeout_ms),
         .issue_13028_wasm_speed_small_copy_is_scalar => customIssue13028WasmSpeedSmallCopyIsScalar(io, allocator, &env, &timer, timeout_ms),
         .issue_13029_wasm_size_static_data_segments_merged => customIssue13029WasmSizeStaticDataSegmentsMerged(io, allocator, &env, &timer, timeout_ms),
+        .issue_14480_wasm_size_builtins => customIssue14480WasmSizeBuiltins(io, allocator, &env, &timer, timeout_ms),
         .issue_12741_wasm_generic_tail_calls_speed => customIssue12741WasmGenericTailCalls(io, allocator, &env, &timer, timeout_ms, "--opt=speed"),
         .boxy_recursive_method_dispatch_wasm_dev => customBoxyRecursiveMethodDispatchWasm(io, allocator, &env, &timer, timeout_ms, "--opt=dev"),
         .boxy_recursive_method_dispatch_wasm_size => customBoxyRecursiveMethodDispatchWasm(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
@@ -19035,6 +19039,71 @@ fn customIssue13029WasmSizeStaticDataSegmentsMerged(
     return null;
 }
 
+/// Neither the app nor the host takes a function address. Allocation and
+/// checked arithmetic must not pull in a callback table through the builtins.
+fn customIssue14480WasmSizeBuiltins(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "builtins.wasm" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output path: {}", .{err});
+    defer allocator.free(output_path);
+    const output_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output argument: {}", .{err});
+    defer allocator.free(output_arg);
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--target=wasm32", "--opt=size", "--specialize=yes", "--no-cache", output_arg },
+        .roc_file = "test/wasm/issue_14480/app.roc",
+        .exit = .success,
+    })) |failure| return failure;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read wasm output: {}", .{err});
+    defer allocator.free(bytes);
+    var module = bytebox.createModuleDefinition(allocator, .{ .debug_name = "issue_14480" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to create wasm decoder: {}", .{err});
+    defer module.destroy();
+    module.decode(bytes) catch |err| return customFailure(allocator, timer, "invalid wasm: {}", .{err});
+    const data = (wasmSectionPayload(bytes, 11) catch |err|
+        return customFailure(allocator, timer, "invalid wasm data section: {}", .{err})) orelse "";
+
+    if (std.mem.find(u8, data, "00010203040506070809") != null or data.len >= 2048)
+        return customFailure(allocator, timer, "size builtins retained the digit-pair or UTF-8 table ({d} bytes of data)", .{data.len});
+    const elements = wasmSectionPayload(bytes, 9) catch |err|
+        return customFailure(allocator, timer, "invalid wasm element section: {}", .{err});
+    if (elements != null)
+        return customFailure(allocator, timer, "a program with no callbacks retained a function table initializer", .{});
+
+    var instance = bytebox.createModuleInstance(.Stack, module, allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to create wasm instance: {}", .{err});
+    defer instance.destroy();
+    instance.instantiate(.{ .stack_size = 1024 * 256 }) catch |err|
+        return customFailure(allocator, timer, "failed to instantiate wasm: {}", .{err});
+    const run = instance.getFunctionHandle("run") catch |err|
+        return customFailure(allocator, timer, "missing run export: {}", .{err});
+    var returns: [1]bytebox.Val = undefined;
+    // The bytes 0..20 are ASCII; byte 128 is an invalid lead.
+    for ([_]i64{ 21, 129 }, [_]i64{ 39, 0 }) |seed, expected| {
+        var params = [_]bytebox.Val{.{ .I64 = seed }};
+        _ = instance.invoke(run, &params, &returns, .{}) catch |err|
+            return customFailure(allocator, timer, "run({d}) failed: {}", .{ seed, err });
+        if (returns[0].I64 != expected)
+            return customFailure(allocator, timer, "run({d}) returned {d}, expected {d}", .{ seed, returns[0].I64, expected });
+    }
+    // U64.highest + 1 must still trap.
+    var overflow = [_]bytebox.Val{.{ .I64 = -1 }};
+    if (instance.invoke(run, &overflow, &returns, .{})) |_| {
+        return customFailure(allocator, timer, "addition overflow did not trap", .{});
+    } else |err| switch (err) {
+        error.TrapUnreachable => {},
+        else => return customFailure(allocator, timer, "unexpected overflow trap: {}", .{err}),
+    }
+    return null;
+}
+
 fn customIssue10827PrivateCompilerSupport(
     io: std.Io,
     allocator: Allocator,
@@ -20382,6 +20451,8 @@ const llvm_runtime_targets = [_]LlvmRuntimeTarget{
     .{ .name = "x64v1freebsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64netbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64v1netbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64openbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1openbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64mac", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64v1mac", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64win", .called = &llvm_runtime_base_chkstk, .defined = &.{"_fltused"} },

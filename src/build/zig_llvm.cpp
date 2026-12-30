@@ -520,11 +520,13 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     // that attempt, and a loop the vectorizer first sees already unrolled is
     // vectorized as interleaved strided groups, spending a shuffle sequence
     // per vector on a loop whose iterations are plain lane arithmetic.
-    const bool unroll_loops = !options->is_debug;
+    // The extra vectorization and unrolling attempts trade code size for
+    // throughput. At Oz leave only transformations forced by IR metadata.
+    const bool speed_loops = !options->is_debug && opt_level == OptimizationLevel::O3;
     pipeline_opts.LoopUnrolling = false;
-    pipeline_opts.SLPVectorization = !options->is_debug;
+    pipeline_opts.SLPVectorization = speed_loops;
     pipeline_opts.LoopVectorization = false; // https://github.com/llvm/llvm-project/issues/186922
-    pipeline_opts.LoopInterleaving = !options->is_debug;
+    pipeline_opts.LoopInterleaving = speed_loops;
     pipeline_opts.MergeFunctions = !options->is_debug;
 
     // Instrumentations
@@ -582,7 +584,7 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     // that pass, so adding an unrestricted full unroll here restores it at the
     // same position.
     pass_builder.registerLoopOptimizerEndEPCallback([&](LoopPassManager &loop_pm, OptimizationLevel level) {
-        if (unroll_loops) {
+        if (speed_loops) {
             loop_pm.addPass(LoopFullUnrollPass(level.getSpeedupLevel(), /*OnlyWhenForced=*/false, pipeline_opts.ForgetAllSCEVInLoopUnroll));
         }
     });
@@ -656,7 +658,7 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     // only the later passes that prove the check redundant leave it in a
     // shape a vectorizer would take. Running one after those passes catches
     // the loops the first attempt could not see.
-    if (opt_level != OptimizationLevel::O0) {
+    if (opt_level == OptimizationLevel::O3) {
         FunctionPassManager revectorize_pm;
         revectorize_pm.addPass(LoopVectorizePass());
         revectorize_pm.addPass(SLPVectorizerPass());
@@ -664,7 +666,7 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
         revectorize_pm.addPass(SimplifyCFGPass());
         // Runtime unrolling follows vectorization, as in LLVM's default
         // pipeline, with the cleanup that pipeline runs after it.
-        if (unroll_loops) {
+        if (speed_loops) {
             revectorize_pm.addPass(LoopUnrollPass(LoopUnrollOptions(opt_level.getSpeedupLevel(), /*OnlyWhenForced=*/false, pipeline_opts.ForgetAllSCEVInLoopUnroll)));
             revectorize_pm.addPass(SROAPass(SROAOptions::PreserveCFG));
             revectorize_pm.addPass(InstCombinePass());

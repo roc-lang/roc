@@ -16,6 +16,7 @@
 
 const tracy = @import("tracy");
 const shim_symbols = @import("shim_symbols.zig");
+const llvm_payload = @import("llvm_payload.zig");
 
 /// A type-erased pointer to a platform-provided hosted function.
 ///
@@ -191,15 +192,18 @@ pub const RocOps = extern struct {
     // allocation helpers call those symbols directly: one call to a known
     // symbol instead of a load from a mutable table and an indirect call on
     // every allocation. An in-process host enters a per-thread `RocOps` and
-    // needs the dispatch. Crashes, `dbg` and failed `expect`s always dispatch
-    // through the table, which lets an isolated-effects process record them
-    // (design.md "Isolated Effects").
+    // needs the dispatch. Isolated-effects processes can redirect diagnostics
+    // in their adapter. The size bitcode has no such entry point: direct calls
+    // let dead stripping remove the table and its callback relocations.
 
     /// Crash the Roc program. The host never returns control to Roc; if it
     /// returns anyway, the trap after the call terminates the process instead
     /// of letting the caller run on past a failed operation.
     pub fn crash(self: *RocOps, msg: []const u8) noreturn {
-        self.roc_crashed(self, msg.ptr, msg.len);
+        if (comptime llvm_payload.compact)
+            extern_host.roc_crashed(msg.ptr, msg.len)
+        else
+            self.roc_crashed(self, msg.ptr, msg.len);
         @trap();
     }
 
@@ -208,6 +212,7 @@ pub const RocOps = extern struct {
         const trace = tracy.trace(@src());
         defer trace.end();
 
+        if (comptime llvm_payload.compact) return extern_host.roc_dbg(msg.ptr, msg.len);
         self.roc_dbg(self, msg.ptr, msg.len);
     }
 
@@ -216,6 +221,7 @@ pub const RocOps = extern struct {
         const trace = tracy.trace(@src());
         defer trace.end();
 
+        if (comptime llvm_payload.compact) return extern_host.roc_expect_failed(msg.ptr, msg.len);
         self.roc_expect_failed(self, msg.ptr, msg.len);
     }
 

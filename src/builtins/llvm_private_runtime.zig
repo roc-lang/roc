@@ -6,8 +6,8 @@
 //! on a CPU without rounding instructions to `floor` and its siblings, wide
 //! arithmetic the target has no instruction for to compiler-rt helpers, and a
 //! large stack frame on Windows to a stack probe. build.zig compiles this root
-//! to bitcode once per target, for the lowest CPU that target names, and the
-//! LLVM backend links it into the object it builds and gives the routines
+//! to speed and size bitcode for the lowest CPU each target names. The build
+//! prunes both payloads to the runtime ABI. At the final merge LLVM gives the routines
 //! `shim_symbols.llvm_private_runtime_set` names internal linkage. Every such
 //! call binds to the object's own definition, so the object leaves only the
 //! `roc_*` symbols for its platform to supply.
