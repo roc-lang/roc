@@ -67,6 +67,7 @@ const arc_dismantle = @import("arc_dismantle.zig");
 const arc_read_slots = @import("arc_read_slots.zig");
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
+const ParamRecords = @import("param_records.zig");
 const DeterministicAllocator = @import("base").DeterministicAllocator;
 const task_executor = @import("base").post_check_task_executor;
 
@@ -2647,10 +2648,8 @@ const OutcomeSolver = struct {
     /// hand back.
     continuations: collections.DenseMap(LIR.CFStmtId, CallContinuation),
     forwards: std.ArrayList(OutcomeForward) = .empty,
-    /// The parameters each record the current procedure builds is made of, or
-    /// zero when it holds anything else (`noteRecords`).
-    records: collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
-    record_work: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// The records the current procedure builds out of its own parameters.
+    records: ParamRecords,
     /// The returns and jumps that would hand such a record back.
     record_escapes: std.ArrayList(RecordEscape) = .empty,
     stack: std.ArrayList(OutcomeWalkState) = .empty,
@@ -2700,7 +2699,6 @@ const OutcomeSolver = struct {
         self.continuations.deinit();
         self.forwards.deinit(self.allocator);
         self.records.deinit();
-        self.record_work.deinit(self.allocator);
         self.record_escapes.deinit(self.allocator);
         self.bit_escape_records.deinit(self.allocator);
         self.unkept_discriminants.deinit(self.allocator);
@@ -2852,58 +2850,11 @@ const OutcomeSolver = struct {
         try self.continuations.put(stmt_id, .{ .decided = .{ .result_switch = decided, .rows = span } });
     }
 
-    /// Note every record the procedure builds out of nothing counted but its own
-    /// parameters, whole, and which ones each is made of: the record's unit is
-    /// then theirs. `owned` are the parameters the procedure owns.
-    fn noteRecords(
-        self: *OutcomeSolver,
-        facts: OutcomeFacts,
-        proc_stmts: []const LIR.CFStmtId,
-        origins: *const OutcomeOrigins,
-        params: anytype,
-        owned: arc_sig.ParamMask,
-    ) SolveError!void {
-        self.records.clearRetainingCapacity();
-        self.record_work.clearRetainingCapacity();
-        for (proc_stmts) |stmt_id| {
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            if (stmt.* != .assign_struct or stmt.assign_struct.borrowed) continue;
-            const target = stmt.assign_struct.target;
-            if (!self.isCounted(target) or facts.hasMultipleDefinitions(target) or facts.isLent(target)) continue;
-            try self.records.put(target, 0);
-            try self.record_work.append(self.allocator, stmt_id);
-        }
-        // Each pass settles the records built of settled ones.
-        var settled = false;
-        while (!settled) {
-            settled = true;
-            for (self.record_work.items) |stmt_id| {
-                const record = self.store.getCFStmtImmediate(stmt_id).assign_struct;
-                const made_of = self.records.getPtr(record.target).?;
-                if (made_of.* != 0) continue;
-                made_of.* = self.paramsIn(self.store.getLocalSpan(record.fields), origins, params, owned);
-                if (made_of.* != 0) settled = false;
-            }
-        }
-    }
-
-    /// The parameters whose units a record of `fields` is made of, or zero when
-    /// it holds anything else that is counted, or one of them twice.
-    fn paramsIn(self: *const OutcomeSolver, fields: anytype, origins: *const OutcomeOrigins, params: anytype, owned: arc_sig.ParamMask) arc_sig.ParamMask {
-        var made_of: arc_sig.ParamMask = 0;
-        for (0..GuardedList.borrowLen(fields)) |index| {
-            const field = GuardedList.at(fields, index);
-            if (!self.isCounted(field)) continue;
-            var origin = field;
-            while (origins.facts.aliasSourceOf(origin)) |source| origin = source;
-            const inner = self.records.get(origin) orelse for (0..GuardedList.borrowLen(params)) |position| {
-                const bit = arc_sig.paramBit(position) orelse break 0;
-                if (GuardedList.at(params, position) == origin) break bit & owned;
-            } else 0;
-            if (inner == 0 or made_of & inner != 0) return 0;
-            made_of |= inner;
-        }
-        return made_of;
+    /// The parameters whose units the record `local` is made of, or zero when
+    /// it is no such record or lives off its operands' units.
+    fn madeOf(self: *const OutcomeSolver, facts: OutcomeFacts, owned: arc_sig.ParamMask, local: LIR.LocalId) arc_sig.ParamMask {
+        const made_of = self.records.madeOf(local);
+        return if (made_of & ~owned != 0 or facts.isLent(local)) 0 else made_of;
     }
 
     /// A record handed back at a return hands back every parameter it is made
@@ -2914,7 +2865,7 @@ const OutcomeSolver = struct {
         for (self.record_escapes.items) |escape| {
             const remaining = &self.accum.getPtr(escape.discriminant).?.remaining_on_all_paths;
             if (escape.params & remaining.* == 0) continue;
-            if (escape.params & remaining.* == self.records.get(escape.record).?) continue;
+            if (escape.params & remaining.* == self.records.madeOf(escape.record)) continue;
             remaining.* &= ~escape.params;
             changed = true;
         }
@@ -2929,11 +2880,6 @@ const OutcomeSolver = struct {
             if (body.* == ret) return true;
         }
         return false;
-    }
-
-    fn isCounted(self: *const OutcomeSolver, local: LIR.LocalId) bool {
-        const index = @backingInt(local);
-        return index < self.rc_local.len and self.rc_local[index];
     }
 
     fn addRecordEscape(self: *OutcomeSolver, stmt: LIR.CFStmtId, discriminant: u32, record: LIR.LocalId, param: arc_sig.ParamMask) SolveError!void {
@@ -3140,7 +3086,7 @@ const OutcomeSolver = struct {
         }
 
         self.record_escapes.clearRetainingCapacity();
-        try self.noteRecords(facts, proc_stmts, &origins, params, initial);
+        try self.records.collect(store, proc_stmts, proc.args, rc_local);
 
         accum.clearRetainingCapacity();
         var valid = true;
@@ -3201,7 +3147,12 @@ const OutcomeSolver = struct {
 
                 switch (stmt.*) {
                     inline .assign_ref, .init_uninitialized => |assign| {
-                        if (assign.target == active_param) {
+                        if (assign.target == active_param and self.records.restores(store, current)) {
+                            if (next_state.unit == .carried) {
+                                next_state.unit = .present;
+                                next_state.record = .none;
+                            }
+                        } else if (assign.target == active_param) {
                             valid = false;
                             break;
                         }
@@ -3265,7 +3216,7 @@ const OutcomeSolver = struct {
                                     const whole = given != 0 and operands_from_param == 1 and next_state.unit == .spent;
                                     if (given != 0) {
                                         forward.given |= param_bit;
-                                        if (whole) forward.params_at[@ctz(given)] = if (walk.unit == .carried) self.records.get(@fromBackingInt(walk.record.get().?)).? else param_bit;
+                                        if (whole) forward.params_at[@ctz(given)] = if (walk.unit == .carried) self.records.madeOf(@fromBackingInt(walk.record.get().?)) else param_bit;
                                     }
                                     for (self.rowsOf(forward.rows)) |row| {
                                         const unit: EntryUnit = if (comes_back and whole and given & ~row.restituted_params == 0) .present else next_state.unit;
@@ -3341,7 +3292,7 @@ const OutcomeSolver = struct {
                         }
                         if (walk.unit.handedBack() and next_state.unit == .spent) {
                             const record = body_clone.writtenLocal(stmt.*).?;
-                            if ((self.records.get(record) orelse 0) & param_bit != 0) {
+                            if (self.madeOf(facts, initial, record) & param_bit != 0) {
                                 next_state.unit = .carried;
                                 next_state.record = .some(@backingInt(record));
                             }

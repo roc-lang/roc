@@ -167,6 +167,7 @@ const layout_mod = @import("layout");
 const rc_effect_rules = base.rc_effect_rules;
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
+const ParamRecords = @import("param_records.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
 const arc_read_slots = @import("arc_read_slots.zig");
 const DirectCall = arc_read_slots.DirectCall;
@@ -1061,39 +1062,6 @@ const RestitutionReceipt = struct {
     /// The argument carried no refcounted state, so the position has no
     /// unit to hand back and its restoration does nothing.
     unitless: bool = false,
-};
-
-/// A record a procedure builds out of its own parameters `made_of`.
-const ParamRecord = struct {
-    local: LIR.LocalId,
-    made_of: arc_sig.ParamMask,
-};
-
-/// The parameters each local of a procedure is made of, and how many
-/// definitions each local has.
-const ParamBindings = struct {
-    made_of: collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
-    definitions: collections.DenseMap(LIR.LocalId, u32),
-    out_of_memory: bool = false,
-
-    fn deinit(self: *ParamBindings) void {
-        self.made_of.deinit();
-        self.definitions.deinit();
-    }
-
-    fn note(self: *ParamBindings, local: LIR.LocalId) void {
-        const entry = self.definitions.getOrPut(local) catch {
-            self.out_of_memory = true;
-            return;
-        };
-        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
-    }
-
-    /// The parameters whose units `local` is, or zero when it may hold
-    /// anything else.
-    fn of(self: *const ParamBindings, local: LIR.LocalId) arc_sig.ParamMask {
-        return if (self.definitions.get(local) == 1) self.made_of.get(local) orelse 0 else 0;
-    }
 };
 
 /// Immutable per-value data shared by every forked state in one proc walk.
@@ -2135,10 +2103,9 @@ const Certifier = struct {
     inline_views: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     /// Join bodies of the proc being certified, for jump-following scans.
     join_bodies: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
-    /// The records the current procedure builds out of nothing counted but its
-    /// own parameters, and which ones (`collectParamRecords`). Empty for a
-    /// procedure that hands no parameter back.
-    param_records: std.ArrayList(ParamRecord) = .empty,
+    /// The records the current procedure builds out of its own parameters.
+    /// Empty for a procedure that hands no parameter back.
+    param_records: ParamRecords,
     /// Forward topological component per join in the final-LIR control graph.
     join_components: collections.DenseMap(LIR.JoinPointId, u32),
     /// Per-proc cache for join-body read-before-rebind sets. These bitsets use
@@ -2267,6 +2234,7 @@ const Certifier = struct {
             .memo = std.AutoHashMap(MemoEntry, void).init(allocator),
             .repr_scratch = collections.DenseMap(ValueId, u32).init(allocator),
             .join_bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator),
+            .param_records = .init(allocator),
             .memo_points = collections.DenseMap(LIR.CFStmtId, void).init(allocator),
             .memo_predecessors = collections.DenseMap(LIR.CFStmtId, u8).init(allocator),
             .memo_walked = collections.DenseMap(LIR.CFStmtId, void).init(allocator),
@@ -2320,7 +2288,7 @@ const Certifier = struct {
         self.proc_locals.deinit(self.allocator);
         self.inline_views.deinit(self.allocator);
         self.join_bodies.deinit();
-        self.param_records.deinit(self.allocator);
+        self.param_records.deinit();
         self.clearReadsBeforeRebindCache();
         self.join_components.deinit();
         self.region_parent.deinit(self.allocator);
@@ -3536,6 +3504,9 @@ const Certifier = struct {
 
     fn applyOutcomeRestitution(self: *Certifier, state: *State, returned: LIR.LocalId) CertifyError!void {
         if (self.current_sig.outcomes.isEmpty()) return;
+        // A field moved from one record into another is settled first, so the
+        // parameter under its name is seen to hold nothing itself.
+        try self.settleNegativeClaims(state);
         const discriminant: u32 = witness: {
             if (state.result_witness == returned) if (state.result_discriminant.get()) |witnessed| break :witness witnessed;
             if (try self.applyForwardedOutcomes(state, returned)) return;
@@ -3613,9 +3584,9 @@ const Certifier = struct {
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
         for (0..GuardedList.borrowLen(params)) |position| {
             const bit = arc_sig.paramBit(position) orelse break;
-            if (origin == GuardedList.at(params, position)) return bit;
+            if (origin == GuardedList.at(params, position)) return if (self.param_records.keepsValue(origin)) bit else 0;
         }
-        for (self.param_records.items) |record| {
+        for (self.param_records.records.items) |record| {
             if (state.valueOf(record.local) == value) return record.made_of;
         }
         return 0;
@@ -3640,7 +3611,7 @@ const Certifier = struct {
         var mask = returned;
         // A record made of parameters that still holds its one unit whole
         // holds all of theirs.
-        for (self.param_records.items) |record| {
+        for (self.param_records.records.items) |record| {
             const value = state.valueOf(record.local);
             if (value == no_value or record.made_of & ~mask != 0 or
                 state.balanceOf(value) != 1 or !state.claimsOf(value).isEmpty() or
@@ -3665,7 +3636,7 @@ const Certifier = struct {
                 return self.fail("outcome restitution named non-refcounted parameter position {d}", .{position});
             }
             const value = try self.requireLive(state, param);
-            if (self.values.items[value].origin != param or
+            if (self.values.items[value].origin != param or !self.param_records.keepsValue(param) or
                 state.balanceOf(value) != 1 or
                 !state.claimsOf(value).isEmpty() or
                 state.holderOf(value) != no_value)
@@ -4832,68 +4803,17 @@ const Certifier = struct {
         }
     }
 
-    /// Collect the records `proc` builds, each with one definition, whose every
-    /// counted field is one of its parameters whole, under its own name or an
-    /// alias with one definition, or another such record.
+    /// Collect the records `proc` builds out of its own parameters, when some
+    /// outcome hands parameters back.
     fn collectParamRecords(self: *Certifier, proc: LIR.LirProcSpec, body: LIR.CFStmtId) CertifyError!void {
-        self.param_records.clearRetainingCapacity();
-        if (self.current_sig.outcomes.isEmpty()) return;
-        var bindings = ParamBindings{
-            .made_of = .init(self.allocator),
-            .definitions = .init(self.allocator),
-        };
-        defer bindings.deinit();
-        const params = self.store.getLocalSpan(proc.args);
-        for (0..GuardedList.borrowLen(params)) |position| {
-            const param = GuardedList.at(params, position);
-            bindings.note(param);
-            const bit = arc_sig.paramBit(position) orelse continue;
-            if (self.isRc(param)) try bindings.made_of.put(param, bit);
-        }
         var stmts = std.ArrayList(LIR.CFStmtId).empty;
         defer stmts.deinit(self.allocator);
-        var walk = try body_clone.ReachableStmts.initWithAllocator(self.store, body, self.allocator);
-        defer walk.deinit();
-        while (try walk.next()) |stmt_id| {
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            body_clone.forEachStmtDef(self.store, stmt.*, &bindings, ParamBindings.note);
-            if (bindings.out_of_memory) return error.OutOfMemory;
-            switch (stmt.*) {
-                .assign_struct => |assign| if (!assign.borrowed and self.isRc(assign.target)) try stmts.append(self.allocator, stmt_id),
-                .assign_ref => |assign| if (assign.op.kind == .local and self.isRc(assign.target)) try stmts.append(self.allocator, stmt_id),
-                else => {},
-            }
+        if (!self.current_sig.outcomes.isEmpty()) {
+            var walk = try body_clone.ReachableStmts.initWithAllocator(self.store, body, self.allocator);
+            defer walk.deinit();
+            while (try walk.next()) |stmt| try stmts.append(self.allocator, stmt);
         }
-        // Each pass settles the values made of settled ones.
-        var settled = false;
-        while (!settled) {
-            settled = true;
-            for (stmts.items) |stmt_id| {
-                const stmt = self.store.getCFStmtImmediate(stmt_id);
-                const target = body_clone.writtenLocal(stmt.*).?;
-                if (bindings.made_of.contains(target) or bindings.definitions.get(target) != 1) continue;
-                const made_of = switch (stmt.*) {
-                    .assign_ref => |assign| bindings.of(assign.op.source),
-                    .assign_struct => |assign| made_of: {
-                        var made_of: arc_sig.ParamMask = 0;
-                        const fields = self.store.getLocalSpan(assign.fields);
-                        for (0..GuardedList.borrowLen(fields)) |index| {
-                            const field = GuardedList.at(fields, index);
-                            if (!self.isRc(field)) continue;
-                            const inner = bindings.of(field);
-                            if (inner == 0 or inner & made_of != 0) break :made_of 0;
-                            made_of |= inner;
-                        }
-                        break :made_of made_of;
-                    },
-                    else => unreachable, // only these two are collected above
-                };
-                if (made_of == 0) continue;
-                try bindings.made_of.put(target, made_of);
-                if (stmt.* == .assign_struct) try self.param_records.append(self.allocator, .{ .local = target, .made_of = made_of });
-                settled = false;
-            }
-        }
+        try self.param_records.collect(self.store, stmts.items, proc.args, self.rc_local);
     }
 
     fn collectProcLocals(self: *Certifier, proc: LIR.LirProcSpec, body: LIR.CFStmtId) CertifyError!void {
@@ -5411,7 +5331,7 @@ const Certifier = struct {
             var exposed: ExposedReads = .{ .certifier = self, .reads = &node_reads };
             try body_clone.tryForEachStmtRead(self.store, current.*, &exposed, ExposedReads.note);
             if (current.* == .ret) {
-                for (self.param_records.items) |record| try exposed.note(record.local);
+                for (self.param_records.records.items) |record| try exposed.note(record.local);
                 const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
                 const restituted = self.restitutableParams();
                 for (0..GuardedList.borrowLen(params)) |position| {
@@ -6255,7 +6175,7 @@ const Certifier = struct {
     }
 
     fn noteRestitutedParams(self: *Certifier) Allocator.Error!void {
-        for (self.param_records.items) |record| try self.noteProcLocal(record.local);
+        for (self.param_records.records.items) |record| try self.noteProcLocal(record.local);
         const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
         const restituted = self.restitutableParams();
         for (0..GuardedList.borrowLen(params)) |position| {
