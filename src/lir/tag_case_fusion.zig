@@ -15,6 +15,7 @@ const core = @import("lir_core");
 const collections = @import("collections");
 const layout_mod = @import("layout");
 const body_clone = @import("body_clone.zig");
+const ResultWalk = @import("result_walk.zig").ResultWalk;
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -626,22 +627,38 @@ fn runProcWithStats(
     defer graph.deinit();
     var changes = std.ArrayList(ProcGraph.Change).empty;
     defer changes.deinit(allocator);
+    // Statements a match may no longer be taken ahead of (`EarlierMatch`).
+    var settled = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer settled.deinit();
     var first_round = true;
     while (true) {
-        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, &graph, stats, allocator, analysis);
+        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, &graph, &settled, stats, allocator, analysis);
         defer discovery.deinit();
         mutated.clearRetainingCapacity();
         var rewrote = false;
         while (true) : (_ = iteration.reset(.retain_capacity)) {
             const iteration_allocator = iteration.allocator();
-            var candidate = (try discovery.nextCandidate(iteration_allocator)) orelse break;
-            defer candidate.deinit(iteration_allocator);
+            var found = (try discovery.nextCandidate(iteration_allocator)) orelse break;
             if (!indexed) {
                 try join_params.indexReachable(store, body);
                 indexed = true;
             }
             const first_new_stmt = store.cfStmtCount();
             changes.clearRetainingCapacity();
+            if (found == .earlier) {
+                const earlier = &found.earlier;
+                defer earlier.deinit(iteration_allocator);
+                try changes.append(allocator, .{ .stmt = earlier.join_stmt, .old = store.getCFStmt(earlier.join_stmt) });
+                for (earlier.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
+                for (changes.items) |change| try mutated.put(change.stmt, {});
+                try earlier.apply(store, join_params, &new_locals, &(try graph.get()).reads, iteration_allocator);
+                try graph.update(changes.items, iteration_allocator);
+                try discovery.rewrote(earlier.join_stmt, earlier.wrappers.items, first_new_stmt);
+                rewrote = true;
+                continue;
+            }
+            const candidate = &found.fuse;
+            defer candidate.deinit(iteration_allocator);
             try changes.append(allocator, .{ .stmt = candidate.join_stmt, .old = store.getCFStmt(candidate.join_stmt) });
             if (!candidate.shared_wrappers) {
                 for (candidate.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
@@ -660,16 +677,16 @@ fn runProcWithStats(
                 // Cloning changes binder and statement identities. The walk
                 // returns to the join and discovers its fusion plan from that
                 // committed graph, never reusing old facts.
-                try cloneSharedConsumer(store, join_params, &candidate, &new_locals, try graph.get(), iteration_allocator);
+                try cloneSharedConsumer(store, join_params, candidate, &new_locals, try graph.get(), iteration_allocator);
             } else {
                 const fused_id = store.getCFStmtImmediate(candidate.join_stmt).join.id;
-                try applyCandidate(store, layouts, join_params, &candidate, &new_locals, try graph.get(), stats, iteration_allocator);
+                try applyCandidate(store, layouts, join_params, candidate, &new_locals, try graph.get(), stats, iteration_allocator);
                 stats.fusions += 1;
                 try debugCheckJumpScopes(store, proc, fused_id, iteration_allocator);
             }
             try graph.update(changes.items, iteration_allocator);
             rewrote = true;
-            try discovery.rewrote(&candidate, first_new_stmt);
+            try discovery.rewrote(candidate.join_stmt, candidate.wrappers.items, first_new_stmt);
         }
         // A rewrite can change the verdict on a join the round had already
         // decided: one whose statements reach the rewritten ones. The next
@@ -986,6 +1003,7 @@ const Discovery = struct {
     first_new_stmt: usize,
     walk: body_clone.ReachableStmts,
     graph: *LazyProcGraph,
+    settled: *collections.DenseMap(LIR.CFStmtId, void),
     // Every candidate join's inventory reuses one predecessor map and
     // successor buffer.
     predecessors: collections.DenseMap(LIR.CFStmtId, u32),
@@ -998,6 +1016,7 @@ const Discovery = struct {
         body: LIR.CFStmtId,
         mutated: ?*const collections.DenseMap(LIR.CFStmtId, void),
         graph: *LazyProcGraph,
+        settled: *collections.DenseMap(LIR.CFStmtId, void),
         stats: *WorkStats,
         allocator: Allocator,
         analysis: *body_clone.AnalysisScratch,
@@ -1035,6 +1054,7 @@ const Discovery = struct {
             .first_new_stmt = store.cfStmtCount(),
             .walk = walk,
             .graph = graph,
+            .settled = settled,
             .predecessors = collections.DenseMap(LIR.CFStmtId, u32).init(allocator),
             .successors = .empty,
         };
@@ -1049,20 +1069,23 @@ const Discovery = struct {
         self.entries.deinit();
     }
 
-    /// Continue the walk after `candidate`'s join was rewritten, creating
-    /// every statement from `first_new_stmt` on.
-    fn rewrote(self: *Discovery, candidate: *const Candidate, first_new_stmt: usize) ResourceError!void {
+    /// Continue the walk after the join `join_stmt` declares was rewritten,
+    /// creating every statement from `first_new_stmt` on. No match is taken
+    /// ahead of those (`EarlierMatch`).
+    fn rewrote(self: *Discovery, join_stmt: LIR.CFStmtId, wrappers: []const LIR.CFStmtId, first_new_stmt: usize) ResourceError!void {
         for (first_new_stmt..self.store.cfStmtCount()) |index| {
-            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(@intCast(index)));
+            const stmt_id: LIR.CFStmtId = @fromBackingInt(@intCast(index));
+            try self.settled.put(stmt_id, {});
+            const stmt = self.store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .assign_tag) try self.tag_targets.put(stmt.assign_tag.target, {});
         }
         if (self.stale) |*joins| {
             // The join's statement and the wrappers it keeps now reach new
             // statements; this round decides them again.
-            try joins.put(candidate.join_stmt, {});
-            for (candidate.wrappers.items) |wrapper| try joins.put(wrapper, {});
+            try joins.put(join_stmt, {});
+            for (wrappers) |wrapper| try joins.put(wrapper, {});
         }
-        try self.walk.revisitLast(candidate.join_stmt);
+        try self.walk.revisitLast(join_stmt);
     }
 
     /// Whether this round decides `join_stmt`.
@@ -1073,7 +1096,7 @@ const Discovery = struct {
 
     /// The next join in the walk that fusion accepts, or null when the round
     /// has decided every join.
-    fn nextCandidate(self: *Discovery, allocator: Allocator) ResourceError!?Candidate {
+    fn nextCandidate(self: *Discovery, allocator: Allocator) ResourceError!?Found {
         const store = self.store;
         const layouts = self.layouts;
         const proc = self.proc;
@@ -1121,16 +1144,21 @@ const Discovery = struct {
             }
 
             const match_node = store.getCFStmtImmediate(match_stmt);
-            const switch_stmt = if (match_node.* == .assign_ref and match_node.assign_ref.op.kind == .discriminant) blk: {
+            const immediate: ?LIR.CFStmtId = if (match_node.* == .assign_ref and match_node.assign_ref.op.kind == .discriminant) blk: {
                 const discriminant = match_node.assign_ref;
-                if (discriminant.op.source != matched_value) continue;
+                if (discriminant.op.source != matched_value) break :blk null;
                 const switch_node = store.getCFStmtImmediate(discriminant.next);
-                if (switch_node.* != .switch_stmt or switch_node.switch_stmt.cond != discriminant.target) continue;
+                if (switch_node.* != .switch_stmt or switch_node.switch_stmt.cond != discriminant.target) break :blk null;
                 break :blk discriminant.next;
             } else if (match_node.* == .switch_stmt and match_node.switch_stmt.cond == matched_value)
                 match_stmt
             else
-                continue;
+                null;
+            const switch_stmt = immediate orelse {
+                if (!counted or !tag_targets.contains(param)) continue;
+                const earlier = try EarlierMatch.find(self, join_stmt, param, allocator) orelse continue;
+                return .{ .earlier = earlier };
+            };
             const switch_node = store.getCFStmt(switch_stmt);
             if (switch_node.switch_stmt.continuation != null) continue;
 
@@ -1306,7 +1334,7 @@ const Discovery = struct {
             keep_variants = true;
             keep_branch_facts = true;
             keep_split = true;
-            return .{
+            return .{ .fuse = .{
                 .proc = proc,
                 .join_stmt = join_stmt,
                 .param = param,
@@ -1321,9 +1349,230 @@ const Discovery = struct {
                 .complete = complete,
                 .sole_edge = sole_edge,
                 .split = split,
-            };
+            } };
         }
         return null;
+    }
+};
+
+/// What a round's walk stops at.
+const Found = union(enum) {
+    fuse: Candidate,
+    earlier: EarlierMatch,
+};
+
+/// A match on a union join's value that other statements come before, which
+/// never touch the value. Taking the match first, with a copy of those
+/// statements at the start of each arm, runs the same statements in the same
+/// order on every path, and leaves the match where fusion can reach it.
+///
+/// Statements are copied once at most: neither a statement a copy was made of
+/// nor one a rewrite created is ever copied. A procedure therefore grows by at
+/// most its own size for each arm of its widest match, however its matches
+/// nest and follow each other.
+const EarlierMatch = struct {
+    join_stmt: LIR.CFStmtId,
+    /// The first statement of the union join's body.
+    start: LIR.CFStmtId,
+    read: LIR.CFStmtId,
+    switch_stmt: LIR.CFStmtId,
+    /// The joins declared before the match that only its arms jump to. They
+    /// stay around the match.
+    wrappers: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// The statements that name the value again. They stay before the match.
+    aliases: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// The statements the arms get copies of.
+    moved: std.ArrayList(LIR.CFStmtId) = .empty,
+
+    fn deinit(self: *EarlierMatch, allocator: Allocator) void {
+        self.wrappers.deinit(allocator);
+        self.aliases.deinit(allocator);
+        self.moved.deinit(allocator);
+    }
+
+    fn find(discovery: *Discovery, join_stmt: LIR.CFStmtId, param: LIR.LocalId, allocator: Allocator) ResourceError!?EarlierMatch {
+        const store = discovery.store;
+        const start = store.getCFStmtImmediate(join_stmt).join.body;
+        var between = std.ArrayList(LIR.CFStmtId).empty;
+        defer between.deinit(allocator);
+        var walk = ResultWalk.init(allocator, store, &between);
+        defer walk.deinit();
+        const found = try walk.find(param, start) orelse return null;
+        const read = store.getCFStmtImmediate(found.read);
+        if (read.* != .assign_ref) return null;
+        const switch_stmt = store.getCFStmtImmediate(found.switch_stmt).switch_stmt;
+        if (switch_stmt.continuation != null) return null;
+
+        // How many jumps on the way enter each join declared on the way.
+        var entered = collections.DenseMap(LIR.JoinPointId, u32).init(allocator);
+        defer entered.deinit();
+        for (between.items) |stmt_id| {
+            if (discovery.settled.contains(stmt_id)) return null;
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .jump) continue;
+            const entry = try entered.getOrPut(stmt.jump.target);
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+        }
+        var self: EarlierMatch = .{ .join_stmt = join_stmt, .start = start, .read = found.read, .switch_stmt = found.switch_stmt };
+        var keep = false;
+        defer if (!keep) self.deinit(allocator);
+        try self.aliases.appendSlice(allocator, walk.aliases.items);
+        const graph = try discovery.graph.get();
+        for (between.items) |stmt_id| {
+            if (std.mem.findScalar(LIR.CFStmtId, walk.aliases.items, stmt_id) != null) continue;
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* == .join) {
+                const jumps = entered.get(stmt.join.id) orelse {
+                    // Another path into the declaration keeps it where it is.
+                    if (graph.predecessors(stmt_id).len != 1) return null;
+                    try self.wrappers.append(allocator, stmt_id);
+                    continue;
+                };
+                // A jump from an arm would enter a copy it is not part of.
+                if (jumps != discovery.entries.get(stmt.join.id)) return null;
+            }
+            try self.moved.append(allocator, stmt_id);
+        }
+        if (!try freesAnArm(store, discovery.layouts, switch_stmt, allocator)) return null;
+        for (self.moved.items) |stmt_id| try discovery.settled.put(stmt_id, {});
+        keep = true;
+        return self;
+    }
+
+    /// Whether some arm reads counted data from before the match that another
+    /// arm does not. Only then does it matter to a producer which arm its
+    /// value goes to: what the other arms read need not outlive it.
+    fn freesAnArm(store: *const LirStore, layouts: *const layout_mod.Store, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), allocator: Allocator) ResourceError!bool {
+        var arms = std.ArrayList(LIR.CFStmtId).empty;
+        defer arms.deinit(allocator);
+        try appendArms(store, switch_stmt, &arms, allocator);
+        var readers = collections.DenseMap(LIR.LocalId, u32).init(allocator);
+        defer readers.deinit();
+        for (arms.items) |arm| {
+            var walk = try body_clone.ReachableStmts.initWithAllocator(store, arm, allocator);
+            defer walk.deinit();
+            var reads: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+            defer reads.deinit();
+            var defs: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+            defer defs.deinit();
+            while (try walk.next()) |stmt_id| {
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                try body_clone.addStmtReads(store, &reads, stmt.*);
+                try body_clone.addStmtDefs(store, &defs, stmt.*);
+            }
+            var entries = reads.counts.constIterator();
+            while (entries.next()) |entry| {
+                const local = entry.key_ptr.*;
+                if (entry.value_ptr.* == 0 or defs.get(local) != 0) continue;
+                if (!layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(local).layout_idx))) continue;
+                const reader = try readers.getOrPut(local);
+                reader.value_ptr.* = if (reader.found_existing) reader.value_ptr.* + 1 else 1;
+            }
+        }
+        var entries = readers.constIterator();
+        while (entries.next()) |entry| if (entry.value_ptr.* < arms.items.len) return true;
+        return false;
+    }
+
+    /// Every statement `switch_stmt` can go on to, once.
+    fn appendArms(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), arms: *std.ArrayList(LIR.CFStmtId), allocator: Allocator) ResourceError!void {
+        try arms.append(allocator, switch_stmt.default_branch);
+        const branches = store.getCFSwitchBranches(switch_stmt.branches);
+        for (0..branches.len) |index| {
+            const arm = GuardedList.at(branches, index).body;
+            if (std.mem.findScalar(LIR.CFStmtId, arms.items, arm) == null) try arms.append(allocator, arm);
+        }
+    }
+
+    fn apply(self: *const EarlierMatch, store: *LirStore, join_params: *body_clone.JoinParamIndex, new_locals: *NewLocals, proc_reads: *const body_clone.ReadCounts, allocator: Allocator) ResourceError!void {
+        const switch_stmt = store.getCFStmt(self.switch_stmt).switch_stmt;
+        var reads: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+        defer reads.deinit();
+        var defs: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+        defer defs.deinit();
+        for (self.moved.items) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            try body_clone.addStmtReads(store, &reads, stmt);
+            try body_clone.addStmtDefs(store, &defs, stmt);
+        }
+
+        var arms = std.ArrayList(LIR.CFStmtId).empty;
+        defer arms.deinit(allocator);
+        try appendArms(store, switch_stmt, &arms, allocator);
+        const copies = try allocator.alloc(LIR.CFStmtId, arms.items.len);
+        defer allocator.free(copies);
+        for (arms.items, copies) |arm, *copy| {
+            var cloner = try body_clone.BodyCloner(ArmPrefixRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{
+                .match = self,
+                .arm = arm,
+                .proc_reads = proc_reads,
+                .reads = &reads,
+                .defs = &defs,
+            }, self.start, join_params, allocator);
+            defer cloner.deinit();
+            copy.* = try cloner.cloneStmt(self.start);
+            try new_locals.appendSlice(cloner.new_locals.items);
+        }
+
+        const old_branches = store.getCFSwitchBranches(switch_stmt.branches);
+        const branches = try allocator.alloc(LIR.CFSwitchBranch, old_branches.len);
+        defer allocator.free(branches);
+        for (branches, 0..) |*branch, index| {
+            branch.* = GuardedList.at(old_branches, index);
+            branch.body = copies[std.mem.findScalar(LIR.CFStmtId, arms.items, branch.body).?];
+        }
+        var match = switch_stmt;
+        match.branches = try store.addCFSwitchBranches(branches);
+        match.default_branch = copies[0];
+        var next = try store.addCFStmt(.{ .switch_stmt = match }, fusionOrigin(store.stmtOrigin(self.switch_stmt)));
+        next = try self.placeBefore(store, self.read, next);
+        var index = self.aliases.items.len;
+        while (index > 0) {
+            index -= 1;
+            next = try self.placeBefore(store, self.aliases.items[index], next);
+        }
+        index = self.wrappers.items.len;
+        while (index > 0) {
+            index -= 1;
+            store.getCFStmtPtr(self.wrappers.items[index]).join.remainder = next;
+            next = self.wrappers.items[index];
+        }
+        store.getCFStmtPtr(self.join_stmt).join.body = next;
+    }
+
+    /// `stmt` again, with `next` after it.
+    fn placeBefore(_: *const EarlierMatch, store: *LirStore, stmt_id: LIR.CFStmtId, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        var stmt = store.getCFStmt(stmt_id);
+        body_clone.setLinearNext(&stmt, next);
+        return store.addCFStmt(stmt, fusionOrigin(store.stmtOrigin(stmt_id)));
+    }
+};
+
+/// Copies the statements before an `EarlierMatch` in front of one arm.
+const ArmPrefixRewriter = struct {
+    match: *const EarlierMatch,
+    arm: LIR.CFStmtId,
+    proc_reads: *const body_clone.ReadCounts,
+    /// The copied statements' own reads and definitions.
+    reads: *const body_clone.ReadCounts,
+    defs: *const body_clone.ReadCounts,
+
+    /// What the copied statements define for themselves is renamed. What
+    /// anything else reads keeps its local: every path runs one copy.
+    pub fn preserveLocal(self: *ArmPrefixRewriter, local: LIR.LocalId) bool {
+        return self.defs.get(local) == 0 or self.reads.get(local) != self.proc_reads.get(local);
+    }
+
+    pub fn interceptStmt(self: *ArmPrefixRewriter, _: anytype, id: LIR.CFStmtId, stmt: LIR.CFStmt, _: LIR.StmtOrigin) ResourceError!body_clone.Intercept {
+        if (id == self.match.switch_stmt) return .{ .done = self.arm };
+        if (id == self.match.read) return body_clone.Intercept.one(body_clone.linearNext(stmt));
+        if (std.mem.findScalar(LIR.CFStmtId, self.match.aliases.items, id) != null) return body_clone.Intercept.one(body_clone.linearNext(stmt));
+        if (std.mem.findScalar(LIR.CFStmtId, self.match.wrappers.items, id) != null) return body_clone.Intercept.one(stmt.join.remainder);
+        return .none;
+    }
+
+    pub fn finishIntercept(_: *ArmPrefixRewriter, _: anytype, _: LIR.CFStmtId, _: LIR.CFStmt, _: LIR.StmtOrigin, cloned: []const LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        return cloned[0];
     }
 };
 
@@ -2501,9 +2750,12 @@ fn testFirstCandidate(store: *LirStore, layouts: *const layout_mod.Store, proc: 
     const body = rewritableProcBody(store, proc).?;
     var graph: LazyProcGraph = .{ .store = store, .body = body, .stats = stats, .allocator = std.testing.allocator };
     defer graph.deinit();
-    var discovery = try Discovery.init(store, layouts, proc, body, null, &graph, stats, std.testing.allocator, analysis);
+    var settled = collections.DenseMap(LIR.CFStmtId, void).init(std.testing.allocator);
+    defer settled.deinit();
+    var discovery = try Discovery.init(store, layouts, proc, body, null, &graph, &settled, stats, std.testing.allocator, analysis);
     defer discovery.deinit();
-    return discovery.nextCandidate(std.testing.allocator);
+    const found = try discovery.nextCandidate(std.testing.allocator) orelse return null;
+    return found.fuse;
 }
 
 fn testIndependentFusions(allocator: Allocator, candidate_count: usize, unrelated_count: usize, producer_count: usize) TestError!WorkStats {

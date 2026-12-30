@@ -68,6 +68,8 @@ const arc_read_slots = @import("arc_read_slots.zig");
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
 const ParamRecords = @import("param_records.zig");
+const result_walk = @import("result_walk.zig");
+const ResultWalk = result_walk.ResultWalk;
 const DeterministicAllocator = @import("base").DeterministicAllocator;
 const task_executor = @import("base").post_check_task_executor;
 
@@ -2147,7 +2149,13 @@ const RowWork = struct {
 /// Where a direct call's caller learns which outcome came back.
 const CallContinuation = union(enum) {
     /// At a switch on the call's result.
-    decided: struct { result_switch: LIR.CFStmtId, rows: arc_sig.OutcomeSpan },
+    decided: struct {
+        result_switch: LIR.CFStmtId,
+        rows: arc_sig.OutcomeSpan,
+        /// The statements that can run before that switch, in
+        /// `OutcomeSolver.between`.
+        between: struct { first: u32, end: u32 },
+    },
     /// Never: the caller returns the result as it is, an `OutcomeForward`.
     forward: u32,
 };
@@ -2205,83 +2213,9 @@ const OutcomeBitAccum = struct {
     unit: EntryUnit,
 };
 
-/// Whether ARC's own statements may lie between a call and the switch that
-/// refines its outcome. Insertion and field dismantling read the program
-/// before ARC places any; certification reads it after. There, RC bookkeeping
-/// (`rcBookkeepingNext`) may sit anywhere on the way, and the release of a
-/// partly taken container the call read last sits before the result's
-/// discriminant is read. Neither changes which switch refines.
-pub const RefinementRcStatements = enum { absent, skipped };
-
-/// The statement after `stmt` when `stmt` is bookkeeping ARC places between
-/// the program's own statements: an RC statement, the count of a field in its
-/// slot (`DynOp.count_field`), or a component read whose unit one of them
-/// counts (`LIR.TakeKind`) or through which only some of a component's units
-/// are reached (`LIR.RefExtra.residual_shell_absent_fields`). None of them
-/// writes a scalar or a call's result.
-pub fn rcBookkeepingNext(store: *const LirStore, stmt: LIR.CFStmt) ?LIR.CFStmtId {
-    return switch (stmt) {
-        inline .incref, .decref, .decref_if_initialized, .free => |rc| rc.next,
-        .assign_ref => |assign| switch (assign.op.kind) {
-            .field, .tag_payload, .tag_payload_struct => read: {
-                const extra = store.stmtRowOrDefault(assign.extra);
-                const is_bookkeeping = extra.take_kind != .none or extra.residual_shell_absent_fields.len != 0;
-                break :read if (is_bookkeeping) assign.next else null;
-            },
-            .local, .discriminant, .list_reinterpret, .nominal => null,
-        },
-        .dyn => |dyn_stmt| if (store.stmtRow(dyn_stmt.data) == .count_field) dyn_stmt.next else null,
-        .init_uninitialized,
-        .assign_literal,
-        .assign_call,
-        .assign_call_erased,
-        .assign_packed_erased_fn,
-        .assign_low_level,
-        .assign_list,
-        .assign_struct,
-        .assign_tag,
-        .set_local,
-        .store_struct,
-        .store_tag,
-        .debug,
-        .expect,
-        .expect_err,
-        .runtime_error,
-        .comptime_exhaustiveness_failed,
-        .switch_stmt,
-        .switch_initialized_payload,
-        .str_match,
-        .str_match_set,
-        .join,
-        .jump,
-        .ret,
-        .crash,
-        => null,
-    };
-}
-
-/// Whether `start` reaches `stop` through nothing but RC bookkeeping, such as
-/// the release of what a partly taken container still holds.
-fn onlyReleasesUntil(store: *const LirStore, start: LIR.CFStmtId, stop: LIR.CFStmtId) bool {
-    var cursor = start;
-    while (cursor != stop) cursor = rcBookkeepingNext(store, store.getCFStmt(cursor)) orelse return false;
-    return true;
-}
-
-/// Where control continues after the release of a partly taken tag union
-/// whose discriminant read continues at `dispatch`: ARC switches on that
-/// discriminant, and every arm only releases before reaching the switch's
-/// continuation. Null when `dispatch` is anything else.
-fn afterUnionRelease(store: *const LirStore, discriminant: LIR.LocalId, dispatch: LIR.CFStmtId) ?LIR.CFStmtId {
-    const stmt = store.getCFStmtImmediate(dispatch);
-    if (stmt.* != .switch_stmt or stmt.switch_stmt.cond != discriminant) return null;
-    const continuation = stmt.switch_stmt.continuation orelse return null;
-    const branches = store.getCFSwitchBranches(stmt.switch_stmt.branches);
-    for (0..GuardedList.borrowLen(branches)) |index| {
-        if (!onlyReleasesUntil(store, GuardedList.at(branches, index).body, continuation)) return null;
-    }
-    return if (onlyReleasesUntil(store, stmt.switch_stmt.default_branch, continuation)) continuation else null;
-}
+/// The statement after `stmt` when ARC placed `stmt` between the program's own
+/// statements (`result_walk.rcBookkeepingNext`).
+pub const rcBookkeepingNext = result_walk.rcBookkeepingNext;
 
 /// The switch that refines a direct call's outcome, when the callee has any
 /// (`findResultSwitch`). Insertion, field dismantling, and certification all
@@ -2293,141 +2227,35 @@ pub fn findOutcomeRefinement(
     target: LIR.LocalId,
     next: LIR.CFStmtId,
     outcomes: arc_sig.OutcomeSpan,
-    rc_statements: RefinementRcStatements,
+    between: ?*std.ArrayList(LIR.CFStmtId),
 ) SolveError!?LIR.CFStmtId {
     if (outcomes.isEmpty()) return null;
-    return findResultSwitch(allocator, store, layouts, target, next, rc_statements);
+    return findResultSwitch(allocator, store, layouts, target, next, between);
 }
 
 /// The switch that decides a direct call's result, when the result-control
-/// relation is explicit in LIR: starting at `next`, the call result `target`
-/// passes through pure same-value aliases and join declarations (a join
-/// executes only its remainder), then exactly one discriminant read of the
-/// result feeds that switch. Any other statement on the way, except ARC's own
-/// where `rc_statements` skips them, leaves the result undecided.
+/// relation is explicit in LIR: every path from `next`, the statement after
+/// the call, either never goes on with the program or comes to one read of the
+/// discriminant of the call result `target`, which feeds that switch. Until
+/// then nothing uses the result, except to give it another name. The
+/// statements control can pass before the switch are appended to `between`.
+/// They include RC statements after insertion, which change neither the result
+/// nor which switch decides it.
 pub fn findResultSwitch(
     allocator: Allocator,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     target: LIR.LocalId,
     next: LIR.CFStmtId,
-    rc_statements: RefinementRcStatements,
+    between: ?*std.ArrayList(LIR.CFStmtId),
 ) SolveError!?LIR.CFStmtId {
     // A descriptor-backed callee may instantiate to a scalar-only union.
     // Such a result has no tracked RC value to carry a restitution receipt.
     if (!layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return null;
-    var aliases = std.ArrayList(LIR.LocalId).empty;
-    defer aliases.deinit(allocator);
-    try aliases.append(allocator, target);
-    var discriminant: ?LIR.LocalId = null;
-    var cursor = next;
-    while (true) {
-        const stmt = store.getCFStmt(cursor);
-        if (rc_statements == .skipped) if (rcBookkeepingNext(store, stmt)) |after| {
-            const reads_result = stmt == .assign_ref and
-                std.mem.findScalar(LIR.LocalId, aliases.items, stmt.assign_ref.op.source) != null;
-            if (reads_result) return null;
-            cursor = after;
-            continue;
-        };
-        switch (stmt) {
-            .assign_ref => |assign| switch (assign.op.kind) {
-                .local => {
-                    if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) == null) {
-                        try aliases.append(allocator, assign.target);
-                    }
-                    cursor = assign.next;
-                },
-                .discriminant => {
-                    if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) {
-                        cursor = switch (rc_statements) {
-                            .absent => return null,
-                            .skipped => afterUnionRelease(store, assign.target, assign.next) orelse return null,
-                        };
-                    } else {
-                        discriminant = assign.target;
-                        cursor = assign.next;
-                    }
-                },
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
-            },
-            .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
-                // A result known by its descriptor reads its discriminant
-                // through it; a union with a closed row switches on the same
-                // constant positions its callee's `dyn.tag` constructs.
-                .tag_discriminant => |read| {
-                    if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, read.base) == null) return null;
-                    discriminant = dyn_stmt.target.?;
-                    cursor = dyn_stmt.next;
-                },
-                .frame_alloc,
-                .erased_slot,
-                .table_entry,
-                .copy,
-                .field_addr,
-                .count_field,
-                .list_item_addr,
-                .box_payload_addr,
-                .tag_payload_addr,
-                .record,
-                .record_update,
-                .tag,
-                .list,
-                .box,
-                .eq,
-                .hash,
-                .inspect,
-                .call_erased,
-                .closure,
-                .view,
-                .adapt,
-                => return null,
-            },
-            .join => |join| {
-                // A statement `match` over the result declares its merge join
-                // before reading the discriminant and switches in the join's
-                // remainder.
-                if (discriminant != null) return null;
-                cursor = join.remainder;
-            },
-            .switch_stmt => |switch_stmt| {
-                const refined = discriminant orelse return null;
-                return if (switch_stmt.cond == refined) cursor else null;
-            },
-            .incref,
-            .decref,
-            .decref_if_initialized,
-            .free,
-            .init_uninitialized,
-            .assign_literal,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            .set_local,
-            .store_struct,
-            .store_tag,
-            .debug,
-            .expect,
-            .expect_err,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .switch_initialized_payload,
-            .str_match,
-            .str_match_set,
-            .jump,
-            .ret,
-            .crash,
-            => return null,
-        }
-    }
+    var walk = ResultWalk.init(allocator, store, between);
+    defer walk.deinit();
+    const found = try walk.find(target, next) orelse return null;
+    return found.switch_stmt;
 }
 
 fn outcomeLessThan(_: void, lhs: arc_sig.Outcome, rhs: arc_sig.Outcome) bool {
@@ -2765,6 +2593,8 @@ const OutcomeSolver = struct {
     /// How the current procedure's calls continue, where that says what they
     /// hand back.
     continuations: collections.DenseMap(LIR.CFStmtId, CallContinuation),
+    /// The statements between calls and the switches on their results.
+    between: std.ArrayList(LIR.CFStmtId) = .empty,
     forwards: std.ArrayList(OutcomeForward) = .empty,
     /// The records the current procedure builds out of its own parameters.
     records: ParamRecords,
@@ -2815,6 +2645,7 @@ const OutcomeSolver = struct {
         self.outcomes.deinit(self.allocator);
         self.row_work.deinit(self.allocator);
         self.continuations.deinit();
+        self.between.deinit(self.allocator);
         self.forwards.deinit(self.allocator);
         self.records.deinit();
         self.record_escapes.deinit(self.allocator);
@@ -3002,8 +2833,47 @@ const OutcomeSolver = struct {
             try self.forwards.append(self.allocator, .{ .call = stmt_id, .ret = call.next, .rows = span });
             return;
         }
-        const decided = try findResultSwitch(self.allocator, self.store, self.layouts, call.target, call.next, .absent) orelse return;
-        try self.continuations.put(stmt_id, .{ .decided = .{ .result_switch = decided, .rows = span } });
+        const first: u32 = @intCast(self.between.items.len);
+        const decided = try findResultSwitch(self.allocator, self.store, self.layouts, call.target, call.next, &self.between) orelse {
+            self.between.shrinkRetainingCapacity(first);
+            return;
+        };
+        try self.continuations.put(stmt_id, .{ .decided = .{ .result_switch = decided, .rows = span, .between = .{ .first = first, .end = @intCast(self.between.items.len) } } });
+    }
+
+    /// How the direct call `stmt_id` continues, where the walk can go on from
+    /// there: nothing on the way to the switch on its result has to do with the
+    /// parameter `active`, or gives what the procedure returns a value.
+    fn passableContinuation(self: *const OutcomeSolver, stmt_id: LIR.CFStmtId, active: *const OutcomeParam, walk: *const OutcomeWalkState) SolveError!?CallContinuation {
+        const continuation = self.continuations.get(stmt_id) orelse return null;
+        if (continuation == .forward) return continuation;
+        const Mention = struct {
+            solver: *const OutcomeSolver,
+            active: *const OutcomeParam,
+            walk: *const OutcomeWalkState,
+            found: bool = false,
+
+            fn read(mention: *@This(), local: LIR.LocalId) void {
+                const param = mention.active;
+                const origin = param.origins.originOf(local);
+                mention.found = mention.found or origin == param.local or param.origins.isComponentOf(origin, param.local) or
+                    param.reads(mention.walk, origin) or (param.origins.ambiguous.get(origin) orelse 0) & param.bit != 0;
+            }
+
+            fn define(mention: *@This(), local: LIR.LocalId) void {
+                mention.found = mention.found or mention.solver.returned_locals.contains(local);
+                mention.read(local);
+            }
+        };
+        var mention = Mention{ .solver = self, .active = active, .walk = walk };
+        const between = continuation.decided.between;
+        for (self.between.items[between.first..between.end]) |stmt| {
+            const content = self.store.getCFStmtImmediate(stmt).*;
+            body_clone.forEachStmtRead(self.store, content, &mention, Mention.read);
+            body_clone.forEachStmtDef(self.store, content, &mention, Mention.define);
+            if (mention.found) return null;
+        }
+        return continuation;
     }
 
     /// Where building `record` out of `fields` took units of `active`, the
@@ -3228,6 +3098,7 @@ const OutcomeSolver = struct {
         if (initial == 0) return null;
 
         self.continuations.clearRetainingCapacity();
+        self.between.clearRetainingCapacity();
         self.forwards.clearRetainingCapacity();
         self.awaits_rows = false;
 
@@ -3397,7 +3268,7 @@ const OutcomeSolver = struct {
                             }
                         }
                         if (!valid) break;
-                        if (self.continuations.get(current)) |continuation| {
+                        if (try self.passableContinuation(current, &active, &walk)) |continuation| {
                             const untracked = GuardedList.borrowLen(args) > arc_sig.tracked_param_count;
                             const comes_back = given != 0 and walk.unit.handedBack() and !untracked;
                             if (comes_back) {

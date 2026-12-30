@@ -1913,6 +1913,7 @@ const EmissionOwner = struct {
         inserter.place_query_visited = .empty;
         inserter.place_query_stack = .empty;
         inserter.place_query_uses = .empty;
+        inserter.between_scratch = .empty;
         inserter.place_use_facts = null;
         inserter.arc_plans = &self.arc_plans;
         inserter.variant_requests = .empty;
@@ -2823,6 +2824,8 @@ const Inserter = struct {
     place_query_visited: std.ArrayList(u32) = .empty,
     place_query_stack: std.ArrayList(u32) = .empty,
     place_query_uses: std.ArrayList(LIR.LocalId) = .empty,
+    /// The statements between a call and the switch on its result.
+    between_scratch: std.ArrayList(LIR.CFStmtId) = .empty,
     place_use_facts: ?PlaceUseFacts = null,
     /// Arena backing all non-output state for the current proc emission.
     emission_allocator: Allocator = undefined,
@@ -6013,6 +6016,7 @@ const Inserter = struct {
         self.place_query_visited = .empty;
         self.place_query_stack = .empty;
         self.place_query_uses = .empty;
+        self.between_scratch = .empty;
         // The path query follows loop edges itself and stops at a rebind of
         // each exact place definition.
         self.current_sig = base_sig;
@@ -7298,7 +7302,7 @@ const Inserter = struct {
         sig: arc_sig.RcSig,
         receipts: arc_sig.ParamMask,
     ) ResourceError!?LIR.CFStmtId {
-        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, sig.outcomes, .absent) orelse return null;
+        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, sig.outcomes, null) orelse return null;
         const branches = self.store.getCFSwitchBranches(self.store.getCFStmtImmediate(refinement).switch_stmt.branches);
         const conflict = arc_sig.defaultOutcomeConflict(self.solution.sigTable().outcomesOf(sig), branches);
         return if ((conflict & receipts) == 0) refinement else null;
@@ -7945,6 +7949,21 @@ const Inserter = struct {
         return false;
     }
 
+    /// Whether one of `stmts`, which can run between a call and the switch on
+    /// its result, uses the ownership place of `root`: the call has its unit
+    /// until then.
+    fn ownershipPlaceUsedBetween(self: *Inserter, stmts: []const LIR.CFStmtId, root: LIR.LocalId) ResourceError!bool {
+        const place = self.ownershipPlaceLeader(root);
+        for (stmts) |stmt| {
+            self.place_query_uses.clearRetainingCapacity();
+            if ((try self.stmtPlaceFacts(stmt, &self.place_query_uses)).uses_every_place) return true;
+            for (self.place_query_uses.items) |local| {
+                if (self.localInOwnershipPlace(local, place)) return true;
+            }
+        }
+        return false;
+    }
+
     fn outcomeRestitutionGuard(
         self: *Inserter,
         local: LIR.LocalId,
@@ -7955,7 +7974,9 @@ const Inserter = struct {
         sig: arc_sig.RcSig,
     ) ResourceError!?OutcomeRestitution {
         const bit = arc_sig.paramBit(position) orelse return null;
-        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, sig.outcomes, .absent) orelse return null;
+        self.between_scratch.clearRetainingCapacity();
+        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, sig.outcomes, &self.between_scratch) orelse return null;
+        if (try self.ownershipPlaceUsedBetween(self.between_scratch.items, local)) return null;
         const switch_stmt = self.store.getCFStmtImmediate(refinement).switch_stmt;
         const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
         const outcomes = self.solution.sigTable().outcomesOf(sig);
@@ -27763,16 +27784,16 @@ test "ARC descriptor-backed outcome requires a tracked result at its call site" 
         const ret = try f.ret(result);
         const refine = try f.switchStmt(disc, ret, ret, null);
         const read = try f.assignDiscriminant(disc, result, refine);
-        const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, read, .{ .start = 0, .len = 2 }, .absent);
+        const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, read, .{ .start = 0, .len = 2 }, null);
         try testing.expectEqual(if (payload == .u64) null else @as(?LIR.CFStmtId, refine), actual);
     }
 }
 
-test "ARC outcome refinement is found past the release of a partly taken container, and past nothing else" {
+test "ARC outcome refinement is found past every statement that leaves the result alone" {
     // The statements between a call and its result's discriminant read.
     const Between = enum { nothing, field_release, union_release, union_release_that_returns, field_of_result, effect };
     for (std.enums.values(Between)) |between| {
-        for ([_]arc_solve.RefinementRcStatements{ .absent, .skipped }) |rc_statements| {
+        {
             var f = try ArcTest.init(testing.allocator);
             defer f.deinit();
             const zst = try f.layouts.ensureZstLayout();
@@ -27808,14 +27829,57 @@ test "ARC outcome refinement is found past the release of a partly taken contain
                 )),
                 .effect => try f.expectStmt(discriminant, read),
             };
-            const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, start, .{ .start = 0, .len = 2 }, rc_statements);
+            const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, start, .{ .start = 0, .len = 2 }, null);
             const found = switch (between) {
-                .nothing => true,
-                .field_release, .union_release => rc_statements == .skipped,
-                .union_release_that_returns, .field_of_result, .effect => false,
+                .nothing, .field_release, .union_release, .effect => true,
+                .union_release_that_returns, .field_of_result => false,
             };
             try testing.expectEqual(if (found) @as(?LIR.CFStmtId, refine) else null, actual);
         }
+    }
+}
+
+test "ARC outcome refinement is found where every path from the call meets, and nowhere else" {
+    // What the two arms of a switch between the call and its result do.
+    const Shape = enum { meet, crash, name_result, leave, decide_twice };
+    for (std.enums.values(Shape)) |shape| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const result = try f.local(try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_i64 }));
+        const name = try f.local(f.store.getLocal(result).layout_idx);
+        const discriminant = try f.local(.u32);
+        const cond = try f.local(.i64);
+        const chosen = try f.local(.i64);
+        const outer = f.freshJoinPointId();
+        const inner = f.freshJoinPointId();
+        const ret = try f.ret(result);
+        const refine = try f.switchStmt(discriminant, ret, ret, null);
+        const read = try f.assignDiscriminant(discriminant, result, refine);
+        const jump = try f.store.addCFStmt(.{ .jump = .{ .target = inner } }, .test_fixture);
+        const first = try f.setLocal(chosen, cond, .initialize_join_param, jump);
+        const second = switch (shape) {
+            .meet => jump,
+            .crash => try f.crash("stop"),
+            .name_result => try f.assignRefLocal(name, result, jump),
+            .leave => try f.store.addCFStmt(.{ .jump = .{ .target = outer } }, .test_fixture),
+            .decide_twice => try f.assignDiscriminant(discriminant, result, try f.switchStmt(discriminant, ret, ret, null)),
+        };
+        const next = try f.store.addCFStmt(.{ .join = .{
+            .id = inner,
+            .params = try f.span(&.{chosen}),
+            .body = read,
+            .remainder = try f.switchStmt(cond, first, second, null),
+        } }, .test_fixture);
+        var between = std.ArrayList(LIR.CFStmtId).empty;
+        defer between.deinit(testing.allocator);
+        const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, &between);
+        try testing.expectEqual(if (shape == .meet or shape == .crash) @as(?LIR.CFStmtId, refine) else null, found);
+        if (found == null) continue;
+        // Everything up to the read of the discriminant, once each.
+        for ([_]LIR.CFStmtId{ next, first, second, jump }) |stmt| {
+            try testing.expectEqual(1, std.mem.countScalar(LIR.CFStmtId, between.items, stmt));
+        }
+        try testing.expectEqual(0, std.mem.countScalar(LIR.CFStmtId, between.items, read));
     }
 }
 
@@ -27866,7 +27930,7 @@ test "ARC descriptor-backed outcome refines through a descriptor discriminant re
         const ret = try d.f.ret(result);
         const refine = try d.f.switchStmt(disc, ret, ret, null);
         const read = try d.op(disc, .{ .tag_discriminant = .{ .base = if (reads_result) result else other, .desc = desc } }, refine);
-        const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &d.f.store, &d.f.layouts, result, read, .{ .start = 0, .len = 2 }, .absent);
+        const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &d.f.store, &d.f.layouts, result, read, .{ .start = 0, .len = 2 }, null);
         try testing.expectEqual(if (reads_result) @as(?LIR.CFStmtId, refine) else null, actual);
     }
 }
@@ -27907,12 +27971,8 @@ test "an outcome's refining switch is found past the RC statements placed before
                 } }, .test_fixture);
             },
         };
-        // A read that leaves its field's unit where it is, whole, is no
-        // bookkeeping.
-        const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .skipped);
-        try testing.expectEqual(if (placed == .read_field) null else @as(?LIR.CFStmtId, refine), found);
-        // Before RC insertion each of these is the program's own statement.
-        try testing.expectEqual(null, try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .absent));
+        const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, null);
+        try testing.expectEqual(@as(?LIR.CFStmtId, refine), found);
     }
 }
 

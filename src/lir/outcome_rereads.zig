@@ -135,7 +135,7 @@ fn runProc(
     defer sites.deinit(allocator);
     for (builds) |build| {
         const call = store.getCFStmtImmediate(build.call).assign_call;
-        const result_switch = try arc_solve.findResultSwitch(allocator, store, layouts, call.target, call.next, .absent) orelse continue;
+        const result_switch = try arc_solve.findResultSwitch(allocator, store, layouts, call.target, call.next, null) orelse continue;
         try sites.append(allocator, .{ .build = build, .result_switch = result_switch });
     }
     if (sites.items.len == 0) return;

@@ -301,6 +301,44 @@ pub fn Compiler(comptime Ctx: type) type {
             tree: *Tree,
             occs: []const OccEntry,
             stats: Stats,
+
+            /// Whether the match reads nothing of its scrutinee but single
+            /// fields, so a caller that has each field needs no struct.
+            pub fn readsOnlyFields(self: *const BuildResult, arena: std.mem.Allocator) error{OutOfMemory}!bool {
+                for (self.occs) |entry| {
+                    if (entry.parent == .root and entry.step != .root and entry.step != .field) return false;
+                }
+                var trees: std.ArrayList(*const Tree) = .empty;
+                try trees.append(arena, self.tree);
+                while (trees.pop()) |tree| switch (tree.*) {
+                    .leaf => |leaf| if (bindsRoot(leaf.binds)) return false,
+                    .guard => |guard| {
+                        if (bindsRoot(guard.binds)) return false;
+                        try trees.append(arena, guard.otherwise);
+                    },
+                    .test_ => |test_| {
+                        if (test_.occ == .root) return false;
+                        for (test_.arms) |arm| try trees.append(arena, arm.subtree);
+                        if (test_.default) |default| try trees.append(arena, default);
+                    },
+                    .len_check => |check| {
+                        if (check.occ == .root) return false;
+                        try trees.append(arena, check.then);
+                        try trees.append(arena, check.otherwise);
+                    },
+                    .exit_join => |join| {
+                        try trees.append(arena, join.cont);
+                        try trees.append(arena, join.inner);
+                    },
+                    .exit_, .fail => {},
+                };
+                return true;
+            }
+
+            fn bindsRoot(binds: []const Bind) bool {
+                for (binds) |bind| if (bind.occ == .root) return true;
+                return false;
+            }
         };
 
         const OccDigest = struct {
@@ -2270,6 +2308,28 @@ fn mockBranches(comptime n: usize, pats: [n]u32) [n]TestCompiler.Branch {
         out[i] = .{ .pat = pat, .guard = null, .body = @intCast(i), .branch_index = @intCast(i) };
     }
     return out;
+}
+
+test "a match on a tuple reads only its fields unless a pattern names the whole" {
+    var arena_state = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx = MockCtx{
+        .pats = &.{
+            .{ .tag = .{ .variant = 0, .payloads = &.{} } },
+            .wildcard,
+            .{ .tuple = &.{ .{ .index = 0, .ty = 1, .pat = 0 }, .{ .index = 1, .ty = 2, .pat = 1 } } },
+            .{ .bind = 7 },
+        },
+        .variant_counts = &.{ null, 2, 2 },
+    };
+    const parts = try buildMock(arena, ctx, 0, &mockBranches(2, .{ 2, 1 }));
+    try std.testing.expect(try parts.readsOnlyFields(arena));
+    const whole = try buildMock(arena, ctx, 0, &mockBranches(2, .{ 2, 3 }));
+    try std.testing.expect(!try whole.readsOnlyFields(arena));
+    const tested = try buildMock(arena, ctx, 1, &mockBranches(2, .{ 0, 1 }));
+    try std.testing.expect(!try tested.readsOnlyFields(arena));
 }
 
 test "N tag branches with wildcard become one multiway test" {

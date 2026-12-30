@@ -6775,6 +6775,8 @@ const Lowerer = struct {
         /// Owned.
         tys: []Type.TypeId,
         next: LIR.CFStmtId,
+        /// Owned. Given up front for a struct nothing needs whole: its items
+        /// are lowered into these locals and no struct is built.
         field_locals: []LIR.LocalId = &.{},
         current: LIR.CFStmtId = undefined,
         saved_return_target: ?LIR.LocalId = null,
@@ -6995,6 +6997,9 @@ const Lowerer = struct {
         joined: bool = false,
         scrutinee_ty: Type.TypeId = undefined,
         scrutinee_local: LIR.LocalId = undefined,
+        /// Owned. The locals of the scrutinee's items, when the match reads
+        /// nothing else of a struct its scrutinee would build.
+        scrutinee_fields: []LIR.LocalId = &.{},
         done: ValueJoin = undefined,
         /// The match declares `done` and has it on the consumer stack.
         consumer_pushed: bool = false,
@@ -7554,6 +7559,8 @@ const Lowerer = struct {
                 if (task.arena) |arena| self.lane_scratch.releaseArena(arena);
                 task.arena = null;
                 self.leaveValueJoin(&task.consumer_pushed);
+                self.allocator.free(task.scrutinee_fields);
+                task.scrutinee_fields = &.{};
             },
             .if_ => |*task| self.leaveValueJoin(&task.consumer_pushed),
             .block => |*task| {
@@ -8187,7 +8194,15 @@ const Lowerer = struct {
     }
 
     fn stepStructExprs(self: *Lowerer, frame: *LowerFrame, task: *StructExprsTask, input: ?LIR.CFStmtId) Common.LowerError!LowerStep {
-        if (frame.cursor == 0) {
+        if (frame.cursor == 0 and task.field_locals.len != 0) {
+            // Nothing needs the struct, and nothing returns it.
+            task.current = task.next;
+            task.saved_return_target = self.current_return_target;
+            if (task.saved_return_target == task.target) Common.invariant("a returned struct was lowered without being built");
+            task.restore_return_target = task.saved_return_target;
+            frame.index = task.items.len;
+            frame.cursor = 1;
+        } else if (frame.cursor == 0) {
             // A boxed target is built in its backing and boxed after; the
             // backing is the return target while it is built.
             while (self.boxBackingLayoutForDirectConstruction(task.target)) |backing_layout| {
@@ -9819,7 +9834,7 @@ const Lowerer = struct {
 
         const shapes = try arena.create(MatchTreeCtx.ShapeInterner);
         shapes.* = .{ .map = .init(arena) };
-        const ctx = MatchTreeCtx{
+        var ctx = MatchTreeCtx{
             .l = self,
             .where = where,
             .arena = arena,
@@ -9841,6 +9856,13 @@ const Lowerer = struct {
             };
         }
         const built = try MT.build(arena, ctx, scrutinee_ty, mt_branches);
+        const scrutinee_fields: []LIR.LocalId = if (try built.readsOnlyFields(arena))
+            try self.structItemLocals(scrutinee, scrutinee_ty, scrutinee_local)
+        else
+            &.{};
+        errdefer self.allocator.free(scrutinee_fields);
+        ctx.scrutinee = scrutinee_local;
+        ctx.scrutinee_fields = scrutinee_fields;
         const emitter = try MT.Emitter.begin(arena, ctx, built, scrutinee_local);
         const consumer_pushed = joined and try self.enterValueJoin(done, target);
         return .{ .tail = .{ .match_ = .{
@@ -9852,11 +9874,38 @@ const Lowerer = struct {
             .joined = joined,
             .scrutinee_ty = scrutinee_ty,
             .scrutinee_local = scrutinee_local,
+            .scrutinee_fields = scrutinee_fields,
             .done = done,
             .consumer_pushed = consumer_pushed,
             .arena = arena_state,
             .emitter = emitter,
         } } };
+    }
+
+    /// Locals for the items of the tuple or record literal `expr`, typed and
+    /// laid out as the fields of the struct `target` would hold, or none when
+    /// `expr` is no such literal or `target` holds it in a box or not at all.
+    /// The caller owns them.
+    fn structItemLocals(self: *Lowerer, expr: Lifted.ExprId, ty: Type.TypeId, target: LIR.LocalId) Common.LowerError![]LIR.LocalId {
+        const tys: []Type.TypeId = switch (self.solved.lifted.getExpr(expr).data) {
+            .tuple => try GuardedList.dupe(self.allocator, Type.TypeId, self.tupleItemTypes(ty)),
+            .record => tys: {
+                const fields = (try self.recordShape(ty)).fields;
+                const tys = try self.allocator.alloc(Type.TypeId, fields.len);
+                for (fields, tys) |field, *field_ty| field_ty.* = field.ty;
+                break :tys tys;
+            },
+            else => return &.{},
+        };
+        defer self.allocator.free(tys);
+        if (self.isZstLocal(target) or self.boxBackingLayoutForDirectConstruction(target) != null) return &.{};
+        const locals = try self.allocator.alloc(LIR.LocalId, tys.len);
+        errdefer self.allocator.free(locals);
+        for (locals, tys, 0..) |*local, item_ty, index| {
+            local.* = try self.addLocalForLayout(self.localFieldLayout(target, @intCast(index)));
+            try self.local_types.put(local.*, item_ty);
+        }
+        return locals;
     }
 
     fn stepMatch(self: *Lowerer, frame: *LowerFrame, task: *MatchTask, input: ?LIR.CFStmtId) Common.LowerError!LowerStep {
@@ -9879,6 +9928,12 @@ const Lowerer = struct {
                     task.arena = null;
                     self.leaveValueJoin(&task.consumer_pushed);
                     frame.cursor = 1;
+                    if (task.scrutinee_fields.len != 0) {
+                        var step = try self.stepExpr(.{ .parent = task.where, .target = task.scrutinee_local, .expr = task.scrutinee, .ty = task.scrutinee_ty, .next = branch_chain });
+                        step.tail.struct_exprs.field_locals = task.scrutinee_fields;
+                        task.scrutinee_fields = &.{};
+                        return .{ .call = step.tail };
+                    }
                     return .{ .call = exprTask(task.where, task.scrutinee_local, task.scrutinee, task.scrutinee_ty, branch_chain) };
                 },
             },
@@ -11783,6 +11838,10 @@ const Lowerer = struct {
         result_ty: Type.TypeId,
         comptime_site: ?Lifted.ComptimeSiteId,
         shapes: *ShapeInterner,
+        /// The scrutinee, and the locals of its fields where it is never
+        /// built.
+        scrutinee: ?LIR.LocalId = null,
+        scrutinee_fields: []const LIR.LocalId = &.{},
 
         pub const PatId = Lifted.PatId;
         pub const TypeId = Type.TypeId;
@@ -12136,6 +12195,10 @@ const Lowerer = struct {
         }
 
         pub fn readField(self: *const MatchTreeCtx, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, index: u32, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+            if (self.scrutinee_fields.len != 0 and source == self.scrutinee.?) {
+                const field = self.scrutinee_fields[index];
+                return try self.l.assignTypedRefRead(self.where, dest, ty, ty, self.l.result.store.getLocal(field).layout_idx, LIR.RefOp.local(field), next);
+            }
             return try self.l.assignTypedRefRead(
                 self.where,
                 dest,

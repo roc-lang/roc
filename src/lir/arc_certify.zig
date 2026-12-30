@@ -1064,6 +1064,27 @@ const RestitutionReceipt = struct {
     unitless: bool = false,
 };
 
+/// Which of its arguments a direct call handed back, on the paths of one state.
+/// The call's outcomes decide it, so the state after the call forks into one
+/// per answer and each holds exactly the units it has at run time. The switch
+/// that refines the call then has only the arms of outcomes with that answer
+/// open to such a state.
+const DecidedOutcome = struct {
+    /// The one switch that refines the call (`ValueInfo.call_refinement`).
+    refinement: LIR.CFStmtId,
+    outcomes: arc_sig.OutcomeSpan,
+    /// The argument positions that carried a unit.
+    counted: arc_sig.ParamMask,
+    /// The counted positions whose units came back.
+    handed_back: arc_sig.ParamMask,
+
+    /// Whether an arm that returns `mask` can be reached with this answer. An
+    /// arm no outcome of the call reaches has no mask.
+    fn reaches(self: DecidedOutcome, mask: ?arc_sig.ParamMask) bool {
+        return (mask orelse return false) & self.counted == self.handed_back;
+    }
+};
+
 /// Immutable per-value data shared by every forked state in one proc walk.
 const ValueInfo = struct {
     /// First local bound to this value; used for stable cross-path naming.
@@ -1106,8 +1127,8 @@ const ValueInfo = struct {
     call_restitution: []const RestitutionReceipt = &.{},
     /// The one switch that refines a direct call result's outcome
     /// (`arc_solve.findOutcomeRefinement`), or null when nothing refines it.
-    /// Only that switch replays the call's restitution: the call restitutes
-    /// its arguments once, and a later switch on the same result decides
+    /// Only that switch decides what the call handed back: the call hands its
+    /// arguments back once, and a later switch on the same result decides
     /// nothing about them.
     call_refinement: ?LIR.CFStmtId = null,
 };
@@ -1150,6 +1171,9 @@ const State = struct {
     /// carrying outcome-conditioned ownership.
     outcome_discriminants: ArcSnapshot(ValueId, no_value),
     outcome_discriminant_count: usize = 0,
+    /// For a direct call's result whose refining switch lies ahead: what this
+    /// state holds the call to have handed back.
+    decided_outcomes: ArcSnapshot(?DecidedOutcome, null),
     /// Discriminant each tag-union container value is proven to hold on this
     /// exact path: reading a variant's payload proves it, and a discriminant
     /// switch arm refines it. A dismantled union's residual release dispatches
@@ -1207,6 +1231,7 @@ const State = struct {
             .claims = ArcSnapshot(ClaimSet, .{}).init(proc_local_count),
             .repeat_claims = ArcSnapshot(?*const RepeatClaims, null).init(proc_local_count),
             .outcome_discriminants = ArcSnapshot(ValueId, no_value).init(local_dense.len),
+            .decided_outcomes = ArcSnapshot(?DecidedOutcome, null).init(proc_local_count),
             .known_variants = ArcSnapshot(collections.OptionalU32, .none).init(proc_local_count),
             .variant_discriminants = ArcSnapshot(ValueId, no_value).init(local_dense.len),
             .result_discriminant = .none,
@@ -1239,6 +1264,14 @@ const State = struct {
         } else {
             try snapshot.put(self.allocator, index, value);
         }
+    }
+
+    fn decidedOutcome(self: *const State, value: ValueId) ?DecidedOutcome {
+        return self.decided_outcomes.get(value);
+    }
+
+    fn setDecidedOutcome(self: *State, value: ValueId, decided: ?DecidedOutcome) Allocator.Error!void {
+        try self.put(&self.decided_outcomes, value, decided);
     }
 
     fn knownVariant(self: *const State, value: ValueId) ?u32 {
@@ -1378,10 +1411,6 @@ const State = struct {
     fn outcomeDiscriminant(self: *const State, local: LIR.LocalId) ?ValueId {
         const value = self.outcome_discriminants.get(@backingInt(local));
         return if (value == no_value) null else value;
-    }
-
-    fn hasOutcomeDiscriminant(self: *const State, local: LIR.LocalId) bool {
-        return self.outcomeDiscriminant(local) != null;
     }
 
     fn setOutcomeDiscriminant(self: *State, local: LIR.LocalId, value: ValueId) Allocator.Error!void {
@@ -1661,6 +1690,10 @@ const LocalSummary = struct {
     /// needs, because a path that took a variant's fields carries claims, and
     /// claims already keep such paths in their own group.
     known_variant: collections.OptionalU32 = .none,
+    /// For a direct call's result whose refining switch lies ahead: what the
+    /// represented paths hold the call to have handed back. Paths with
+    /// different answers hold different units, so they stay apart.
+    decided_outcome: ?DecidedOutcome = null,
 };
 
 const unbound_summary = LocalSummary{ .class = .unbound, .repr = 0, .balance = 0, .condition = .none, .condition_mask = 0 };
@@ -3729,20 +3762,49 @@ const Certifier = struct {
         }
     }
 
-    fn callOutcomeMask(self: *const Certifier, value: ValueId, discriminant: u64) ?arc_sig.ParamMask {
-        if (value == no_value or value >= self.values.items.len) return null;
-        const outcomes = self.sigs.outcomesOf(.{ .outcomes = self.values.items[value].call_outcomes });
-        return arc_sig.outcomeMaskForValue(outcomes, discriminant);
-    }
-
-    fn defaultCallOutcomeMask(
-        self: *const Certifier,
-        value: ValueId,
-        branches: anytype,
-    ) ?arc_sig.ParamMask {
-        if (value == no_value or value >= self.values.items.len) return null;
-        const outcomes = self.sigs.outcomesOf(.{ .outcomes = self.values.items[value].call_outcomes });
-        return arc_sig.defaultOutcomeMask(outcomes, branches);
+    /// Forks the state after a direct call that a switch refines into one per
+    /// answer to which arguments came back, and hands those back at once: each
+    /// fork holds from the call on what it holds at run time. All forks but
+    /// one are queued, and `state` goes on as the last.
+    fn decideCallOutcome(
+        self: *Certifier,
+        work: *WorkQueue,
+        segment: Segment,
+        state: *State,
+        result: ValueId,
+        next: LIR.CFStmtId,
+    ) CertifyError!void {
+        const info = self.values.items[result];
+        const refinement = info.call_refinement orelse return;
+        const outcomes = self.sigs.outcomesOf(.{ .outcomes = info.call_outcomes });
+        var counted: arc_sig.ParamMask = 0;
+        for (info.call_restitution, 0..) |receipt, position| {
+            if (!receipt.unitless) counted |= arc_sig.paramBit(position).?;
+        }
+        for (outcomes, 0..) |outcome, index| {
+            const handed_back = outcome.restituted_params & counted;
+            const is_last = for (outcomes[index + 1 ..]) |later| {
+                if (later.restituted_params & counted == handed_back) break false;
+            } else true;
+            if (!is_last) continue;
+            const decided = DecidedOutcome{
+                .refinement = refinement,
+                .outcomes = info.call_outcomes,
+                .counted = counted,
+                .handed_back = handed_back,
+            };
+            // The last outcome's own answer is the last one listed.
+            if (index + 1 == outcomes.len) {
+                try self.restoreCallOutcome(state, result, handed_back);
+                try state.setDecidedOutcome(result, decided);
+                return;
+            }
+            var fork = try state.clone();
+            errdefer fork.deinit();
+            try self.restoreCallOutcome(&fork, result, handed_back);
+            try fork.setDecidedOutcome(result, decided);
+            try self.appendBranch(work, segment, next, fork);
+        }
     }
 
     fn restoreCallOutcome(
@@ -3870,6 +3932,7 @@ const Certifier = struct {
             summary.maybe_uninitialized_released = state.maybeUninitializedMayBeReleased(dense);
             if (summary.class != .unbound) {
                 if (state.knownVariant(value)) |known| summary.known_variant = .some(known);
+                summary.decided_outcome = state.decidedOutcome(value);
             }
             try self.summary_index_scratch.put(dense, @intCast(self.summary_scratch.items.len));
             try self.summary_scratch.append(self.allocator, summary);
@@ -4254,6 +4317,12 @@ const Certifier = struct {
             entry.claims.hashInto(&hasher);
             RepeatClaims.hashInto(entry.repeat_claims, &hasher);
             hasher.update(std.mem.asBytes(&entry.known_variant));
+            if (entry.decided_outcome) |decided| {
+                hasher.update(std.mem.asBytes(&decided.refinement));
+                hasher.update(std.mem.asBytes(&decided.outcomes));
+                hasher.update(std.mem.asBytes(&decided.counted));
+                hasher.update(std.mem.asBytes(&decided.handed_back));
+            }
         }
         const vd_count: u32 = @intCast(summary.variant_discriminants.len);
         hasher.update(std.mem.asBytes(&vd_count));
@@ -4297,6 +4366,7 @@ const Certifier = struct {
             if (!entry.claims.isEmpty()) try state.setClaims(value, entry.claims);
             if (entry.repeat_claims != null) try state.setRepeatClaims(value, entry.repeat_claims);
             if (entry.known_variant.get()) |known| try state.setKnownVariant(value, known);
+            if (entry.decided_outcome) |decided| try state.setDecidedOutcome(value, decided);
         }
 
         for (summary.locals) |entry| {
@@ -4457,6 +4527,7 @@ const Certifier = struct {
             const ga = pair.a;
             const sb = pair.b;
             if (ga.class != sb.class) return false;
+            if (!std.meta.eql(ga.decided_outcome, sb.decided_outcome)) return false;
             if (ga.maybe_uninitialized_unresolved != sb.maybe_uninitialized_unresolved) return false;
             if (immortalMeetsMortal(ga, sb)) {
                 // The meet keeps the mortal entry (`meetImmortal`), so only
@@ -5860,6 +5931,7 @@ const Certifier = struct {
             summary.maybe_uninitialized_released = condition_released and !declared_by_target;
             if (summary.class != .unbound) {
                 if (state.knownVariant(value)) |known| summary.known_variant = .some(known);
+                summary.decided_outcome = state.decidedOutcome(value);
             }
             try self.summary_index_scratch.put(dense, @intCast(self.summary_scratch.items.len));
             try self.summary_scratch.append(self.allocator, summary);
@@ -6519,6 +6591,7 @@ const Certifier = struct {
             const repeat = source.repeatClaimsOf(value);
             if (repeat != null) try target.setRepeatClaims(value, repeat);
             if (source.knownVariant(value)) |known| try target.setKnownVariant(value, known);
+            if (source.decidedOutcome(value)) |decided| try target.setDecidedOutcome(value, decided);
             const info = self.values.items[value];
             try self.value_reach_stack.appendSlice(self.allocator, info.lenders);
             // A borrowed selection may keep a nonlocal lender across a
@@ -6822,17 +6895,8 @@ const Certifier = struct {
                 }
             }
             if (state.outcomeDiscriminantCount() != 0) {
-                const consumes_refinement = stmt.* == .switch_stmt and
-                    state.hasOutcomeDiscriminant(stmt.switch_stmt.cond);
-                // ARC may insert explicit RC bookkeeping after the source
-                // discriminant read and before its immediately refining
-                // switch. Those statements cannot change the established
-                // result/discriminant relation; any balance mutation that
-                // invalidates restitution is checked independently when the
-                // switch replays its exact call receipt.
-                if (!consumes_refinement and arc_solve.rcBookkeepingNext(self.store, stmt.*) == null) {
-                    state.clearOutcomeDiscriminants();
-                }
+                // The local names the discriminant until it is written again.
+                if (body_clone.writtenLocal(stmt.*)) |target| try state.removeOutcomeDiscriminant(target);
             }
             switch (stmt.*) {
                 .assign_ref => |assign| {
@@ -6846,10 +6910,7 @@ const Certifier = struct {
                         },
                         .discriminant => {
                             const source_value = try self.requireAggregateRepresentation(&state, assign.op.source);
-                            try state.removeOutcomeDiscriminant(assign.target);
-                            if (source_value != no_value and
-                                !self.values.items[source_value].call_outcomes.isEmpty())
-                            {
+                            if (source_value != no_value and state.decidedOutcome(source_value) != null) {
                                 try state.setOutcomeDiscriminant(assign.target, source_value);
                             }
                             try state.setVariantDiscriminant(assign.target, source_value);
@@ -6913,6 +6974,7 @@ const Certifier = struct {
                     const plan = self.store.stmtRowOrDefault(assign.extra).frame_call;
                     if (plan != .ordinary) try self.checkFrameCall(plan, assign.*);
                     try self.applyCall(&state, assign.target, assign, self.sigs.get(assign.proc), assign.args, assign.next);
+                    if (self.isRc(assign.target)) try self.decideCallOutcome(work, segment, &state, state.valueOf(assign.target), assign.next);
                     cursor = assign.next;
                 },
                 .assign_call_erased => |assign_stmt| {
@@ -7071,10 +7133,7 @@ const Certifier = struct {
                         .tag_discriminant => |read| {
                             const target = dyn_stmt.target.?;
                             const source_value = try self.requireAggregateRepresentation(&state, read.base);
-                            try state.removeOutcomeDiscriminant(target);
-                            if (source_value != no_value and
-                                !self.values.items[source_value].call_outcomes.isEmpty())
-                            {
+                            if (source_value != no_value and state.decidedOutcome(source_value) != null) {
                                 try state.setOutcomeDiscriminant(target, source_value);
                             }
                         },
@@ -7126,11 +7185,15 @@ const Certifier = struct {
                 .switch_stmt => |switch_stmt| {
                     _ = try self.requireLive(&state, switch_stmt.cond);
                     const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
-                    // Only the call's refining switch replays its restitution.
-                    const outcome_result = if (state.outcomeDiscriminant(switch_stmt.cond)) |result|
-                        if (self.values.items[result].call_refinement == cursor) result else null
-                    else
-                        null;
+                    // At the switch that refines a call, only the arms of
+                    // outcomes with this state's answer are open to it.
+                    const refined = if (state.outcomeDiscriminant(switch_stmt.cond)) |result| blk: {
+                        const decided = state.decidedOutcome(result) orelse break :blk null;
+                        if (decided.refinement != cursor) break :blk null;
+                        try state.setDecidedOutcome(result, null);
+                        break :blk decided;
+                    } else null;
+                    const refined_outcomes = if (refined) |decided| self.sigs.outcomesOf(.{ .outcomes = decided.outcomes }) else &.{};
                     // A switch on a container's discriminant: arms for other
                     // variants are infeasible once the variant is proven, and
                     // an arm proves its variant where nothing did before.
@@ -7146,6 +7209,9 @@ const Certifier = struct {
                             if (branch.value != known) continue;
                             known_is_listed = true;
                         }
+                        if (refined) |decided| {
+                            if (!decided.reaches(arc_sig.outcomeMaskForValue(refined_outcomes, branch.value))) continue;
+                        }
                         var branch_state = try state.clone();
                         errdefer branch_state.deinit();
                         branch_state.clearOutcomeDiscriminants();
@@ -7156,14 +7222,11 @@ const Certifier = struct {
                                 try branch_state.setKnownVariant(container, @intCast(branch.value));
                             }
                         }
-                        if (outcome_result) |result| {
-                            if (self.callOutcomeMask(result, branch.value)) |mask| {
-                                try self.restoreCallOutcome(&branch_state, result, mask);
-                            }
-                        }
                         try self.appendBranch(work, segment, branch.body, branch_state);
                     }
-                    if (!known_is_listed) {
+                    const default_is_open = !known_is_listed and
+                        (if (refined) |decided| decided.reaches(arc_sig.defaultOutcomeMask(refined_outcomes, branches)) else true);
+                    if (default_is_open) {
                         var default_state = try state.clone();
                         errdefer default_state.deinit();
                         default_state.clearOutcomeDiscriminants();
@@ -7171,11 +7234,6 @@ const Certifier = struct {
                             if (known_variant == null) {
                                 if (try self.soleDefaultVariant(container, branches)) |variant|
                                     try default_state.setKnownVariant(container, variant);
-                            }
-                        }
-                        if (outcome_result) |result| {
-                            if (self.defaultCallOutcomeMask(result, branches)) |mask| {
-                                try self.restoreCallOutcome(&default_state, result, mask);
                             }
                         }
                         try self.appendBranch(work, segment, switch_stmt.default_branch, default_state);
@@ -8349,7 +8407,7 @@ const Certifier = struct {
                 RestitutionReceipt,
                 receipts_buffer[0..receipt_len],
             );
-            const refinement = try arc_solve.findOutcomeRefinement(self.allocator, self.store, self.layouts, target, next, callee_sig.outcomes, .skipped);
+            const refinement = try arc_solve.findOutcomeRefinement(self.allocator, self.store, self.layouts, target, next, callee_sig.outcomes, null);
             if (refinement) |switch_stmt| {
                 // A unit only some outcomes of the default arm hand back is
                 // lost on the paths that do.
