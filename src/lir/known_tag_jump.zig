@@ -1809,6 +1809,62 @@ test "known tag jump work grows linearly with the edges it threads" {
     try testing.expect(large.statement_visits * 2 <= medium.statement_visits * 5);
 }
 
+/// Threads `count` flag loops that run one after another, each loop's exit
+/// continuing into the next loop.
+fn testSequentialLoopsWork(count: usize) (ResourceError || error{ TestExpectedEqual, TestUnexpectedResult })!WorkStats {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+    const Edge = struct { done_arm: CFStmtId, exit: LIR.JoinPointId };
+    var edges = std.ArrayList(Edge).empty;
+    defer edges.deinit(testing.allocator);
+    var then: ?CFStmtId = null;
+    for (0..count) |_| {
+        const loop = try addFlagLoop(&store, &joins, .steps, .tag, .discriminant, then);
+        try edges.append(testing.allocator, .{ .done_arm = loop.done_arm, .exit = loop.exit });
+        then = loop.body;
+    }
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(then.?),
+        .ret_layout = .u64,
+    }, .none);
+    var stats: WorkStats = .{};
+    try runProcWithStats(&store, proc, testing.allocator, &joins, &stats);
+    // One round threads every loop's exit edge, and one finds nothing left.
+    try testing.expectEqual(@as(usize, 2), stats.rounds);
+    for (edges.items) |edge| {
+        var cursor = edge.done_arm;
+        while (store.getCFStmt(cursor) != .jump) {
+            const stmt = store.getCFStmt(cursor);
+            // Threading leaves no parameter write on the edge.
+            try testing.expect(edgeTarget(stmt) != null);
+            cursor = switch (stmt) {
+                .assign_ref => |assign| assign.next,
+                .assign_tag => |assign| assign.next,
+                else => return error.TestUnexpectedResult,
+            };
+        }
+        try testing.expectEqual(edge.exit, store.getCFStmt(cursor).jump.target);
+    }
+    return stats;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13976
+test "known tag jump work grows linearly when each loop's exit continues into the next loop" {
+    const small = try testSequentialLoopsWork(16);
+    const medium = try testSequentialLoopsWork(32);
+    const large = try testSequentialLoopsWork(64);
+    // Doubling the loops, and with them the procedure, at most about
+    // doubles the work: deciding whether an exit observes what its edge
+    // changes must not cost a walk of every loop after it.
+    try testing.expect(medium.statement_visits * 2 <= small.statement_visits * 5);
+    try testing.expect(large.statement_visits * 2 <= medium.statement_visits * 5);
+}
+
 fn testRejectingScratch(count: usize) ResourceError!usize {
     var loops = try FlagLoopSwitch.init(count, .done);
     defer loops.deinit();
