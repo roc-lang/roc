@@ -55,6 +55,10 @@ const Name = struct {
         fields: LIR.LocalSpan,
         payload: struct { local: LocalId, variant_index: u32 },
     } = .none,
+    /// The record built here that the name's value is, by the name it was
+    /// built under, and what it was read from under another name.
+    record: ?LocalId = null,
+    read_from: ?LocalId = null,
     /// The name of the same value it was read from, when that is known.
     stored_as: ?LocalId = null,
     /// The parameters whose units the value is, or zero when it holds anything
@@ -117,6 +121,7 @@ pub fn collect(self: *ParamRecords, store: *const LirStore, stmts: []const CFStm
         name.made_of = arc_sig.paramBit(position) orelse 0;
     }
     for (stmts) |stmt_id| body_clone.forEachStmtDef(store, store.getCFStmtImmediate(stmt_id).*, self, countDefinition);
+    self.nameRecords(store);
     // Reading a part back into the name it was stored under gives that name
     // no new value, as long as the record itself has only one.
     for (self.bindings.items) |stmt_id| {
@@ -127,8 +132,7 @@ pub fn collect(self: *ParamRecords, store: *const LirStore, stmts: []const CFStm
         settled = true;
         for (self.bindings.items) |stmt_id| {
             const target = self.putsBack(store, stmt_id) orelse continue;
-            const record = self.names.getPtr(store.getCFStmtImmediate(stmt_id).assign_ref.op.source).?;
-            if (record.definitions == 1) continue;
+            if (self.namesOneRecord(store.getCFStmtImmediate(stmt_id).assign_ref.op.source)) continue;
             // The record may be another one by then, and so may the field.
             const name = self.names.getPtr(target).?;
             if (name.definitions > 1) continue;
@@ -179,7 +183,7 @@ pub fn paramsIn(self: *const ParamRecords, local: LocalId) ParamMask {
 /// under, which then holds the value it held before.
 pub fn restores(self: *const ParamRecords, store: *const LirStore, stmt: CFStmtId) bool {
     const target = self.putsBack(store, stmt) orelse return false;
-    return self.keepsValue(target) and self.names.get(store.getCFStmtImmediate(stmt).assign_ref.op.source).?.definitions == 1;
+    return self.keepsValue(target) and self.namesOneRecord(store.getCFStmtImmediate(stmt).assign_ref.op.source);
 }
 
 /// Whether nothing gives the parameter or record `local` a second value. Known
@@ -197,11 +201,46 @@ fn putsBack(self: *const ParamRecords, store: *const LirStore, stmt: CFStmtId) ?
     return if (self.partRead(store, read.op, read.target) == read.target) read.target else null;
 }
 
+/// Find, for each name read out of a record built here, the record it names.
+fn nameRecords(self: *ParamRecords, store: *const LirStore) void {
+    var settled = false;
+    while (!settled) {
+        settled = true;
+        for (self.bindings.items) |stmt_id| {
+            const target = body_clone.writtenLocal(store.getCFStmtImmediate(stmt_id).*).?;
+            const name = self.names.getPtr(target).?;
+            if (name.record != null) continue;
+            if (name.parts != .none) {
+                name.record = target;
+            } else {
+                const read = store.getCFStmtImmediate(stmt_id).assign_ref.op;
+                const value = if (read.kind == .local) read.source else self.partRead(store, read, target) orelse continue;
+                if (value == target) continue;
+                name.record = (self.names.get(value) orelse continue).record orelse continue;
+                name.read_from = read.source;
+            }
+            settled = false;
+        }
+    }
+}
+
+/// Whether `local`, which names a record built here, has named that record
+/// alone since it was built.
+fn namesOneRecord(self: *const ParamRecords, local: LocalId) bool {
+    var current = local;
+    while (true) {
+        const name = self.names.get(current).?;
+        if (name.definitions != 1 or self.names.get(name.record.?).?.definitions != 1) return false;
+        // What a name was read from was found to name a record before it was.
+        current = name.read_from orelse return true;
+    }
+}
+
 /// The local that `op`, which defines `target`, reads out of the record it was
 /// built into.
 fn partRead(self: *const ParamRecords, store: *const LirStore, op: LIR.RefOp, target: LocalId) ?LocalId {
-    const record = self.names.get(op.source) orelse return null;
-    switch (record.parts) {
+    const source = self.names.get(op.source) orelse return null;
+    switch (self.names.get(source.record orelse return null).?.parts) {
         .none => return null,
         .fields => |fields| return if (op.kind == .field) GuardedList.at(store.getLocalSpan(fields), op.index) else null,
         .payload => |payload| {
@@ -225,9 +264,7 @@ fn partRead(self: *const ParamRecords, store: *const LirStore, op: LIR.RefOp, ta
 fn valueRead(self: *const ParamRecords, store: *const LirStore, op: LIR.RefOp, target: LocalId) ?LocalId {
     const source = self.valueNamed(op.source) orelse return null;
     if (op.kind == .local) return source;
-    var read = op;
-    read.source = source;
-    return self.valueNamed(self.partRead(store, read, target) orelse return null);
+    return self.valueNamed(self.partRead(store, op, target) orelse return null);
 }
 
 fn valueNamed(self: *const ParamRecords, local: LocalId) ?LocalId {
