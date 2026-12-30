@@ -167,7 +167,7 @@ test "SpecConstr owns strict binding chains and retains opaque discarded work" {
     try expectContains(source, "const ClonedValue = struct");
     try expectContains(source, "bindings: BindingChain");
     try expectContains(source, "return .{ .call = .{ .expr_value = .{ .expr = stmt_expr, .bindings = task.block_bindings } } };");
-    try expectContains(source, "return .{ .call = try self.makeReusableTask(input.?.get(.value), task.block_bindings) };");
+    try expectContains(source, "return .{ .call = try self.makeReusableTask(try self.openedDeep(input.?.get(.value), .unnamed), task.block_bindings) };");
     try expectNotContains(source, "fn_effect_free");
     try expectNotContains(source, "effect_marks");
     try expectNotContains(source, "PendingLet");

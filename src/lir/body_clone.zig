@@ -149,6 +149,31 @@ pub const ForwardedAlias = struct {
     next: CFStmtId,
 };
 
+/// Make a procedure's list of join points name exactly the joins its body
+/// declares, as they are declared, for a rewrite that removes joins or moves
+/// their bodies. A body the list names stays part of the program, so a stale
+/// entry would keep a statement alive beside the one that took its place.
+/// Lowering lists the joins of some procedures only, and an empty list stays
+/// empty.
+pub fn syncJoinPoints(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator) Allocator.Error!void {
+    const spec = store.getProcSpecImmediate(proc);
+    if (spec.join_points.len == 0) return;
+    var declared = std.ArrayList(LIR.JoinPoint).empty;
+    defer declared.deinit(allocator);
+    var walk = try ReachableStmts.initWithAllocator(store, spec.body.get().?, allocator); // only a body declares joins
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        const stmt = store.getCFStmtImmediate(stmt_id);
+        if (stmt.* == .join) try declared.append(allocator, .{ .id = stmt.join.id, .params = stmt.join.params, .body = stmt.join.body });
+    }
+    std.mem.sort(LIR.JoinPoint, declared.items, {}, struct {
+        fn lessThan(_: void, a: LIR.JoinPoint, b: LIR.JoinPoint) bool {
+            return @backingInt(a.id) < @backingInt(b.id);
+        }
+    }.lessThan);
+    store.getProcSpecPtr(proc).join_points = try store.addJoinPointSpan(declared.items);
+}
+
 /// Runtime parameters associated with every join identity in the current LIR.
 /// Index each procedure once before rewriting it and update the index as the
 /// pass adds joins, so subtree clones can resolve external jump targets
@@ -3905,4 +3930,46 @@ test "body_clone finds a read of a local before its definition across a jump" {
     try testing.expect(try readsBeforeDefining(&store, &joins, leave, local, &successors, testing.allocator));
     try joins.put(join_id, defined_first);
     try testing.expect(!try readsBeforeDefining(&store, &joins, leave, local, &successors, testing.allocator));
+}
+
+test "syncing a procedure's join points drops the joins its body no longer declares" {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    const value = try store.addLocal(.{ .layout_idx = .u64 });
+    const param = try store.addLocal(.{ .layout_idx = .u64 });
+    const kept: LIR.JoinPointId = @fromBackingInt(1);
+    const gone: LIR.JoinPointId = @fromBackingInt(2);
+    const stale_body = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
+    const kept_body = try store.addCFStmt(.{ .ret = .{ .value = param } }, .test_fixture);
+    const params = try store.addLocalSpan(&.{param});
+    const body = try store.addCFStmt(.{ .join = .{
+        .id = kept,
+        .params = params,
+        .body = kept_body,
+        .remainder = try store.addCFStmt(.{ .set_local = .{
+            .target = param,
+            .value = value,
+            .mode = .initialize_join_param,
+            .next = try store.addCFStmt(.{ .jump = .{ .target = kept } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{value}),
+        .body = .some(body),
+        .join_points = try store.addJoinPointSpan(&.{
+            .{ .id = gone, .params = .empty(), .body = stale_body },
+            .{ .id = kept, .params = params, .body = stale_body },
+        }),
+        .ret_layout = .u64,
+    }, .none);
+
+    try syncJoinPoints(&store, proc, testing.allocator);
+
+    const synced = store.getJoinPointSpan(store.getProcSpecImmediate(proc).join_points);
+    try testing.expectEqual(@as(usize, 1), GuardedList.borrowLen(synced));
+    try testing.expectEqual(kept, GuardedList.at(synced, 0).id);
+    try testing.expectEqual(kept_body, GuardedList.at(synced, 0).body);
 }

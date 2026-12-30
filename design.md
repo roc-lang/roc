@@ -14140,10 +14140,10 @@ builds it and named by one local, and reads and matches of that local are
 emitted as they stand. LIR folds them, on every path and in every mode, with
 the passes it already has: tag-case fusion and known-switch folding resolve
 matches, static data reads become literals, scoped value numbering forwards
-fields of known aggregates, and join scalarization splits loop state. A `Stream` or `Iter` record, or any other
-value on the path to a callable, is still taken apart, carried through loops
-in parts, and pushed into the arms that build it, because which function a
-later call reaches depends on it.
+fields of known aggregates, and join scalarization splits loop state. A
+`Stream` or `Iter` record, or any other value on the path to a callable, is
+still taken apart, carried through loops in parts, and pushed into the arms
+that build it, because which function a later call reaches depends on it.
 
 Two exact uses still look through a callable-free constructor. A call pattern
 reads the constructors its arguments were built from, so a self-recursive
@@ -14240,12 +14240,19 @@ its jump is (`src/lir/single_jump_joins.zig`): the declaration becomes the
 join's remainder, the jump becomes its body, and the write that initialized a
 parameter becomes that parameter's definition. After fusion it does so again,
 and fusion then decides the joins from which a changed statement is reachable,
-until neither changes anything. The join must have no parameter that may be
-uninitialized or has a second write, and each statement involved must be
-reached in exactly one way. The jump must also be in the same arm as the
-declaration, for a match in the body of a join that several jumps enter and
-that is no loop: fusion copies such an arm, and the join declared outside it
-is what keeps the rest of the procedure from being copied too.
+until neither changes anything. Known-tag folding, which runs next, can leave
+one jump to a join that several entered, so when it does all of this runs
+again. The join must have no parameter that may be uninitialized or has a
+second write, and each statement involved must be reached in exactly one way.
+The jump must also be in the same arm as the declaration, for a match in the
+body of a join that several jumps enter and that is no loop: fusion copies
+such an arm, and the join declared outside it is what keeps the rest of the
+procedure from being copied too.
+
+A procedure may also list its joins in `LirProcSpec.join_points`, and a body
+that list names is part of the program. These phases bring the list up to date
+with the joins the procedure still declares, so no replaced statement stays
+alive beside the one that took its place.
 
 Lowering gives a loop's value a join of its own, as it does an `if` or a
 `match`: each `break` writes the join's parameter and jumps to it. The match

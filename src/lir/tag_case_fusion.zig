@@ -493,6 +493,7 @@ pub fn runProc(
 /// Fuse, and put the body of every join that one jump enters where that jump
 /// is, until neither finds more. Such a join can stand between a tag and the
 /// match on it, and fusion leaves one for each variant a single edge builds.
+/// Returns whether anything was rewritten.
 pub fn runProcInliningJoins(
     store: *LirStore,
     layouts: *const layout_mod.Store,
@@ -500,15 +501,15 @@ pub fn runProcInliningJoins(
     scratch_allocator: Allocator,
     join_params: *body_clone.JoinParamIndex,
     analysis: *body_clone.AnalysisScratch,
-) ResourceError!void {
-    _ = try SingleJumpJoins.runProc(store, proc, null, scratch_allocator);
-    if (!try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, null, analysis)) return;
+) ResourceError!bool {
+    const inlined = try SingleJumpJoins.runProc(store, proc, null, scratch_allocator);
+    if (!try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, null, analysis)) return inlined;
     var changed = collections.DenseMap(LIR.CFStmtId, void).init(scratch_allocator);
     defer changed.deinit();
     while (true) {
         const followers: SingleJumpJoins.Followers = .{ .changed = &changed, .join_params = join_params };
-        if (!try SingleJumpJoins.runProc(store, proc, followers, scratch_allocator)) return;
-        if (!try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, &changed, analysis)) return;
+        if (!try SingleJumpJoins.runProc(store, proc, followers, scratch_allocator)) return true;
+        if (!try runProcWithScratch(store, layouts, proc, scratch_allocator, join_params, &changed, analysis)) return true;
         changed.clearRetainingCapacity();
     }
 }
@@ -2273,7 +2274,7 @@ test "tag case fusion inventories scale with producers and not unrelated store s
     try testing.expectEqual(small.variant_lookups + 2 * (128 - 2), repeated.variant_lookups);
 }
 
-test "tag case fusion does not recover opaque producers after descendant cloning" {
+test "tag case fusion fuses a match whose producers a fused descendant's arms copied" {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
@@ -2288,8 +2289,9 @@ test "tag case fusion does not recover opaque producers after descendant cloning
     const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
     const shared_jump = try store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
     // Each arm releases the inner union after building the outer one, so
-    // fusion copies the outer constructor ahead of that release and the copy
-    // renames it.
+    // fusion copies the outer constructor ahead of that release. The copy
+    // still writes the outer parameter, which makes it a producer of the
+    // outer match.
     const inner_param = try graph.local(.bool);
     const zero = try graph.tag(outer_param, 0, try graph.releaseUnion(inner_param, shared_jump));
     const one = try graph.tag(outer_param, 1, try graph.releaseUnion(inner_param, shared_jump));
@@ -2308,10 +2310,7 @@ test "tag case fusion does not recover opaque producers after descendant cloning
     defer first.deinit(testing.allocator);
     try testing.expectEqual(inner, first.join_stmt);
     const stats = try runWithStats(&store, &layouts);
-    try testing.expectEqual(@as(usize, 1), stats.fusions);
-    try testing.expectEqual(outer_id, store.getCFStmtImmediate(outer).join.id);
-    // Renamed constructors now initialize the outer parameter through explicit
-    // transfers. Those are deliberately not recovered as literal producers.
+    try testing.expectEqual(@as(usize, 2), stats.fusions);
     var walk = try body_clone.ReachableStmts.init(&store, outer);
     defer walk.deinit();
     while (try walk.next()) |stmt_id| {

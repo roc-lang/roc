@@ -284,14 +284,16 @@ const TaskContext = struct {
                 // also fold a switch on a tag bound once, which needs no join.
                 const shapes = shard.getProcSpecImmediate(self.proc).shapes;
                 const fuses = shapes.join_param and shapes.switch_stmt;
-                if (fuses) try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
-                while (try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins) and fuses) {
+                var rewrote = fuses and try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                while (try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins)) {
+                    rewrote = true;
                     // A folded switch can leave one jump to a join that
                     // stood between a tag and the match on it.
-                    if (!try SingleJumpJoins.runProc(shard, self.proc, null, scratch_allocator)) break;
+                    if (!fuses or !try SingleJumpJoins.runProc(shard, self.proc, null, scratch_allocator)) break;
                     joins.forgetAll();
-                    try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                    _ = try TagCaseFusion.runProcInliningJoins(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
                 }
+                if (rewrote) try BodyClone.syncJoinPoints(shard, self.proc, scratch_allocator);
                 next_join.* = joins.next_join_point;
             },
             .prune_join_params => try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),

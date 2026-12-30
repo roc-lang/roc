@@ -287,7 +287,9 @@ pub fn runProc(store: *LirStore, shapes: *const Shapes, proc: LIR.LirProcSpecId,
             try pass.noteDefinition(stmt_id, stmt);
         }
     }
-    if (decided.items.len != 0) try takeDecidedArms(store, body, decided.items, allocator);
+    if (decided.items.len == 0) return;
+    try takeDecidedArms(store, body, decided.items, allocator);
+    try body_clone.syncJoinPoints(store, proc, allocator);
 }
 
 const Decided = struct { switch_stmt: CFStmtId, arm: CFStmtId };
