@@ -14646,7 +14646,7 @@ a worker's pattern run the specialized copy and the original stays for every
 other use. Size builds select `.replacing_original`, under which the program
 holds one copy of every function body: a worker is kept only when it replaces
 its function. Each function admits at most one worker, and once every rewrite
-is done (after loop-result projection, before single-use workers are
+is done (before single-use workers are
 localized), the procedure-use inventory that localization reads finds which
 functions the program's roots reach, recording as it counts them the calls to
 functions SpecConstr added, so no extra walk looks for them. A worker whose
