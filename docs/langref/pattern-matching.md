@@ -212,6 +212,20 @@ remove_name = |person|
 answer = remove_name({ name: "Sam", age: 32 }) # Pair("Sam", { age: 32 })
 ```
 
+"The other fields" always means the ones the pattern doesn't list. Here, `rest` never has a
+`name` field, so trying to use one gives an error at compile time:
+
+```roc
+rename = |{ name, ..rest }, suffix| { ..rest, name: name.concat(suffix) } # ERROR! rest has no name field
+```
+
+This is because a [record update](records#updating-records) can only replace a field that's already
+there. To change `name` and keep everything else, update the whole record instead:
+
+```roc
+rename = |person, suffix| { ..person, name: person.name.concat(suffix) }
+```
+
 ### Tuples
 
 A tuple pattern has a pattern for each element:

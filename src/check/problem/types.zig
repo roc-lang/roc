@@ -107,6 +107,7 @@ pub const Problem = union(enum) {
     polymorphic_recursion: PolymorphicRecursion,
     local_type_escape: LocalTypeEscape,
     row_label_conflict: RowLabelConflict,
+    rest_field_taken: RestFieldTaken,
     polymorphic_value: VarWithSnapshot,
     polymorphic_var_annotation: PolymorphicVarAnnotation,
     polymorphic_value_annotation: PolymorphicValueAnnotation,
@@ -589,6 +590,18 @@ pub const RowLabelConflict = struct {
     /// The value whose type holds the row, when the settled row walk reached
     /// it from one.
     value_region: ?base.Region,
+};
+
+/// A use, on a record pattern's rest binder, of a field that pattern takes out
+/// of the record it matches.
+pub const RestFieldTaken = struct {
+    field_name: Ident.Idx,
+    field_region: base.Region,
+    rest_name: Ident.Idx,
+    pattern_region: base.Region,
+    use: Use,
+
+    pub const Use = enum { access, update };
 };
 
 // number problems //

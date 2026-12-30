@@ -36,6 +36,12 @@ pub const TypeNameId = enum(u32) { _ };
 pub const MethodNameId = enum(u32) { _ };
 /// Public `RecordFieldLabelId` declaration.
 pub const RecordFieldLabelId = enum(u32) { _ };
+/// A record field label and the label one field further out in its row that
+/// names the same field (`CanonicalNameStore.internShadowedRecordFieldLabel`).
+pub const ShadowedLabel = struct {
+    label: RecordFieldLabelId,
+    outer: RecordFieldLabelId,
+};
 /// Public `TagLabelId` declaration.
 pub const TagLabelId = enum(u32) { _ };
 /// Public `ExportNameId` declaration.
@@ -237,6 +243,10 @@ pub const CanonicalNameStore = struct {
     type_names: NameInterner = .{},
     method_names: NameInterner = .{},
     record_field_labels: NameInterner = .{},
+    /// The labels that another field of the same record row shadows, in
+    /// ascending label order. Only Monotype makes them. NOT serialized: a
+    /// checked row has none.
+    shadowed_record_fields: SafeList(ShadowedLabel) = .{},
     tag_labels: NameInterner = .{},
     record_field_text_rank: ?*base.TextRankCache = null,
     tag_text_rank: ?*base.TextRankCache = null,
@@ -248,7 +258,8 @@ pub const CanonicalNameStore = struct {
     /// (`internProcBase`). Stored with the store, so a loaded store interns
     /// new proc bases against the ones it loaded.
     proc_base_index: collections.HashedProbeTable = .{},
-    /// Scratch buffer for proc-base key encoding. NOT serialized.
+    /// Scratch buffer for proc-base key encoding and shadowed label text. NOT
+    /// serialized.
     scratch_key: std.ArrayList(u8) = .empty,
     /// Query-only facade; its owner retains every allocation and must remain
     /// alive and unmodified until all borrowed readers have finished.
@@ -261,7 +272,7 @@ pub const CanonicalNameStore = struct {
     /// Scratch and process-local fields excluded from serialization: empty on
     /// a loaded store, so the mixin's `deserialize` resets them. Declared so a
     /// *data* field accidentally omitted from `Serialized` is a compile error.
-    pub const serde_transient_fields = [_][]const u8{ "scratch_key", "record_field_text_rank", "tag_text_rank", "borrowed_read_only", "superseded" };
+    pub const serde_transient_fields = [_][]const u8{ "shadowed_record_fields", "scratch_key", "record_field_text_rank", "tag_text_rank", "borrowed_read_only", "superseded" };
 
     pub fn init(allocator: Allocator) CanonicalNameStore {
         return .{
@@ -279,6 +290,7 @@ pub const CanonicalNameStore = struct {
             const destination = &@field(result, field);
             destination.* = try source.clone(allocator);
         }
+        result.shadowed_record_fields = try self.shadowed_record_fields.clone(allocator);
         result.proc_bases = try self.proc_bases.clone(allocator);
         result.proc_base_index = .{ .cells = try self.proc_base_index.cells.clone(allocator), .len = self.proc_base_index.len };
         return result;
@@ -333,6 +345,7 @@ pub const CanonicalNameStore = struct {
         self.type_names.deinit(self.allocator);
         self.method_names.deinit(self.allocator);
         self.record_field_labels.deinit(self.allocator);
+        self.shadowed_record_fields.deinit(self.allocator);
         self.tag_labels.deinit(self.allocator);
         self.export_names.deinit(self.allocator);
         self.external_symbol_names.deinit(self.allocator);
@@ -398,6 +411,7 @@ pub const CanonicalNameStore = struct {
         type_names: InternerPrefix,
         method_names: InternerPrefix,
         record_field_labels: InternerPrefix,
+        shadowed_record_fields: []const ShadowedLabel,
         tag_labels: InternerPrefix,
         export_names: InternerPrefix,
         external_symbol_names: InternerPrefix,
@@ -409,6 +423,7 @@ pub const CanonicalNameStore = struct {
             .type_names = .empty,
             .method_names = .empty,
             .record_field_labels = .empty,
+            .shadowed_record_fields = &.{},
             .tag_labels = .empty,
             .export_names = .empty,
             .external_symbol_names = .empty,
@@ -430,6 +445,7 @@ pub const CanonicalNameStore = struct {
     pub fn capturePrefix(self: *const CanonicalNameStore) PrefixView {
         var result: PrefixView = undefined;
         inline for (interner_fields) |field| @field(result, field) = InternerPrefix.capture(&@field(self, field));
+        result.shadowed_record_fields = self.shadowed_record_fields.items();
         result.proc_bases = self.proc_bases.items();
         return result;
     }
@@ -439,6 +455,7 @@ pub const CanonicalNameStore = struct {
     pub fn borrowPrefix(allocator: Allocator, prefix: PrefixView) CanonicalNameStore {
         var result = CanonicalNameStore.init(allocator);
         inline for (interner_fields) |field| @field(result, field) = @field(prefix, field).borrow();
+        result.shadowed_record_fields = .fromBorrowedSlice(@constCast(prefix.shadowed_record_fields));
         result.proc_bases = .fromBorrowedSlice(@constCast(prefix.proc_bases));
         result.borrowed_read_only = true;
         return result;
@@ -534,6 +551,78 @@ pub const CanonicalNameStore = struct {
         self.assertMutable();
         if (self.record_field_text_rank == null) self.record_field_text_rank = try base.TextRankCache.create(self.allocator);
         return @fromBackingInt(@intCast(try self.insertName(&self.record_field_labels, text)));
+    }
+
+    /// The label of a record field that `depth` fields further out in its row
+    /// also name `label` (design.md "Hidden Row Instances"). `label` itself is
+    /// the outermost, at depth 0. Each step inward is a label of its own, whose
+    /// text is the text of the label it is shadowed by and a control character,
+    /// which no source identifier contains.
+    pub fn internShadowedRecordFieldLabel(self: *CanonicalNameStore, label: RecordFieldLabelId, depth: usize) Allocator.Error!RecordFieldLabelId {
+        var shadowed = label;
+        for (0..depth) |_| shadowed = try self.internLabelShadowedBy(shadowed);
+        return shadowed;
+    }
+
+    fn internLabelShadowedBy(self: *CanonicalNameStore, outer: RecordFieldLabelId) Allocator.Error!RecordFieldLabelId {
+        self.scratch_key.clearRetainingCapacity();
+        try self.scratch_key.appendSlice(self.allocator, self.recordFieldLabelText(outer));
+        try self.scratch_key.append(self.allocator, 1);
+        if (self.superseded) |superseded| {
+            _ = try superseded.ensureUnusedSafeListCapacity(ShadowedLabel, &self.shadowed_record_fields, self.allocator, 1);
+        } else {
+            try self.shadowed_record_fields.ensureUnusedCapacity(self.allocator, 1);
+        }
+        const count = self.recordFieldLabelCount();
+        const label = try self.internRecordFieldLabel(self.scratch_key.items);
+        if (@backingInt(label) == count) {
+            _ = self.shadowed_record_fields.appendAssumeCapacity(.{ .label = label, .outer = outer });
+        } else {
+            std.debug.assert(self.labelShadowing(label) == outer);
+        }
+        return label;
+    }
+
+    /// The label one field further out in the row of `label`, or null when
+    /// `label` is a field's own.
+    fn labelShadowing(self: *const CanonicalNameStore, label: RecordFieldLabelId) ?RecordFieldLabelId {
+        const Order = struct {
+            fn compare(target: u32, entry: ShadowedLabel) std.math.Order {
+                return std.math.order(target, @backingInt(entry.label));
+            }
+        };
+        const entries = self.shadowed_record_fields.items();
+        const index = std.sort.binarySearch(ShadowedLabel, entries, @backingInt(label), Order.compare) orelse return null;
+        return entries[index].outer;
+    }
+
+    /// How many fields further out in its row share the field of `label`.
+    pub fn recordFieldLabelDepth(self: *const CanonicalNameStore, label: RecordFieldLabelId) usize {
+        var depth: usize = 0;
+        var outer = self.labelShadowing(label);
+        while (outer) |next| : (depth += 1) outer = self.labelShadowing(next);
+        return depth;
+    }
+
+    /// The label `depth` fields nearer the outside of its row than `label`.
+    pub fn unshadowedRecordFieldLabel(self: *const CanonicalNameStore, label: RecordFieldLabelId, depth: usize) RecordFieldLabelId {
+        var outer = label;
+        for (0..depth) |_| outer = self.labelShadowing(outer) orelse base.invariant("{s}", .{"record field label unshadowed past the outside of its row"});
+        return outer;
+    }
+
+    /// The field's own label, which every occurrence of the field in one row
+    /// shadows or is.
+    pub fn ownRecordFieldLabel(self: *const CanonicalNameStore, label: RecordFieldLabelId) RecordFieldLabelId {
+        var own = label;
+        while (self.labelShadowing(own)) |outer| own = outer;
+        return own;
+    }
+
+    /// Intern another store's label, shadowed here as it is there.
+    pub fn copyRecordFieldLabel(self: *CanonicalNameStore, source: *const CanonicalNameStore, label: RecordFieldLabelId) Allocator.Error!RecordFieldLabelId {
+        const outer = source.labelShadowing(label) orelse return self.internRecordFieldLabel(source.recordFieldLabelText(label));
+        return self.internLabelShadowedBy(try self.copyRecordFieldLabel(source, outer));
     }
 
     pub fn internTagIdent(self: *CanonicalNameStore, idents: *const Ident.Store, ident: Ident.Idx) Allocator.Error!TagLabelId {
@@ -830,7 +919,7 @@ pub const NameRelocation = struct {
         else if (Id == MethodNameId)
             try self.destination.internMethodName(source.methodNameText(id))
         else if (Id == RecordFieldLabelId)
-            try self.destination.internRecordFieldLabel(source.recordFieldLabelText(id))
+            try self.destination.copyRecordFieldLabel(source, id)
         else if (Id == TagLabelId)
             try self.destination.internTagLabel(source.tagLabelText(id))
         else if (Id == ExportNameId)
@@ -1065,6 +1154,42 @@ test "canonical names dedupe by text" {
     const a = try names.internModuleName("Main");
     const b = try names.internModuleName("Main");
     try std.testing.expectEqual(a, b);
+}
+
+test "a shadowed record field label keeps the label it is shadowed by in every copy of its store" {
+    const allocator = std.testing.allocator;
+    var store = CanonicalNameStore.init(allocator);
+    defer store.deinit();
+
+    const items = try store.internRecordFieldLabel("items");
+    const innermost = try store.internShadowedRecordFieldLabel(items, 2);
+    const inner = try store.internShadowedRecordFieldLabel(items, 1);
+    const count = try store.internRecordFieldLabel("count");
+    try std.testing.expect(inner != items and innermost != inner and innermost != items);
+    try std.testing.expectEqual(items, try store.internShadowedRecordFieldLabel(items, 0));
+    try std.testing.expectEqual(innermost, try store.internShadowedRecordFieldLabel(inner, 1));
+
+    var cloned = try store.clone(allocator);
+    defer cloned.deinit();
+    const borrowed = CanonicalNameStore.borrowPrefix(allocator, store.capturePrefix());
+    for ([_]*const CanonicalNameStore{ &store, &cloned, &borrowed }) |names| {
+        try std.testing.expectEqual(@as(usize, 0), names.recordFieldLabelDepth(items));
+        try std.testing.expectEqual(@as(usize, 1), names.recordFieldLabelDepth(inner));
+        try std.testing.expectEqual(@as(usize, 2), names.recordFieldLabelDepth(innermost));
+        try std.testing.expectEqual(inner, names.unshadowedRecordFieldLabel(innermost, 1));
+        try std.testing.expectEqual(items, names.ownRecordFieldLabel(innermost));
+        try std.testing.expectEqual(count, names.ownRecordFieldLabel(count));
+    }
+
+    var destination = CanonicalNameStore.init(allocator);
+    defer destination.deinit();
+    _ = try destination.internRecordFieldLabel("other");
+    var relocation = NameRelocation.init(allocator, &store, &destination);
+    defer relocation.deinit();
+    const moved = try relocation.relocateRecordFieldLabel(&store, innermost);
+    try std.testing.expectEqual(@as(usize, 2), destination.recordFieldLabelDepth(moved));
+    try std.testing.expectEqual(destination.lookupRecordFieldLabel("items").?, destination.ownRecordFieldLabel(moved));
+    try std.testing.expectEqual(destination.unshadowedRecordFieldLabel(moved, 1), try relocation.relocateRecordFieldLabel(&store, inner));
 }
 
 test "canonical name relocation qualifies every text domain by owning stores" {
