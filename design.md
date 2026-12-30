@@ -23944,12 +23944,21 @@ as it finds calls to them:
   operands. So does everything the host holds: whatever it is passed or
   returned is one value, and it may call any function value in there with
   anything in there.
-- The calls of an unknown part of a node's values, and the parts, meet at one
-  pair of nodes: every call's arguments, and every part's result. Any of those
-  calls may reach any of those parts, so meeting there decides exactly what
-  pairing them would, and costs an edge for each call and each part instead of
-  one for each pair. The words read from an unknown type table, and the values
-  an unknown descriptor describes, meet the same way.
+
+Whatever the host or an unknown function value can pass around reaches every
+node such a value can be at, so a large program has thousands of nodes holding
+the same thousand shapes. Four rules keep the work in proportion to the
+program, and none of them changes what the pass decides:
+
+- Every use of one kind (a read of one field, a call) of one node's values is
+  one use, whose results or arguments all meet at one node. Each such use
+  meets each value, so pairing them one by one would decide the same.
+- A node whose values nothing reads only records where they come from. They are
+  gathered there when a use first asks for them.
+- Nodes that copy to each other in a cycle hold the same values, and are merged
+  (Tarjan's algorithm, run each time copies have passed on several shapes for
+  each node and copy in the graph, so its cost is a fraction of theirs).
+- A node holding more than a few shapes has a bit for each shape there is.
 
 Each approximation only adds shapes, so a worker the analysis does not enter
 is one no execution enters. Every function value of such a worker then names
