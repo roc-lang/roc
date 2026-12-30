@@ -101,8 +101,8 @@ const nested_source =
     \\step = |o, i, bump| {
     \\    a1 = match List.set(o.inner.a, 0, i + count(o.inner)) { Ok(x) => x, Err(_) => [] }
     \\    c1 = match List.set(o.c, 0, i + o.t.1) { Ok(x) => x, Err(_) => [] }
-    \\    t1 = match List.set(o.t.0, 1, bump(i)) { Ok(x) => x, Err(_) => [] }
-    \\    Ok({ inner: { a: a1, b: o.inner.b }, c: c1, t: (t1, o.t.1 + 1) })
+    \\    t1 = match List.set(o.t.0, 1, i) { Ok(x) => x, Err(_) => [] }
+    \\    Ok({ inner: { a: a1, b: o.inner.b }, c: c1, t: (t1, bump(o.t.1)) })
     \\}
     \\
     \\run : U64 -> Outer
@@ -110,8 +110,8 @@ const nested_source =
     \\    var $o = { inner: { a: [0, 0], b: [5] }, c: [0], t: ([0, 0], 1) }
     \\    var $i = 0
     \\    while $i < n {
-    \\        $o = match step($o, $i, |x| x + 0) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
-    \\        $o = match step($o, $i, |x| x + 0) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
+    \\        $o = match step($o, $i, |x| x + 1) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
+    \\        $o = match step($o, $i, |x| x + 1) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
     \\        $i = $i + 1
     \\    }
     \\    $o

@@ -231,7 +231,7 @@ fn expectOneLoopCopy(store: *const lir.LirStore, _: *const layout.Store) harness
         while (pending.pop()) |id| {
             if ((try seen.getOrPut(id)).found_existing) continue;
             const stmt = store.getCFStmt(id);
-            if (stmt == .assign_literal and stmt.assign_literal.value == .i64_literal and stmt.assign_literal.value.i64_literal.value == loop_divisor) copies += 1;
+            if (stmt == .assign_literal and stmt.assign_literal.value == .i128_literal and store.stmtRow(stmt.assign_literal.value.i128_literal).value == loop_divisor) copies += 1;
             try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
         }
     }
