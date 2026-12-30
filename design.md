@@ -26520,10 +26520,10 @@ as an immutable specialization identity.
 
 Draft commit indexes sealed specialization records by their explicit draft
 function ids, and indexes prior retained identities by the same digest bucket
-as the durable specialization store. Exact type and evidence equality remain collision authorities. Suppressed lexical children never enter
-that index, and equal retained identities keep the first assigned function
-slot. Commit work does not scan earlier functions or specialization tables for
-each new lambda.
+as the durable specialization store. Exact type and evidence equality remain
+collision authorities. Suppressed lexical children never enter that index, and
+equal retained identities keep the first assigned function slot. Commit work
+does not scan earlier functions or specialization tables for each new lambda.
 
 Structural backing walks reuse graph-owned sparse scratch. Each walk visits
 only its backing chain and returns the first repeated node on a cycle; graph
@@ -26573,13 +26573,13 @@ const SpecRecord = struct {
 };
 ```
 
-`evidence_digest` accelerates lookup of the exact retained
-dispatch-evidence topology. `request_fn_ty_digest`
-records the closed function type REQUESTED by the call site that reserved the
-record. The digests make lookup fast, but they are not the only correctness
-check. When a digest match is found, the store must also verify the checked
-callable identity, exact evidence topology, and exact structural equality of the closed Monotype function type.
-Digest collisions are therefore harmless.
+`evidence_digest` accelerates lookup of the exact retained dispatch-evidence
+topology. `request_fn_ty_digest` records the closed function type REQUESTED by
+the call site that reserved the record. The digests make lookup fast, but they
+are not the only correctness check. When a digest match is found, the store
+must also verify the checked callable identity, exact evidence topology, and
+exact structural equality of the closed Monotype function type. Digest
+collisions are therefore harmless.
 
 Request and solved-view digests use the cached
 `typeEql` equivalence. Equal types must reach the same lookup bucket even when
@@ -26610,13 +26610,13 @@ retains alias provenance deliberately—and both requests seal to one Monotype
 function type. (Monotype does retain some alias-named types; what is required
 here is the sealed request type, whatever shape it has.)
 
-Two requests that agree on the checked callable, exact evidence topology,
-and closed Monotype function type lower the same body and
-must reuse one record. Caller provenance must not split them in the durable
-store or draft-commit index. Every content identity derived from a
-specialization obeys the same rule. A record keeps whichever requester
-reserved it; requester-derived identity would make equivalent specializations
-reached through differently annotated call sites disagree.
+Two requests that agree on the checked callable, exact evidence topology, and
+closed Monotype function type lower the same body and must reuse one record.
+Caller provenance must not split them in the durable store or draft-commit
+index. Every content identity derived from a specialization obeys the same
+rule. A record keeps whichever requester reserved it; requester-derived
+identity would make equivalent specializations reached through differently
+annotated call sites disagree.
 
 A procedure identity hashes its source specialization, ABI choices, and solved
 argument, result, and capture types; the one exception is the plain procedure
@@ -27479,26 +27479,26 @@ Closed direct calls never enter dispatch-relation instantiation. Monotype
 lowers an exact low-level target directly and creates no procedure
 specialization. An ordinary procedure target requests one specialization under
 the identity `(target template, target-instantiated checked callable,
-nested-evidence identity)`. Closed checked callable and evidence
-identities are interned in the caller's call-edge evidence slot, so the first
-request creates or loads the specialization and every repeated call is an O(1) hit before durable type
-or evidence digests are rebuilt. That identity is complete only for a
-specialization independent of the caller's local context. A caller-owned
+nested-evidence identity)`. Closed checked callable and evidence identities are
+interned in the caller's call-edge evidence slot, so the first request creates
+or loads the specialization and every repeated call is an O(1) hit before
+durable type or evidence digests are rebuilt. That identity is complete only
+for a specialization independent of the caller's local context. A caller-owned
 specialization (structural evidence lowered where a method of a body-declared
-type is visible, including inside a restored function whose retained scope
-can resolve one, or evidence naming a local procedure) also belongs to its
-lexical owner and lexical context, so the O(1) memo never records it; each
-repeated request takes the template lookup, which reuses it only from inside
-its lexical owner and only at an equal lexical context. Only a visible local
-method makes structural evidence caller-owned: structural derivation
-selects methods by type, and a local procedure that is not a method is reachable only through evidence that names it. The lexical
-context a template body inherits is the visible local procedure declaration
-contexts and any restored-function scope, never the caller's value binders: a
-template body names none of them, and each local procedure it reaches installs
-its own declaration context's captured binders. The lexical context identity
-digests exactly that inherited context, so the recursive calls of a
-caller-owned body (whose inherited context equals its caller's) reuse it
-rather than lowering a new body per call site.
+type is visible, including inside a restored function whose retained scope can
+resolve one, or evidence naming a local procedure) also belongs to its lexical
+owner and lexical context, so the O(1) memo never records it; each repeated
+request takes the template lookup, which reuses it only from inside its lexical
+owner and only at an equal lexical context. Only a visible local method makes
+structural evidence caller-owned: structural derivation selects methods by
+type, and a local procedure that is not a method is reachable only through
+evidence that names it. The lexical context a template body inherits is the
+visible local procedure declaration contexts and any restored-function scope,
+never the caller's value binders: a template body names none of them, and each
+local procedure it reaches installs its own declaration context's captured
+binders. The lexical context identity digests exactly that inherited context,
+so the recursive calls of a caller-owned body (whose inherited context equals
+its caller's) reuse it rather than lowering a new body per call site.
 
 Nothing else exists. Absent an explicit checker-authored callable path,
 Monotype lowering never derives a method owner from type content, never
