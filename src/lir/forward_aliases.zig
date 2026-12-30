@@ -29,7 +29,6 @@ const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
-const DynOps = core.DynOps;
 const LocalWrites = @import("LocalWrites.zig");
 const OwnReads = @import("own_reads.zig").OwnReads;
 const UseOrder = @import("use_order.zig").UseOrder;

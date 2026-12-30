@@ -9899,7 +9899,7 @@ const Lowerer = struct {
                 for (fields, tys) |field, *field_ty| field_ty.* = field.ty;
                 break :tys tys;
             },
-            else => return &.{},
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return &.{},
         };
         defer self.allocator.free(tys);
         if (self.isZstLocal(target) or self.boxBackingLayoutForDirectConstruction(target) != null) return &.{};

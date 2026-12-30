@@ -290,9 +290,7 @@ const Pass = struct {
     returned_calls: std.ArrayList(Site) = .empty,
     /// The statement now holding each rewritten call that others were put in
     /// front of.
-    moved_calls: std.AutoHashMapUnmanaged(CFStmtId, CFStmtId) = .empty,
-    /// The records that keep every value stored in them.
-    gathered: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
+    moved_calls: collections.DenseMapUnmanaged(CFStmtId, CFStmtId) = .empty,
     work: std.ArrayList(u32) = .empty,
     /// The statements that go before the one being rewritten, and its new
     /// operands.
@@ -1118,7 +1116,6 @@ const Pass = struct {
         var stmt = self.store.getCFStmt(stmt_id);
         switch (stmt) {
             .assign_struct => |*assign| {
-                if (self.gathered.contains(assign.target)) return;
                 const target = self.index[@backingInt(assign.target)];
                 const fields = ProductFields.of(self.store, self.layouts, assign.target).?;
                 try self.copyOperands(assign.fields);

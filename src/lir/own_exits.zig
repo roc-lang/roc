@@ -20,6 +20,7 @@
 const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
+const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
 
 const LIR = core.LIR;
@@ -483,4 +484,109 @@ test "an exit that runs an operation stays shared" {
     const caller = try program.proc(&.{ items, fails }, try program.join(0, &.{}, exit, try program.branch(fails, try program.jump(0), calls)), helper.result);
     try run(std.testing.allocator, &program.store);
     try std.testing.expectEqual(2, try program.count(caller, .jump));
+}
+
+/// A procedure `|items, fails|` that calls a fallible helper with `items` twice
+/// in a record.
+const SharedWayOut = struct {
+    pair: layout_mod.Idx,
+    helper: TestProgram.Fallible,
+    items: LocalId,
+    fails: LocalId,
+    /// The error it returns.
+    failed: LocalId,
+
+    fn init(program: *TestProgram) Allocator.Error!SharedWayOut {
+        const pair = try program.record(&.{ program.list, program.list });
+        const helper = try program.fallible(pair);
+        return .{
+            .pair = pair,
+            .helper = helper,
+            .items = try program.local(program.list),
+            .fails = try program.local(.u64),
+            .failed = try program.local(helper.result),
+        };
+    }
+
+    /// Its body, where failing early goes to `early` and the helper failing to
+    /// `late`.
+    fn body(self: SharedWayOut, program: *TestProgram, early: CFStmtId, late: CFStmtId) Allocator.Error!CFStmtId {
+        const both = try program.local(self.pair);
+        const called = try program.local(self.helper.result);
+        const matched = try program.match(called, try program.ret(called), late);
+        const calls = try program.call(called, self.helper.proc, &.{ both, self.fails }, matched);
+        return program.branch(self.fails, early, try program.build(both, &.{ self.items, self.items }, calls));
+    }
+
+    fn finish(self: SharedWayOut, program: *TestProgram, start: CFStmtId) Allocator.Error!LIR.LirProcSpecId {
+        const caller = try program.proc(&.{ self.items, self.fails }, start, self.helper.result);
+        try run(std.testing.allocator, &program.store);
+        return caller;
+    }
+};
+
+test "branches that lead to one error each make their own" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const way = try SharedWayOut.init(&program);
+    const failing = try program.tag(way.failed, null, try program.ret(way.failed));
+    const caller = try way.finish(&program, try way.body(&program, failing, failing));
+    try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+    try std.testing.expectEqual(3, try program.count(caller, .ret));
+    // One local for both would have two definitions.
+    var defs = try BodyClone.countReachableDefsWithAllocator(&program.store, program.bodyOf(caller), std.testing.allocator);
+    defer defs.deinit();
+    try std.testing.expectEqual(1, defs.get(way.failed));
+}
+
+test "a branch that leads into the body of a shared exit returns on its own" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const way = try SharedWayOut.init(&program);
+    const exit = try program.tag(way.failed, null, try program.ret(way.failed));
+    const body = try way.body(&program, try program.jump(0), exit);
+    const caller = try way.finish(&program, try program.join(0, &.{}, exit, body));
+    try std.testing.expectEqual(1, try program.count(caller, .jump));
+    try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+    try std.testing.expectEqual(3, try program.count(caller, .ret));
+}
+
+test "branches that share a jump to an exit each return on their own" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const way = try SharedWayOut.init(&program);
+    const payload = try program.local(program.list);
+    const exit = try program.tag(way.failed, payload, try program.ret(way.failed));
+    const failing = try program.set(payload, way.items, try program.jump(0));
+    const body = try way.body(&program, failing, failing);
+    const caller = try way.finish(&program, try program.join(0, &.{payload}, exit, body));
+    try std.testing.expectEqual(1, try program.count(caller, .jump));
+    try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+    // The jump that is left still writes the exit's parameter.
+    try std.testing.expectEqual(1, try program.count(caller, .set_local));
+}
+
+test "a shared jump stays shared where its exit reads what was made before it" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const way = try SharedWayOut.init(&program);
+    const named = try program.local(program.list);
+    const exit = try program.tag(way.failed, named, try program.ret(way.failed));
+    const failing = try program.alias(named, way.items, try program.jump(0));
+    const body = try way.body(&program, failing, failing);
+    const caller = try way.finish(&program, try program.join(0, &.{}, exit, body));
+    try std.testing.expectEqual(1, try program.count(caller, .jump));
+    try std.testing.expectEqual(1, try program.count(caller, .assign_tag));
+}
+
+test "a switch whose branches shared a way out keeps its continuation" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const way = try SharedWayOut.init(&program);
+    const failing = try program.tag(way.failed, null, try program.ret(way.failed));
+    const start = try way.body(&program, failing, failing);
+    program.store.getCFStmtPtr(start).switch_stmt.continuation = failing;
+    const caller = try way.finish(&program, start);
+    try std.testing.expectEqual(@as(?CFStmtId, failing), program.store.getCFStmt(start).switch_stmt.continuation);
+    try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
 }

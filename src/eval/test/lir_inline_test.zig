@@ -6197,22 +6197,6 @@ fn loopCarriedWrapperCount(lowered: *lir.CheckedPipeline.LoweredProgram) TestErr
     return count;
 }
 
-fn countLocalDecrefs(
-    store: *lir.LirStore,
-    body: LIR.CFStmtId,
-    target: LIR.LocalId,
-) TestError!usize {
-    var walk = try lir.BodyClone.ReachableStmts.init(store, body);
-    defer walk.deinit();
-
-    var count: usize = 0;
-    while (try walk.next()) |stmt_id| {
-        const stmt = store.getCFStmt(stmt_id);
-        if (stmt == .decref and stmt.decref.value == target) count += 1;
-    }
-    return count;
-}
-
 /// The decrefs of `target` in the loop `loop_join` that another round can
 /// follow.
 fn countRepeatedDecrefs(

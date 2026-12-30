@@ -1456,7 +1456,7 @@ const EarlierMatch = struct {
             var reads = ArmReads.init(store, allocator);
             defer reads.deinit();
             try reads.collect(arm);
-            for (reads.whole.keys()) |local| {
+            for (reads.whole.items) |local| {
                 if (reads.writers.contains(local)) continue;
                 if (!layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(local).layout_idx))) continue;
                 const reader = try readers.getOrPut(local);
@@ -1552,8 +1552,9 @@ const ArmReads = struct {
     /// that gives each one its value.
     writers: collections.DenseMap(LIR.LocalId, ?u32),
     links: std.ArrayList(Writer) = .empty,
-    /// The locals read, in the order they were found.
-    whole: std.AutoArrayHashMapUnmanaged(LIR.LocalId, void) = .empty,
+    /// The locals read, in the order they were found, and whether each was.
+    whole: std.ArrayList(LIR.LocalId) = .empty,
+    is_read: collections.DenseMap(LIR.LocalId, void),
     /// The fields read of locals.
     fields: std.AutoArrayHashMapUnmanaged(Field, void) = .empty,
 
@@ -1561,13 +1562,14 @@ const ArmReads = struct {
     const Field = struct { local: LIR.LocalId, index: u32 };
 
     fn init(store: *const LirStore, allocator: Allocator) ArmReads {
-        return .{ .store = store, .allocator = allocator, .writers = .init(allocator) };
+        return .{ .store = store, .allocator = allocator, .writers = .init(allocator), .is_read = .init(allocator) };
     }
 
     fn deinit(self: *ArmReads) void {
         self.writers.deinit();
         self.links.deinit(self.allocator);
         self.whole.deinit(self.allocator);
+        self.is_read.deinit();
         self.fields.deinit(self.allocator);
     }
 
@@ -1596,13 +1598,13 @@ const ArmReads = struct {
             if (!writer.found_existing) writer.value_ptr.* = null;
         }
         var read = direct.counts.constIterator();
-        while (read.next()) |entry| try self.whole.put(self.allocator, entry.key_ptr.*, {});
+        while (read.next()) |entry| try self.addWhole(entry.key_ptr.*);
 
         var next_whole: usize = 0;
         var next_field: usize = 0;
         while (true) {
-            if (next_whole < self.whole.count()) {
-                try self.follow(self.whole.keys()[next_whole], null);
+            if (next_whole < self.whole.items.len) {
+                try self.follow(self.whole.items[next_whole], null);
                 next_whole += 1;
             } else if (next_field < self.fields.count()) {
                 const field = self.fields.keys()[next_field];
@@ -1612,13 +1614,18 @@ const ArmReads = struct {
         }
     }
 
+    fn addWhole(self: *ArmReads, local: LIR.LocalId) ResourceError!void {
+        if ((try self.is_read.getOrPut(local)).found_existing) return;
+        try self.whole.append(self.allocator, local);
+    }
+
     /// What `stmt` defines, where it only passes on what it reads.
     fn passesOn(stmt: LIR.CFStmt) ?LIR.LocalId {
         return switch (stmt) {
             .assign_ref => |assign| assign.target,
             .assign_struct => |assign| assign.target,
             .assign_tag => |assign| assign.target,
-            else => null,
+            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => null,
         };
     }
 
@@ -1626,7 +1633,7 @@ const ArmReads = struct {
     fn follow(self: *ArmReads, local: LIR.LocalId, index: ?u32) ResourceError!void {
         const last = self.writers.get(local) orelse {
             // The arm reads part of a value from before it.
-            return self.whole.put(self.allocator, local, {});
+            return self.addWhole(local);
         };
         var link = last;
         while (link) |position| {
@@ -1640,19 +1647,19 @@ const ArmReads = struct {
                     } else if (index != null and assign.op.kind == .local) {
                         try self.fields.put(self.allocator, .{ .local = source, .index = index.? }, {});
                     } else {
-                        try self.whole.put(self.allocator, source, {});
+                        try self.addWhole(source);
                     }
                 },
                 .assign_struct => |assign| {
                     const fields = self.store.getLocalSpan(assign.fields);
                     if (index) |field| {
-                        try self.whole.put(self.allocator, GuardedList.at(fields, field), {});
+                        try self.addWhole(GuardedList.at(fields, field));
                     } else for (0..fields.len) |field| {
-                        try self.whole.put(self.allocator, GuardedList.at(fields, field), {});
+                        try self.addWhole(GuardedList.at(fields, field));
                     }
                 },
-                .assign_tag => |assign| if (assign.payload) |held| try self.whole.put(self.allocator, held, {}),
-                else => unreachable, // `passesOn` names every statement in `links`
+                .assign_tag => |assign| if (assign.payload) |held| try self.addWhole(held),
+                .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => unreachable, // `passesOn` names every statement in `links`
             }
         }
     }

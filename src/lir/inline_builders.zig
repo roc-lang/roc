@@ -27,7 +27,6 @@
 //! number of statements may use what it returns.
 
 const std = @import("std");
-const base = @import("base");
 const layout_mod = @import("layout");
 const core = @import("lir_core");
 const collections = @import("collections");

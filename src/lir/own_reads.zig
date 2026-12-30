@@ -50,8 +50,10 @@ pub const OwnReads = struct {
     /// The one statement that defines each local read out of a field or built
     /// as a record, and what it was before anything was rewritten.
     definitions: collections.DenseMap(LocalId, Definition),
-    /// The values every use reads itself, in the order they were chosen.
-    chosen: std.AutoArrayHashMapUnmanaged(LocalId, void) = .empty,
+    /// The values every use reads itself, in the order they were chosen, and
+    /// whether each value was.
+    chosen: std.ArrayList(LocalId) = .empty,
+    is_chosen: collections.DenseMap(LocalId, void),
     /// How often each field a statement here takes for good is used.
     use_counts: collections.DenseMap(LocalId, u32),
     /// The records the current field was read out of.
@@ -77,7 +79,12 @@ pub const OwnReads = struct {
     const Definition = struct { stmt: CFStmtId, was: LIR.CFStmt };
 
     pub fn init(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store) OwnReads {
-        return .{ .allocator = allocator, .store = store, .layouts = layouts, .definitions = .init(allocator), .use_counts = .init(allocator), .place = .{ .allocator = allocator }, .is_between = .init(allocator), .line_ends = .init(allocator), .is_dead = .init(allocator) };
+        return .{ .allocator = allocator, .store = store, .layouts = layouts, .definitions = .init(allocator), .use_counts = .init(allocator), .is_chosen = .init(allocator), .place = .{ .allocator = allocator }, .is_between = .init(allocator), .line_ends = .init(allocator), .is_dead = .init(allocator) };
+    }
+
+    fn choose(self: *OwnReads, value: LocalId) Allocator.Error!void {
+        if ((try self.is_chosen.getOrPut(value)).found_existing) return;
+        try self.chosen.append(self.allocator, value);
     }
 
     pub fn deinit(self: *OwnReads) void {
@@ -85,6 +92,7 @@ pub const OwnReads = struct {
         self.use_counts.deinit();
         self.place.deinit();
         self.chosen.deinit(self.allocator);
+        self.is_chosen.deinit();
         self.holders.deinit(self.allocator);
         self.between.deinit(self.allocator);
         self.is_between.deinit();
@@ -107,6 +115,7 @@ pub const OwnReads = struct {
         self.is_dead.clearRetainingCapacity();
         self.moved.clearRetainingCapacity();
         self.chosen.clearRetainingCapacity();
+        self.is_chosen.clearRetainingCapacity();
         self.line_ends.clearRetainingCapacity();
         if (parts.len == 0 or consumers.len == 0) return;
         try self.collectDefinitions(parts);
@@ -130,9 +139,9 @@ pub const OwnReads = struct {
             const args = self.fallibleArgs(call) orelse continue;
             for (0..args.len) |position| {
                 const arg = GuardedList.at(args, position);
-                if (self.chosen.contains(arg) or !self.isReadOut(arg)) continue;
+                if (self.is_chosen.contains(arg) or !self.isReadOut(arg)) continue;
                 if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
-                if (try self.isShared(&order.?, call, arg) or try self.isReadTooEarly(&order.?, proc_id, call, arg)) try self.chosen.put(self.allocator, arg, {});
+                if (try self.isShared(&order.?, call, arg) or try self.isReadTooEarly(&order.?, proc_id, call, arg)) try self.choose(arg);
             }
         }
         try self.countUses(consumers, stmts);
@@ -140,16 +149,16 @@ pub const OwnReads = struct {
             const args = self.takenArgs(consumer);
             for (0..args.len) |position| {
                 const arg = GuardedList.at(args, position);
-                if (self.chosen.contains(arg)) continue;
+                if (self.is_chosen.contains(arg)) continue;
                 if ((self.use_counts.get(arg) orelse 0) < 2) continue;
                 if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
-                if (try self.isLastUse(&order.?, consumer, arg)) try self.chosen.put(self.allocator, arg, {});
+                if (try self.isLastUse(&order.?, consumer, arg)) try self.choose(arg);
             }
         };
-        if (self.chosen.count() == 0) return;
+        if (self.chosen.items.len == 0) return;
         try self.collectDead(&order.?);
         self.added.clearRetainingCapacity();
-        for (self.chosen.keys()) |value| {
+        for (self.chosen.items) |value| {
             for (order.?.topology.reads_of.row(value)) |use| try self.rewriteUse(&order.?, @fromBackingInt(use));
         }
         try BodyClone.addFrameLocals(self.allocator, self.store, proc_id, self.added.items);
@@ -419,10 +428,8 @@ pub const OwnReads = struct {
             }
             return false;
         }
-        try self.collectHolders(order, definition.was.assign_ref.op.source);
-        for (self.holders.items) |holder| {
-            if (try order.usesAfter(@backingInt(definition.stmt), holder)) return true;
-        }
+        try self.collectHolders(order, definition.was.assign_ref.op);
+        if (try self.place.usedAfter(self.store, order, @backingInt(definition.stmt))) return true;
         const proc = self.store.getProcSpec(proc_id);
         if (!BodyClone.returnsVariants(self.layouts, proc)) return false;
         const params = self.store.getLocalSpan(proc.args);
@@ -481,26 +488,28 @@ pub const OwnReads = struct {
             }
             return true;
         }
-        try self.collectHolders(order, definition.was.assign_ref.op.source);
-        for (self.holders.items) |holder| {
-            uses_holder.* = uses_holder.* or try order.usesAfter(@backingInt(call), holder);
-        }
+        try self.collectHolders(order, definition.was.assign_ref.op);
+        uses_holder.* = uses_holder.* or try self.place.usedAfter(self.store, order, @backingInt(call));
         for (uses) |use| {
             if (!try self.canReadAt(order, definition.stmt, use, .only_looks)) return false;
         }
         return true;
     }
 
-    fn collectHolders(self: *OwnReads, order: *const UseOrder, record: LocalId) Allocator.Error!void {
+    /// Collect the records and tags that hold what `read` reads, innermost
+    /// first, and which part of each it lies in.
+    fn collectHolders(self: *OwnReads, order: *const UseOrder, read: LIR.RefOp) Allocator.Error!void {
         self.holders.clearRetainingCapacity();
-        var holder = record;
-        while (std.mem.findScalar(LocalId, self.holders.items, holder) == null) {
-            try self.holders.append(self.allocator, holder);
-            const definitions = order.topology.defs_of.row(holder);
+        self.place.chain.clearRetainingCapacity();
+        var part = read;
+        while (std.mem.findScalar(LocalId, self.holders.items, part.source) == null) {
+            try self.holders.append(self.allocator, part.source);
+            try self.place.chain.append(self.allocator, .{ .container = part.source, .part = part });
+            const definitions = order.topology.defs_of.row(part.source);
             if (definitions.len != 1) break;
             const definition = self.store.getCFStmtImmediate(@fromBackingInt(definitions[0]));
             if (definition.* != .assign_ref) break;
-            holder = definition.assign_ref.op.source;
+            part = definition.assign_ref.op;
         }
     }
 
@@ -576,7 +585,7 @@ pub const OwnReads = struct {
     /// Collect the definitions of the chosen values, and of the fields only
     /// they were built of.
     fn collectDead(self: *OwnReads, order: *const UseOrder) Allocator.Error!void {
-        for (self.chosen.keys()) |value| try self.noteDead(self.definitions.getPtr(value).?.stmt);
+        for (self.chosen.items) |value| try self.noteDead(self.definitions.getPtr(value).?.stmt);
         var index: usize = 0;
         while (index < self.dead.items.len) : (index += 1) {
             const dead = self.store.getCFStmtImmediate(self.dead.items[index]);
@@ -611,7 +620,7 @@ pub const OwnReads = struct {
             .set_local => |*write| write.value = try self.own(order, write.value, null),
             .assign_ref => |*read| {
                 // A use of two chosen values was rewritten for the first.
-                if (!self.chosen.contains(read.op.source)) return;
+                if (!self.is_chosen.contains(read.op.source)) return;
                 const source = self.definitions.getPtr(read.op.source).?.was;
                 if (read.op.kind == .field and source == .assign_struct) {
                     // Read what was stored in the field instead.
@@ -680,7 +689,7 @@ pub const OwnReads = struct {
                 if (GuardedList.at(self.store.getLocalSpan(span), earlier) != local.*) continue;
                 local.* = owned[earlier];
                 break;
-            } else if (self.chosen.contains(local.*)) local.* = try self.own(order, local.*, null);
+            } else if (self.is_chosen.contains(local.*)) local.* = try self.own(order, local.*, null);
         }
         return self.store.addLocalSpan(owned);
     }
@@ -701,7 +710,7 @@ pub const OwnReads = struct {
             // again with them, so that nothing looks at what the earlier use
             // takes.
             if (self.definitions.get(read.op.source)) |source| {
-                if (self.chosen.contains(read.op.source) or
+                if (self.is_chosen.contains(read.op.source) or
                     (source.was == .assign_ref and self.isOnlyReadInto(order, read.op.source))) read.op.source = try self.own(order, read.op.source, null);
             }
         } else {

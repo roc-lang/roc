@@ -254,7 +254,10 @@ in_tuple = |s, k| if (k == 0) s else {
 	in_tuple(next, k - 1)
 }
 
-# A tag with two lists, of which a round adds to one.
+# A tag with two lists, of which a round adds to one. Reading the other list out
+# of the old state after the helper took the first one needs both, so that loop
+# copies. Matching the tag before the call reads both while nothing has been
+# taken.
 add_second : { named : Named, log : List(U64) }, U64 -> Try(List(U64), [Full])
 add_second = |s, k| if (k % 7 == 0) Err(Full) else if (k > 900) add_second(s, k - 900) else match s.named {
 	Pair(_, second) => Ok(second.append(k))
@@ -273,17 +276,29 @@ two_lists = |s, k| if (k == 0) s else {
 	two_lists(next, k - 1)
 }
 
-two_lists! : U64 => Str
-two_lists! = |n| {
+matched_first : { named : Named, log : List(U64) }, U64 -> { named : Named, log : List(U64) }
+matched_first = |s, k| if (k == 0) s else {
+	next = match s.named {
+		Pair(first, second) => match add(second, k) {
+			Ok(new) => { ..s, named: Pair(first, new) }
+			Err(_) => { ..s, named: Pair(first, second) }
+		}
+		Neither => s
+	}
+	matched_first(next, k - 1)
+}
+
+two_lists! : Str, Bool, U64 => Str
+two_lists! = |name, first_matched, n| {
 	s = { named: if (n > 900) Neither else Pair(items(n), items(n + 10)), log: items(n + 20) }
 	before = Host.alloc_count!()
-	end = two_lists(s, 20)
+	end = if (first_matched) matched_first(s, 20) else two_lists(s, 20)
 	allocs = Host.alloc_count!() - before
 	contents = match end.named {
 		Pair(first, second) => mixed(end.log, mixed(second, mixed(first, 7)))
 		Neither => 0
 	}
-	result("two lists", allocs, contents)
+	result(name, allocs, contents)
 }
 
 loop! : Str, U64, U64 => Str
@@ -322,7 +337,8 @@ run! = |input| {
 		loop!("loop between", 8, n),
 		loop!("in tuple", 9, n),
 		loop!("any helper", 10, n),
-		two_lists!(n),
+		two_lists!("two lists", Bool.False, n),
+		two_lists!("matched first", Bool.True, n),
 	]
 	Str.join_with(cases, ", ")
 }
