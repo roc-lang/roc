@@ -87,8 +87,9 @@ test "issue 13709 speed-mode multi-list record update retains neither list" {
 /// Prefix functions of `step` read nested record fields and tuple items:
 /// one run reads `o.inner` whole beside `o.inner.a`, so its argument is
 /// `o.inner` and it reads the field inside, and the others read `o.c`,
-/// `o.t.0` and `o.t.1`. The program must compute the same values it does
-/// without SpecConstr.
+/// `o.t.0` and `o.t.1`. `step` takes a function, so SpecConstr is the stage
+/// that inlines it. The program must compute the same values it does without
+/// SpecConstr.
 const nested_source =
     \\Inner : { a : List(U64), b : List(U64) }
     \\Outer : { inner : Inner, c : List(U64), t : (List(U64), U64) }
@@ -96,11 +97,11 @@ const nested_source =
     \\count : Inner -> U64
     \\count = |r| List.len(r.a) + List.len(r.b)
     \\
-    \\step : Outer, U64 -> Try(Outer, [Failed])
-    \\step = |o, i| {
+    \\step : Outer, U64, (U64 -> U64) -> Try(Outer, [Failed])
+    \\step = |o, i, bump| {
     \\    a1 = match List.set(o.inner.a, 0, i + count(o.inner)) { Ok(x) => x, Err(_) => [] }
     \\    c1 = match List.set(o.c, 0, i + o.t.1) { Ok(x) => x, Err(_) => [] }
-    \\    t1 = match List.set(o.t.0, 1, i) { Ok(x) => x, Err(_) => [] }
+    \\    t1 = match List.set(o.t.0, 1, bump(i)) { Ok(x) => x, Err(_) => [] }
     \\    Ok({ inner: { a: a1, b: o.inner.b }, c: c1, t: (t1, o.t.1 + 1) })
     \\}
     \\
@@ -109,8 +110,8 @@ const nested_source =
     \\    var $o = { inner: { a: [0, 0], b: [5] }, c: [0], t: ([0, 0], 1) }
     \\    var $i = 0
     \\    while $i < n {
-    \\        $o = match step($o, $i) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
-    \\        $o = match step($o, $i) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
+    \\        $o = match step($o, $i, |x| x + 0) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
+    \\        $o = match step($o, $i, |x| x + 0) { Ok(x) => x, Err(_) => { inner: { a: [], b: [] }, c: [], t: ([], 0) } }
     \\        $i = $i + 1
     \\    }
     \\    $o

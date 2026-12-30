@@ -9,6 +9,8 @@
 //! post-check program of about the same size, and the redundant `return`
 //! changes nothing.
 const std = @import("std");
+const collections = @import("collections");
+const layout = @import("layout");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
@@ -212,7 +214,31 @@ test "issue 13026: a body copied once into its only caller is not split" {
     try std.testing.expectEqual(try prefixFunctionCount(baseline), try prefixFunctionCount(app));
 }
 
-test "issue 13026: a body copied into two callers shares its loop" {
+/// `loop_prefix` reads this divisor once, in its loop's condition.
+const loop_divisor = 97;
+
+/// Fails unless the program holds one copy of `loop_prefix`'s loop.
+fn expectOneLoopCopy(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+    const allocator = std.testing.allocator;
+    var copies: usize = 0;
+    for (store.getProcSpecs()) |proc| {
+        const body = proc.body.get() orelse continue;
+        var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
+        defer pending.deinit(allocator);
+        var seen = collections.DenseMap(lir.LIR.CFStmtId, void).init(allocator);
+        defer seen.deinit();
+        try pending.append(allocator, body);
+        while (pending.pop()) |id| {
+            if ((try seen.getOrPut(id)).found_existing) continue;
+            const stmt = store.getCFStmt(id);
+            if (stmt == .assign_literal and stmt.assign_literal.value == .i64_literal and stmt.assign_literal.value.i64_literal.value == loop_divisor) copies += 1;
+            try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), copies);
+}
+
+test "issue 13026: a body whose result two callers match shares its loop" {
     const app = result_loop ++
         \\main! = |args| {
         \\    n = args.len()
@@ -223,17 +249,10 @@ test "issue 13026: a body copied into two callers shares its loop" {
         \\}
         \\
     ;
-    const baseline =
-        \\main! = |args| {
-        \\    n = args.len()
-        \\    r = if n > 3 1 else 2
-        \\    s = if n > 4 3 else 4
-        \\    echo!((r + s).to_str())
-        \\    Ok({})
-        \\}
-        \\
-    ;
-    try std.testing.expect(try prefixFunctionCount(app) > try prefixFunctionCount(baseline));
+    try harness.expectLirInspectionWithOptions(app, .{
+        .inline_mode = .wrappers,
+        .spec_constr_clone_inlining = .all_calls,
+    }, expectOneLoopCopy);
 }
 
 // An iterator loop is an ordinary loop: its tag-independent prefix is

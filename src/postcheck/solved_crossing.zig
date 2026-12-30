@@ -308,6 +308,11 @@ const Explorer = struct {
         // bodies run in chains, a parser's steps for one, and a copy at every
         // call that matches a step's result would copy the chain beneath it.
         if (self.usage[@backingInt(fn_id)].contains_return) return false;
+        // A loop outweighs the call and the value that inlining its function
+        // would save, and a copy at every call would repeat it. Calls whose
+        // known part starts the loop are SpecConstr's
+        // (`InlineCrossing.Scope.spec_constr`).
+        if (program.getFn(callee).shapes.loop) return false;
         if (Lifted.layoutResolvedOpOf(program, body) != null) return false;
         if (!try self.session.signatureIsCallableFree(callee)) return false;
         // Recursion stays a call.

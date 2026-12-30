@@ -13832,10 +13832,13 @@ since functions that lower alike keep one procedure.
 
 A crossing call stays a call when it is cold or demand-shaped, when the callee
 is already being inlined around it (recursion), when the callee's body holds a
-`return` or is a layout-resolved Builtin wrapper, when the body has more than
-`200` lifted expressions, or when the bodies crossing calls copy into one
-procedure would exceed `65536` expressions together. Both sizes count as the
-single-use bounds do. The body of a crossing call is one of several copies, so
+`return` or a loop or is a layout-resolved Builtin wrapper, when the body has
+more than `200` lifted expressions, or when the bodies crossing calls copy into
+one procedure would exceed `65536` expressions together. Both sizes count as
+the single-use bounds do. A loop's work outweighs the call and the value that
+inlining would save, so a function that loops keeps one copy; a call whose
+known part starts the loop is inlined by SpecConstr, which splits the loop's
+state. The body of a crossing call is one of several copies, so
 a body the program calls once is not inlined beneath it for being called once,
 which would lower that body once per copy; it can still cross there itself.
 
