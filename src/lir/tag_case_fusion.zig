@@ -3785,7 +3785,7 @@ test "tag case fusion keeps a join that an edge carrying a computed union enters
     );
 }
 
-/// `join union [u] { wrapper; prefix; match u } ` with one producer per variant. The prefix
+/// `join union [u] { wrapper; prefix; match u }` with one producer per variant. The prefix
 /// builds `held = Some(three)`, which the first arm returns through a payload
 /// read. With `wrapper_reads`, a join declared after the prefix returns it
 /// instead and both arms jump there.
