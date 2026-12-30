@@ -687,9 +687,7 @@ pub const Worker = struct {
     /// scheme position of the hidden descriptor that describes it as a
     /// whole, as the instantiation has it (a nominal type a caller supplied,
     /// or the plain record or tag union): design.md "Methods On Open Rows".
-    /// A template worker's positions are the last of `scheme_vars`; a lambda
-    /// worker's are those of its creator's scope, then the last of its own
-    /// scheme's. A closed row node's
+    /// The positions are the last of `scheme_vars`. A closed row node's
     /// checked entry is the record or tag union itself, which the worker's
     /// scope converts to its closed type marked with the position
     /// (`Store.tailNode`); an open one's is its row variable's, so
@@ -901,17 +899,10 @@ pub const SchemeKinds = struct {
     order: []const u32 = &.{},
 };
 
-/// A generalized local procedure's own scheme: its quantified variables, its
-/// row nodes, and its runtime evidence-parameter indices.
+/// A generalized local procedure's own scheme: its quantified variables and
+/// its runtime evidence-parameter indices.
 pub const LocalScheme = struct {
-    /// The checked type at each scheme position: the quantified variables,
-    /// then an entry for each of `row_nodes`, as a worker's row nodes have
-    /// (`Worker.row_nodes`): a closed one's is the row node itself, an open
-    /// one's the variable its row ends in.
     scheme_vars: []const checked.CheckedTypeId,
-    /// The row nodes of the scope's signature, which checking publishes
-    /// (`DispatchRefScope.row_nodes`).
-    row_nodes: []const checked.CheckedTypeId = &.{},
     dictionaries: []const u32,
     /// The scope's evidence-parameter records, by parameter index.
     params: []const static_dispatch.EvidenceParamRecord = &.{},
@@ -922,13 +913,8 @@ pub const LocalScheme = struct {
     /// construction (any other generalized lambda's).
     per_call: bool,
 
-    /// The scheme's quantified variables.
-    pub fn variables(self: *const LocalScheme) []const checked.CheckedTypeId {
-        return self.scheme_vars[0 .. self.scheme_vars.len - self.row_nodes.len];
-    }
-
     /// Whether the scope quantifies nothing and takes no hidden argument: no
-    /// variable, row node, dictionary, or literal argument. Its procedure is called
+    /// variable, dictionary, or literal argument. Its procedure is called
     /// and stored like a monomorphic one, though it stays a link of the
     /// evidence chain (`Program.lambdaWorker`).
     pub fn isEmpty(self: *const LocalScheme) bool {
@@ -2476,7 +2462,7 @@ pub const Program = struct {
 
     /// Debug check that the closed row nodes checking published for
     /// `template` are those a walk of its signature finds
-    /// (`checked.RowNodeWalk`).
+    /// (`checked.ClosedRowNodeWalk`).
     fn assertClosedRowNodes(
         self: *Program,
         module_index: ModuleIndex,
@@ -2486,13 +2472,13 @@ pub const Program = struct {
         sealed_slots: []const u32,
         published: []const checked.CheckedTypeId,
     ) Allocator.Error!void {
-        var walk: checked.RowNodeWalk = .{ .allocator = self.allocator, .types = self.module(module_index).types().* };
+        var walk: checked.ClosedRowNodeWalk = .{ .allocator = self.allocator, .types = self.module(module_index).types().* };
         defer walk.deinit();
         var found: std.ArrayList(checked.CheckedTypeId) = .empty;
         defer found.deinit(self.allocator);
         // A finished instance's type has no row nodes, whatever unions it
         // holds.
-        if (template.uncommitted_tag_tail != .instance) try walk.appendClosed(template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, &found);
+        if (template.uncommitted_tag_tail != .instance) try walk.append(template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, &found);
         std.debug.assert(std.mem.eql(checked.CheckedTypeId, found.items, published));
     }
 
@@ -2561,13 +2547,8 @@ pub const Program = struct {
     /// (`captured`, by row node), otherwise the node with the use's other
     /// variables substituted, the plain record or tag union.
     pub fn fillRowNodes(self: *Program, id: WorkerId, bound: []TypeId, captured: ?[]const Related) Allocator.Error!void {
-        try self.fillRowNodesAt(self.worker(id).row_nodes, bound, captured);
-    }
-
-    /// `fillRowNodes` for the row nodes `row_nodes`, whose positions `bound`
-    /// holds.
-    pub fn fillRowNodesAt(self: *Program, row_nodes: []const RowNode, bound: []TypeId, captured: ?[]const Related) Allocator.Error!void {
-        for (row_nodes, 0..) |node, position| {
+        const target = self.worker(id).*;
+        for (target.row_nodes, 0..) |node, position| {
             if (captured) |relation| {
                 if (relation[position].get()) |actual| {
                     bound[node.index] = actual;
@@ -2578,7 +2559,7 @@ pub const Program = struct {
         }
         // Bool, primitive or builtin nominal, is the tag union `[False,
         // True]`, whose tags a body builds by position.
-        for (row_nodes) |node| {
+        for (target.row_nodes) |node| {
             if (self.store.get(node.ty) != .tag_union) continue;
             const is_bool = switch (self.store.get(bound[node.index])) {
                 .primitive => |primitive| primitive == .bool,
@@ -2587,18 +2568,6 @@ pub const Program = struct {
             };
             if (is_bool) bound[node.index] = try self.boolUnion();
         }
-    }
-
-    /// The row nodes of `scheme`, whose own positions start at `own_start` of
-    /// the scope `env`, which binds each of them to its variable.
-    pub fn localRowNodes(self: *Program, scheme: LocalScheme, env: types.Env, own_start: usize) Allocator.Error![]const RowNode {
-        const nodes = try self.arena.allocator().alloc(RowNode, scheme.row_nodes.len);
-        const first = own_start + scheme.variables().len;
-        for (nodes, scheme.row_nodes, first..) |*node, checked_ty, index| node.* = .{
-            .index = @intCast(index),
-            .ty = try self.converter().convert(env.module, checked_ty, env),
-        };
-        return nodes;
     }
 
     /// `ty` with each of worker `id`'s row nodes read as its whole-value
@@ -2752,7 +2721,6 @@ pub const Program = struct {
         // its own variables to the construction's types: in its signature
         // and captures as in its body.
         var lambda_ty = fn_ty;
-        var row_nodes = outer_worker.row_nodes;
         const stored_capture_types = try self.arena.allocator().dupe(TypeId, capture_types);
         const stored_own_bound: []const TypeId = if (own_bound) |types_at| blk: {
             const scheme = own orelse invariant("a lambda's own variables were bound without a scheme of its own");
@@ -2767,12 +2735,6 @@ pub const Program = struct {
             @memcpy(bound[0..outer_bound.len], outer_bound);
             for (bound[outer_bound.len..], outer_bound.len..) |*entry, index| entry.* = try self.store.variable(@intCast(index));
             @memcpy(bound[outer_bound.len..][0..stored_own_bound.len], stored_own_bound);
-            // A lambda instantiated where it is constructed has its own row
-            // nodes at the construction's types, so no input describes them.
-            if (own) |scheme| if (scheme.row_nodes.len != 0 and own_bound == null) {
-                const own_nodes = try self.localRowNodes(scheme, .{ .module = outer_worker.module, .vars = scheme_vars, .bound = bound }, outer_bound.len);
-                row_nodes = try std.mem.concat(self.arena.allocator(), RowNode, &.{ outer_worker.row_nodes, own_nodes });
-            };
             const binds = for (bound, 0..) |entry, index| {
                 if (entry != try self.store.variable(@intCast(index))) break true;
             } else false;
@@ -2807,7 +2769,7 @@ pub const Program = struct {
             .proc = proc,
             .module = outer_worker.module,
             .scheme_vars = scheme_vars,
-            .row_nodes = row_nodes,
+            .row_nodes = outer_worker.row_nodes,
             .list_int = outer_worker.list_int,
             .own_bound = stored_own_bound,
             .dictionary_params = &.{},

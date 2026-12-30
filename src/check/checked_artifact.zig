@@ -14747,18 +14747,10 @@ pub const DispatchRefScope = struct {
     /// use copies and may lift (design.md "Uncommitted Tag Tails"), as the
     /// scheme's publication walk found.
     holds_uncommitted_tag_tail: bool = false,
-    /// The row nodes of the scope's signature (design.md "Methods On Open
-    /// Rows"), in the order Boxy gives them scheme positions after
-    /// `scheme_vars`: each record or tag union whose row ends in one of the
-    /// scope's variables, and each tag union with a tag whose row ends in an
-    /// uncommitted tag tail (a range into
-    /// `CheckedProcedureTemplateTable.row_nodes_pool`). None for an alias,
-    /// whose right-hand side takes the use's whole function type.
-    row_nodes: artifact_serialize.Span = .{},
 };
 
 comptime {
-    std.debug.assert(@sizeOf(DispatchRefScope) == 52);
+    std.debug.assert(@sizeOf(DispatchRefScope) == 44);
 }
 
 /// Stable identity of a generalized-local dispatch scope within a checked
@@ -21199,7 +21191,7 @@ pub const CheckedProcedureTemplate = struct {
     /// tag union with a tag whose row ends in an uncommitted tag tail, as a
     /// walk of the signature and then of its evidence parameters' types
     /// first reaches them (a range into
-    /// `CheckedProcedureTemplateTable.row_nodes_pool`).
+    /// `CheckedProcedureTemplateTable.closed_row_nodes_pool`).
     closed_row_nodes: artifact_serialize.Span = .{},
 };
 
@@ -21348,9 +21340,8 @@ pub const CheckedProcedureTemplateTable = struct {
     demand_pool: collections.SafeList(SchemeVarDemand) = .{},
     /// Flat pool backing each template's `sealed_slots` span.
     sealed_slots_pool: collections.SafeList(u32) = .{},
-    /// Flat pool backing each template's `closed_row_nodes` span and each
-    /// generalized local scope's `row_nodes` span.
-    row_nodes_pool: collections.SafeList(CheckedTypeId) = .{},
+    /// Flat pool backing each template's `closed_row_nodes` span.
+    closed_row_nodes_pool: collections.SafeList(CheckedTypeId) = .{},
 
     pub const Serialized = extern struct {
         templates: SerializedSlice(CheckedProcedureTemplate) = .{},
@@ -21376,7 +21367,7 @@ pub const CheckedProcedureTemplateTable = struct {
         specialization_interface_types: SerializedSlice(CheckedTypeId) = .{},
         demand_pool: SerializedSlice(SchemeVarDemand) = .{},
         sealed_slots_pool: SerializedSlice(u32) = .{},
-        row_nodes_pool: SerializedSlice(CheckedTypeId) = .{},
+        closed_row_nodes_pool: SerializedSlice(CheckedTypeId) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(CheckedProcedureTemplateTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -21701,13 +21692,7 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The closed row nodes of a template's signature, in the order Boxy
     /// gives them scheme positions (`CheckedProcedureTemplate.closed_row_nodes`).
     pub fn templateClosedRowNodes(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate) []const CheckedTypeId {
-        return self.row_nodes_pool.items()[template.closed_row_nodes.start .. template.closed_row_nodes.start + template.closed_row_nodes.len];
-    }
-
-    /// The row nodes of generalized local scope `scope`'s signature, in the
-    /// order Boxy gives them scheme positions (`DispatchRefScope.row_nodes`).
-    pub fn scopeRowNodes(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const CheckedTypeId {
-        return self.row_nodes_pool.items()[scope.row_nodes.start .. scope.row_nodes.start + scope.row_nodes.len];
+        return self.closed_row_nodes_pool.items()[template.closed_row_nodes.start .. template.closed_row_nodes.start + template.closed_row_nodes.len];
     }
 
     /// A template's evidence parameters, in canonical order.
@@ -31648,15 +31633,13 @@ fn publishSealedSlots(allocator: Allocator, checked_types: *const CheckedTypeSto
 }
 
 /// Give every procedure template the closed row nodes of its signature
-/// (`CheckedProcedureTemplate.closed_row_nodes`), and every generalized local
-/// function's scope the row nodes of its own (`DispatchRefScope.row_nodes`).
-/// Only a template whose
+/// (`CheckedProcedureTemplate.closed_row_nodes`). Only a template whose
 /// scheme holds an uncommitted tag tail, or has a sealed uncommitted record
 /// tail (`sealed_slots`), or that has no scheme of its own
 /// (`TemplateTagTail.no_scheme`) can have one, so only those signatures are
-/// walked, and only a scope that quantifies a variable or holds such a tail.
-fn publishRowNodes(allocator: Allocator, checked_types: *const CheckedTypeStoreView, bodies: *const CheckedBodies, templates: *CheckedProcedureTemplateTable) Allocator.Error!void {
-    var walk = RowNodeWalk{ .allocator = allocator, .types = checked_types.* };
+/// walked.
+fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedTypeStoreView, templates: *CheckedProcedureTemplateTable) Allocator.Error!void {
+    var walk = ClosedRowNodeWalk{ .allocator = allocator, .types = checked_types.* };
     defer walk.deinit();
     var nodes: std.ArrayList(CheckedTypeId) = .empty;
     errdefer nodes.deinit(allocator);
@@ -31668,38 +31651,25 @@ fn publishRowNodes(allocator: Allocator, checked_types: *const CheckedTypeStoreV
             if (recordTailCandidate(checked_types.payload(scheme_vars[slot]))) break true;
         } else false;
         if (template.uncommitted_tag_tail.mayHoldRowNode() or seals_record_tail) {
-            try walk.appendClosed(template.checked_fn_root, templates.templateEvidenceParams(template), scheme_vars, sealed_slots, &nodes);
+            try walk.append(template.checked_fn_root, templates.templateEvidenceParams(template), scheme_vars, sealed_slots, &nodes);
         }
         template.closed_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
     }
-    for (templates.dispatch_scopes.items()) |*scope| {
-        const start: u32 = @intCast(nodes.items.len);
-        const scheme_vars = templates.scopeSchemeVars(scope);
-        const kind = bodies.exprDataKind(scope.checked_expr);
-        const is_function = kind == .lambda or kind == .closure;
-        if (is_function and (scheme_vars.len != 0 or scope.holds_uncommitted_tag_tail)) {
-            const params = templates.evidence_params_pool.items()[scope.evidence_params.start..][0..scope.evidence_params.len];
-            try walk.appendOwn(scope.scheme_root, params, scheme_vars, &nodes);
-        }
-        scope.row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
-    }
-    templates.row_nodes_pool.deinit(allocator);
-    templates.row_nodes_pool = .fromOwnedSlice(try nodes.toOwnedSlice(allocator));
+    templates.closed_row_nodes_pool.deinit(allocator);
+    templates.closed_row_nodes_pool = .fromOwnedSlice(try nodes.toOwnedSlice(allocator));
 }
 
-/// The walk that finds a signature's row nodes, in the order Boxy gives them
-/// scheme positions (`CheckedProcedureTemplate.closed_row_nodes`,
-/// `DispatchRefScope.row_nodes`).
-pub const RowNodeWalk = struct {
+/// The walk that finds a signature's closed row nodes, in the order Boxy
+/// gives them scheme positions (`CheckedProcedureTemplate.closed_row_nodes`).
+pub const ClosedRowNodeWalk = struct {
     allocator: Allocator,
     types: CheckedTypeStoreView,
-    /// The variables a row node's row can end in.
-    tails: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    sealed_tails: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
     pending: std.ArrayList(CheckedTypeId) = .empty,
     seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
 
-    pub fn deinit(self: *RowNodeWalk) void {
-        self.tails.deinit(self.allocator);
+    pub fn deinit(self: *ClosedRowNodeWalk) void {
+        self.sealed_tails.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.seen.deinit(self.allocator);
     }
@@ -31710,50 +31680,24 @@ pub const RowNodeWalk = struct {
     /// tail, and each tag union with a tag whose row ends in an uncommitted
     /// tag tail, in the order a walk first reaches them, the root before the
     /// evidence parameters' callable and dispatcher types.
-    pub fn appendClosed(
-        self: *RowNodeWalk,
+    pub fn append(
+        self: *ClosedRowNodeWalk,
         fn_root: CheckedTypeId,
         evidence_params: []const static_dispatch.EvidenceParamRecord,
         scheme_vars: []const CheckedTypeId,
         sealed_slots: []const u32,
         out: *std.ArrayList(CheckedTypeId),
     ) Allocator.Error!void {
-        self.tails.clearRetainingCapacity();
+        self.sealed_tails.clearRetainingCapacity();
+        self.pending.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
         for (sealed_slots) |slot| {
             const variable = scheme_vars[slot];
             switch (self.types.payload(variable)) {
-                .flex => |flex| if (flex.row_tail == .uncommitted_record) try self.tails.put(self.allocator, variable, {}),
+                .flex => |flex| if (flex.row_tail == .uncommitted_record) try self.sealed_tails.put(self.allocator, variable, {}),
                 .pending, .err, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
             }
         }
-        try self.appendEndingInTails(fn_root, evidence_params, out);
-    }
-
-    /// Append to `out` each row node of the signature `fn_root` with
-    /// `evidence_params` of a generalized local function whose scheme is
-    /// `scheme_vars`: each record or tag union whose row ends in one of them,
-    /// and each tag union with a tag whose row ends in an uncommitted tag
-    /// tail, in the order `appendClosed` lists its own.
-    pub fn appendOwn(
-        self: *RowNodeWalk,
-        fn_root: CheckedTypeId,
-        evidence_params: []const static_dispatch.EvidenceParamRecord,
-        scheme_vars: []const CheckedTypeId,
-        out: *std.ArrayList(CheckedTypeId),
-    ) Allocator.Error!void {
-        self.tails.clearRetainingCapacity();
-        for (scheme_vars) |variable| try self.tails.put(self.allocator, variable, {});
-        try self.appendEndingInTails(fn_root, evidence_params, out);
-    }
-
-    fn appendEndingInTails(
-        self: *RowNodeWalk,
-        fn_root: CheckedTypeId,
-        evidence_params: []const static_dispatch.EvidenceParamRecord,
-        out: *std.ArrayList(CheckedTypeId),
-    ) Allocator.Error!void {
-        self.pending.clearRetainingCapacity();
-        self.seen.clearRetainingCapacity();
         var index = evidence_params.len;
         while (index > 0) {
             index -= 1;
@@ -31761,7 +31705,8 @@ pub const RowNodeWalk = struct {
             try self.pending.append(self.allocator, evidence_params[index].callable_ty);
         }
         try self.pending.append(self.allocator, fn_root);
-        // `seen` visits each type once, so each row node is appended once.
+        // `seen` visits each type once, so each closed row node is appended
+        // once.
         while (self.pending.pop()) |ty| {
             if ((try self.seen.getOrPut(self.allocator, ty)).found_existing) continue;
             const start = self.pending.items.len;
@@ -31782,7 +31727,7 @@ pub const RowNodeWalk = struct {
                             .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => break,
                         }
                     }
-                    if (self.tails.contains(current)) try out.append(self.allocator, ty);
+                    if (self.sealed_tails.contains(current)) try out.append(self.allocator, ty);
                 },
                 .tag_union => |tag_union| {
                     var tags = tag_union.tags;
@@ -31801,7 +31746,7 @@ pub const RowNodeWalk = struct {
                             .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .record, .empty_tag_union, .field_kind => break,
                         }
                     }
-                    if (self.tails.contains(current) or (tag_count != 0 and self.types.uncommittedTagTail(current))) try out.append(self.allocator, ty);
+                    if (tag_count != 0 and self.types.uncommittedTagTail(current)) try out.append(self.allocator, ty);
                 },
                 .tuple => |items| try self.pending.appendSlice(self.allocator, items),
                 .function => |function| {
@@ -42436,7 +42381,7 @@ pub fn publishFromTypedModule(
     }
     clock.lap(.template_demand);
     try publishSealedSlots(allocator, &checked_types.view(), &checked_procedure_templates);
-    try publishRowNodes(allocator, &checked_types.view(), &publicationBodies(module_env, &canonical_names, &checked_type_publication, analyses, resolved_tables), &checked_procedure_templates);
+    try publishClosedRowNodes(allocator, &checked_types.view(), &checked_procedure_templates);
     template_iterator_refs.deinit(allocator);
     plan_build_data.deinit(allocator);
     clock.lap(.sealed_slots);
