@@ -388,6 +388,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/list_map_target_independent_lir_test.zig"));
     std.testing.refAllDecls(@import("test/platform_box_update_lir_test.zig"));
     std.testing.refAllDecls(@import("test/provided_callable_boundary_test.zig"));
+    std.testing.refAllDecls(@import("test/erased_return_reuse_test.zig"));
     std.testing.refAllDecls(@import("test/match_lowering_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13762_test.zig"));
     std.testing.refAllDecls(@import("test/specialization_epoch_test.zig"));

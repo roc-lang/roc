@@ -98,10 +98,10 @@ pub const CaptureShape = struct { size: u32, alignment: u32 };
 /// The erased-callable allocation a procedure may repack as its result.
 pub const ReturnReuse = union(enum) {
     none,
-    /// The shape of the capture the allocation holds, null when it holds none.
-    /// The procedure packs a closure into the allocation only when that
-    /// closure's capture has this shape, so the shape is part of its code.
-    erased_callable: ?CaptureShape,
+    /// The shape of the capture the allocation holds. The procedure packs a
+    /// closure into the allocation only when that closure's capture has this
+    /// shape, so the shape is part of its code.
+    erased_callable: CaptureShape,
 };
 
 /// Renders specialization identities over one solved program, whose types
@@ -136,12 +136,9 @@ pub const Renderer = struct {
         writeBytes(&hasher, @tagName(return_reuse));
         switch (return_reuse) {
             .none => {},
-            .erased_callable => |maybe_shape| {
-                writeBytes(&hasher, if (maybe_shape == null) "no captures" else "captures");
-                if (maybe_shape) |shape| {
-                    writeU32(&hasher, shape.size);
-                    writeU32(&hasher, shape.alignment);
-                }
+            .erased_callable => |shape| {
+                writeU32(&hasher, shape.size);
+                writeU32(&hasher, shape.alignment);
             },
         }
         const fn_ref = self.renderedRef(solved_fn_ty);
@@ -534,7 +531,6 @@ test "procedure identity excludes outer callable sets but retains nested callabl
     // every capture shape that allocation can hold.
     const reuses = [_]ReturnReuse{
         .none,
-        .{ .erased_callable = null },
         .{ .erased_callable = .{ .size = 8, .alignment = 8 } },
         .{ .erased_callable = .{ .size = 64, .alignment = 8 } },
         .{ .erased_callable = .{ .size = 64, .alignment = 16 } },

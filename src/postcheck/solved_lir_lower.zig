@@ -321,7 +321,9 @@ const CaptureSpanKey = CaptureSpanId;
 
 const ErasedReturnReuse = union(enum) {
     none,
-    erased_callable: ?Type.TypeId,
+    /// The capture type of the erased callable resident in the allocation. A
+    /// capture-free callable is static data, never an allocation to reuse.
+    erased_callable: Type.TypeId,
 
     fn enabled(self: ErasedReturnReuse) bool {
         return switch (self) {
@@ -329,6 +331,14 @@ const ErasedReturnReuse = union(enum) {
             .erased_callable => true,
         };
     }
+};
+
+/// A question for `Lowerer.resultMayRepack`.
+const RepackQuery = struct {
+    /// The callee's result type.
+    ret: Type.TypeId,
+    /// The capture type resident in the offered allocation.
+    resident: Type.TypeId,
 };
 
 /// Type-derived demand for reusing one erased-callable allocation somewhere
@@ -378,7 +388,7 @@ const FnSpec = struct {
     capture_ty: collections.OptionalId(Type.TypeId),
     /// Optional erased-callable destination threaded through an internal
     /// finite proc. The payload records the capture type already resident in
-    /// that destination; `null` means an enabled destination with no captures.
+    /// that destination.
     return_reuse: ErasedReturnReuse,
 };
 
@@ -403,8 +413,7 @@ const FnSpecContext = struct {
             .none => std.hash.autoHash(&hasher, @as(u8, 0)),
             .erased_callable => |capture_ty| {
                 std.hash.autoHash(&hasher, @as(u8, 1));
-                std.hash.autoHash(&hasher, capture_ty != null);
-                if (capture_ty) |ty| std.hash.autoHash(&hasher, @backingInt(ty));
+                std.hash.autoHash(&hasher, @backingInt(capture_ty));
             },
         }
         return hasher.final();
@@ -1021,6 +1030,9 @@ const Lowerer = struct {
     /// immutable, so an answer never goes stale. A body worker's lane keeps
     /// its own across the bodies it lowers.
     erased_demands: collections.DenseMap(Type.TypeId, ErasedResultDemand),
+    /// The answers of `resultMayRepack`. Coordinator preparation asks every
+    /// question a body worker can ask, so a worker only reads this.
+    repack_answers: std.AutoHashMapUnmanaged(RepackQuery, bool) = .empty,
     /// How many type lowerings are running; see `erased_demands`.
     type_lowering_depth: u32 = 0,
     /// Reused visited sets and layout node maps. A fresh map spanning old and
@@ -1542,6 +1554,7 @@ const Lowerer = struct {
         self.return_forwarding_locals.deinit();
         self.erased_demands.deinit();
         self.type_set_pool.deinit();
+        self.repack_answers.deinit(self.allocator);
         self.layout_node_pool.deinit();
         self.prep_expr_pool.deinit();
         self.prep_pattern_pool.deinit();
@@ -1729,6 +1742,7 @@ const Lowerer = struct {
         self.value_consumers = .empty;
         self.return_forwarding_locals = collections.DenseMap(LIR.LocalId, void).init(self.allocator);
         self.erased_demands = collections.DenseMap(Type.TypeId, ErasedResultDemand).init(self.allocator);
+        self.repack_answers = .empty;
         self.type_lowering_depth = 0;
         self.type_set_pool = collections.DenseMapPool(Type.TypeId, void).init(self.allocator);
         self.layout_node_pool = collections.DenseMapPool(Type.TypeId, layout.GraphNodeId).init(self.allocator);
@@ -2438,7 +2452,7 @@ const Lowerer = struct {
                 .return_reuse = switch (entry.spec.abi) {
                     .finite => entry.spec.return_reuse,
                     .erased => if (try lowerer.erasedResultDemand(entry.ret) == .single_slot)
-                        .{ .erased_callable = entry.spec.capture_ty.get() }
+                        erasedEntryReturnReuse(entry.spec)
                     else
                         .none,
                 },
@@ -2549,9 +2563,7 @@ const Lowerer = struct {
                         if (entry.capture_arg_ty.get()) |ty| try self.add(.{ .ty = ty });
                         switch (entry.spec.return_reuse) {
                             .none => {},
-                            .erased_callable => |capture_ty| if (capture_ty) |ty| {
-                                try self.add(.{ .ty = ty });
-                            },
+                            .erased_callable => |capture_ty| try self.add(.{ .ty = capture_ty }),
                         }
                     },
                 }
@@ -2605,16 +2617,18 @@ const Lowerer = struct {
                     try self.addExprs(call.args);
                     for (view.captureOperandSpan(call.captures)) |capture| try self.add(.{ .expr = capture.value });
                     // A call can be lowered at an inherited destination type,
-                    // different from its expression type. Prepare both ABIs
+                    // different from its expression type. Prepare every ABI
                     // permitted by this body's one affine destination shape;
                     // only lowering's destination-demand proof selects reuse,
                     // and only an emitted call makes the target reachable.
                     if (l.solved.lifted.getFn(callee).body == .roc) {
                         switch (self.return_reuse) {
                             .none => {},
-                            .erased_callable => |capture_ty| try self.add(.{
-                                .proc = try l.ensureOwnFnSpecWithErasedReturnReuse(callee, callee_env, capture_ty),
-                            }),
+                            .erased_callable => |capture_ty| if (try l.resultMayRepack(target, capture_ty)) {
+                                try self.add(.{
+                                    .proc = try l.ensureOwnFnSpecWithErasedReturnReuse(callee, callee_env, capture_ty),
+                                });
+                            },
                         }
                     }
                 },
@@ -3190,7 +3204,7 @@ const Lowerer = struct {
         self: *Lowerer,
         fn_id: Lifted.FnId,
         env: Env,
-        capture_ty: ?Type.TypeId,
+        capture_ty: Type.TypeId,
     ) Common.LowerError!Type.FnId {
         return try self.ensureFnSpec(
             fn_id,
@@ -5973,10 +5987,7 @@ const Lowerer = struct {
         };
         const return_reuse: proc_identity.ReturnReuse = switch (spec.return_reuse) {
             .none => .none,
-            .erased_callable => |capture_ty| .{ .erased_callable = if (capture_ty) |ty|
-                self.capturePayloadShape(try self.layoutOfType(ty))
-            else
-                null },
+            .erased_callable => |capture_ty| .{ .erased_callable = self.capturePayloadShape(try self.layoutOfType(capture_ty)) },
         };
         return .{ .bytes = try renderer.specIdentity(spec.source, spec.solved_fn_ty, self.captureSpan(spec.captures), spec.captures.env, @tagName(spec.abi), return_reuse) };
     }
@@ -8756,16 +8767,21 @@ const Lowerer = struct {
             .roc => false,
             .hosted => true,
         };
-        const return_reuse = if (!callee_is_hosted and
+        var return_reuse = if (!callee_is_hosted and
             try self.erasedResultDemand(task.result_ty) == .single_slot and
             self.current_return_target == task.target)
             self.currentErasedReturnReuse()
         else
             ErasedReturnReuse.none;
-        task.target_fn = switch (return_reuse) {
-            .none => try self.ensureOwnFnSpec(callee, task.callee_env, .finite),
-            .erased_callable => |capture_ty| try self.ensureOwnFnSpecWithErasedReturnReuse(callee, task.callee_env, capture_ty),
-        };
+        task.target_fn = try self.ensureOwnFnSpec(callee, task.callee_env, .finite);
+        switch (return_reuse) {
+            .none => {},
+            .erased_callable => |capture_ty| if (try self.resultMayRepack(task.target_fn, capture_ty)) {
+                task.target_fn = try self.ensureOwnFnSpecWithErasedReturnReuse(callee, task.callee_env, capture_ty);
+            } else {
+                return_reuse = .none;
+            },
+        }
         task.captures = try self.capturesForFn(callee, task.callee_env);
         const capture_items = self.captureSpan(task.captures);
         const args = task.args;
@@ -10816,13 +10832,20 @@ const Lowerer = struct {
         return current;
     }
 
+    /// The allocation a pack into `target` of a capture laid out as
+    /// `capture_layout` overwrites, if it overwrites one.
     fn erasedCallableReuseForPack(
         self: *Lowerer,
         target: LIR.LocalId,
-        capture_layout: ?layout.Idx,
+        capture_layout: layout.Idx,
     ) Common.LowerError!?LIR.LocalId {
-        if (!try self.sameErasedCaptureShapeForCurrentProc(capture_layout)) return null;
         if (self.current_return_target != target) return null;
+        const resident_ty = switch (self.currentErasedReturnReuse()) {
+            .none => return null,
+            .erased_callable => |capture_ty| capture_ty,
+        };
+        const resident = self.capturePayloadShape(try self.layoutOfType(resident_ty));
+        if (!std.meta.eql(resident, self.capturePayloadShape(capture_layout))) return null;
         return self.current_erased_reuse;
     }
 
@@ -10848,21 +10871,6 @@ const Lowerer = struct {
         const frozen = try self.result.layouts.putPrefixedCaptureLayout(original, self.erased_capture_prefix);
         try self.frozen_capture_layouts.put(original, frozen);
         return frozen;
-    }
-
-    fn sameErasedCaptureShapeForCurrentProc(self: *Lowerer, new_layout: ?layout.Idx) Common.LowerError!bool {
-        const fn_id = self.current_fn orelse return false;
-        const spec = self.fn_entries.items[@backingInt(fn_id)].spec;
-        const old_capture_ty = switch (spec.abi) {
-            .erased => spec.capture_ty.get(),
-            .finite => switch (spec.return_reuse) {
-                .none => return false,
-                .erased_callable => |capture_ty| capture_ty,
-            },
-        };
-        const old_layout = if (old_capture_ty) |capture_ty| try self.layoutOfType(capture_ty) else null;
-        if (old_layout == null or new_layout == null) return old_layout == null and new_layout == null;
-        return std.meta.eql(self.capturePayloadShape(old_layout.?), self.capturePayloadShape(new_layout.?));
     }
 
     /// The payload shape of a capture record: all that decides whether one
@@ -11060,9 +11068,81 @@ const Lowerer = struct {
         const fn_id = self.current_fn orelse return .none;
         const spec = self.fn_entries.items[@backingInt(fn_id)].spec;
         return switch (spec.abi) {
-            .erased => .{ .erased_callable = spec.capture_ty.get() },
+            .erased => erasedEntryReturnReuse(spec),
             .finite => spec.return_reuse,
         };
+    }
+
+    /// The allocation an erased entrypoint's caller may hand it: the one that
+    /// holds the called closure's own capture.
+    fn erasedEntryReturnReuse(spec: FnSpec) ErasedReturnReuse {
+        return if (spec.capture_ty.get()) |capture_ty| .{ .erased_callable = capture_ty } else .none;
+    }
+
+    /// Whether a result of `callee` can hold an erased callable whose capture
+    /// has the payload shape of `resident_ty`. A callee whose results never do
+    /// has no closure to pack into the allocation `resident_ty` lives in, so
+    /// it is called as its ordinary procedure rather than as a
+    /// destination-specialized one.
+    fn resultMayRepack(self: *Lowerer, callee: Type.FnId, resident_ty: Type.TypeId) Common.LowerError!bool {
+        const key = RepackQuery{ .ret = self.fn_entries.items[@backingInt(callee)].ret, .resident = resident_ty };
+        if (self.repack_answers.get(key)) |known| return known;
+        if (self.worker_callback) {
+            self.missingWorkerPreparation("Solved-LIR worker asked an unprepared repack question");
+        }
+        const answer = try self.typeHoldsErasedCaptureShape(key.ret, self.capturePayloadShape(try self.layoutOfType(resident_ty)));
+        try self.repack_answers.put(self.allocator, key, answer);
+        return answer;
+    }
+
+    /// Whether an erased callable `erasedResultDemand` counts in `root` has a
+    /// member whose capture has `shape`. Types wait on an explicit stack, so
+    /// type nesting never becomes native call depth.
+    fn typeHoldsErasedCaptureShape(self: *Lowerer, root: Type.TypeId, shape: proc_identity.CaptureShape) Common.LowerError!bool {
+        var seen = self.type_set_pool.acquire();
+        defer self.type_set_pool.release(&seen);
+        var pending: std.ArrayList(Type.TypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |ty| {
+            if ((try seen.getOrPut(ty)).found_existing) continue;
+            switch (self.types.get(ty)) {
+                .erased_fn => |erased| {
+                    // Laying out a capture can add types, so each member is
+                    // read from the store afresh.
+                    const count = GuardedList.borrowLen(self.types.fnVariantSpan(erased.members));
+                    for (0..count) |index| {
+                        const member = GuardedList.at(self.types.fnVariantSpan(erased.members), index);
+                        const capture_ty = member.capture_ty.get() orelse continue;
+                        if (std.meta.eql(shape, self.capturePayloadShape(try self.layoutOfType(capture_ty)))) return true;
+                    }
+                },
+                // A list's elements are never the result's one slot.
+                .list, .primitive, .callable, .erased_capture_ptr, .zst, .hole => {},
+                .named => |named| if (named.backing.get()) |backing| try pending.append(self.allocator, backing.ty),
+                .box => |elem| try pending.append(self.allocator, elem),
+                .record => |span| {
+                    const fields = self.types.fieldSpan(span);
+                    for (0..GuardedList.borrowLen(fields)) |index| try pending.append(self.allocator, GuardedList.at(fields, index).ty);
+                },
+                .capture_record => |span| {
+                    const fields = self.types.captureFieldSpan(span);
+                    for (0..GuardedList.borrowLen(fields)) |index| try pending.append(self.allocator, GuardedList.at(fields, index).storage_ty);
+                },
+                .tuple => |span| {
+                    const items = self.types.span(span);
+                    for (0..GuardedList.borrowLen(items)) |index| try pending.append(self.allocator, GuardedList.at(items, index));
+                },
+                .tag_union => |span| {
+                    const tags = self.types.tagSpan(span);
+                    for (0..GuardedList.borrowLen(tags)) |tag_index| {
+                        const payloads = self.types.span(GuardedList.at(tags, tag_index).payloads);
+                        for (0..GuardedList.borrowLen(payloads)) |index| try pending.append(self.allocator, GuardedList.at(payloads, index));
+                    }
+                },
+            }
+        }
+        return false;
     }
 
     fn lowerFnSpecArgTypes(self: *Lowerer, callee: Type.FnId) Common.LowerError![]Type.TypeId {
