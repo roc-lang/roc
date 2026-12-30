@@ -8220,8 +8220,8 @@ pub const InstGraph = struct {
         row_width: RowWidthRelation,
         pending: *std.ArrayList(NodePair),
     ) Allocator.Error!NodeId {
-        const left_side = self.tagTailSide(left);
-        const right_side = self.tagTailSide(right);
+        const left_side = try self.tagTailSide(left);
+        const right_side = try self.tagTailSide(right);
         if (self.sameClass(left.ext, right.ext)) {
             if (add_to_left.len == 0 and add_to_right.len == 0) return left.ext;
             // The one tail makes up for what each row lacks. It holds the
@@ -8318,8 +8318,8 @@ pub const InstGraph = struct {
         }
     };
 
-    fn tagTailSide(self: *InstGraph, row: FlatTagRow) TagTailSide {
-        return switch (self.nodes.items[@backingInt(self.find(row.ext))]) {
+    fn tagTailSide(self: *InstGraph, row: FlatTagRow) Allocator.Error!TagTailSide {
+        return switch (try self.content(row.ext)) {
             .empty_tag_union => .closed,
             .unresolved => |variable| if (variable.repeats) |repeats| .{ .repeats = repeats } else .open,
             .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
@@ -8479,6 +8479,7 @@ pub const InstGraph = struct {
         try self.solveTail(tail, held.items, try self.repeatingTail(&rest, repeats.closed_tail));
     }
 
+    /// Relate the payloads of two occurrences of one tag.
     fn relateTagPayloads(
         self: *InstGraph,
         comptime relate: fn (*InstGraph, NodeId, NodeId, RowWidthRelation, *std.ArrayList(NodePair)) Allocator.Error!void,
