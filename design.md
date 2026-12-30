@@ -32255,11 +32255,13 @@ exactly as before these rules, when:
   those stay in their lender's allocation, so whoever consumes one retains it
   whether its lender is owned or not, and a loop that passes each item of a
   list on borrows the list. This rule applies only where some use of the
-  merged borrow is the last read of its operand's place (a binding, and the
-  fields and payloads read out of it to reach the operand). There the place's
-  unit is free, and a borrow would keep the place's container live past its
+  merged borrow is the last whole read of its operand's place (a binding, and
+  the fields and payloads read out of it to reach the operand). Reading a part
+  of the place that does not hold all of its counted data leaves the units of
+  the other parts free, so it is no whole read, here or in the last-use test of
+  the call. There the place's unit is free, and a borrow would keep the place's container live past its
   own last read, so a call given both the container and the merged borrow
-  could not take the container. A place read after every use of the merged
+  could not take the container. A place read whole after every use of the merged
   borrow keeps its unit throughout: the procedure may consume its parameter on
   some paths only, and only a part of it, so owning would retain more, and
   more often, than the procedure's own retain does. Reads of the container's

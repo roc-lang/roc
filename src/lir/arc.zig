@@ -9740,6 +9740,67 @@ test "RC join param passed to a field-taking call and read afterwards hands over
     };
 }
 
+test "RC wrapper passed to a field-taking call hands over the operand's parts nothing reads afterwards" {
+    const Operand = enum { two_lists, one_list };
+    const Reads = enum { whole, other_field, only_list };
+    const Boundary = enum { private, program_worker };
+    const Case = struct { operand: Operand, reads: Reads, owned: bool };
+    for (std.enums.values(Boundary)) |boundary| for ([_]Case{
+        .{ .operand = .two_lists, .reads = .whole, .owned = false },
+        .{ .operand = .two_lists, .reads = .other_field, .owned = true },
+        // The operand's one list is all the counted data it holds.
+        .{ .operand = .one_list, .reads = .only_list, .owned = false },
+    }) |case| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const operand_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = if (case.operand == .two_lists) f.list_i64 else .i64 },
+        });
+        const wrapper_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = operand_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        // worker(wrapper): inner = wrapper.0; field = inner.0; changed = mutate(field); ret changed
+        const wrapper = try f.local(wrapper_layout);
+        const inner = try f.local(operand_layout);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const worker = try f.addProc(&.{wrapper}, try f.assignRefField(inner, wrapper, 0, try f.assignRefField(field, inner, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        ))), f.list_i64);
+        f.store.getProcSpecPtr(worker).module_worker = boundary == .program_worker;
+
+        // wrap(operand, number): wrapped = { operand, number }; result = worker(wrapped); read; ret result
+        const operand = try f.local(operand_layout);
+        const number = try f.local(.i64);
+        const wrapped = try f.local(wrapper_layout);
+        const result = try f.local(f.list_i64);
+        const part = try f.local(f.list_i64);
+        const ret = try f.ret(result);
+        const read = switch (case.reads) {
+            .whole => try f.assignLowLevel(try f.local(.i64), &.{operand}, .{}, ret),
+            .other_field => try f.assignRefField(part, operand, 1, try f.assignLowLevel(try f.local(.i64), &.{part}, .{}, ret)),
+            .only_list => try f.assignRefField(part, operand, 0, try f.assignLowLevel(try f.local(.i64), &.{part}, .{}, ret)),
+        };
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = worker,
+            .target = result,
+            .args = try f.span(&.{wrapped}),
+            .next = read,
+        } }, .test_fixture);
+        const wrap = try f.addProc(&.{ operand, number }, try f.assignStruct(wrapped, &.{ operand, number }, call), f.list_i64);
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        // The wrapper takes the operand's unit only where the call can then
+        // take a list of it that nothing reads afterwards.
+        try testing.expectEqual(@as(u64, if (case.owned) 0 else 1), f.store.getProcSpecImmediate(wrap).rc_borrowed_params);
+    };
+}
+
 // repro for https://github.com/roc-lang/roc/issues/13894
 test "RC join param passed to a cross-unit worker whose position stays borrowed borrows its sources" {
     const Boundary = enum { private, program_worker, exported };

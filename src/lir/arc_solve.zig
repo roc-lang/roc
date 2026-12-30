@@ -63,6 +63,7 @@ const builtin = @import("builtin");
 const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
+const arc_dismantle = @import("arc_dismantle.zig");
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
 const DeterministicAllocator = @import("base").DeterministicAllocator;
@@ -4657,15 +4658,17 @@ fn demandConsumedMergedBorrows(
 /// Asks whether a call can take the unit of its argument, and whether a merged
 /// borrow should take a unit from its operand once a callee may consume it.
 /// Each names a place: a binding, and the fields and payloads read out of it
-/// to reach the argument or operand. A call takes a unit where nothing reads
-/// its argument's place whole afterwards. When some use of a merged borrow is
-/// the last read of its operand's place, the place's unit is free there:
-/// owned, the merged borrow hands it to the callee, and a container that the
-/// same call or an earlier read uses last can be handed over too, where a
-/// borrow would keep the container live and shared past its own last read.
-/// When the place is read after every use, it keeps its unit throughout, and
-/// owning would only add a retain. Reads of the container's other parts need
-/// neither.
+/// to reach the argument or operand. A read of part of a place leaves the
+/// units of its other parts free, so only a read of the whole place, or of a
+/// part holding all of its counted data, keeps the place's unit. A call takes
+/// a unit where nothing reads its argument's place whole afterwards. When some
+/// use of a merged borrow is the last whole read of its operand's place, the
+/// place's unit is free there: owned, the merged borrow hands it to the
+/// callee, and a container that the same call or an earlier read uses last can
+/// be handed over too, where a borrow would keep the container live and shared
+/// past its own last read. When the place is read whole after every use, it
+/// keeps its unit throughout, and owning would only add a retain. Reads of the
+/// container's other parts need neither.
 const OperandPlaces = struct {
     solver: *Solver,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
@@ -4679,7 +4682,6 @@ const OperandPlaces = struct {
     /// The place `reads` describes, which the order's marks are made from.
     read_root: OptionalU32 = .none,
     read_path: std.ArrayList(LIR.RefOp) = .empty,
-    read_extent: ReadExtent = .any,
     reads: std.ArrayList(u32) = .empty,
     /// The statements that read the merged borrow a query asks about.
     uses: std.ArrayList(u32) = .empty,
@@ -4702,14 +4704,11 @@ const OperandPlaces = struct {
         }
     };
 
-    /// Which reads of a place a query counts: every one, or only those of
-    /// the whole place and not of a part read out of it.
-    const ReadExtent = enum { any, whole };
-
     /// A binding that reads part of a place's root: `depth` of the path's
-    /// parts lead to it, or it is at or inside the place (or may overlap it)
-    /// when `depth` is the path's length.
-    const Member = struct { local: u32, depth: u32 };
+    /// parts lead to it, or it holds the place's whole unit when `depth` is
+    /// the path's length. One that `contains` the place holds more than that,
+    /// so any part read out of it may be the place.
+    const Member = struct { local: u32, depth: u32, contains: bool = false };
 
     const Overlap = enum { same, disjoint, partial };
 
@@ -4734,8 +4733,8 @@ const OperandPlaces = struct {
     /// either way on the second.
     ///
     /// A unit is free where some use of `local` is the last read of the
-    /// operand's place. An operand without a place never hands a unit over,
-    /// and neither does one that is read after every use. An operand that is
+    /// operand's whole place. An operand without a place never hands a unit
+    /// over, and neither does one that is read whole after every use. An operand that is
     /// itself an undemanded merged borrow holds no unit of its own, so the
     /// question passes to each of its own operands. A capture record has no
     /// operand to wait for: `erased_capture_take` acquires its values apart
@@ -4775,13 +4774,12 @@ const OperandPlaces = struct {
 
     /// Whether `proc`'s call `call` can take the unit of its argument
     /// `argument` when the callee owns that position: the argument's place is
-    /// not read whole after the call. A part read afterwards leaves the call
-    /// the unit of every other part. A component of its lender's allocation
+    /// not read whole after the call. A component of its lender's allocation
     /// has no unit to take.
     fn callEndsArgument(self: *OperandPlaces, proc: u32, call: u32, argument: u32) SolveError!bool {
         try self.orderProcedure(proc);
         const root = try self.resolve(argument) orelse return false;
-        try self.markReads(root, .whole);
+        try self.markReads(root);
         return !self.order.?.after(call, @fromBackingInt(@intCast(self.solver.domain.localAt(root))));
     }
 
@@ -4891,9 +4889,9 @@ const OperandPlaces = struct {
         return if (a.kind == .tag_payload and b.kind == .tag_payload) .disjoint else .partial;
     }
 
-    /// Whether the place at `path` of `root` is read after each of `uses`.
+    /// Whether the place at `path` of `root` is read whole after each of `uses`.
     fn readAfterEveryUse(self: *OperandPlaces, root: u32) SolveError!bool {
-        try self.markReads(root, .any);
+        try self.markReads(root);
         const local: LIR.LocalId = @fromBackingInt(@intCast(self.solver.domain.localAt(root)));
         for (self.uses.items) |use| {
             if (!self.order.?.after(use, local)) return false;
@@ -4903,24 +4901,24 @@ const OperandPlaces = struct {
 
     /// Marks the reads of the place at `path` of `root` for the order's
     /// `after` queries about `root`.
-    fn markReads(self: *OperandPlaces, root: u32, extent: ReadExtent) SolveError!void {
-        if (self.read_root == OptionalU32.some(root) and self.read_extent == extent and
-            std.mem.eql(LIR.RefOp, self.read_path.items, self.path.items)) return;
+    fn markReads(self: *OperandPlaces, root: u32) SolveError!void {
+        if (self.read_root == OptionalU32.some(root) and std.mem.eql(LIR.RefOp, self.read_path.items, self.path.items)) return;
         const solver = self.solver;
         self.read_root = .none;
-        try self.collectReads(root, extent);
+        try self.collectReads(root);
         try self.order.?.markAmong(@fromBackingInt(@intCast(solver.domain.localAt(root))), self.reads.items);
         self.read_path.clearRetainingCapacity();
         try self.read_path.appendSlice(solver.allocator, self.path.items);
-        self.read_extent = extent;
         self.read_root = .some(root);
     }
 
-    /// Collects the statements that need the unit of the place at `path` of
-    /// `root`. Reading a part out of a value into a borrow needs nothing;
-    /// the reads of that borrow do. The reads of another merged borrow of
-    /// the place are not counted: only building it is.
-    fn collectReads(self: *OperandPlaces, root: u32, extent: ReadExtent) SolveError!void {
+    /// Collects the statements that need the whole unit of the place at `path`
+    /// of `root`. Reading a value into a borrow needs nothing; the reads of
+    /// that borrow do. Reading a part of the place leaves the units of its
+    /// other parts free, so it counts only when the part holds all of the
+    /// place's counted data. The reads of another merged borrow of the place
+    /// are not counted: only building it is.
+    fn collectReads(self: *OperandPlaces, root: u32) SolveError!void {
         const solver = self.solver;
         const allocator = solver.allocator;
         const place: u32 = @intCast(self.path.items.len);
@@ -4932,6 +4930,7 @@ const OperandPlaces = struct {
             for (self.order.?.topology.reads_of.row(local)) |read| {
                 const stmt = solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*;
                 var depth = place;
+                var contains = member.contains;
                 if (stmt == .assign_ref and stmt.assign_ref.op.kind != .discriminant) {
                     const op = stmt.assign_ref.op;
                     // A part that holds no counted data is a copy of bytes.
@@ -4942,21 +4941,32 @@ const OperandPlaces = struct {
                         switch (overlap(op, self.path.items[member.depth])) {
                             .same => depth = member.depth + 1,
                             .disjoint => continue,
-                            .partial => if (extent == .whole and op.kind != .tag_payload_struct) continue,
+                            // A variant's payload struct contains the one
+                            // payload the path names; one payload is a part of
+                            // the struct the path names.
+                            .partial => if (op.kind != .tag_payload) {
+                                contains = true;
+                            } else if (!self.holdsWholeUnit(op, stmt.assign_ref.target)) continue,
                         }
-                    } else if (extent == .whole and op.kind != .tag_payload_struct) {
+                    } else if (!contains and !self.holdsWholeUnit(op, stmt.assign_ref.target)) {
                         continue;
                     }
                     if (self.borrowsFrom(part, member.local)) {
-                        try self.members.append(allocator, .{ .local = part, .depth = depth });
+                        try self.members.append(allocator, .{ .local = part, .depth = depth, .contains = contains });
                         continue;
                     }
                 }
                 try self.reads.append(allocator, read);
                 const result = self.borrowBuiltBy(read, member.local) orelse continue;
-                try self.members.append(allocator, .{ .local = result, .depth = place });
+                try self.members.append(allocator, .{ .local = result, .depth = place, .contains = contains });
             }
         }
+    }
+
+    /// Whether the part `op` reads into `target` holds every counted
+    /// reference of the value it is read out of.
+    fn holdsWholeUnit(self: *const OperandPlaces, op: LIR.RefOp, target: LIR.LocalId) bool {
+        return arc_dismantle.projectionOwnsAllRc(self.solver.store, self.solver.layouts, op.source, target, arc_dismantle.encodeProjection(op).?);
     }
 
     /// The undemanded borrow of `lender`, other than a merged one, that the
