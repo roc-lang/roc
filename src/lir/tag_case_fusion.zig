@@ -643,6 +643,9 @@ fn runProcWithStats(
         while (true) : (_ = iteration.reset(.retain_capacity)) {
             const iteration_allocator = iteration.allocator();
             var found = (try discovery.nextCandidate(iteration_allocator)) orelse break;
+            defer switch (found) {
+                inline .fuse, .earlier => |*owned| owned.deinit(iteration_allocator),
+            };
             if (!indexed) {
                 try join_params.indexReachable(store, body);
                 indexed = true;
@@ -651,7 +654,6 @@ fn runProcWithStats(
             changes.clearRetainingCapacity();
             if (found == .earlier) {
                 const earlier = &found.earlier;
-                defer earlier.deinit(iteration_allocator);
                 try changes.append(allocator, .{ .stmt = earlier.join_stmt, .old = store.getCFStmt(earlier.join_stmt) });
                 for (earlier.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });
                 for (changes.items) |change| try mutated.put(change.stmt, {});
@@ -662,7 +664,6 @@ fn runProcWithStats(
                 continue;
             }
             const candidate = &found.fuse;
-            defer candidate.deinit(iteration_allocator);
             try changes.append(allocator, .{ .stmt = candidate.join_stmt, .old = store.getCFStmt(candidate.join_stmt) });
             if (!candidate.shared_wrappers) {
                 for (candidate.wrappers.items) |wrapper| try changes.append(allocator, .{ .stmt = wrapper, .old = store.getCFStmt(wrapper) });

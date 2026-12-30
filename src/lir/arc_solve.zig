@@ -5573,17 +5573,19 @@ fn demandConsumedMergedBorrows(
     }
     if (solver.own_consumed_params) try appendBranchResultSources(solver, &work, demanded);
     // What a callee's owned variant could take a unit from: the work above,
-    // what a procedure returns owned, and below everything whose unit a
-    // demanded binding can hold.
+    // and below everything whose unit a demanded binding can hold, and what a
+    // procedure returns owned to a caller that consumes it.
     var arguments = try work.clone(allocator);
     defer arguments.deinit(allocator);
+    var returned: OwnedReturns = .{ .solver = solver, .call_of_target = call_of_target, .procs = try .initEmpty(allocator, solver.store.procSpecCount()) };
+    defer returned.procs.deinit(allocator);
     for (0..solver.store.procSpecCount()) |proc_index| {
-        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
-        for (solver.proc_returns.of(proc_index)) |value_local| {
-            try arguments.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
-        }
+        // Another module's caller may consume the result.
+        const spec = solver.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
+        if (spec.exported or spec.module_worker) try returned.appendReturns(@intCast(proc_index), &arguments);
     }
     for (0..solver.demand.len) |index| {
+        if (solver.demand[index]) try returned.appendOf(@intCast(index), &arguments);
         if (!consumesSource(solver, binding, index)) continue;
         try appendDefSources(solver, @intCast(index), &work);
         if (!solver.component_borrow.isSet(index)) try appendDefSources(solver, @intCast(index), &arguments);
@@ -5622,6 +5624,7 @@ fn demandConsumedMergedBorrows(
         while (arguments.pop()) |source| {
             if (passed.isSet(source)) continue;
             passed.set(source);
+            try returned.appendOf(source, &arguments);
             if (paramIsBorrowed(solver, source)) {
                 try graph.appendVariantArguments(solver, source, &arguments);
                 continue;
@@ -5690,6 +5693,37 @@ fn demandConsumedMergedBorrows(
         try appendLentReturns(solver, call_of_target, source, &work, demanded);
     }
 }
+
+/// The values procedures return owned to callers that consume them.
+const OwnedReturns = struct {
+    solver: *const Solver,
+    call_of_target: []const OptionalU32,
+    /// The procedures whose returned values were appended.
+    procs: std.bit_set.DynamicBitSetUnmanaged,
+
+    /// Where `local` holds the owned result of a call, append what the callee
+    /// returns.
+    fn appendOf(self: *OwnedReturns, local: u32, values: *std.ArrayList(u32)) Allocator.Error!void {
+        const solver = self.solver;
+        if (!solver.join_param.isSet(local)) return self.appendCallee(self.call_of_target[local], values);
+        for (solver.join_defs.items[solver.join_def_offsets[local]..solver.join_def_offsets[local + 1]]) |def| {
+            try self.appendCallee(def.call, values);
+        }
+    }
+
+    fn appendCallee(self: *OwnedReturns, call: OptionalU32, values: *std.ArrayList(u32)) Allocator.Error!void {
+        const index = call.get() orelse return;
+        try self.appendReturns(@backingInt(self.solver.unique_calls.items[index].callee), values);
+    }
+
+    fn appendReturns(self: *OwnedReturns, proc_index: u32, values: *std.ArrayList(u32)) Allocator.Error!void {
+        if (self.solver.sigs[proc_index].ret_mode == .borrowed or self.procs.isSet(proc_index)) return;
+        self.procs.set(proc_index);
+        for (self.solver.proc_returns.of(proc_index)) |value| {
+            try values.append(self.solver.allocator, self.solver.domain.indexOfRaw(value) orelse continue);
+        }
+    }
+};
 
 /// Asks whether a merged borrow should take a unit from its operand once a
 /// callee may consume it. The operand names a place: a binding, and the
