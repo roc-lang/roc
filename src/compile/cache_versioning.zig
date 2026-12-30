@@ -120,7 +120,9 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// the payload scheme of a destructuring alias across field-kind judgment.
 /// Version 72 marks the own root of a top-level binding that always crashes as
 /// `valueless`, and resolves its body against no evidence chain.
-const checked_envelope_version: u32 = 72;
+/// Version 73 stores each capture of a stored function at the capture's own
+/// Monotype type, never at a row its program joined it to.
+const checked_envelope_version: u32 = 73;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
@@ -222,8 +224,8 @@ test "module_env_layout golden value" {
     // an *intentional* layout change, bump `Constants.CACHE_VERSION` and replace the
     // golden bytes below with the ones this assertion prints.
     const golden: [32]u8 = .{
-        0x16, 0xBE, 0xE3, 0xCD, 0x6D, 0xC4, 0x5E, 0x07, 0xD7, 0xCE, 0x3B, 0x0F, 0x80, 0x50, 0xDC, 0x65,
-        0xBA, 0xD5, 0x0B, 0x2F, 0xF4, 0x8A, 0xFA, 0xD0, 0x1C, 0x4E, 0x15, 0xAF, 0xE1, 0x89, 0xE4, 0x43,
+        0x40, 0x1B, 0x3D, 0x52, 0x0E, 0xC3, 0xBF, 0x64, 0x8A, 0x9D, 0xDD, 0xFD, 0x52, 0x1C, 0xF9, 0xD4,
+        0x0A, 0x42, 0xDF, 0xE6, 0xB3, 0x9D, 0xA7, 0xCF, 0xA8, 0x0A, 0x34, 0x44, 0xDA, 0x6E, 0xCC, 0x19,
     };
     try std.testing.expectEqualSlices(u8, &golden, &module_env_layout);
 }

@@ -479,7 +479,10 @@ pub const Constants = struct {
     /// definition has a diagnostic of its own.
     /// 230: each codec requirement a binding scheme captured records whether
     /// it is validation-only.
-    pub const CACHE_VERSION = 230;
+    /// 231: CommonIdents carries the builtin Hasher's qualified ident.
+    /// 232: a module can record what each derived method it publishes needs
+    /// from its type's parameters.
+    pub const CACHE_VERSION = 232;
 };
 
 /// Configuration for the Roc cache system.

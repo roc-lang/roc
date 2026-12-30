@@ -41,6 +41,7 @@ const jump_window = @import("../jump_window.zig");
 const link_output = @import("../link_output.zig");
 const patch_link = @import("../patch_link.zig");
 const eh_frame_link = @import("../eh_frame_link.zig");
+const debug_link = @import("../debug_link.zig");
 const UnwindInfo = @import("UnwindInfo.zig");
 
 const Allocator = std.mem.Allocator;
@@ -225,19 +226,18 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     // The debug segment: abbrev, info and line, each the images' fragments
     // in placement order.
     const dwarf_fileoff = data_fileoff + data_filesize;
-    const debug_regions = [_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line };
     var debug_offsets: [3]u64 = undefined;
     var debug_sizes: [3]u64 = undefined;
     var dwarf_at = dwarf_fileoff;
-    for (debug_regions, 0..) |region, slot| {
-        debug_offsets[slot] = dwarf_at;
+    for (order.items) |index| places[index].debug_kept = .plan(images.items[index].view, walk.states[index].?.atoms);
+    for (&debug_offsets, &debug_sizes, 0..) |*offset, *section_size, slot| {
+        offset.* = dwarf_at;
         var size: u64 = 0;
         for (order.items) |index| {
-            const fragment = images.items[index].view.regionBytes(region);
             places[index].debug[slot] = size;
-            size += fragment.len;
+            size += places[index].debug_kept.sizes[slot];
         }
-        debug_sizes[slot] = size;
+        section_size.* = size;
         dwarf_at = std.mem.alignForward(u64, dwarf_at + size, 8);
     }
     const dwarf_size = dwarf_at - dwarf_fileoff;
@@ -518,9 +518,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             try fanout.addCopies(gpa, &copy_list, view.block()[first..end], context.fileOffsetOf(place.block) + first);
         }
         if (view.data().len != 0) try fanout.addCopies(gpa, &copy_list, view.data(), context.fileOffsetOf(place.data));
-        for (debug_regions, 0..) |region, slot| {
-            try fanout.addCopies(gpa, &copy_list, view.regionBytes(region), debug_offsets[slot] + place.debug[slot]);
-        }
         try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
         try fanout.addRanges(gpa, &site_ranges, index, view.sitesOutsideEhFrame().len);
@@ -549,6 +546,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     for (copy_batches) |batch| try copies.append(gpa, .{ .context = &context, .work = .{ .copies = batch } });
     for (symbol_ranges.items) |range| try copies.append(gpa, .{ .context = &context, .work = .{ .symbols = range } });
     if (arm64) for (order.items) |index| try copies.append(gpa, .{ .context = &context, .work = .{ .veneers = index } });
+    for (order.items) |index| {
+        if (!places[index].debug_kept.isEmpty()) try copies.append(gpa, .{ .context = &context, .work = .{ .debug = index } });
+    }
     var patches: std.ArrayList(Task) = .empty;
     defer patches.deinit(gpa);
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
@@ -750,6 +750,8 @@ const Place = struct {
     /// Offsets of the image's fragments in the output debug sections:
     /// abbrev, info, line.
     debug: [3]u64 = .{ 0, 0, 0 },
+    /// What the link keeps of the image's debug information.
+    debug_kept: debug_link.ImageDebug = .{},
     /// The index of the image's first symbol in the output symbol table.
     first_symbol: u64 = 0,
     /// Offset of the image's names in the output string table.
@@ -948,7 +950,7 @@ const Context = struct {
 
     /// The output bytes of `region` of the image placed at `place`.
     fn regionOut(self: *const Context, place: Place, view: UnitImage.View, region: UnitImage.Region) []u8 {
-        const len = view.regionBytes(region).len;
+        const len = if (region.isAllocated()) view.regionBytes(region).len else place.debug_kept.sizes[debug_link.slotOf(region)];
         if (len == 0) return &.{};
         return switch (region) {
             .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..len],
@@ -987,6 +989,8 @@ const Task = struct {
         hashes: fanout.Range,
         /// The veneers of one placed image.
         veneers: u32,
+        /// The debug information of one placed image.
+        debug: u32,
     },
     sites: u64 = 0,
     bytes: u64 = 0,
@@ -999,6 +1003,7 @@ const Task = struct {
             .sites => |range| self.applySites(range),
             .hashes => |range| self.hashPages(range),
             .veneers => |image| self.writeVeneers(image),
+            .debug => |image| self.writeDebug(image),
         }
         return opaque_task;
     }
@@ -1017,6 +1022,18 @@ const Task = struct {
             }
         }
         self.bytes = context.resolved[image].len * jump_window.veneer_size;
+    }
+
+    fn writeDebug(self: *Task, image: u32) void {
+        const context = self.context;
+        const place = context.places[image];
+        const view = context.images[image].view;
+        var out: [debug_link.regions.len][]u8 = undefined;
+        for (debug_link.regions, &out) |region, *bytes| {
+            bytes.* = context.regionOut(place, view, region);
+            self.bytes += bytes.len;
+        }
+        place.debug_kept.write(view, context.reached_atoms[image], out, debug_link.WholeBlock{ .view = view, .block = place.block });
     }
 
     fn writeSymbols(self: *Task, range: fanout.Range) void {
@@ -1059,6 +1076,7 @@ const Task = struct {
         for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
+            if (!region.isAllocated() and place.debug_kept.isEmpty()) continue;
             const offset: u64 = site.offset;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const out = context.regionOut(place, view, region);
