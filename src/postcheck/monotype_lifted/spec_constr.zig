@@ -2642,7 +2642,7 @@ const Pass = struct {
                 const fn_id = try self.program.addFnWithIdentity(.{
                     .symbol = symbol,
                     .args = .empty(),
-                    .captures = try self.copySpecCaptures(source_fn.captures),
+                    .captures = source_fn.captures,
                     .body = .{ .hosted = .empty() },
                     .ret = source_fn.ret,
                 }, .{
@@ -2666,6 +2666,11 @@ const Pass = struct {
     /// so the specialization binds locals no other function names. Each copy
     /// keeps its slot's complete capture identity, so the capture operands
     /// that supply the source function supply the specialization unchanged.
+    ///
+    /// The copies are made when the specialization is written. Until then its
+    /// reservation names the source's own slots: a reservation outlives the
+    /// loop attempt that made it, and a rejected attempt's locals and spans
+    /// are rewound and reused (`rewindLoopAttempt`).
     fn copySpecCaptures(self: *Pass, source_captures: Ast.Span(Ast.TypedLocal)) Allocator.Error!Ast.Span(Ast.TypedLocal) {
         if (source_captures.len == 0) return .empty();
         const source_rows = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, source_captures);
@@ -3735,7 +3740,7 @@ const Pass = struct {
         const fn_id_reserved = try self.program.addFnWithIdentity(.{
             .symbol = symbol,
             .args = .empty(),
-            .captures = try self.copySpecCaptures(source_fn.captures),
+            .captures = source_fn.captures,
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
         }, .{
@@ -3783,8 +3788,8 @@ const Pass = struct {
         const spec = &self.plans[@backingInt(source_fn_id)].specs.items[spec_index];
 
         const spec_fn_id = spec.fn_id orelse Common.invariant("call-pattern specialization id was not assigned before cloning");
-        const reserved = self.program.getFn(spec_fn_id);
-        const symbol = reserved.symbol;
+        const symbol = self.program.getFn(spec_fn_id).symbol;
+        const captures = try self.copySpecCaptures(source_fn.captures);
 
         var cloner = Cloner.init(self, source_fn_id, spec.pattern);
         defer cloner.deinit();
@@ -3792,11 +3797,8 @@ const Pass = struct {
         {
             const source_captures = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, source_fn.captures);
             defer source_captures.deinit(self.allocator);
-            const spec_captures = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, reserved.captures);
+            const spec_captures = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, captures);
             defer spec_captures.deinit(self.allocator);
-            if (source_captures.items.len != spec_captures.items.len) {
-                Common.invariant("call-pattern specialization capture count differed from its source function");
-            }
             for (source_captures.items, spec_captures.items) |source_capture, spec_capture| {
                 const local_expr = try self.program.addExpr(.{ .ty = spec_capture.ty, .data = .{ .local = spec_capture.local } });
                 try cloner.subst.put(self.program, source_capture.local, .{ .expr = local_expr });
@@ -3824,7 +3826,7 @@ const Pass = struct {
         self.program.setFn(spec_fn_id, .{
             .symbol = symbol,
             .args = args,
-            .captures = reserved.captures,
+            .captures = captures,
             .body = body,
             .ret = source_fn.ret,
             .shapes = shapes,
@@ -18187,6 +18189,52 @@ test "issue 13197: a specialization binds capture locals its source function doe
     };
     if (spec_body.data != .local) return error.TestUnexpectedResult;
     try std.testing.expectEqual(spec_capture.local, spec_body.data.local);
+}
+
+test "issue 13973: a specialization reserved in a rewound attempt keeps its source's captures" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+    const str_ty = try program.types.add(.{ .primitive = .str });
+    const u64_ty = try program.types.add(.{ .primitive = .u64 });
+    const tag_ty = try program.types.add(.{ .tag_union = Type.Span.empty() });
+    const leaf = try program.names.internTagLabel("Leaf");
+    const source_arg = try program.addLocal(@fromBackingInt(@intCast(1)), tag_ty);
+    const capture = try program.addLocal(@fromBackingInt(@intCast(2)), str_ty);
+    const capture_id = program.ensureLiftCaptureId(capture);
+    const source_fn_id = try program.addFn(.{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(@intCast(3)),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = source_arg, .ty = tag_ty }}),
+        .captures = try program.addTypedLocalSpan(&.{.{ .local = capture, .ty = str_ty }}),
+        .body = .{ .roc = try program.addExpr(.{ .ty = str_ty, .data = .{ .local = capture } }) },
+        .ret = str_ty,
+    });
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    pass.plans[@backingInt(source_fn_id)].used_args[0] = true;
+
+    // A rejected loop attempt gives back every local and span it appended,
+    // and the next attempt's own locals take their ids.
+    const mark = pass.markAnalysis();
+    try pass.ensureCallPatternForValues(source_fn_id, &.{.{ .tag = .{ .ty = tag_ty, .name = leaf, .payloads = &.{}, .substitutable = true, .expanded_size = 1 } }});
+    pass.rewindAnalysis(mark);
+    for (0..4) |_| {
+        const unrelated = try program.addLocal(pass.symbols.fresh(), u64_ty);
+        _ = try program.addTypedLocalSpan(&.{.{ .local = unrelated, .ty = u64_ty }});
+    }
+
+    const specs = pass.plans[@backingInt(source_fn_id)].specs.items;
+    try std.testing.expectEqual(@as(usize, 1), specs.len);
+    const spec_fn_id = specs[0].fn_id orelse return error.TestUnexpectedResult;
+    try pass.writeSpecialization(source_fn_id, 0);
+
+    const spec_captures = program.typedLocalSpan(program.getFn(spec_fn_id).captures);
+    try std.testing.expectEqual(@as(usize, 1), spec_captures.len);
+    const spec_capture = GuardedList.at(spec_captures, 0);
+    try std.testing.expectEqual(str_ty, spec_capture.ty);
+    try std.testing.expectEqual(capture_id, program.captureIdOfLocal(spec_capture.local));
 }
 
 test "staged SpecConstr submission failure drains accepted tasks" {

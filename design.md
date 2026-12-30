@@ -14832,6 +14832,9 @@ the output a clone keeps rather than by how often it retries:
   worker or committed a prefix split: a worker is keyed by its template and
   ABIs alone, a split replaces its function's source body, the retry and
   every later clone read either one, and both lie in that suffix.
+  A call-pattern worker the attempt reserved also outlives it, but holds
+  nothing in the suffix: until its body is written, its reservation names its
+  source function's own capture slots, and writing it copies them.
 
 Generic analysis follows existing constructor evidence; a structural consumer
 requests a producer's result shape through the separate demand path, which
