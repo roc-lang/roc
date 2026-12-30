@@ -477,7 +477,7 @@ pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []
     var helper_seen = std.AutoHashMap(u64, void).init(allocator);
     defer helper_seen.deinit();
     for (options.static_helpers) |key| {
-        const encoded = Emitter.staticDataRcHelperKey(key);
+        const encoded = Emitter.staticDataRcHelperKey(key, CG.code_abi);
         const entry = try helper_seen.getOrPut(encoded);
         if (!entry.found_existing) try helper_queue.append(allocator, encoded);
     }

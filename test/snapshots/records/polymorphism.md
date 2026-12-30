@@ -40,7 +40,19 @@ MISSING METHOD - polymorphism.md:6:29:6:35
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "{ pair1: { first: Dec, second: Str }, pair2: { first: Str, second: Dec }, pair3: { first: [True], second: [False] } }")
+			(text "{ pair1: { first: a, second: Str }, pair2: { first: Str, second: b }, pair3: { first: [True], second: [False] } }")
+			(line-break)
+			(indent 1)
+			(text "  where [")
+			(line-break)
+			(indent 1)
+			(text "    a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]),")
+			(line-break)
+			(indent 1)
+			(text "    b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]),")
+			(line-break)
+			(indent 1)
+			(text "  ]")
 			(annotation-end))))
 ~~~
 # TOKENS
@@ -126,7 +138,7 @@ EndOfFile,
 							(p-assign (ident "y"))))))))
 	(s-let
 		(p-assign (ident "pair1"))
-		(e-call (constraint-fn-var 257)
+		(e-call (constraint-fn-var 258)
 			(e-lookup-local
 				(p-assign (ident "make_pair")))
 			(e-num (value "1"))
@@ -134,7 +146,7 @@ EndOfFile,
 				(e-literal (string "a")))))
 	(s-let
 		(p-assign (ident "pair2"))
-		(e-call (constraint-fn-var 265)
+		(e-call (constraint-fn-var 266)
 			(e-lookup-local
 				(p-assign (ident "make_pair")))
 			(e-string
@@ -142,7 +154,7 @@ EndOfFile,
 			(e-num (value "42"))))
 	(s-let
 		(p-assign (ident "pair3"))
-		(e-call (constraint-fn-var 275)
+		(e-call (constraint-fn-var 276)
 			(e-lookup-local
 				(p-assign (ident "make_pair")))
 			(e-tag (name "True"))

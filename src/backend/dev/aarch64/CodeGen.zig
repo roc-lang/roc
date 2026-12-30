@@ -6,6 +6,7 @@
 const std = @import("std");
 const collections = @import("collections");
 const invariant = @import("base").invariant;
+const dev_diagnostics = @import("base").dev_diagnostics;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Abi = @import("../isa.zig").Abi;
@@ -86,9 +87,11 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// word (see `instructionWord`).
         branch_site_index: collections.DenseMapUnmanaged(u32, u32),
         /// Finished bodies may discard branch worklists, but artifact capture
-        /// still needs their exact in-body call reservations, by the call's
-        /// instruction word.
-        retired_call_veneers: collections.DenseMapUnmanaged(u32, usize) = .empty,
+        /// still needs the exact in-body veneer reservations of their calls
+        /// and jumps, by the branch's instruction word.
+        retired_branch_veneers: collections.DenseMapUnmanaged(u32, RetiredVeneer) = .empty,
+        /// Every landing stub in the buffer, in placement order.
+        landing_stubs: std.ArrayList(LandingStub) = .empty,
         /// Every site whose location, veneer, or target was set, each with
         /// the buffer length at that moment, in the order they were set. A
         /// field is only ever set to an offset already emitted, so every site
@@ -107,6 +110,15 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         branch_reach_limit: usize,
 
         pub const BranchSiteLogEntry = struct { emitted: usize, index: u32 };
+
+        /// `BTI c` and a `B` to `target`, placed within reach of it: where
+        /// the veneer of a branch too far away for a direct one lands, so
+        /// the target itself needs no landing pad (design.md "Branch
+        /// Target Identification").
+        pub const LandingStub = struct { stub: usize, target: usize };
+
+        /// A discarded branch site's veneer, and the landing stub it lands on.
+        const RetiredVeneer = struct { veneer: usize, landing: ?usize };
 
         pub const ExternStub = struct {
             call: usize,
@@ -130,8 +142,17 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 .branch_open_scan = 0,
                 .branch_open_unveneered = 0,
                 .branch_resolved = 0,
-                .branch_reach_limit = direct_branch_reach_bytes,
+                .branch_reach_limit = initialBranchReach(),
             };
+        }
+
+        /// The direct reach code generation assumes. The
+        /// developer-diagnostic variable `ROC_ARM64_BRANCH_REACH` lowers
+        /// it so that programs of any size hold far branches.
+        fn initialBranchReach() usize {
+            const text = dev_diagnostics.get(.arm64_branch_reach) orelse return direct_branch_reach_bytes;
+            const bytes = std.fmt.parseInt(usize, text, 10) catch std.debug.panic("ROC_ARM64_BRANCH_REACH must be an unsigned integer, not {s}", .{text});
+            return @min(bytes, direct_branch_reach_bytes);
         }
 
         pub fn deinit(self: *Self) void {
@@ -141,7 +162,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.symbols.deinit(self.allocator);
             self.branch_sites.deinit(self.allocator);
             self.branch_site_index.deinit(self.allocator);
-            self.retired_call_veneers.deinit(self.allocator);
+            self.retired_branch_veneers.deinit(self.allocator);
+            self.landing_stubs.deinit(self.allocator);
             self.branch_site_log.deinit(self.allocator);
             self.branch_shift_sites.deinit(self.allocator);
         }
@@ -158,7 +180,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.callee_saved_available = CALLEE_SAVED_GENERAL_MASK;
             self.branch_sites.clearRetainingCapacity();
             self.branch_site_index.clearRetainingCapacity();
-            self.retired_call_veneers.clearRetainingCapacity();
+            self.retired_branch_veneers.clearRetainingCapacity();
+            self.landing_stubs.clearRetainingCapacity();
             self.branch_site_log.clearRetainingCapacity();
             self.branch_open_scan = 0;
             self.branch_open_unveneered = 0;
@@ -483,8 +506,12 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         // B and BL carry a signed 26-bit word immediate, so a direct branch
         // reaches +/-128 MiB; B.cond carries 19 bits and reaches +/-1 MiB. A
         // site whose target lies beyond that reach branches to a veneer: the
-        // PC-relative address sequence followed by BR, which reaches the whole
-        // image. Veneers are grouped in islands behind a B over them, so an
+        // PC-relative address sequence followed by a register branch, which
+        // reaches the whole image. Where Branch Target Identification
+        // applies, that register branch is a BR to the target's landing stub
+        // when it has one, and otherwise a `RET x16`, which BTI does not
+        // check but a CPU predicts poorly.
+        // Veneers are grouped in islands behind a B over them, so an
         // island can sit at any instruction boundary. Every branch site is
         // registered when it is emitted: `maybeEmitBranchIsland` gives open
         // sites veneers before they age out of direct reach of the emission
@@ -510,6 +537,9 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             reloc_index: u32 = 0,
             veneer: ?usize = null,
             target: ?usize = null,
+            /// The landing stub of the target, which the veneer branches to
+            /// in its place.
+            landing: ?usize = null,
 
             fn needsVeneer(self: BranchSite) bool {
                 return self.target == null and self.veneer == null;
@@ -531,14 +561,29 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             }
         };
 
-        /// Reach of a B/BL word immediate, in bytes. `branch_reach_limit`
-        /// holds the value the decisions below use; tests lower it so small
-        /// buffers exercise veneers, and the margins scale with it.
-        pub const direct_branch_reach_bytes: usize = 1 << 27;
-        /// ADR, MOVZ, MOVK, ADD/SUB, BR.
+        /// Reach of a B/BL word immediate, in bytes, less a page: a link that
+        /// drops unreached code keeps the alignment of the rest, which can
+        /// move a branch away from its target by less than the code's
+        /// alignment. `branch_reach_limit` holds the value the decisions
+        /// below use; tests lower it so small buffers exercise veneers, and
+        /// the margins scale with it.
+        pub const direct_branch_reach_bytes: usize = (1 << 27) - 4096;
+        /// ADR, MOVZ, MOVK, ADD/SUB, register branch.
         pub const pcrel_veneer_bytes: usize = 5 * 4;
-        /// ADRP, ADD, BR.
+        /// ADRP, ADD, register branch.
         pub const extern_stub_bytes: usize = 3 * 4;
+        /// BTI c, B.
+        pub const landing_stub_bytes: usize = 2 * 4;
+
+        /// Whether a far register branch must land on a landing pad or be
+        /// one Branch Target Identification does not check.
+        pub const uses_landing_pads = machine_abi.usesBranchTargetIdentification();
+
+        /// The register branch through x16 that ends a far sequence.
+        /// `has_landing_pad` is whether its target starts with one.
+        pub fn farBranchInst(has_landing_pad: bool) u32 {
+            return if (has_landing_pad or !uses_landing_pads) Emit.encodeBr(.IP0) else Emit.encodeRetReg(.IP0);
+        }
 
         /// Room kept when deciding that a direct encoding fits, so a prologue
         /// prepended in front of a body afterwards (a few hundred bytes) can
@@ -602,8 +647,15 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return (inst >> 26) == 0b100101;
         }
 
-        fn isAdrInst(inst: u32) bool {
-            return (inst & 0x9F000000) == 0x10000000;
+        fn isBInst(inst: u32) bool {
+            return (inst >> 26) == 0b000101;
+        }
+
+        /// Point the veneer at `veneer` to `target_loc`, through its
+        /// landing stub when it has one.
+        fn writeVeneer(self: *Self, veneer: usize, target_loc: usize, landing: ?usize) void {
+            self.writePcRelSequence(veneer, landing orelse target_loc, .IP0, .IP1);
+            self.writeInst(veneer + pcrel_veneer_bytes - 4, farBranchInst(landing != null));
         }
 
         /// `directReachable` with room for the site to move later.
@@ -673,42 +725,71 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return patch_loc;
         }
 
-        /// Register a BL inside assembled artifact bytes as an open call site,
-        /// so re-resolving it can route through a veneer exactly as a call
-        /// emitted here would.
-        pub fn registerAssembledCallSite(self: *Self, loc: usize) Allocator.Error!void {
+        /// Register a BL (`.call`) or B (`.jump`) inside assembled artifact
+        /// bytes as an open branch site, so re-resolving it can route through
+        /// a veneer exactly as a branch emitted here would.
+        pub fn registerAssembledBranchSite(self: *Self, loc: usize, kind: BranchSiteKind) Allocator.Error!void {
+            std.debug.assert(kind == .call or kind == .jump);
             if (self.branchSiteAt(loc) != null) return;
-            try self.registerBranchSite(.{ .loc = loc, .kind = .call });
+            try self.registerBranchSite(.{ .loc = loc, .kind = kind });
         }
 
         /// Import the producer's exact reachable veneer reservation. A large
         /// body may put it far from its end, so it cannot be reconstructed at
         /// the consumer's current emission point.
-        pub fn registerAssembledCallVeneer(self: *Self, loc: usize, veneer: ?usize) Allocator.Error!void {
-            try self.registerAssembledCallSite(loc);
+        pub fn registerAssembledBranchVeneer(self: *Self, loc: usize, kind: BranchSiteKind, veneer: ?usize) Allocator.Error!void {
+            try self.registerAssembledBranchSite(loc, kind);
             if (veneer) |reserved| {
                 const index = self.branchSiteIndex(loc);
                 if (self.branch_sites.items[index].veneer == null) try self.attachVeneer(index, reserved);
             }
         }
 
-        pub fn callVeneer(self: *const Self, loc: usize) ?usize {
-            const index = self.branchSiteAt(loc) orelse return self.retired_call_veneers.get(instructionWord(loc) orelse return null);
-            return self.branch_sites.items[index].veneer;
+        pub fn branchVeneer(self: *const Self, loc: usize) ?usize {
+            if (self.branchSiteAt(loc)) |index| return self.branch_sites.items[index].veneer;
+            return (self.retiredVeneer(loc) orelse return null).veneer;
         }
 
-        /// The veneer the call at `loc`, patched to `target_loc`, branches
+        /// The veneer the call or jump at `loc`, patched to `target_loc`, branches
         /// through, or null when it branches straight to its target: the
         /// choice `patchBranchSite` made.
-        pub fn callVeneerTaken(self: *const Self, loc: usize, target_loc: usize) ?usize {
+        pub fn branchVeneerTaken(self: *const Self, loc: usize, target_loc: usize) ?usize {
             if (self.directReachable(loc, target_loc)) return null;
-            return self.callVeneer(loc).?;
+            return self.branchVeneer(loc).?;
         }
 
-        /// Whether the direct call at `loc` is a `BL`, rather than the
-        /// PC-relative address sequence `patchDirectCall` also patches.
-        pub fn directCallBranches(self: *const Self, loc: usize) bool {
-            return isBlInst(std.mem.readInt(u32, self.emit.buf.items[loc..][0..4], .little));
+        /// The landing stub the veneer of the branch at `loc` lands on, when
+        /// its target has one.
+        pub fn branchLanding(self: *const Self, loc: usize) ?usize {
+            if (self.branchSiteAt(loc)) |index| return self.branch_sites.items[index].landing;
+            return (self.retiredVeneer(loc) orelse return null).landing;
+        }
+
+        fn retiredVeneer(self: *const Self, loc: usize) ?RetiredVeneer {
+            return self.retired_branch_veneers.get(instructionWord(loc) orelse return null);
+        }
+
+        /// Make the veneer of the branch at `loc`, if patching it needs
+        /// one, land on `landing`, the landing stub of its target.
+        pub fn setBranchLanding(self: *Self, loc: usize, landing: usize) void {
+            const site = &self.branch_sites.items[self.branchSiteIndex(loc)];
+            std.debug.assert(site.target == null);
+            site.landing = landing;
+        }
+
+        /// Emit a landing stub whose target is placed next
+        /// (`bindLandingStub`). Nothing may fall through to it.
+        pub fn emitLandingStub(self: *Self) Allocator.Error!usize {
+            const stub = self.currentOffset();
+            try self.emit.btiC();
+            try self.emit.b(0);
+            return stub;
+        }
+
+        /// Point the landing stub at `stub` to its target, now placed.
+        pub fn bindLandingStub(self: *Self, stub: usize, target_loc: usize) Allocator.Error!void {
+            self.writeInst(stub + 4, encodeB(@divExact(branchByteOffset(stub + 4, target_loc), 4)));
+            try self.landing_stubs.append(self.allocator, .{ .stub = stub, .target = target_loc });
         }
 
         /// Appended regions have no instruction-boundary callbacks. Reserve
@@ -756,22 +837,29 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.registerBranchSite(.{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
         }
 
-        /// Call a target whose code offset is already known: a direct BL when
-        /// it is in reach, otherwise the inline PC-relative address sequence
-        /// followed by BLR. `patchDirectCall` re-encodes either form.
-        pub fn emitDirectCall(self: *Self, target_loc: usize) Allocator.Error!enum { call, inline_call } {
+        /// Call a target whose code offset is already known with a direct BL,
+        /// which `patchDirectCall` re-encodes, when it is in reach. Returns
+        /// whether it is; `emitFarCall` calls one that is not.
+        pub fn emitDirectCall(self: *Self, target_loc: usize) Allocator.Error!bool {
             const loc = self.currentOffset();
-            if (self.directBranchFits(loc, target_loc)) {
-                try self.emit.bl(@intCast(branchByteOffset(loc, target_loc)));
-                return .call;
-            }
-            const parts = pcRelParts(loc, target_loc);
-            try self.emit.pcRelAddrSequence(.IP0, .IP1, parts.lo16, parts.hi16, parts.subtract);
-            try self.emit.blrReg(.IP0);
-            return .inline_call;
+            if (!self.directBranchFits(loc, target_loc)) return false;
+            try self.emit.bl(@intCast(branchByteOffset(loc, target_loc)));
+            return true;
         }
 
-        /// Re-encode a call emitted by `emitDirectCall` after its site or its
+        /// Call a target whose code offset is already known through a veneer
+        /// placed right after the call. The call is a resolved branch site,
+        /// which `shiftBranchSites` re-encodes.
+        pub fn emitFarCall(self: *Self, target_loc: usize) Allocator.Error!void {
+            const loc = try self.emitCallPlaceholder();
+            const index = self.branchSiteIndex(loc);
+            const veneer = try self.veneerForSite(index);
+            self.writeInst(loc, encodeBl(@divExact(branchByteOffset(loc, veneer), 4)));
+            self.writeVeneer(veneer, target_loc, null);
+            try self.markBranchSiteResolved(index, target_loc);
+        }
+
+        /// Re-encode a branch straight to its target after its site or its
         /// target moved because a prologue was prepended in front of a body.
         pub fn patchDirectCall(self: *Self, loc: usize, target_loc: usize) void {
             const inst = self.readInst(loc);
@@ -781,8 +869,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 self.writeInst(loc, encodeBl(offset_words));
                 return;
             }
-            std.debug.assert(isAdrInst(inst));
-            self.writePcRelSequence(loc, target_loc, .IP0, .IP1);
+            std.debug.assert(isBInst(inst));
+            self.writeInst(loc, encodeB(@divExact(branchByteOffset(loc, target_loc), 4)));
         }
 
         /// Patch a jump target
@@ -812,7 +900,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                     } else {
                         const veneer = try self.veneerForSite(index);
                         self.writeInst(site.loc, encodeDirectBranch(site.kind, @divExact(branchByteOffset(site.loc, veneer), 4)));
-                        self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
+                        self.writeVeneer(veneer, target_loc, site.landing);
                     }
                 },
                 .cond_jump => {
@@ -829,7 +917,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                         } else {
                             const veneer = try self.veneerForSite(index);
                             self.writeInst(long_loc, encodeB(@divExact(branchByteOffset(long_loc, veneer), 4)));
-                            self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
+                            self.writeVeneer(veneer, target_loc, site.landing);
                         }
                     }
                 },
@@ -861,12 +949,14 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         fn emitVeneerPlaceholder(self: *Self) Allocator.Error!void {
             try self.emit.pcRelAddrSequence(.IP0, .IP1, 0, 0, false);
-            try self.emit.brReg(.IP0);
+            try self.emit.emit32(farBranchInst(false));
         }
 
         /// Give an `extern_call` site a stub: ADRP/ADD carrying page
-        /// relocations against the symbol, then BR. The site's own branch
-        /// relocation retires and its BL branches to the stub instead.
+        /// relocations against the symbol, then a register branch. Only a
+        /// support function is known to start with a landing pad
+        /// (`SymbolTable.Scope`). The site's own branch relocation retires
+        /// and its BL branches to the stub instead.
         fn emitExternStub(self: *Self, index: u32) Allocator.Error!void {
             const site = self.branch_sites.items[index];
             std.debug.assert(site.kind == .extern_call and site.veneer == null);
@@ -874,7 +964,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             const stub = self.currentOffset();
             try self.emit.adrp(.IP0);
             try self.emit.addRegRegImm12(.w64, .IP0, .IP0, 0);
-            try self.emit.brReg(.IP0);
+            try self.emit.emit32(farBranchInst(self.symbols.scope(symbol) == .support));
             try self.extern_stubs.append(self.allocator, .{
                 .call = site.loc,
                 .symbol = symbol,
@@ -989,13 +1079,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             }
         }
 
-        /// The body [body_start, body_end) at the end of the buffer moved
-        /// forward by `delta` because a prologue was prepended in front of it.
-        /// Moves the records of every site, veneer and resolved target inside
-        /// it, and re-encodes a resolved veneered site whose parts ended up on
-        /// different sides of the boundary. A target equal to `body_start`
-        /// moves only for a site inside the body: from outside, that offset
-        /// names the entry, which the prepended prologue now occupies.
+        /// Index of the first extern stub placed at or after `offset`.
         fn firstExternStubAtOrAfter(self: *const Self, offset: usize) usize {
             const stubs = self.extern_stubs.items;
             var low: usize = 0;
@@ -1007,9 +1091,21 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return low;
         }
 
+        /// The body [body_start, body_end) at the end of the buffer moved
+        /// forward by `delta` because a prologue was prepended in front of it.
+        /// Moves the records of every site, veneer and resolved target inside
+        /// it, and re-encodes a resolved veneered site whose parts ended up on
+        /// different sides of the boundary. A target equal to `body_start`
+        /// moves only for a jump inside the body: to a call, or from outside,
+        /// that offset names the entry, which the prepended prologue now
+        /// occupies.
+        ///
         /// Only sites logged once the buffer reached `body_start`, and stubs
         /// placed at or after it, can have anything inside the body.
         pub fn shiftBranchSites(self: *Self, body_start: usize, body_end: usize, delta: usize) Allocator.Error!void {
+            // Landing stubs belong to assembled images, whose procedures
+            // are finished.
+            std.debug.assert(self.landing_stubs.items.len == 0 or self.landing_stubs.items[self.landing_stubs.items.len - 1].stub < body_start);
             for (self.extern_stubs.items[self.firstExternStubAtOrAfter(body_start)..]) |*stub| {
                 if (stub.call >= body_start and stub.call < body_end) stub.call += delta;
             }
@@ -1053,7 +1149,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                 }
                 var target_moved = false;
                 if (site.target) |target_loc| {
-                    const past_entry = target_loc > body_start or (target_loc == body_start and loc_moved);
+                    const past_entry = target_loc > body_start or (target_loc == body_start and loc_moved and site.kind != .call);
                     if (past_entry and target_loc < body_end) {
                         site.target = target_loc + delta;
                         target_moved = true;
@@ -1071,7 +1167,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                         };
                         self.writeInst(word_loc, encodeDirectBranch(kind, words));
                     }
-                    if (veneer_moved != target_moved) self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
+                    if (veneer_moved != target_moved) self.writeVeneer(veneer, target_loc, site.landing);
                 } else if (loc_moved != target_moved) {
                     invariant("AArch64 resolved branch at 0x{x} straddles the shifted body [0x{x}, 0x{x})", .{ site.loc, body_start, body_end });
                 }
@@ -1087,8 +1183,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             const items = self.branch_sites.items;
             if (self.branch_resolved < 4096 or self.branch_resolved * 2 < items.len) return;
             for (items) |site| {
-                if (site.target != null and site.kind == .call) {
-                    if (site.veneer) |veneer| try self.retired_call_veneers.put(self.allocator, instructionWord(site.loc).?, veneer);
+                if (site.target != null and (site.kind == .call or site.kind == .jump)) {
+                    if (site.veneer) |veneer| try self.retired_branch_veneers.put(self.allocator, instructionWord(site.loc).?, .{ .veneer = veneer, .landing = site.landing });
                 }
             }
             self.branch_site_index.clearRetainingCapacity();
@@ -1314,7 +1410,7 @@ test "patch conditional jump expands far targets" {
 const TestEmit = EmitMod.Emit(.aarch64_aapcs);
 const test_veneer_bytes = LinuxCodeGen.pcrel_veneer_bytes;
 const br_ip0_inst: u32 = 0xD61F0200;
-const blr_ip0_inst: u32 = 0xD63F0200;
+const ret_ip0_inst: u32 = 0xD65F0200;
 
 fn testInst(cg: *LinuxCodeGen, loc: usize) u32 {
     return std.mem.readInt(u32, cg.getCode()[loc..][0..4], .little);
@@ -1330,13 +1426,18 @@ fn expectDirectBranch(comptime opcode: u6, inst: u32, from: usize, to: usize) er
     try std.testing.expectEqual(@as(u26, @bitCast(@as(i26, @intCast(words)))), @as(u26, @truncate(inst)));
 }
 
+/// A veneer whose target has no landing stub.
 fn expectVeneer(cg: *LinuxCodeGen, veneer: usize, target: usize) error{TestExpectedEqual}!void {
+    try expectFarSequence(cg, veneer, target, ret_ip0_inst);
+}
+
+fn expectFarSequence(cg: *LinuxCodeGen, veneer: usize, target: usize, branch: u32) error{TestExpectedEqual}!void {
     const parts = LinuxCodeGen.pcRelParts(veneer, target);
     try std.testing.expectEqual(TestEmit.encodeAdrZero(.IP0), testInst(cg, veneer));
     try std.testing.expectEqual(TestEmit.encodeMovz64(.IP1, parts.lo16, 0), testInst(cg, veneer + 4));
     try std.testing.expectEqual(TestEmit.encodeMovk64(.IP1, parts.hi16, 1), testInst(cg, veneer + 8));
     try std.testing.expectEqual(TestEmit.encodeAddSubRegRegReg64(.IP0, .IP0, .IP1, parts.subtract), testInst(cg, veneer + 12));
-    try std.testing.expectEqual(br_ip0_inst, testInst(cg, veneer + 16));
+    try std.testing.expectEqual(branch, testInst(cg, veneer + 16));
 }
 
 /// Prepend `prologue_bytes` zero bytes in front of the body at the end of the
@@ -1403,33 +1504,95 @@ test "far call placeholder is patched through a veneer" {
     try expectVeneer(&cg, veneer, target);
 }
 
-test "direct call uses BL within reach and an address sequence beyond it" {
+test "a call to emitted code is a BL within reach and goes through a veneer beyond it" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
     cg.branch_reach_limit = 4096;
 
     try testPad(&cg, 16);
     const near = cg.currentOffset();
-    try std.testing.expectEqual(.call, try cg.emitDirectCall(0));
+    try std.testing.expect(try cg.emitDirectCall(0));
     try std.testing.expectEqual(near + 4, cg.currentOffset());
     try expectDirectBranch(0b100101, testInst(&cg, near), near, 0);
+    cg.patchDirectCall(near, 8);
+    try expectDirectBranch(0b100101, testInst(&cg, near), near, 8);
 
     try testPad(&cg, 8192);
     const far = cg.currentOffset();
-    try std.testing.expectEqual(.inline_call, try cg.emitDirectCall(0));
-    try std.testing.expectEqual(far + test_veneer_bytes, cg.currentOffset());
-    const parts = LinuxCodeGen.pcRelParts(far, 0);
-    try std.testing.expectEqual(TestEmit.encodeAdrZero(.IP0), testInst(&cg, far));
-    try std.testing.expectEqual(TestEmit.encodeMovz64(.IP1, parts.lo16, 0), testInst(&cg, far + 4));
-    try std.testing.expectEqual(TestEmit.encodeMovk64(.IP1, parts.hi16, 1), testInst(&cg, far + 8));
-    try std.testing.expectEqual(TestEmit.encodeAddSubRegRegReg64(.IP0, .IP0, .IP1, parts.subtract), testInst(&cg, far + 12));
-    try std.testing.expectEqual(blr_ip0_inst, testInst(&cg, far + 16));
+    try std.testing.expect(!try cg.emitDirectCall(0));
+    try std.testing.expectEqual(far, cg.currentOffset());
+    try cg.emitFarCall(0);
+    // BL, then a B over the veneer the call returns to.
+    const veneer = far + 8;
+    try std.testing.expectEqual(veneer + test_veneer_bytes, cg.currentOffset());
+    try expectDirectBranch(0b100101, testInst(&cg, far), far, veneer);
+    try expectDirectBranch(0b000101, testInst(&cg, far + 4), far + 4, veneer + test_veneer_bytes);
+    try expectVeneer(&cg, veneer, 0);
+}
 
-    cg.patchDirectCall(far, 8);
-    const moved = LinuxCodeGen.pcRelParts(far, 8);
-    try std.testing.expectEqual(TestEmit.encodeMovz64(.IP1, moved.lo16, 0), testInst(&cg, far + 4));
-    cg.patchDirectCall(near, 8);
-    try expectDirectBranch(0b100101, testInst(&cg, near), near, 8);
+test "a prologue moves a far call away from its target, and a recursive one with it" {
+    var cg = LinuxCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branch_reach_limit = 4096;
+
+    try testPad(&cg, 64);
+    const body_start = cg.currentOffset();
+    try testPad(&cg, 8192);
+    const outward = cg.currentOffset();
+    try cg.emitFarCall(16);
+    const recursive = cg.currentOffset();
+    try cg.emitFarCall(body_start);
+    const loop = try cg.emitJump();
+    try cg.patchJump(loop, body_start);
+    const loop_veneer = cg.branchVeneer(loop).?;
+
+    try testPrependPrologue(&cg, body_start, 32);
+
+    try expectDirectBranch(0b100101, testInst(&cg, outward + 32), outward + 32, outward + 40);
+    try expectVeneer(&cg, outward + 40, 16);
+    // The call enters the prologue; the jump goes to the body's first
+    // instruction after it.
+    try expectDirectBranch(0b100101, testInst(&cg, recursive + 32), recursive + 32, recursive + 40);
+    try expectVeneer(&cg, recursive + 40, body_start);
+    try expectVeneer(&cg, loop_veneer + 32, body_start + 32);
+}
+
+test "a far branch to a target with a landing stub lands on it" {
+    var cg = LinuxCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branch_reach_limit = 4096;
+
+    const call = try cg.emitCallPlaceholder();
+    const near = try cg.emitCallPlaceholder();
+    try testPad(&cg, 8192);
+    const stub = try cg.emitLandingStub();
+    const target = cg.currentOffset();
+    try cg.bindLandingStub(stub, target);
+    try std.testing.expectEqual(EmitMod.bti_c_instruction, testInst(&cg, stub));
+    try expectDirectBranch(0b000101, testInst(&cg, stub + 4), stub + 4, target);
+
+    cg.setBranchLanding(call, stub);
+    try cg.patchCall(call, target);
+    const veneer = cg.branchVeneer(call).?;
+    try expectDirectBranch(0b100101, testInst(&cg, call), call, veneer);
+    try expectFarSequence(&cg, veneer, stub, br_ip0_inst);
+    try std.testing.expectEqual(@as(?usize, stub), cg.branchLanding(call));
+
+    // A target in reach is branched to directly, not through its stub.
+    cg.setBranchLanding(near, stub);
+    try cg.patchCall(near, 1024);
+    try expectDirectBranch(0b100101, testInst(&cg, near), near, 1024);
+}
+
+test "a far branch needs no landing pad where BTI does not apply" {
+    var cg = MacCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    cg.branch_reach_limit = 4096;
+    const patch = try cg.emitJump();
+    try cg.emit.buf.appendNTimes(cg.allocator, 0, 8192);
+    try cg.patchJump(patch, cg.currentOffset());
+    const veneer = cg.branchVeneer(patch).?;
+    try std.testing.expectEqual(br_ip0_inst, std.mem.readInt(u32, cg.getCode()[veneer + 16 ..][0..4], .little));
 }
 
 test "island gives an aging open site a veneer and leaves direct encodings alone" {
@@ -1518,9 +1681,9 @@ test "independent fragment append reserves far calls but keeps near calls direct
     const call = try cg.emitCallPlaceholder();
     try cg.prepareForAppend(64);
     try std.testing.expectEqual(@as(usize, 4), cg.currentOffset());
-    try std.testing.expect(cg.callVeneer(call) == null);
+    try std.testing.expect(cg.branchVeneer(call) == null);
     try cg.prepareForAppend(131072);
-    const veneer = cg.callVeneer(call).?;
+    const veneer = cg.branchVeneer(call).?;
     try testPad(&cg, 131072);
     const target = cg.currentOffset();
     try cg.patchCall(call, target);
@@ -1530,7 +1693,7 @@ test "independent fragment append reserves far calls but keeps near calls direct
     defer imported.deinit();
     imported.branch_reach_limit = cg.branch_reach_limit;
     try imported.emit.buf.appendSlice(std.testing.allocator, cg.emit.buf.items);
-    try imported.registerAssembledCallVeneer(call, veneer);
+    try imported.registerAssembledBranchVeneer(call, .call, veneer);
     try imported.patchCall(call, target);
     try std.testing.expectEqualSlices(u8, cg.emit.buf.items, imported.emit.buf.items);
     // A reserved veneer never forces an indirect call if placement is near.
@@ -1562,7 +1725,7 @@ test "compaction preserves artifact call reservations in finished bodies" {
     cg.branch_reach_limit = 4096;
     const call = try cg.emitCallPlaceholder();
     try cg.prepareForAppend(8192);
-    const veneer = cg.callVeneer(call).?;
+    const veneer = cg.branchVeneer(call).?;
     try testPad(&cg, 8192);
     try cg.patchCall(call, cg.currentOffset());
     for (0..4096) |_| {
@@ -1571,20 +1734,20 @@ test "compaction preserves artifact call reservations in finished bodies" {
     }
     try cg.compactBranchSites();
     try std.testing.expectEqual(@as(usize, 0), cg.branch_sites.items.len);
-    try std.testing.expectEqual(@as(?usize, veneer), cg.callVeneer(call));
+    try std.testing.expectEqual(@as(?usize, veneer), cg.branchVeneer(call));
     cg.reset();
-    try std.testing.expectEqual(@as(?usize, null), cg.callVeneer(call));
+    try std.testing.expectEqual(@as(?usize, null), cg.branchVeneer(call));
 }
 
 const TestDataRelocationKind = @import("../Relocation.zig").DataRelocationKind;
 const adrp_ip0_zero_inst: u32 = 0x90000010;
 const add_ip0_ip0_zero_inst: u32 = 0x91000210;
 
-fn expectExternStub(cg: *LinuxCodeGen, call: usize, stub: usize, reloc_index: usize) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+fn expectExternStub(cg: *LinuxCodeGen, call: usize, stub: usize, reloc_index: usize, branch: u32) error{ TestExpectedEqual, TestUnexpectedResult }!void {
     try expectDirectBranch(0b100101, testInst(cg, call), call, stub);
     try std.testing.expectEqual(adrp_ip0_zero_inst, testInst(cg, stub));
     try std.testing.expectEqual(add_ip0_ip0_zero_inst, testInst(cg, stub + 4));
-    try std.testing.expectEqual(br_ip0_inst, testInst(cg, stub + 8));
+    try std.testing.expectEqual(branch, testInst(cg, stub + 8));
     try std.testing.expect(cg.relocations.items[reloc_index] == .retired);
     const page = cg.relocations.items[cg.relocations.items.len - 2].linked_data;
     const page_off = cg.relocations.items[cg.relocations.items.len - 1].linked_data;
@@ -1611,7 +1774,7 @@ test "extern call sites get stubs once the image reaches the direct reach" {
     try std.testing.expectEqual(stub + LinuxCodeGen.extern_stub_bytes, cg.currentOffset());
     try expectDirectBranch(0b000101, testInst(&cg, island), island, stub + LinuxCodeGen.extern_stub_bytes);
     try std.testing.expectEqual(@as(usize, 3), cg.relocations.items.len);
-    try expectExternStub(&cg, call, stub, 0);
+    try expectExternStub(&cg, call, stub, 0, ret_ip0_inst);
     try std.testing.expectEqual(symbol, cg.relocations.items[1].linked_data.symbol);
 }
 
@@ -1634,12 +1797,12 @@ test "extern call sites stay direct in an image within reach" {
     try expectDirectBranch(0b100101, testInst(&cg, call), call, call);
 }
 
-test "island gives an aging extern call site a stub" {
+test "island gives an aging extern call site a stub, which may BR to a support function" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
     defer cg.deinit();
     cg.branch_reach_limit = 65536;
 
-    const symbol = try cg.symbols.intern(std.testing.allocator, "roc_aging_target", .shared);
+    const symbol = try cg.symbols.intern(std.testing.allocator, "roc_aging_target", .support);
     const call = cg.currentOffset();
     try cg.emitExternCall(symbol);
     try testPad(&cg, 60000);
@@ -1649,6 +1812,6 @@ test "island gives an aging extern call site a stub" {
     const stub = island + 4;
     try std.testing.expectEqual(stub + LinuxCodeGen.extern_stub_bytes, cg.currentOffset());
     try expectDirectBranch(0b000101, testInst(&cg, island), island, stub + LinuxCodeGen.extern_stub_bytes);
-    try expectExternStub(&cg, call, stub, 0);
+    try expectExternStub(&cg, call, stub, 0, br_ip0_inst);
     try std.testing.expectEqual(@as(usize, 0), cg.branch_open_unveneered);
 }

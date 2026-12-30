@@ -386,6 +386,13 @@ pending_record_updates: std.ArrayList(PendingRecordUpdate) = .empty,
 /// whose kind is still flex at a boundary that does not own its rank is
 /// retained for the scope that does (see `judgeRecordDestructBinds`).
 pending_record_destructs: std.ArrayList(PendingRecordDestruct) = .empty,
+/// The conflicts already reported for rows that opening a nominal
+/// application's backing builds, so uses of one written application report its
+/// conflict once (see `validateSettledNominalBackings`).
+reported_nominal_conflicts: std.AutoHashMapUnmanaged(NominalRowConflict, void) = .empty,
+/// Each record pattern's `..rest` binder, and the record pattern it belongs to
+/// (see `patternTakingFieldFromRest`).
+record_rest_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Pattern.Idx) = .empty,
 /// The pending fields whose payload can be instantiated before the
 /// kind is known, indexed by the source binder, not its solved class.
 pending_destruct_schemes: collections.DenseMapUnmanaged(Var, PendingDestructScheme) = .empty,
@@ -523,6 +530,8 @@ bool_var: Var = undefined,
 str_var: Var = undefined,
 /// Copied U64 type from Builtin module (for generated structural metadata counts, etc.)
 u64_var: Var = undefined,
+/// Copied Hasher type from Builtin module (the argument and result of a derived `to_hash`)
+hasher_var: Var = undefined,
 /// Builtin type vars are initialized during Check.init and may be reused by later entrypoints.
 builtin_types_copied: bool = false,
 /// Map representation of Ident -> Var, used in checking static dispatch constraints
@@ -592,20 +601,16 @@ platform_use_copies: std.ArrayListUnmanaged(PlatformUseCopy) = .empty,
 /// sequentially scoped), so this is always a single self/enclosing chain.
 local_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, LocalDefProcessed) = .{},
 
-/// Binder patterns of local block-statement (`s_decl`) value declarations
-/// whose RHS is currently being type-checked. Canonicalization rejects an eager
-/// self-reference, so a lookup that reaches one of these binders is delayed
-/// through a function in the value's own RHS. Checking records each such
-/// lookup as a recursive value reference, which publication turns into the
-/// declaration's explicit recursive-binding fact.
-local_value_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .{},
-
 /// Every local binding root (`x = ..` / `var $x = ..` statement pattern)
 /// encountered while checking, in solve order. When the settled walk finds an
 /// infinite type, these are checked before the top-level defs, so a cycle a
 /// local binding's type reaches is reported at that binding
 /// (`rejectSettledInfiniteTypes`).
 local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
+
+/// Every reference canonicalization rejected as a recursive value, in check
+/// order. Reported once types settle (`reportSelfReferences`).
+self_references: std.ArrayListUnmanaged(SelfReference) = .empty,
 
 /// Every capture slot declaration of a diagrammed `expect`
 /// (`ModuleEnv.expectSlotDeclUnit`), in solve order. A slot binds no
@@ -710,6 +715,10 @@ settled_static_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, void)
 waiting_obligations: std.AutoHashMapUnmanaged(WaitingObligationKey, WaitingObligationContext) = .empty,
 /// Whether the running drain is the numeric-default pass.
 draining_numeric_default_pass: bool = false,
+/// Whether the literal defaulting rounds running are a generalization
+/// boundary's, after which a use of the definition can still decide what its
+/// scheme quantifies, rather than the module's final ones.
+defaulting_boundary_literals: bool = false,
 /// Advances whenever a waiting obligation's context can change: a group frame
 /// is pushed or popped, or a top-level def's checking status changes. It
 /// starts at one so a fresh obligation's zero never matches.
@@ -1269,6 +1278,9 @@ local_pattern_candidate_depths: collections.DenseMapUnmanaged(CIR.Pattern.Idx, u
 /// candidate is promoted only when each of these is a top-level binding or a
 /// promoted candidate itself.
 local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .empty,
+/// Each lookup of a local function in its own body that shares the function's
+/// type (the binding-group recursion rule).
+recursive_local_lookups: std.ArrayListUnmanaged(RecursiveLocalLookup) = .empty,
 /// Local function bindings promoted to procedures after solving, in
 /// declaration order. Publication consumes this slice.
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
@@ -1283,12 +1295,14 @@ promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx
 contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
 /// `contextual_dispatch_fn_vars`: each edge's introducing expression,
-/// each lookup that instantiated a scheme requirement it resolves, and each
-/// lookup in `scheme_supplied_references`.
+/// each lookup that instantiated a scheme requirement it resolves, each
+/// lookup in `scheme_supplied_references`, and each of
+/// `recursive_local_lookups` whose function's scheme has a requirement.
 contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// The in-flight references that take a requirement of their target from the
 /// scheme of the definition or local function around them
-/// (`shareAcrossReference`).
+/// (`shareAcrossReference`), or a top-level function's own from its scheme
+/// (`shareInFlightRequirements`).
 scheme_supplied_references: std.ArrayListUnmanaged(InFlightReference.Use) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
@@ -1455,8 +1469,11 @@ scratch_replay_shape: std.ArrayListUnmanaged(u8) = .empty,
 scratch_replay_shape_vars: collections.DenseMapUnmanaged(Var, u32) = .empty,
 /// Replay sources whose whole nested requirement tree has settled.
 dispatch_replay_ready: std.AutoHashMapUnmanaged(u32, void) = .empty,
-/// Edges whose target concrete dispatch replay selected.
+/// Edges whose target concrete dispatch replay selected, in edge order.
 dispatch_replayed_edges: std.ArrayListUnmanaged(u32) = .empty,
+/// The edge each of `dispatch_replayed_edges` replayed, whose nested
+/// requirements are also its own.
+dispatch_replayed_edge_sources: std.ArrayListUnmanaged(u32) = .empty,
 /// Whole-use replay (design.md): every value use of a constrained scheme
 /// instantiated outside a probe, and the use owning each relation callable
 /// those uses copied or derived.
@@ -1635,17 +1652,27 @@ derived_comparison_exprs: std.ArrayListUnmanaged(DerivedComparisonExpr) = .empty
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
 component_derived_relations: std.ArrayListUnmanaged(Var) = .empty,
-component_derived_relation_set: std.AutoHashMapUnmanaged(Var, void) = .empty,
+component_derived_relation_set: std.AutoHashMapUnmanaged(Var, DerivedRelation) = .empty,
 /// Whether a derived `is_eq` or `to_hash` of a nominal declaration dispatches
 /// components of its backing at each application's own arguments
 /// (`derivedBackingDispatches`). A declaration's answer never changes.
 derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.NominalDecl.Idx, derivation: EqHashDerivation }, bool) = .empty,
 /// The applications of such declarations whose components one comparison or
-/// hash derived, in derivation order, and the last one of each comparison or
-/// hash, keyed by the root of its derivation lineage
-/// (`dispatchDerivationRoot`).
+/// hash derived, in derivation order, and the last one of each
+/// `DerivedApplication.Key`.
 derived_applications: std.ArrayListUnmanaged(DerivedApplication) = .empty,
-last_derived_application: collections.DenseMapUnmanaged(Var, u32) = .empty,
+last_derived_application: std.AutoHashMapUnmanaged(DerivedApplication.Key, u32) = .empty,
+/// The closed applications whose every component comparison or hash is known
+/// to succeed wherever it is made (`shareSettledApplications`). Written only
+/// outside solver probes, so never rewound.
+settled_applications: SettledApplications = .{},
+scratch_settled_application_key: std.ArrayListUnmanaged(u32) = .empty,
+scratch_settled_relations: std.ArrayListUnmanaged(Var) = .empty,
+scratch_settled_roots: std.AutoHashMapUnmanaged(Var, bool) = .empty,
+/// The component failures each comparison or hash has reported
+/// (`componentFailureAlreadyReported`). Written only where a problem is
+/// appended, which no discarded solver probe does.
+reported_component_failures: std.AutoHashMapUnmanaged(ComponentFailure, void) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -1890,8 +1917,8 @@ retired_literal_dispatch_plans: std.ArrayListUnmanaged(LiteralDispatchPlan) = .e
 /// variables its signatures reach. Only a class the default chose (a
 /// gathered literal or a materialized receiver, `DefaultDecision.chosen`)
 /// carries the `default_decided` descriptor flag, which is what the dispatch
-/// paths consult; this list is read only when a diagnostic about a
-/// default-decided class needs its pre-default type (`snapshotPreDefaultType`).
+/// paths consult; this list is read only when a diagnostic shows a
+/// default-decided class's pre-default type (`preDefaultViews`).
 default_decided_records: std.ArrayListUnmanaged(DefaultDecidedRecord) = .empty,
 /// Records (by recorded var) whose undetermined-type diagnostic was already
 /// reported: a defaulted type is reported once, however many of its
@@ -2068,6 +2095,9 @@ scratch_group_values: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// deepest rank (`pushGeneralizationScope`), once that is reported. The
 /// module reports it once, however many scopes nest past the limit.
 generalization_nesting_limit_region: ?Region = null,
+/// The derivation whose needs are being found, while one is
+/// (`recordDerivedMethodNeeds`).
+derived_needs: ?*DerivedNeedsRun = null,
 /// The frame discipline of every field above (design.md "Frame-Partitioned
 /// Phase State"). A field missing from this table, or a name that is not a
 /// field, is a compile error.
@@ -2162,6 +2192,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .instantiated_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
+    .reported_nominal_conflicts = .keyed,
+    .record_rest_binders = .keyed,
     .pending_destruct_schemes = .keyed,
     .pending_default_seen = .keyed,
     .predeclaring_annotation = .lexical,
@@ -2210,6 +2242,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .bool_var = .input,
     .str_var = .input,
     .u64_var = .input,
+    .hasher_var = .input,
     .builtin_types_copied = .input,
     .ident_to_var_map = .scratch,
     .int_unbound_vars = .keyed,
@@ -2227,8 +2260,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .platform_requirement_solutions = .keyed,
     .platform_use_copies = .keyed,
     .local_processing_ptrns = .lexical,
-    .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
+    .self_references = .settled,
     .expect_slot_decls = .settled,
     .expect_value_captures = .settled,
     .enclosing_func_name = .lexical,
@@ -2253,6 +2286,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .settled_static_dispatch_constraint_fns = .keyed,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
+    .defaulting_boundary_literals = .lexical,
     .waiting_context_epoch = .keyed,
     .waiting_trigger_log = .keyed,
     .waiting_trigger_generation = .keyed,
@@ -2368,6 +2402,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .module_type_decls = .keyed,
     .local_pattern_candidate_depths = .keyed,
     .local_procedure_outer_refs = .settled,
+    .recursive_local_lookups = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
     .contextual_dispatch_fn_vars = .keyed,
@@ -2421,6 +2456,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_replay_shape_vars = .scratch,
     .dispatch_replay_ready = .keyed,
     .dispatch_replayed_edges = .keyed,
+    .dispatch_replayed_edge_sources = .keyed,
     .use_instances = .keyed,
     .use_owned_fns = .keyed,
     .use_instance_by_fn_var = .keyed,
@@ -2500,6 +2536,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .derived_backing_dispatches = .keyed,
     .derived_applications = .keyed,
     .last_derived_application = .keyed,
+    .settled_applications = .keyed,
+    .scratch_settled_application_key = .scratch,
+    .scratch_settled_relations = .scratch,
+    .scratch_settled_roots = .scratch,
+    .reported_component_failures = .keyed,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -2619,6 +2660,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_region_vars = .scratch,
     .scratch_group_values = .scratch,
     .generalization_nesting_limit_region = .keyed,
+    .derived_needs = .lexical,
 });
 
 /// A frame-owned field left holding entries when a check entry point returns.
@@ -2778,6 +2820,11 @@ fn markTypeDeclInvalid(self: *Self, decl_idx: CIR.Statement.Idx) void {
     self.type_decl_invalid.items[dense_idx] = true;
 }
 
+fn typeDeclInvalid(self: *const Self, decl_idx: CIR.Statement.Idx) bool {
+    const dense_idx = self.type_decl_dense_indices.items[nodeSlot(decl_idx)].get().?;
+    return self.type_decl_invalid.items[dense_idx];
+}
+
 fn recordTypeDeclDependency(
     self: *Self,
     dependent_idx: CIR.Statement.Idx,
@@ -2910,6 +2957,10 @@ const SchemeDispatchRequirement = struct {
     /// Finalization validates a private instance of this scheme-only relation,
     /// whose derivation serves a procedure that runs as a root with no caller.
     validates_final_instance: bool = false,
+    /// Each use validates this relation at its own types, but nothing in the
+    /// scheme's body reads its evidence (`copyRelationToEnclosingScope`), so
+    /// it is no evidence parameter of the scheme.
+    validation_only: bool = false,
     /// This relation is one of the constraints its receiver carries, a
     /// variable the scheme quantifies and its type does not reach. The scheme
     /// holds it because its definition refers to another definition of its
@@ -2952,6 +3003,9 @@ const InstantiatedSchemeDispatchRequirement = struct {
     scheme_value: ?Var,
     constraint: StaticDispatchConstraint,
     deferred_generated_codec: bool,
+    /// `SchemeDispatchRequirement.validation_only` of the copied requirement,
+    /// which holds of its copy: the scheme takes no evidence for it.
+    validation_only: bool,
     /// The receiver's copy carries this relation among its own constraints
     /// (`SchemeDispatchRequirement.holds_unrooted_var`).
     carried_by_receiver: bool,
@@ -2966,6 +3020,8 @@ const SchemeRequirementCandidate = struct {
     failure_expr: collections.OptionalId(CIR.Expr.Idx),
     structural_origin: StructuralSchemeRequirementOrigin,
     deferred_generated_codec: bool,
+    /// See `SchemeDispatchRequirement.validation_only`.
+    validation_only: bool,
     /// The neighbouring candidates of the same owner, in arena order.
     prev_of_owner: collections.OptionalU32,
     next_of_owner: collections.OptionalU32,
@@ -3378,6 +3434,27 @@ const DispatchDerivation = struct {
     parent_fn_var: Var,
 };
 
+/// A structural comparison or hash whose component obligations have been
+/// derived.
+const DerivedRelation = struct {
+    /// The root of its derivation lineage (`dispatchDerivationRoot`).
+    root: Var,
+    /// The range of `component_derivations` it derived.
+    components_start: u32,
+    components_end: u32,
+};
+
+/// A type that lacks the `is_eq` or `to_hash` which one comparison or hash
+/// needs of its components.
+const ComponentFailure = struct {
+    /// The root of the comparison's or hash's lineage
+    /// (`dispatchDerivationRoot`).
+    root: Var,
+    /// The type's class.
+    component: Var,
+    method_name: Ident.Idx,
+};
+
 /// An expression dispatching a comparison or hash that is derived.
 const DerivedComparisonExpr = struct {
     expr: CIR.Expr.Idx,
@@ -3410,15 +3487,61 @@ const ComponentDerivation = struct {
 /// or hash derived (`derived_applications`).
 const DerivedApplication = struct {
     nominal: types_mod.NominalType,
-    derivation: EqHashDerivation,
-    /// The scheme that owns the components' relations.
-    owner: collections.OptionalId(Var),
+    key: Key,
     /// The relation the components belong to.
     fn_var: Var,
-    /// The root of the comparison's or hash's lineage, and the application
-    /// it derived before this one.
-    lineage: Var,
+    /// The application of the same key derived before this one.
     previous: collections.OptionalU32,
+
+    /// What two applications share when only their arguments can tell them
+    /// apart.
+    const Key = struct {
+        /// The root of the comparison's or hash's lineage
+        /// (`dispatchDerivationRoot`).
+        lineage: Var,
+        /// The scheme that owns the components' relations.
+        owner: collections.OptionalId(Var),
+        decl: types_mod.NominalDecl.Idx,
+        derivation: EqHashDerivation,
+    };
+};
+
+/// Applications named by their derivation, declaration, and the declarations
+/// of their arguments (`settledApplicationKey`).
+const SettledApplications = struct {
+    /// Each key is an allocation of its own.
+    keys: std.HashMapUnmanaged([]const u32, void, Context, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: []const u32) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHashStrat(&hasher, key, .Deep);
+            return hasher.final();
+        }
+
+        pub fn eql(_: Context, a: []const u32, b: []const u32) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |a_index, b_index| if (a_index != b_index) return false;
+            return true;
+        }
+    };
+
+    pub fn deinit(self: *SettledApplications, gpa: std.mem.Allocator) void {
+        var keys = self.keys.keyIterator();
+        while (keys.next()) |key| gpa.free(key.*);
+        self.keys.deinit(gpa);
+    }
+
+    fn contains(self: *const SettledApplications, key: []const u32) bool {
+        return self.keys.contains(key);
+    }
+
+    /// Add `key`, which is absent.
+    fn add(self: *SettledApplications, gpa: std.mem.Allocator, key: []const u32) std.mem.Allocator.Error!void {
+        const owned = try gpa.dupe(u32, key);
+        errdefer gpa.free(owned);
+        try self.keys.putNoClobber(gpa, owned, {});
+    }
 };
 
 /// One gathered literal's method signatures reaching another
@@ -3577,6 +3700,7 @@ fn recordSchemeRequirementCandidate(
     provenance: SchemeRequirementCandidate.Provenance,
     structural_origin: ?StructuralSchemeRequirementOrigin,
     deferred_generated_codec: bool,
+    validation_only: bool,
 ) Allocator.Error!void {
     const source: SchemeRequirementCandidate.Source = provenance;
     try self.recordDispatchRelationOwner(constraint.fn_var);
@@ -3609,6 +3733,7 @@ fn recordSchemeRequirementCandidate(
         }),
         .source = source,
         .deferred_generated_codec = deferred_generated_codec,
+        .validation_only = validation_only,
         .prev_of_owner = prev_of_owner,
         .next_of_owner = .none,
     });
@@ -3750,6 +3875,7 @@ fn copySchemeDispatchRequirement(
         .scheme_value = requirement.constraint.openRowValue(),
         .constraint = constraint,
         .deferred_generated_codec = requirement.deferred_generated_codec,
+        .validation_only = requirement.validation_only,
         .carried_by_receiver = requirement.holds_unrooted_var,
         .structural_origin = self.substitutedStructuralOrigin(requirement.structural_origin, instantiator.var_map),
     };
@@ -3786,6 +3912,7 @@ fn copyContextRequirements(
             .scheme_value = declared.openRowValue(),
             .constraint = constraint,
             .deferred_generated_codec = false,
+            .validation_only = false,
             .carried_by_receiver = false,
             .structural_origin = .{
                 .receiver_var = sub.copy,
@@ -3833,12 +3960,14 @@ fn appendSharedContextRequirementPairs(
 /// Append the (scheme var -> fresh var) evidence substitutions contributed by
 /// copied explicit requirements to `scratch_evidence_pairs`: the receiver
 /// pair when the copy detached from the scheme receiver, and always the
-/// callable pair keyed by the scheme-side fn var.
+/// callable pair keyed by the scheme-side fn var. A validation-only
+/// requirement takes no evidence and contributes none.
 fn appendSchemeRequirementEvidencePairs(
     self: *Self,
     requirements: []const InstantiatedSchemeDispatchRequirement,
 ) std.mem.Allocator.Error!void {
     for (requirements) |requirement| {
+        if (requirement.validation_only) continue;
         const scheme_receiver = self.types.resolveVar(requirement.scheme_receiver_var).var_;
         const fresh_receiver = self.types.resolveVar(requirement.receiver_var).var_;
         if (scheme_receiver != fresh_receiver) {
@@ -3927,6 +4056,7 @@ fn registerInstantiatedSchemeRequirement(
         .{ .scheme_copy = self.instantiation_source_expr },
         requirement.structural_origin,
         requirement.deferred_generated_codec,
+        requirement.validation_only,
     );
 }
 
@@ -3954,7 +4084,7 @@ fn registerInstantiatedAttachedDispatch(
     // settle through the open-literal worklist (callers register the receiver
     // there), so the candidate index filters them.
     for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-        try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false);
+        try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false, false);
         if (instantiation_expr != null) {
             if (constraint.origin.literalKind() == null) {
                 try self.noteHoistDispatchDependency(receiver_var, constraint.fn_name, constraint.fn_var);
@@ -4001,6 +4131,19 @@ const LocalBindingRoot = struct {
         statement: CIR.Statement.Idx,
         expr: CIR.Expr.Idx,
     },
+};
+
+/// A reference to a local value from a function inside the value's own
+/// definition (`CIR.Diagnostic.recursive_value`).
+const SelfReference = struct {
+    /// The rejected reference.
+    expr: CIR.Expr.Idx,
+    ident: Ident.Idx,
+    /// The value's binder.
+    pattern: CIR.Pattern.Idx,
+    /// The definition, when it binds `pattern` alone. Null for a name that is
+    /// one part of a destructured definition.
+    definition: ?struct { expr: CIR.Expr.Idx, performs_effects: bool } = null,
 };
 
 const LocalDefProcessed = struct {
@@ -4320,9 +4463,18 @@ const HoistDeferredRoot = union(enum) {
     pattern_validation: HoistDeferredPatternValidation,
 };
 
+const RecursiveLocalLookup = struct {
+    function: CIR.Pattern.Idx,
+    expr: CIR.Expr.Idx,
+};
+
 const LocalProcedureOuterRef = struct {
     candidate: CIR.Pattern.Idx,
     referenced: CIR.Pattern.Idx,
+    /// `referenced` is a function around `candidate` whose type was still
+    /// being inferred, so the reference shares that type's variables instead
+    /// of instantiating them.
+    shares_type: bool = false,
 };
 
 /// A binding whose annotation introduced `rigid`, a context variable of the
@@ -5076,7 +5228,12 @@ const FinalCodecDispatchConstraint = struct {
     owner: DeferredDispatchObligationOwner,
 };
 
-const CodecConstraintPhase = enum { final, boundary };
+const CodecConstraintPhase = enum {
+    final,
+    boundary,
+    /// Each use of the definition validates its own copy, and nothing else can.
+    use,
+};
 
 /// A generated codec relation parked for validation: which phase validates
 /// it, and its record in `Check.final_codec_dispatch_constraints`.
@@ -5577,6 +5734,7 @@ fn initAssumePrepared(
             .constraint = constraint,
             .deferred_generated_codec = isGeneratedCodecMethod(cir, constraint.fn_name),
             .pristine_codec_is_scheme_only = serialized_requirement.requires_instantiation != 0,
+            .validation_only = serialized_requirement.validation_only != 0,
             .holds_unrooted_var = !isGeneratedCodecMethod(cir, constraint.fn_name),
             .failure_expr = .none,
             .structural_origin = .{
@@ -5861,8 +6019,13 @@ fn noteLocalLookupForLocalProcedures(self: *Self, pattern: CIR.Pattern.Idx) Allo
     if (self.patternIsTopLevel(pattern)) return;
     const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
     if (depth >= stack.len) return;
+    const in_own_body = stack[depth] == pattern and !self.predeclared_local_annotations.contains(pattern);
     for (stack[depth..]) |candidate| {
-        try self.local_procedure_outer_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
+        try self.local_procedure_outer_refs.append(self.gpa, .{
+            .candidate = candidate,
+            .referenced = pattern,
+            .shares_type = in_own_body and candidate != pattern,
+        });
     }
 }
 
@@ -5966,6 +6129,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
+    try self.markCandidatesNeedingEnclosingRequirements(&.{ self.local_procedure_outer_refs.items, dispatch_refs.items });
 
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
@@ -6020,19 +6184,143 @@ fn isRejectedLocalMethod(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
 fn appendLocalProcedureDispatchRefs(self: *Self, dispatch_refs: *std.ArrayListUnmanaged(LocalProcedureOuterRef)) Allocator.Error!void {
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        var frames: ?CandidateFrames = null;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
-            current = self.dispatchDerivationParent(fn_var);
-        }
-        const site = frames orelse continue;
-        const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
-        if (depth >= site.len) continue;
-        for (self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
-            try dispatch_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
+        const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
+        if (outer_candidates.len == 0) continue;
+        const in_own_body = try self.dispatchSharesLocalType(outer_candidates, pattern);
+        for (outer_candidates) |candidate| {
+            try dispatch_refs.append(self.gpa, .{
+                .candidate = candidate,
+                .referenced = pattern,
+                .shares_type = in_own_body and candidate != pattern,
+            });
         }
     }
+}
+
+/// The candidates enclosing the outermost site of a dispatch's lineage that
+/// are inside the scope `pattern` is bound in, outermost first.
+fn dispatchCandidatesInside(self: *const Self, constraint_fn_var: Var, pattern: CIR.Pattern.Idx) []const CIR.Pattern.Idx {
+    var frames: ?CandidateFrames = null;
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
+        current = self.dispatchDerivationParent(fn_var);
+    }
+    const site = frames orelse return &.{};
+    const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
+    if (depth >= site.len) return &.{};
+    return self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len];
+}
+
+/// Whether a dispatch that selects the local function `pattern` is in the
+/// function's own body and shares its type. A predeclared scheme is
+/// instantiated there instead.
+fn dispatchSharesLocalType(self: *Self, outer_candidates: []const CIR.Pattern.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    if (outer_candidates.len == 0 or outer_candidates[0] != pattern) return false;
+    const decl = (try self.localDeclForPattern(pattern)).?; // a dispatch selects only a declared method
+    const annotation = self.cir.store.statementFieldsIn(.source, decl, .s_decl).anno orelse return true;
+    return !self.predeclared_slots.contains(annotation);
+}
+
+/// Mark contextual each candidate that refers to a function around it whose
+/// scheme requires something the candidate's own type does not state. In
+///
+/// ```roc
+/// label = |n| {
+///     is_big = |m| m > 1.U64 and label(m - 1) == "small"
+///     if is_big(n) "big" else "small"
+/// }
+/// ```
+///
+/// `is_big : U64 -> Bool` compares text of the type each use of `label`
+/// chooses, which only `label`'s scheme states (design.md "Requirements Of A
+/// Recursive Group").
+fn markCandidatesNeedingEnclosingRequirements(self: *Self, ref_lists: []const []const LocalProcedureOuterRef) Allocator.Error!void {
+    var decided: std.AutoHashMapUnmanaged(LocalProcedureOuterRef, void) = .empty;
+    defer decided.deinit(self.gpa);
+    var required: std.ArrayListUnmanaged(Var) = .empty;
+    defer required.deinit(self.gpa);
+    var function: ?CIR.Pattern.Idx = null;
+    var has_explicit = false;
+    for (ref_lists) |refs| for (refs) |outer| {
+        if (!outer.shares_type) continue;
+        const candidate = self.local_procedure_candidates.getPtr(outer.candidate) orelse continue;
+        if (candidate.contextual) continue;
+        if ((try decided.getOrPut(self.gpa, outer)).found_existing) continue;
+        if (function != outer.referenced) {
+            function = outer.referenced;
+            required.clearRetainingCapacity();
+            has_explicit = self.finishedSchemeSuppliesRelation(outer.referenced);
+            try self.appendConstrainedVars(ModuleEnv.varFrom(outer.referenced), &required);
+        }
+        if (has_explicit) {
+            candidate.contextual = true;
+            continue;
+        }
+        if (required.items.len == 0) continue;
+        var interface = self.reach_marks.acquire();
+        defer self.reach_marks.release(&interface);
+        try self.collectReachableVars(ModuleEnv.varFrom(outer.candidate), &interface);
+        for (required.items) |var_| {
+            if (interface.contains(var_)) continue;
+            candidate.contextual = true;
+            break;
+        }
+    };
+}
+
+/// Append the undetermined variables with constraints that `var_` reaches.
+fn appendConstrainedVars(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectReachableVars(var_, &reached);
+    var iter = reached.constKeyIterator();
+    while (iter.next()) |reached_var| {
+        const resolved = self.types.resolveVar(reached_var);
+        const constraints = switch (resolved.desc.content) {
+            .flex => |flex| flex.constraints,
+            .rigid => |rigid| rigid.constraints,
+            .alias, .structure, .field_presence, .err => continue,
+        };
+        if (constraints.len() != 0) try out.append(self.gpa, resolved.var_);
+    }
+}
+
+/// Whether each use of the function bound to `pattern` supplies a relation its
+/// finished scheme states apart from its type, such as a structural codec's. A
+/// use only validates a validation-only relation.
+fn finishedSchemeSuppliesRelation(self: *const Self, pattern: CIR.Pattern.Idx) bool {
+    for (self.cir.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
+        if (requirement.validation_only == 0) return true;
+    }
+    return false;
+}
+
+/// Whether each use of the function bound to `pattern`, whose scheme is
+/// finished, supplies something its definition requires. A reference that
+/// shares the scheme's type passes that on, so nothing that evaluates the
+/// reference is closed.
+fn finishedSchemeTakesRequirements(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    return self.finishedSchemeSuppliesRelation(pattern) or try self.reachesConstrainedVar(ModuleEnv.varFrom(pattern));
+}
+
+/// `finishedSchemeTakesRequirements` for the scheme rooted at `root_var` while
+/// its module is being checked.
+fn schemeTakesRequirements(self: *Self, root_var: Var) Allocator.Error!bool {
+    if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| {
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (requirement.isPublishedWithScheme() and !requirement.validation_only) return true;
+        }
+    }
+    return self.reachesConstrainedVar(root_var);
+}
+
+/// Whether `var_` reaches an undetermined variable with constraints.
+fn reachesConstrainedVar(self: *Self, var_: Var) Allocator.Error!bool {
+    var constrained: std.ArrayListUnmanaged(Var) = .empty;
+    defer constrained.deinit(self.gpa);
+    try self.appendConstrainedVars(var_, &constrained);
+    return constrained.items.len != 0;
 }
 
 /// The local type context depth of a type with no variable but platform
@@ -7129,10 +7417,27 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
+        if (self.promoted_local_procedure_patterns.contains(pattern)) {
+            const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
+            if (!try self.dispatchSharesLocalType(outer_candidates, pattern)) continue;
+            if (!try self.finishedSchemeTakesRequirements(pattern)) continue;
+        }
         try self.markContextualDispatch(instantiation.constraint_fn_var);
     }
+    {
+        // The lookups of one function are mostly adjacent.
+        var function: ?CIR.Pattern.Idx = null;
+        var takes_requirements = false;
+        for (self.recursive_local_lookups.items) |lookup| {
+            if (function != lookup.function) {
+                function = lookup.function;
+                takes_requirements = try self.finishedSchemeTakesRequirements(lookup.function);
+            }
+            if (takes_requirements) try self.contextual_dispatch_exprs.put(self.gpa, lookup.expr, {});
+        }
+    }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        if (requirement.validation_only != 0) continue;
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
     for (self.scheme_supplied_references.items) |use| switch (use) {
@@ -7184,15 +7489,17 @@ fn dispatchDerivationParent(self: *const Self, fn_var: Var) ?Var {
 }
 
 /// The dispatch at the start of this constraint callable's derivation lineage:
-/// the one the program or an instantiated requirement states.
+/// the one the program or an instantiated requirement states. Everything
+/// derived from one root is evaluated by it and fails at its site.
 fn dispatchDerivationRoot(self: *const Self, fn_var: Var) Var {
-    var root = fn_var;
+    var current = fn_var;
     var guard = types_mod.debug.IterationGuard.init("dispatchDerivationRoot");
-    while (self.dispatchDerivationParent(root)) |parent| {
+    while (true) {
         guard.tick();
-        root = parent;
+        // A relation whose components are derived recorded its root then.
+        if (self.component_derived_relation_set.get(current)) |derived| return derived.root;
+        current = self.dispatchDerivationParent(current) orelse return current;
     }
-    return root;
 }
 
 /// Whether `fn_var` is a requirement `copyContextRequirements` copied, or
@@ -7483,6 +7790,89 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
         try self.markErroneousValueExpr(method.expr);
         try self.markErroneousValuePattern(pattern);
     }
+}
+
+/// Report each local value a function inside its own definition refers to,
+/// once per name, at the first reference. A function defined that way is
+/// invalid recursion, which a plain lambda fixes; any other value would hold a
+/// reference to itself.
+fn reportSelfReferences(self: *Self) Allocator.Error!void {
+    if (self.self_references.items.len == 0) return;
+    const SourceOrder = struct {
+        fn lessThan(store: *const CIR.NodeStore, a: SelfReference, b: SelfReference) bool {
+            return store.getExprRegion(a.expr).start.offset < store.getExprRegion(b.expr).start.offset;
+        }
+    };
+    std.mem.sort(SelfReference, self.self_references.items, &self.cir.store, SourceOrder.lessThan);
+
+    var reported: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
+    defer reported.deinit(self.gpa);
+    var scope: LexicalScope = .{};
+    defer scope.deinit(self.gpa);
+    for (self.self_references.items) |reference| {
+        if ((try reported.getOrPut(self.gpa, reference.pattern)).found_existing) continue;
+        const region = self.cir.store.getExprRegion(reference.expr);
+        const arity = self.callableArity(ModuleEnv.varFrom(reference.pattern)) orelse {
+            _ = try self.problems.appendProblem(.{ .recursive_value = .{ .ident = reference.ident, .region = region } });
+            continue;
+        };
+        var called = false;
+        var wrapping: ?problem.InvalidRecursion.Wrapping = null;
+        if (reference.definition) |definition| {
+            try self.collectLexicalScope(definition.expr, &scope);
+            called = self.scopeCalls(&scope, reference.expr);
+            if (!definition.performs_effects and !try self.scopeReturnsFromOutside(&scope)) wrapping = .{
+                .name = self.cir.store.getPatternRegion(reference.pattern),
+                .definition = self.cir.store.getExprRegion(definition.expr),
+                .arity = arity,
+                .parenthesize = !self.isCallOfName(definition.expr),
+            };
+        }
+        _ = try self.problems.appendProblem(.{ .invalid_recursion = .{
+            .ident = reference.ident,
+            .region = region,
+            .called = called,
+            .wrapping = wrapping,
+        } });
+    }
+}
+
+/// Whether an expression in `scope` calls `callee`.
+fn scopeCalls(self: *const Self, scope: *const LexicalScope, callee: CIR.Expr.Idx) bool {
+    for (scope.order.items) |expr| {
+        const call = self.cir.store.exprAs(expr, .e_call) orelse continue;
+        if (call.func == callee) return true;
+    }
+    return false;
+}
+
+/// Whether evaluating `scope` can return from a function around it.
+fn scopeReturnsFromOutside(self: *const Self, scope: *const LexicalScope) Allocator.Error!bool {
+    const store = &self.cir.store;
+    // The scope lists a lambda before anything in its body.
+    var lambdas: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty;
+    defer lambdas.deinit(self.gpa);
+    for (scope.order.items) |expr| {
+        if (self.exprNodeTag(expr) == .expr_lambda) {
+            try lambdas.put(self.gpa, expr, {});
+        } else if (store.exprAs(expr, .e_return)) |ret| {
+            if (!lambdas.contains(ret.lambda)) return true;
+        } else if (store.exprAs(expr, .e_block)) |block| {
+            for (store.sliceStatements(block.stmts)) |stmt_idx| {
+                const ret = store.statementAs(stmt_idx, .s_return) orelse continue;
+                if (!lambdas.contains(ret.lambda)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `expr` is written as a name applied to arguments, `f(x)`.
+fn isCallOfName(self: *const Self, expr: CIR.Expr.Idx) bool {
+    const call = self.cir.store.exprAs(expr, .e_call) orelse return false;
+    const callee_kind = self.cir.store.exprKind(call.func);
+    if (callee_kind != .e_lookup_local and callee_kind != .e_lookup_external) return false;
+    return self.cir.store.getExprRegion(call.func).start.offset == self.cir.store.getExprRegion(expr).start.offset;
 }
 
 /// Debug-only invariant check: every value of an enclosing function body that
@@ -10068,7 +10458,8 @@ fn unifyEnv(self: *Self) unifier.Env {
         .unify_scratch = &self.unify_scratch,
         .occurs_scratch = &self.occurs_scratch,
         .context_variable_probe = .{ .ctx = self, .contextVariable = probeContextVariable },
-        .deferred_callables = .{ .ctx = self, .link = linkDeferredCallableHook, .link_all = linkAllDeferredCallablesHook },
+        .deferred_callables = .{ .ctx = self, .link = linkDeferredCallableHook },
+        .error_snapshots = .{ .ctx = self, .snapshot = snapshotVarForErrorHook },
     };
 }
 
@@ -10086,6 +10477,14 @@ fn runUnifyWithDispatchOwner(self: *Self, a: Var, b: Var, env: *Env, opts: *cons
     const saved_fresh_region_var = self.unify_fresh_region_var;
     self.unify_fresh_region_var = b;
     defer self.unify_fresh_region_var = saved_fresh_region_var;
+    if (self.derived_needs) |run| {
+        var run_opts = opts.*;
+        run_opts.on_mismatch = .write_no_report;
+        const result = try unifier.unify(&unify_env, a, b, &run_opts, .return_row);
+        if (result == .mismatch) run.unavailable = true;
+        try self.finishUnify(result, b, env, owner);
+        return result;
+    }
     // A row repeating a label whose occurrences do not relate conflicts on
     // its own, whatever it is related to: normalizing it reports that
     // conflict once (design.md "Row Union Normalization"), and the operands
@@ -10146,7 +10545,7 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
 
 /// `runUnify` for a relation whose operands an earlier relation has often
 /// merged already. Operands in one class are related: the unifier would
-/// compress both paths, as here, and find the pair related before writing
+/// resolve both, as here, and find the pair related before writing
 /// anything, leaving its scratch reset and nothing for the checker to adopt.
 /// Only a constructor-backing root relation can still reject such a pair.
 /// Looking for the shared class costs every other pair two more root lookups
@@ -10154,8 +10553,8 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
 fn runUnifyOftenRelated(self: *Self, a: Var, b: Var, env: *Env, opts: *const unifier.Options) Allocator.Error!unifier.Result {
     if (opts.root_relation == .ordinary and self.types.resolveDescIdx(a) == self.types.resolveDescIdx(b)) {
         if (opts.on_mismatch == .poison_to_err) self.types.assertNoProbeOpen();
-        _ = self.types.resolveVarWordAndCompressPath(a);
-        _ = self.types.resolveVarWordAndCompressPath(b);
+        _ = self.types.unifierResolveVarWord(a);
+        _ = self.types.unifierResolveVarWord(b);
         self.unify_scratch.reset();
         self.debugAssertArraysInSync();
         return .unified;
@@ -10459,7 +10858,8 @@ fn appendTypeMismatch(
 
 /// A method's type that does not match a dispatch obligation is reported as
 /// the method conflict when relating two requirements of one method deferred
-/// the obligation (`relateSameMethodRequirements`), and at the use when the
+/// the obligation (`relateSameMethodRequirements`), at the comparison or hash
+/// when the obligation is one of its components', and at the use when the
 /// obligation is a copy a use made out of another definition's type. Only
 /// failures ask.
 fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Allocator.Error!void {
@@ -10469,6 +10869,12 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     if (self.merged_method_obligations.get(requirement_fn_var)) |merged| {
         self.problems.problems.items[@backingInt(problem_idx)] = try self.methodConflictProblem(merged.conflict, merged.first_fn_var, merged.use_var, requirement_fn_var);
         return;
+    }
+    // A component's own variable is where its type was written, which names no
+    // comparison; the obligation's owner is the comparison that needs it.
+    if (self.derivesFromComponent(requirement_fn_var)) {
+        self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.source_region =
+            self.constraintOwnerRegion(ctx.method_type.owner_expr);
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
@@ -11155,17 +11561,17 @@ test "settled walk finds a cycle through structure and none through a method req
     }
 }
 
-test "a default-decided class merged into a frozen class renders its pre-default type" {
-    // A recorded variable can merge into a frozen class a replay shares. The
-    // diagnostic's view of its pre-default type is of that whole class, and
-    // rendering it leaves the frozen class as it was.
+test "a class a default reached renders its pre-default type inside a frozen class" {
+    // A variable a default's method signatures reach can merge into a frozen
+    // class a replay shares. The diagnostic's view of its pre-default type is
+    // of that whole class, and rendering it leaves the frozen class as it was.
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("FrozenPreDefault", "1.U64");
     defer test_env.deinit();
     const checker = &test_env.checker;
     const store = checker.types;
     const defaulted = try store.fresh();
-    try checker.recordDefaultDecidedVar(defaulted, .chosen);
+    try checker.recordDefaultDecidedVar(defaulted, .reached);
     try store.setVarContent(defaulted, .{ .structure = .empty_record });
 
     const ground = try store.freshFromContent(.{ .structure = .empty_record });
@@ -11850,7 +12256,14 @@ fn validateSettledNominalBackings(
                     // A conflict another settled row already reported, as the
                     // row a constructor opened from this same application,
                     // is reported once.
-                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) {
+                    const written: NominalRowConflict = .{
+                        .decl = decl_idx,
+                        .label = conflict.name,
+                        .argument = self.getRegionAt(conflict.inner.part_var),
+                    };
+                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_) and
+                        !(try self.reported_nominal_conflicts.getOrPut(self.gpa, written)).found_existing)
+                    {
                         try self.reportRowUnionConflict(row, conflict, entry.origin, env);
                     }
                 } else continue;
@@ -12063,6 +12476,14 @@ fn nominalBackingExtension(
     return range;
 }
 
+/// A label a declaration's backing and the argument written at `argument` both
+/// give one row.
+const NominalRowConflict = struct {
+    decl: types_mod.NominalDecl.Idx,
+    label: Ident.Idx,
+    argument: Region,
+};
+
 /// Two occurrences of one label along a row's extension chain that cannot be
 /// the same field or tag.
 const RowLabelConflict = struct {
@@ -12083,17 +12504,7 @@ const RowLabelOccurrence = struct {
     },
 };
 
-/// design.md "Row Union Normalization". A label repeated along the extension
-/// chain from `row` names one field or tag. Relate every repeated occurrence
-/// to the next one out, then rewrite each row part holding an outer copy to
-/// omit it. Inner parts can be shared by other types (a callback's own error
-/// row, for example) and keep their labels; omitting an outer copy preserves
-/// the row's meaning. Occurrences whose relation fails, or would make an
-/// acyclic row anonymously recursive, conflict. Relations can bind other
-/// tails and expose further repeats, so the chain is rescanned until none
-/// remain; each pass removes at least one label. The repeated pairs of a pass
-/// relate together or not at all, so a conflicting pair is returned for the
-/// caller to report with nothing related.
+/// Storage `normalizeRowUnion` scans a row's extension chain with.
 const RowUnionScratch = struct {
     parts: std.ArrayListUnmanaged(Var) = .empty,
     part_labels: std.ArrayListUnmanaged(Content) = .empty,
@@ -12128,6 +12539,20 @@ const RowUnionScratch = struct {
     }
 };
 
+/// design.md "Row Union Normalization". A record row names each field once, so
+/// a field repeated along the extension chain from `row` conflicts, and
+/// nothing is related or rewritten.
+///
+/// A tag repeated along the chain names one tag. Relate every repeated
+/// occurrence to the next one out, then rewrite each row part holding an outer
+/// copy to omit it. Inner parts can be shared by other types (a callback's own
+/// error row, for example) and keep their labels; omitting an outer copy
+/// preserves the row's meaning. Occurrences whose relation fails, or would
+/// make an acyclic row anonymously recursive, conflict. Relations can bind
+/// other tails and expose further repeats, so the chain is rescanned until
+/// none remain; each pass removes at least one label. The repeated pairs of a
+/// pass relate together or not at all, so a conflicting pair is returned for
+/// the caller to report with nothing related.
 fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabelConflict {
     std.debug.assert(self.probe_depth == 0 and !self.types.probeOpen());
     var scratch = self.row_union_scratch;
@@ -12199,6 +12624,7 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
             try pairs.append(self.gpa, .{ .name = label.name, .outer = outer.value, .inner = label.occurrence });
         }
         if (pairs.items.len == 0) return null;
+        if (row_kind.? == .fields) return pairs.items[0];
 
         // Pairs relate in order. The first whose relation fails, or makes an
         // acyclic row anonymously recursive, is the row's conflict. The whole
@@ -12221,7 +12647,6 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
         // Pairs run outermost first, so an occurrence's own clearing is known
         // before the next one in reads it.
         for (pairs.items) |pair| {
-            if (pair.inner.payload != .tag) continue;
             const outer_pattern_only = self.rowLabelPatternOnly(pair.outer) and !isListedRowLabel(unmarked.items, pair.outer.part, pair.outer.index);
             if (!outer_pattern_only and self.rowLabelPatternOnly(pair.inner)) try unmarked.append(self.gpa, pair.inner);
         }
@@ -12249,61 +12674,26 @@ fn firstRowLabelConflict(self: *Self, row: Var, pairs: []const RowLabelConflict)
 }
 
 fn probeRepeatedRowLabel(self: *Self, probe: *Probe, outer: RowLabelOccurrence, inner: RowLabelOccurrence) Allocator.Error!bool {
-    switch (outer.payload) {
-        .tag => |outer_args| {
-            const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
-            for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
-            }
-        },
-        .field => |outer_presence| {
-            const outer_value, const outer_kind = rowFieldAxes(outer_presence);
-            const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!(try self.probeRelate(probe, outer_value, inner_value, .{})).isEstablished()) return false;
-            if (outer_kind != null or inner_kind != null) {
-                const outer_kind_var = outer_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                const inner_kind_var = inner_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                if (!(try self.probeRelate(probe, outer_kind_var, inner_kind_var, .{})).isEstablished()) return false;
-            }
-        },
+    const outer_args = outer.payload.tag;
+    const inner_args = inner.payload.tag;
+    if (outer_args.len() != inner_args.len()) return false;
+    for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
+        if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
     }
     return true;
 }
 
-/// A field's value type and, unless it is required, its kind variable.
-fn rowFieldAxes(presence: types_mod.RecordField.Presence) struct { Var, ?Var } {
-    return switch (presence.decode()) {
-        .required => |value| .{ value, null },
-        .unknown => |unknown| .{ unknown.var_, unknown.presence },
-    };
-}
-
-/// Relate a repeated label occurrence to the one outside it, exactly: tag
-/// payloads are equal, and a field's value types and kinds are equal.
-/// `firstRowLabelConflict` has already probed the pair, so this relation
-/// succeeds.
+/// Relate a repeated tag occurrence to the one outside it, exactly: their
+/// payloads are equal. `firstRowLabelConflict` has already probed the pair, so
+/// this relation succeeds.
 fn relateRepeatedRowLabel(self: *Self, outer: RowLabelOccurrence, inner: RowLabelOccurrence, env: *Env) Allocator.Error!bool {
-    switch (outer.payload) {
-        .tag => |outer_args| {
-            const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
-            for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!try self.relateRepeatedRowLabelAxis(outer_arg, inner_arg, env)) return false;
-            }
-            return true;
-        },
-        .field => |outer_presence| {
-            const outer_value, const outer_kind = rowFieldAxes(outer_presence);
-            const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!try self.relateRepeatedRowLabelAxis(outer_value, inner_value, env)) return false;
-            if (outer_kind == null and inner_kind == null) return true;
-            const region = self.getRegionAt(outer_value);
-            const outer_kind_var = outer_kind orelse try self.freshFromContent(.{ .field_presence = .required }, env, region);
-            const inner_kind_var = inner_kind orelse try self.freshFromContent(.{ .field_presence = .required }, env, region);
-            return try self.relateRepeatedRowLabelAxis(outer_kind_var, inner_kind_var, env);
-        },
+    const outer_args = outer.payload.tag;
+    const inner_args = inner.payload.tag;
+    if (outer_args.len() != inner_args.len()) return false;
+    for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
+        if (!try self.relateRepeatedRowLabelAxis(outer_arg, inner_arg, env)) return false;
     }
+    return true;
 }
 
 /// One axis of `relateRepeatedRowLabel`.
@@ -12347,19 +12737,7 @@ fn omitRowLabels(self: *Self, part_var: Var, part: u32, omitted: []const RowLabe
             const range = try self.types.appendTags(kept.items);
             try self.types.setVarContent(resolved.var_, .{ .structure = .{ .tag_union = .{ .tags = range, .ext = tag_union.ext } } });
         },
-        .record => |record| {
-            const fields = self.types.getRecordFieldsSlice(record.fields);
-            if (omitted_count == fields.len) return self.redirectEmptiedRowPart(resolved.var_, record.ext);
-            var kept: std.ArrayListUnmanaged(types_mod.RecordField) = .empty;
-            defer kept.deinit(self.gpa);
-            for (fields.items(.name), fields.items(.presence), 0..) |name, presence, index| {
-                if (isListedRowLabel(omitted, part, index)) continue;
-                try kept.append(self.gpa, .{ .name = name, .presence = presence });
-            }
-            const range = try self.types.appendRecordFields(kept.items);
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .record = .{ .fields = range, .ext = record.ext } } });
-        },
-        .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // the row scan collects only tag-union and record parts and rescans if any part's content changed
+        .record, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // only a tag row's labels are omitted, and the row is scanned again if any part's content changed
     }
 }
 
@@ -12425,8 +12803,21 @@ fn normalizeReportedDuplicateRow(self: *Self, value: ?Var, env: *Env) Allocator.
 }
 
 /// Normalize `row` during inference. Conflicting occurrences are reported at
-/// `value`, when known, and the row becomes `err`.
+/// `value`, when known, and the row becomes `err`. A relation names a nominal
+/// application as its row when the backing it opened for the application holds
+/// the conflict (`Scratch.repeatedLabelRow`), and the application becomes `err`.
 fn normalizeRowUnionOrReport(self: *Self, row: Var, value: ?Var, env: *Env) Allocator.Error!void {
+    if (self.types.resolveThroughAliases(row).desc.content.unwrapNominalType() != null) {
+        const already_reported: collections.DenseMapUnmanaged(Var, void) = .empty;
+        var invalid: std.ArrayListUnmanaged(Var) = .empty;
+        defer invalid.deinit(self.gpa);
+        const application = self.types.resolveThroughAliases(row).var_;
+        try self.validateSettledNominalBackings(env, &.{.{ .application = application, .origin = value orelse application }}, &already_reported, &invalid);
+        // The opening the relation made and this one have the same rows.
+        std.debug.assert(invalid.items.len != 0);
+        for (invalid.items) |var_| try self.types.setVarContent(var_, .err);
+        return;
+    }
     if (try self.normalizeRowUnion(row, env)) |conflict| {
         try self.reportRowUnionConflict(row, conflict, value, env);
         try self.types.setVarContent(row, .err);
@@ -13159,7 +13550,7 @@ fn schemeUseInstantiatesDefinition(record: ModuleEnv.SchemeUseRecord) bool {
     const slot: ModuleEnv.SchemeUseRecord.Slot = @fromBackingInt(@intCast(record.slot_kind));
     return switch (slot) {
         .value_use, .nested_function_use, .dispatch_target => true,
-        .shared_value_use, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => false,
+        .shared_value_use, .recursive_dispatch_target, .recursive_reference, .where_method_use, .platform_requirement => false,
     };
 }
 
@@ -13191,7 +13582,7 @@ fn schemeUseExpr(self: *const Self, record_index: u32) CIR.Expr.Idx {
                     if (varListContains(owned, fn_var) or varListContains(linked, fn_var)) break use.record;
                 } else base.invariant("type checker invariant violated: a dispatch target's requirement belongs to no expression of this module", .{});
             },
-            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use => base.invariant("type checker invariant violated: a scheme use that instantiates no definition was asked for its expression", .{}),
+            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .where_method_use => base.invariant("type checker invariant violated: a scheme use that instantiates no definition was asked for its expression", .{}),
         }
     }
 }
@@ -16459,7 +16850,11 @@ fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) All
 }
 
 fn schemeHasEvidenceParams(self: *Self, root: Var) std.mem.Allocator.Error!bool {
-    if (self.schemeHasExplicitRequirements(root)) return true;
+    if (self.typeSchemeIndexForRoot(root)) |scheme_idx| {
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (!requirement.validation_only) return true;
+        }
+    }
     const params = &self.scratch_evidence_probe_params;
     params.clearRetainingCapacity();
     try dispatch_evidence.enumerateEvidenceParams(self.gpa, self.types, root, &self.scratch_evidence_probe, params);
@@ -16479,31 +16874,6 @@ fn recordSharedSchemeUse(
     scheme_root: Var,
 ) std.mem.Allocator.Error!void {
     try self.cir.recordSchemeUse(node_idx, slot, slot_data, scheme_root, &.{});
-}
-
-/// Add or remove every binder of a local value declaration's pattern in
-/// `local_value_processing_ptrns`.
-fn setLocalValueBindersProcessing(self: *Self, pattern: CIR.Pattern.Idx, processing: bool) std.mem.Allocator.Error!void {
-    if (self.cir.store.patternKind(pattern) == .assign) {
-        if (processing) {
-            try self.local_value_processing_ptrns.put(self.gpa, pattern, {});
-        } else {
-            _ = self.local_value_processing_ptrns.remove(pattern);
-        }
-        return;
-    }
-    var binders: std.ArrayList(CIR.Pattern.Idx) = .empty;
-    defer binders.deinit(self.gpa);
-    var scratch: std.ArrayList(CIR.Pattern.Idx) = .empty;
-    defer scratch.deinit(self.gpa);
-    try DependencyGraph.appendPatternBinders(self.cir, pattern, &binders, &scratch, self.gpa);
-    for (binders.items) |binder| {
-        if (processing) {
-            try self.local_value_processing_ptrns.put(self.gpa, binder, {});
-        } else {
-            _ = self.local_value_processing_ptrns.remove(binder);
-        }
-    }
 }
 
 fn recordRecursiveReference(self: *Self, node_idx: u32, scheme_root: Var) std.mem.Allocator.Error!void {
@@ -16632,6 +17002,12 @@ fn freshStr(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
 fn freshU64(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
     // Use the copied U64 type from the type store (set by copyBuiltinTypes)
     return try self.freshBuiltinTypeInstance(self.u64_var, env, new_region);
+}
+
+/// Create a Hasher var
+fn freshHasher(self: *Self, env: *Env, new_region: Region) Allocator.Error!Var {
+    // Use the copied Hasher type from the type store (set by copyBuiltinTypes)
+    return try self.freshBuiltinTypeInstance(self.hasher_var, env, new_region);
 }
 
 /// An instance of a builtin type `copyBuiltinTypes` set up. Each is a
@@ -18224,6 +18600,16 @@ fn copyBuiltinTypes(self: *Self) Allocator.Error!void {
         };
         break :blk indices.u64_type;
     };
+    const hasher_stmt_idx = if (checking_builtin_directly)
+        self.findLocalTypeDeclByName(self.cir.idents.builtin_hasher) orelse {
+            base.invariant("type checker invariant violated: local Builtin.Hasher declaration not found while checking Builtin", .{});
+        }
+    else blk: {
+        const indices = self.builtin_ctx.builtin_indices orelse {
+            base.invariant("type checker invariant violated: builtin indices missing while copying Builtin.Hasher", .{});
+        };
+        break :blk indices.hasher_type;
+    };
 
     if (!checking_builtin_directly and self.builtin_ctx.builtin_module != null) {
         const builtin_env = self.builtin_ctx.builtin_module.?;
@@ -18238,12 +18624,17 @@ fn copyBuiltinTypes(self: *Self) Allocator.Error!void {
         // Copy U64 type from Builtin module using the direct reference
         const u64_type_var = ModuleEnv.varFrom(u64_stmt_idx);
         self.u64_var = try self.copyVar(u64_type_var, builtin_env, Region.zero());
+
+        // Copy Hasher type from Builtin module using the direct reference
+        const hasher_type_var = ModuleEnv.varFrom(hasher_stmt_idx);
+        self.hasher_var = try self.copyVar(hasher_type_var, builtin_env, Region.zero());
     } else {
         // If Builtin module reference is null, use the statement from the current module
         // This happens when compiling the Builtin module itself
         self.bool_var = ModuleEnv.varFrom(bool_stmt_idx);
         self.str_var = ModuleEnv.varFrom(str_stmt_idx);
         self.u64_var = ModuleEnv.varFrom(u64_stmt_idx);
+        self.hasher_var = ModuleEnv.varFrom(hasher_stmt_idx);
     }
 
     // Try type is accessed via external references, no need to copy it here
@@ -18443,6 +18834,7 @@ const SpeculationSite = enum {
     discarded_var_update,
     row_label_conflict,
     dispatch_replay_check,
+    derived_method_needs,
 };
 
 /// Per probe site, its discarded probes (index 0) and kept probes (index 1).
@@ -18854,6 +19246,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
     try self.recheckNominalConstructorBackings(env);
     try self.rejectEscapingLocalTypes();
     try self.rejectPolymorphicRecursion();
+    try self.reportSelfReferences();
     try self.identifyReplacedTemplates(env);
     try self.reportPatternOnlyMatchTags();
 
@@ -18954,6 +19347,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.withdrawUnavailableConditionWarnings();
     try self.withdrawSupersededLiteralDefaultWarnings();
     self.decidePendingStrMethodHints();
+    try self.recordDerivedMethodNeeds(env);
 
     try self.publishCallableCheckingFacts();
     try self.recordErroneousNodes();
@@ -18976,6 +19370,488 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
 
     self.debugAssertNominalDeclTableComplete();
     self.debugAssertFramesBalanced();
+}
+
+/// One derivation of a compiler-derived method at its owner's own type
+/// parameters (design.md "Derived Method Needs"). The variables a caller
+/// chooses are left open: where the derivation reaches one, it requires the
+/// method of it instead of deciding, and what it required is what the method
+/// needs from its callers.
+const DerivedNeedsRun = struct {
+    /// The variables a caller chooses: the owner's formals and, for a codec,
+    /// its encoding, state and error.
+    parameters: std.ArrayListUnmanaged(Var) = .empty,
+    /// One variable of each class the derivation leaves open.
+    open: std.ArrayListUnmanaged(Var) = .empty,
+    /// Needs that are not a constraint on an open variable.
+    needs: std.ArrayListUnmanaged(Need) = .empty,
+    /// Some relation of the derivation failed, so no caller can satisfy it.
+    unavailable: bool = false,
+    /// Whether a round has derived the method.
+    derived: bool = false,
+    /// Where the last round's `instantiation_dispatchers` begin.
+    dispatchers_start: usize = 0,
+
+    const Need = struct {
+        kind: ModuleEnv.DerivedMethodNeed.Kind,
+        subject: Var,
+        method: Ident.Idx = .NONE,
+        callable: ?Var = null,
+    };
+
+    fn deinit(self: *DerivedNeedsRun, gpa: Allocator) void {
+        self.parameters.deinit(gpa);
+        self.open.deinit(gpa);
+        self.needs.deinit(gpa);
+    }
+
+    fn reset(self: *DerivedNeedsRun) void {
+        self.parameters.clearRetainingCapacity();
+        self.open.clearRetainingCapacity();
+        self.needs.clearRetainingCapacity();
+        self.unavailable = false;
+        self.derived = false;
+        self.dispatchers_start = 0;
+    }
+
+    /// The format must have `method`, at the type the codec protocol gives it.
+    fn needFormatMethod(self: *DerivedNeedsRun, gpa: Allocator, encoding_var: Var, method: Ident.Idx) Allocator.Error!void {
+        for (self.needs.items) |need| {
+            if (need.kind == .format and need.method.eql(method)) return;
+        }
+        try self.needs.append(gpa, .{ .kind = .format, .subject = encoding_var, .method = method });
+    }
+
+    /// The dict key `key_var` must have the codec a dict calls for its keys.
+    fn needDictKeyCodec(self: *DerivedNeedsRun, gpa: Allocator, key_var: Var, method: Ident.Idx, callable: Var) Allocator.Error!void {
+        try self.needs.append(gpa, .{ .kind = .dict_key, .subject = key_var, .method = method, .callable = callable });
+    }
+};
+
+/// The derivation in progress that leaves `var_` open, or null when `var_` is
+/// not a variable it does.
+fn openDerivationNeeds(self: *Self, var_: Var) ?*DerivedNeedsRun {
+    const run = self.derived_needs orelse return null;
+    const resolved = self.types.resolveThroughAliases(var_);
+    if (resolved.desc.content != .flex) return null;
+    for (run.open.items) |open| {
+        if (self.types.variableHasRoot(open, resolved.var_)) return run;
+    }
+    return null;
+}
+
+/// While a derivation's needs are being found, a failure means only that no
+/// caller can satisfy the derivation: there is no source expression at fault,
+/// so nothing is reported or rejected. Returns whether that is the case.
+fn failsDerivedNeeds(self: *Self) bool {
+    const run = self.derived_needs orelse return false;
+    run.unavailable = true;
+    return true;
+}
+
+/// What one derived method needs, with its types in the scratch store
+/// `recordDerivedMethodNeeds` keeps them in.
+const FoundDerivedNeeds = struct {
+    def_idx: CIR.Def.Idx,
+    /// Null when no caller can satisfy the derivation.
+    available: ?struct { root: Var, parameters_len: u32, needs_start: u32, needs_len: u32 },
+};
+
+/// Publish what each compiler-derived method of a top-level type needs from
+/// its callers, in a module that records it (design.md "Derived Method
+/// Needs"). Every type is settled, so each derivation runs in a probe that is
+/// always discarded; the types it found are kept in a store of their own until
+/// the last probe has ended.
+fn recordDerivedMethodNeeds(self: *Self, env: *Env) Allocator.Error!void {
+    switch (self.cir.derived_needs_recording) {
+        .unrecorded => return,
+        .recorded => {},
+    }
+
+    var scratch: ?types_mod.Store = null;
+    defer if (scratch) |*store| store.deinit();
+    var run: DerivedNeedsRun = .{};
+    defer run.deinit(self.gpa);
+    var found: std.ArrayListUnmanaged(FoundDerivedNeeds) = .empty;
+    defer found.deinit(self.gpa);
+    var needs: std.ArrayListUnmanaged(ModuleEnv.DerivedMethodNeed) = .empty;
+    defer needs.deinit(self.gpa);
+
+    try self.claimRecordedProblems();
+    for (0..self.cir.store.sliceDefs(self.cir.all_defs).len) |index| {
+        const def_idx = self.cir.store.sliceDefs(self.cir.all_defs)[index];
+        const expr_idx = self.cir.store.getDef(def_idx).expr;
+        if (self.cir.store.exprKind(expr_idx) != .e_derived_method) continue;
+        const derived = self.cir.store.exprView(expr_idx).e_derived_method.decode();
+        if (scratch == null) scratch = try types_mod.Store.init(self.gpa);
+        run.reset();
+        try found.append(self.gpa, .{
+            .def_idx = def_idx,
+            .available = try self.findDerivedMethodNeeds(&run, derived.kind, derived.owner, &scratch.?, &needs, env),
+        });
+    }
+    if (found.items.len == 0) return;
+
+    const first_new_var: usize = @intCast(self.types.len());
+    self.var_map.clearRetainingCapacity();
+    for (found.items) |entry| {
+        const available = entry.available orelse {
+            try self.cir.recordDerivedMethodNeeds(entry.def_idx, false, ModuleEnv.varFrom(entry.def_idx), 0, &.{});
+            continue;
+        };
+        const root = try copy_import.copyVar(
+            &scratch.?,
+            self.types,
+            available.root,
+            &self.var_map,
+            null,
+            null,
+            .of(self.cir),
+            .of(self.cir),
+            self.gpa,
+            .quantify,
+        );
+        try self.cir.recordDerivedMethodNeeds(
+            entry.def_idx,
+            true,
+            root,
+            available.parameters_len,
+            needs.items[available.needs_start..][0..available.needs_len],
+        );
+    }
+    try self.postProcessCopiedVars(first_new_var, Region.zero());
+}
+
+/// Derive one method at its owner's own parameters and copy the types it needs
+/// into `scratch`, appending its needs to `needs`.
+fn findDerivedMethodNeeds(
+    self: *Self,
+    run: *DerivedNeedsRun,
+    kind: CIR.DerivedMethodKind,
+    owner_decl: CIR.Statement.Idx,
+    scratch: *types_mod.Store,
+    needs: *std.ArrayListUnmanaged(ModuleEnv.DerivedMethodNeed),
+    env: *Env,
+) Allocator.Error!@FieldType(FoundDerivedNeeds, "available") {
+    const problems_before = self.problems.len();
+    const region = self.cir.store.getStatementRegion(owner_decl);
+    var probing: InstantiatingProbe = undefined;
+    self.beginInstantiatingProbe(&probing, .derived_method_needs, env);
+
+    std.debug.assert(self.derived_needs == null);
+    self.derived_needs = run;
+    defer self.derived_needs = null;
+
+    const owner_var = try self.instantiateVar(ModuleEnv.varFrom(owner_decl), env, .{ .explicit = region }, .none);
+    // A rejected declaration is not a nominal type.
+    if (self.types.resolveVar(owner_var).desc.content.unwrapNominalType()) |nominal| {
+        try run.parameters.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+        switch (kind) {
+            .equality => try self.deriveComparisonOpen(.equality, run, owner_var, nominal, env, region),
+            .hash => try self.deriveComparisonOpen(.hash, run, owner_var, nominal, env, region),
+            .encoder => try self.deriveCodecOpen(.encode, run, owner_var, env, region),
+            .parser => try self.deriveCodecOpen(.parse, run, owner_var, env, region),
+            .map, .map_effectful => try self.collectDerivedMapNeeds(run, nominal, env, region),
+        }
+        run.dispatchers_start = @max(run.dispatchers_start, probing.lists.instantiation_dispatchers_len);
+        try self.collectOpenVariableNeeds(run);
+    } else run.unavailable = true;
+    if (self.problems.len() != problems_before) {
+        self.truncateProblems(problems_before);
+        run.unavailable = true;
+    }
+
+    const available: @FieldType(FoundDerivedNeeds, "available") = if (run.unavailable) null else available: {
+        const needs_start: u32 = @intCast(needs.items.len);
+        var named: std.ArrayListUnmanaged(Var) = .empty;
+        defer named.deinit(self.gpa);
+        try named.appendSlice(self.gpa, run.parameters.items);
+        for (run.needs.items) |need| {
+            try named.append(self.gpa, need.subject);
+            if (need.callable) |callable| try named.append(self.gpa, callable);
+            std.debug.assert(need.kind.hasCallable() == (need.callable != null));
+            try needs.append(self.gpa, .init(need.kind, need.method));
+        }
+        const ret = try self.freshFromContent(.{ .structure = .empty_record }, env, region);
+        const root = try self.freshFromContent(try self.types.mkFuncUnbound(named.items, ret), env, region);
+        const first_copied: usize = @intCast(scratch.len());
+        self.var_map.clearRetainingCapacity();
+        const copied = try copy_import.copyVar(
+            self.types,
+            scratch,
+            root,
+            &self.var_map,
+            null,
+            null,
+            .of(self.cir),
+            .of(self.cir),
+            self.gpa,
+            .quantify,
+        );
+        // The needs state every requirement on a variable.
+        for (first_copied..@as(usize, @intCast(scratch.len()))) |raw_var| {
+            const resolved = scratch.resolveVar(@fromBackingInt(@intCast(raw_var)));
+            if (!resolved.is_root or resolved.desc.content != .flex) continue;
+            if (resolved.desc.content.flex.constraints.len() == 0) continue;
+            try scratch.setVarContent(resolved.var_, .{ .flex = resolved.desc.content.flex.withConstraints(.empty()) });
+        }
+        break :available .{
+            .root = copied,
+            .parameters_len = @intCast(run.parameters.items.len),
+            .needs_start = needs_start,
+            .needs_len = @intCast(run.needs.items.len),
+        };
+    };
+
+    try self.instantiatingProbeNo(&probing);
+    return available;
+}
+
+fn deriveComparisonOpen(
+    self: *Self,
+    comptime derivation: EqHashDerivation,
+    run: *DerivedNeedsRun,
+    owner_var: Var,
+    nominal: types_mod.NominalType,
+    env: *Env,
+    region: Region,
+) Allocator.Error!void {
+    const argument, const ret = switch (derivation) {
+        .equality => .{ owner_var, try self.freshBool(env, region) },
+        .hash => hash: {
+            const hasher_var = try self.freshHasher(env, region);
+            break :hash .{ hasher_var, hasher_var };
+        },
+    };
+    const method = switch (derivation) {
+        .equality => self.cir.idents.is_eq,
+        .hash => self.cir.idents.to_hash,
+    };
+    const deferred_start = env.deferred_static_dispatch_constraints.items().len;
+    while (try self.beginOpenRound(run, env, deferred_start)) {
+        const constraint: StaticDispatchConstraint = .{
+            .fn_name = method,
+            .fn_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ owner_var, argument }, ret), env, region),
+            .origin = .{ .where_clause = .{} },
+        };
+        try self.recordDispatchRelationOwner(constraint.fn_var);
+        const receiver: DeferredConstraintCheck = .{
+            .var_ = owner_var,
+            .constraints = try self.types.appendStaticDispatchConstraints(&.{constraint}),
+        };
+        try self.satisfyDerivedEqHashForShape(derivation, .{ .nominal_shape = nominal }, receiver, constraint, env, region, null);
+        try self.settleOpenRound(run, env, deferred_start);
+    }
+}
+
+fn deriveCodecOpen(
+    self: *Self,
+    direction: DerivedCodecDirection,
+    run: *DerivedNeedsRun,
+    owner_var: Var,
+    env: *Env,
+    region: Region,
+) Allocator.Error!void {
+    const roles: DerivedCodecRoles = .{
+        .encoding_var = try self.fresh(env, region),
+        .state_var = try self.fresh(env, region),
+        .err_var = try self.fresh(env, region),
+    };
+    try run.parameters.appendSlice(self.gpa, &.{ roles.encoding_var, roles.state_var, roles.err_var });
+    const deferred_start = env.deferred_static_dispatch_constraints.items().len;
+    while (try self.beginOpenRound(run, env, deferred_start)) {
+        const constraint: StaticDispatchConstraint = .{
+            .fn_name = switch (direction) {
+                .parse => self.cir.idents.parser_for,
+                .encode => self.cir.idents.encoder_for,
+            },
+            .fn_var = try self.freshDerivedCodecCallable(direction, owner_var, roles, env, region),
+            .origin = .{ .where_clause = .{} },
+        };
+        try self.recordDispatchRelationOwner(constraint.fn_var);
+        try self.satisfyImplicitCodecConstraint(direction, owner_var, constraint, env, region, null);
+        try self.settleOpenRound(run, env, deferred_start);
+    }
+}
+
+/// Begin deriving again when the variables a caller chooses are not the ones
+/// the last round left open: a relation of the derivation determined one, or
+/// made two of them one, after it may already have been met as an open
+/// variable. Each round determines or joins at least one variable, so the
+/// rounds end, and the last one read every variable as what it is.
+fn beginOpenRound(self: *Self, run: *DerivedNeedsRun, env: *Env, deferred_start: usize) Allocator.Error!bool {
+    var open: std.ArrayListUnmanaged(Var) = .empty;
+    defer open.deinit(self.gpa);
+    try self.collectTypeVariables(run.parameters.items, &open);
+    const unchanged = open.items.len == run.open.items.len and for (run.open.items) |previous| {
+        for (open.items) |candidate| {
+            if (self.types.variableHasRoot(previous, candidate)) break;
+        } else break false;
+    } else true;
+    if (run.derived and unchanged) return false;
+    run.derived = true;
+    run.open.clearRetainingCapacity();
+    try run.open.appendSlice(self.gpa, open.items);
+    run.needs.clearRetainingCapacity();
+    run.unavailable = false;
+    run.dispatchers_start = self.instantiation_dispatchers.items.len;
+    env.deferred_static_dispatch_constraints.shrinkRetainingCapacity(deferred_start);
+    env.truncateClean(deferred_start);
+    return true;
+}
+
+/// Append the type variables `roots` are made of to `out`, each class once, in
+/// the order the types name them. What a variable's constraints name is no part
+/// of the types.
+fn collectTypeVariables(self: *Self, roots: []const Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    var visited = self.reach_marks.acquire();
+    defer self.reach_marks.release(&visited);
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.appendSlice(self.gpa, roots);
+    std.mem.reverse(Var, pending.items);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (try visited.testAndInsert(resolved.var_)) continue;
+        const start = pending.items.len;
+        switch (resolved.desc.content) {
+            .flex => try out.append(self.gpa, resolved.var_),
+            .rigid, .field_presence, .err => {},
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .structure => |flat| switch (flat) {
+                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try pending.append(self.gpa, func.ret);
+                },
+                .record => |record| {
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try pending.append(self.gpa, presence.typeVar());
+                    }
+                    try pending.append(self.gpa, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        try pending.appendSlice(self.gpa, self.types.sliceVars(args));
+                    }
+                    try pending.append(self.gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+        std.mem.reverse(Var, pending.items[start..]);
+    }
+}
+
+/// Resolve what a round's derivation required of types it knows, until all
+/// that is left is about variables.
+fn settleOpenRound(self: *Self, run: *const DerivedNeedsRun, env: *Env, deferred_start: usize) Allocator.Error!void {
+    var before: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty;
+    defer before.deinit(self.gpa);
+    while (true) {
+        for (run.dispatchers_start..self.instantiation_dispatchers.items.len) |index| {
+            const dispatcher = self.instantiation_dispatchers.items[index];
+            if (dispatcher.deferred_enqueued or dispatcher.constraints.len() == 0) continue;
+            if (self.types.resolveVar(dispatcher.dispatcher_var).desc.content == .flex) continue;
+            try self.enqueueDeferredDispatchConstraint(env, .{
+                .var_ = dispatcher.dispatcher_var,
+                .constraints = dispatcher.constraints,
+            }, .{ .recorded = dispatcher.owner_group_index.get() });
+            self.instantiation_dispatchers.items[index].deferred_enqueued = true;
+        }
+        const queued = env.deferred_static_dispatch_constraints.items()[deferred_start..];
+        const waits = queued.len == before.items.len and for (queued, before.items) |now, earlier| {
+            if (!types_mod.sameOccurrence(now.var_, earlier.var_) or !std.meta.eql(now.constraints, earlier.constraints)) break false;
+        } else true;
+        if (waits) return;
+        before.clearRetainingCapacity();
+        try before.appendSlice(self.gpa, queued);
+        try self.checkStaticDispatchConstraintsFrom(env, false, deferred_start);
+    }
+}
+
+/// Add what the derivation requires of the variables it left open, and of the
+/// variables only the methods it requires name.
+fn collectOpenVariableNeeds(self: *Self, run: *DerivedNeedsRun) Allocator.Error!void {
+    var roots: std.ArrayListUnmanaged(Var) = .empty;
+    defer roots.deinit(self.gpa);
+    try roots.appendSlice(self.gpa, run.parameters.items);
+    for (run.needs.items) |need| {
+        try roots.append(self.gpa, need.subject);
+        if (need.callable) |callable| try roots.append(self.gpa, callable);
+    }
+    var variables: std.ArrayListUnmanaged(Var) = .empty;
+    defer variables.deinit(self.gpa);
+    var index: usize = 0;
+    while (true) {
+        variables.clearRetainingCapacity();
+        try self.collectTypeVariables(roots.items, &variables);
+        if (index == variables.items.len) return;
+        // Requiring a method names its type's variables after every variable
+        // already met, so the order of those stays.
+        while (index < variables.items.len) : (index += 1) {
+            const variable = variables.items[index];
+            const attached = self.types.resolveVar(variable).desc.content.flex.constraints;
+            try self.appendVariableNeeds(run, variable, attached, &roots);
+            for (self.instantiation_dispatchers.items[run.dispatchers_start..]) |dispatcher| {
+                if (!self.types.variableHasRoot(dispatcher.dispatcher_var, variable)) continue;
+                try self.appendVariableNeeds(run, variable, dispatcher.constraints, &roots);
+            }
+        }
+    }
+}
+
+fn appendVariableNeeds(
+    self: *Self,
+    run: *DerivedNeedsRun,
+    variable: Var,
+    constraints: StaticDispatchConstraint.SafeList.Range,
+    roots: *std.ArrayListUnmanaged(Var),
+) Allocator.Error!void {
+    next: for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
+        for (run.needs.items) |need| {
+            const callable = need.callable orelse continue;
+            if (need.kind == .method and self.types.sameCallable(callable, constraint.fn_var)) continue :next;
+        }
+        const subject = constraint.openRowValue() orelse variable;
+        try run.needs.append(self.gpa, .{
+            .kind = .method,
+            .subject = subject,
+            .method = constraint.fn_name,
+            .callable = constraint.fn_var,
+        });
+        try roots.appendSlice(self.gpa, &.{ subject, constraint.fn_var });
+    }
+}
+
+/// The payload types a derived `map` chooses the mapped value from. Which one
+/// it maps, and whether it can, follows from what a use puts in them.
+fn collectDerivedMapNeeds(
+    self: *Self,
+    run: *DerivedNeedsRun,
+    nominal: types_mod.NominalType,
+    env: *Env,
+    region: Region,
+) Allocator.Error!void {
+    const backing_var = (try self.openNominalBackingForApp(nominal, env, region)) orelse {
+        run.unavailable = true;
+        return;
+    };
+    var tags: std.ArrayList(types_mod.Tag) = .empty;
+    defer tags.deinit(self.gpa);
+    var visited = collections.DenseMap(Var, void).init(self.gpa);
+    defer visited.deinit();
+    var open_ext: ?Var = null;
+    if (!try self.collectDerivedMapTags(backing_var, &tags, &open_ext, &visited)) {
+        run.unavailable = true;
+        return;
+    }
+    for (tags.items) |tag| {
+        for (self.types.sliceVars(tag.args)) |payload| try run.needs.append(self.gpa, .{ .kind = .payload, .subject = payload });
+    }
+    if (open_ext) |ext| try run.needs.append(self.gpa, .{ .kind = .payload_row, .subject = ext });
+    if (run.needs.items.len == 0) run.unavailable = true;
 }
 
 /// Publish the interface before any body that cannot decide it is checked.
@@ -22852,6 +23728,7 @@ fn poisonConstraintFailureSource(
     constraint: StaticDispatchConstraint,
     explicit_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    if (self.failsDerivedNeeds()) return;
     const expr_idx = explicit_expr orelse self.constraintSourceExpr(constraint) orelse return;
     const expr_kind = self.cir.store.exprKind(expr_idx);
     if (expr_kind == .e_runtime_error) return;
@@ -23026,6 +23903,7 @@ fn poisonConstraintFailure(
     env: *Env,
     explicit_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    if (self.failsDerivedNeeds()) return;
     // An expression's own dispatch, and what derives from it, fails at that
     // expression, whichever queued entry carries it. What derives from a
     // loop's dispatch retires no expression: the loop's checked iterator
@@ -25871,6 +26749,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     }
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectPolymorphicRecursion();
+    try self.reportSelfReferences();
     try self.identifyReplacedTemplates(&env);
     try self.reportPatternOnlyMatchTags();
 
@@ -29622,6 +30501,25 @@ fn recordTypeDeclDependencyFromContext(
     }
 }
 
+/// How a reference generated in `ctx` instantiates the row markers of the
+/// generated local declaration it names.
+///
+/// A declaration already known to be invalid closes its markers. The checker
+/// discards the part of an alias body it rejects, so such an alias can hold
+/// hidden parameters that no occurrence in its backing decides (design.md
+/// "Polarity: Output-Position Tag Unions Are Implicitly Open"). A declaration
+/// that references an invalid one is invalid too. It is marked here, before
+/// any other declaration can instantiate it, because it can hold a marker it
+/// passed to a formal whose only occurrence the invalid declaration discarded.
+fn declarationMarkerBehavior(self: *Self, ctx: GenTypeAnnoCtx, decl_idx: CIR.Statement.Idx) PolarityVarBehavior {
+    if (!self.typeDeclInvalid(decl_idx)) return ctx.polarityVarBehavior();
+    switch (ctx) {
+        .annotation => {},
+        .type_decl => |decl| self.markTypeDeclInvalid(decl.idx),
+    }
+    return .close;
+}
+
 fn recordTypeDeclAnnoResult(self: *Self, ctx: GenTypeAnnoCtx, anno_var: Var) void {
     switch (ctx) {
         .annotation => {},
@@ -33358,7 +34256,7 @@ fn stepAnnoGen(self: *Self, frame: *AnnoGenFrame, input: ?TypeGenResult, env: *E
                 ModuleEnv.varFrom(local.decl_idx),
                 env,
                 .{ .explicit = anno_region },
-                ctx.polarityVarBehavior(),
+                self.declarationMarkerBehavior(ctx, local.decl_idx),
                 polarity,
                 ctx.instantiationReach(),
                 ctx.hostFixed(),
@@ -33995,7 +34893,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         &self.rigid_var_substitutions,
         env,
         .{ .explicit = anno_region },
-        ctx.polarityVarBehavior(),
+        self.declarationMarkerBehavior(ctx, local.decl_idx),
         polarity,
         ctx.instantiationReach(),
         ctx.hostFixed(),
@@ -35657,6 +36555,7 @@ fn stepPatternCheck(
                         _ = try self.unify(destruct_var, field_pattern_var, env);
                         try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
+                        try self.record_rest_binders.put(self.gpa, destruct.kind.Rest, pattern_idx);
                     },
                 }
             }
@@ -38439,14 +39338,9 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     @backingInt(expr_idx),
                     pat_var,
                 );
+                try self.recursive_local_lookups.append(self.gpa, .{ .function = lookup.pattern_idx, .expr = expr_idx });
+                try self.noteHoistInFlightLookupDependency(expr_idx);
                 break :blk;
-            }
-
-            // A local value referencing itself from a function in its own
-            // RHS. The value is mid-check, so its type is not generalized and
-            // the ordinary tail below shares its var monomorphically.
-            if (self.local_value_processing_ptrns.contains(lookup.pattern_idx)) {
-                try self.recordSharedSchemeUse(@backingInt(expr_idx), .recursive_value_reference, 0, pat_var);
             }
 
             if (try self.instantiatePendingDestruct(pat_var, frame, env)) break :blk;
@@ -38643,7 +39537,13 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.markErroneous(expr_var);
             }
         },
-        .e_runtime_error => {
+        .e_runtime_error => |runtime_error| {
+            const diagnostic = self.cir.store.getDiagnostic(runtime_error.diagnostic);
+            if (diagnostic == .recursive_value) try self.self_references.append(self.gpa, .{
+                .expr = expr_idx,
+                .ident = diagnostic.recursive_value.ident,
+                .pattern = diagnostic.recursive_value.pattern,
+            });
             try self.markErroneous(expr_var);
         },
         .e_deferred_import_ref => base.invariant("check invariant violated: deferred import reference reached checking", .{}),
@@ -39133,7 +40033,49 @@ const RecordUpdateCheck = struct {
     field_index: u32 = 0,
     field_kind_var: Var = undefined,
     record_being_updated_name: ?Ident.Idx = null,
+    /// Whether the update names a field the base's own pattern took out.
+    names_taken_field: bool = false,
 };
+
+/// The record pattern whose `..rest` binder `record` reads, when that pattern
+/// takes the field `name` out of the record it matches.
+fn patternTakingFieldFromRest(self: *const Self, record: CIR.Expr.Idx, name: Ident.Idx) ?CIR.Pattern.Idx {
+    const pattern = self.record_rest_binders.get(self.localLookupPattern(record) orelse return null) orelse return null;
+    const destructs = self.cir.store.patternView(pattern).record_destructure.get(.destructs);
+    for (self.cir.store.sliceRecordDestructs(destructs)) |destruct_idx| {
+        const destruct = self.cir.store.getRecordDestruct(destruct_idx);
+        switch (destruct.kind) {
+            .Required, .SubPattern => if (destruct.label.eql(name)) return pattern,
+            .Rest => {},
+        }
+    }
+    return null;
+}
+
+/// A record pattern's rest never holds a field the pattern takes out
+/// (design.md "Row Union Normalization"). Report a use of such a field on the
+/// rest binder itself where it is written, and say whether it was one. Every
+/// other way a rest could gain the field makes the matched record's row repeat
+/// it, which is reported as the row's conflict.
+fn reportFieldTakenFromRest(
+    self: *Self,
+    record: CIR.Expr.Idx,
+    field_name: Ident.Idx,
+    field_region: Region,
+    use: problem.RestFieldTaken.Use,
+) Allocator.Error!bool {
+    const pattern = self.patternTakingFieldFromRest(record, field_name) orelse return false;
+    _ = try self.problems.appendProblem(.{
+        .rest_field_taken = .{
+            .field_name = field_name,
+            .field_region = field_region,
+            .rest_name = self.getExprPatternIdent(record) orelse unreachable, // `patternTakingFieldFromRest` found a lookup of a rest binder, which is a name
+            .pattern_region = self.cir.store.getPatternRegion(pattern),
+            .use = use,
+        },
+    });
+    return true;
+}
 
 fn recordUpdateFieldContext(
     self: *Self,
@@ -39174,6 +40116,12 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
         },
         .field => field_relation: {
             const field = self.cir.store.getRecordField(fields[state.field_index]);
+            const update_field_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(fields[state.field_index]));
+            if (try self.reportFieldTakenFromRest(record_being_updated_expr, field.name, update_field_region, .update)) {
+                state.names_taken_field = true;
+                state.field_index += 1;
+                break :field_relation;
+            }
             // An erroneous field value has no value to write into the base
             // row; relating it would write its error into the base's type.
             // The update is retired below.
@@ -39253,6 +40201,11 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
         const field = self.cir.store.getUnsetField(field_idx);
         const field_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(field_idx));
 
+        if (try self.reportFieldTakenFromRest(record_being_updated_expr, field.name, field_region, .update)) {
+            state.names_taken_field = true;
+            continue;
+        }
+
         const field_var = try self.fresh(env, expr_region);
         const presence_var = try self.fresh(env, expr_region);
         try self.optional_field_accesses.append(self.gpa, .{
@@ -39279,6 +40232,12 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
             .record_region = self.cir.store.getExprRegion(record_being_updated_expr),
             .record_name = state.record_being_updated_name,
         } });
+    }
+
+    if (state.names_taken_field) {
+        try self.markErroneous(expr_var);
+        try self.markErroneousValueExpr(frame.expr_idx);
+        return .done;
     }
 
     // An update with an erroneous base or field value is retired: it
@@ -39811,6 +40770,9 @@ const DeclStatementCheck = struct {
     saved_func_name: ?Ident.Idx = null,
     func_name_saved: bool = false,
     expectation: Expected = undefined,
+    /// Where `self_references` ended before this declaration's value was
+    /// checked.
+    self_references_start: usize = 0,
     saved_active_scheme_root: ?Var = null,
     /// The enclosing bound while this declaration's annotation bounds its body.
     saved_bounding_annotation: ?CIR.Annotation.Idx = null,
@@ -39974,6 +40936,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 .decl_is_fn = decl_is_fn,
                 .decl_predeclared = decl_predeclared,
                 .decl_fn_frame = decl_is_fn and !decl_predeclared,
+                .self_references_start = self.self_references.items.len,
             } };
             const decl = &statement.kind.decl;
 
@@ -40002,6 +40965,10 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 };
                 try self.registerPredeclaredSlots(decl_stmt.anno.?, scheme);
                 try self.predeclared_local_annotations.put(self.gpa, decl_stmt.pattern, decl_stmt.anno.?);
+                // An erroneous annotation declares no type, so a use of the name
+                // in the function's own body is erroneous too (design.md "Every
+                // Rejection Is Explicit Recovery").
+                if (self.cir.store.getAnnotation(decl_stmt.anno.?).erroneous) try self.markErroneousValuePattern(decl_stmt.pattern);
             }
 
             if (self.local_name_targets.get(decl_stmt.pattern)) |target| {
@@ -40053,8 +41020,6 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                     .def_name = self.getPatternIdent(decl_stmt.pattern),
                     .pattern_idx = decl_stmt.pattern,
                 });
-            } else {
-                try self.setLocalValueBindersProcessing(decl_stmt.pattern, true);
             }
 
             // The binding pattern belongs to the enclosing scope; the
@@ -40277,7 +41242,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
             if (!destructured_alias) try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
-                if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
+                // An erroneous annotation declares no type, so every use of
+                // the name is erroneous at the use (design.md "Every Rejection
+                // Is Explicit Recovery").
+                const declares_type = if (applied_annotation) |annotation_idx| !self.cir.store.getAnnotation(annotation_idx).erroneous else false;
+                if (!declares_type) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
                 // name the pattern introduces is erroneous, annotated or not.
                 if (self.cir.store.patternKind(decl_stmt.pattern) != .assign) try self.markPatternBindingsErroneous(decl_stmt.pattern);
@@ -40381,7 +41350,10 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 _ = self.local_processing_ptrns.remove(decl_stmt.pattern);
                 _ = self.predeclared_local_annotations.remove(decl_stmt.pattern);
             } else {
-                try self.setLocalValueBindersProcessing(decl_stmt.pattern, false);
+                for (self.self_references.items[decl.self_references_start..]) |*reference| {
+                    if (reference.pattern != decl_stmt.pattern) continue;
+                    reference.definition = .{ .expr = decl_stmt.expr, .performs_effects = child_does_fx.isEffectful() };
+                }
             }
 
             // This statement is a binding root, which reports an infinite
@@ -41818,6 +42790,13 @@ fn resumeFieldAccessCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck
         const access_region = self.cir.store.getFieldAccessSegmentRegion(access_idx);
         try self.setVarRank(access_var, env);
 
+        if (i == 0 and try self.reportFieldTakenFromRest(field_access.receiver, access.name, access_region, .access)) {
+            try self.markErroneous(expr_var);
+            try self.markErroneousValueExpr(expr_idx);
+            access_failed = true;
+            break;
+        }
+
         // Every segment's var is the FIELD's value type—for `.?` segments
         // too, so chains keep accessing the underlying value. The
         // chain-level Try wrapper is added once, after the loop.
@@ -42585,6 +43564,8 @@ const IfCheckPhase = enum {
 
 const IfCheck = struct {
     branch_acc: ?Var = null,
+    /// How many of the branches checked so far fit the expected result.
+    fitting_branches: u32 = 0,
     branch_var: Var = undefined,
     num_branches: u32 = 0,
     last_if_branch: CIR.Expr.IfBranch.Idx = undefined,
@@ -42692,8 +43673,9 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = first_branch_idx,
+                        .compared_with = .expected_type,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
+                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches);
                 }
                 state.branch_var = if (try self.operandIsErroneousValue(first_branch.body))
                     try self.fresh(env, frame.expr_region)
@@ -42731,8 +43713,9 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .expected_type,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
+                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches);
                 } else if (!try self.operandIsErroneousValue(branch.body)) {
                     const body_var: Var = ModuleEnv.varFrom(branch.body);
                     const previous_relation = try self.enterRelation(.of(.branch, if_expr_idx, @intCast(state.branch_index)));
@@ -42742,6 +43725,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .previous_branches,
                     } });
                     try self.leaveRelation(previous_relation);
                     if (!result.isAccepted()) {
@@ -42820,6 +43804,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = true,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .expected_type,
                     } };
                     _ = try self.checkBranchBodyAgainstExpected(
                         if_.final_else,
@@ -42829,6 +43814,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         env,
                         expected.branch_target,
                         state.branch_lifts_start,
+                        &state.fitting_branches,
                     );
                     const if_expr_var: Var = ModuleEnv.varFrom(if_expr_idx);
                     _ = try self.unify(if_expr_var, state.branch_acc.?, env);
@@ -42844,6 +43830,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                             .is_else = true,
                             .parent_if_expr = if_expr_idx,
                             .last_if_branch = state.last_if_branch,
+                            .compared_with = .previous_branches,
                         } });
                         try self.leaveRelation(previous_relation);
                     }
@@ -42862,6 +43849,8 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
 const MatchCheck = struct {
     phase: enum { start, cond, guard, value } = .start,
     branch_acc: ?Var = null,
+    /// How many of the branches checked so far fit the expected result.
+    fitting_branches: u32 = 0,
     cond_always_crashes: bool = false,
     match_hoist_owner: usize = 0,
     had_type_error: bool = false,
@@ -43051,8 +44040,9 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                             .branch_index = 0,
                             .num_branches = @intCast(match.branches.span.len),
                             .match_expr = expr_idx,
+                            .compared_with = .expected_type,
                         } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches) == .rejected) state.branch_value_rejected = true;
                 }
             } else {
                 // Check branch body against expected return type BEFORE
@@ -43065,14 +44055,16 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                         .branch_index = @intCast(branch_cur_index),
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
+                        .compared_with = .expected_type,
                     } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches) == .rejected) state.branch_value_rejected = true;
                 } else if (!try self.operandIsErroneousValue(branch.value)) {
                     const previous_relation = try self.enterRelation(.of(.branch, expr_idx, @intCast(branch_cur_index)));
                     const branch_result = try self.unifyInContext(state.val_var, ModuleEnv.varFrom(branch.value), env, .{ .match_branch = .{
                         .branch_index = @intCast(branch_cur_index),
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
+                        .compared_with = .previous_branches,
                     } });
                     try self.leaveRelation(previous_relation);
 
@@ -45367,9 +46359,12 @@ fn postponeExhaustiveness(self: *Self, site: PostponedExhaustiveness.Site, env: 
 /// at its rank or deeper before it generalizes, after its pending method
 /// choices are made; a site whose rows a still-pending choice decides at an
 /// enclosing rank stays for that rank's boundary. The module's final pass
-/// judges every site that remains.
-fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!void {
+/// judges every site that remains. Returns whether it judged any site: a
+/// judgment closes the rows its patterns cover, which hands the relations
+/// those rows held to the values they are about.
+fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!bool {
     std.debug.assert(judgment == .boundary or judgment == .module_end);
+    var judged_any = false;
     var index: usize = 0;
     while (index < self.postponed_exhaustiveness.items.len) {
         const postponed = self.postponed_exhaustiveness.items[index];
@@ -45377,6 +46372,7 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
             index += 1;
             continue;
         }
+        judged_any = true;
         const enclosing_lambdas = self.postponed_exhaustiveness_lambdas.items[postponed.lambdas.start..][0..postponed.lambdas.len];
         const verdict = switch (postponed.site) {
             .match => |match_expr| try self.judgeMatchExhaustiveness(match_expr, enclosing_lambdas, env, judgment),
@@ -45390,6 +46386,7 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
         }
     }
     if (judgment == .module_end) std.debug.assert(self.postponed_exhaustiveness.items.len == 0);
+    return judged_any;
 }
 
 /// The display name of the non-exhaustive nominal type whose unlisted tags
@@ -46481,7 +47478,7 @@ fn mkBinopConstraint(
     );
 
     _ = try self.unify(constrained_var, lhs_var, env);
-    try self.recordSchemeRequirementCandidate(lhs_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(lhs_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(lhs_var, .creation, constraintIntroExpr(constraint), .value);
     return constraint_fn_var;
 }
@@ -46581,7 +47578,7 @@ fn mkUnaryOp(
     );
 
     _ = try self.unify(constrained_var, arg_var, env);
-    try self.recordSchemeRequirementCandidate(arg_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(arg_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(arg_var, .creation, constraintIntroExpr(constraint), .value);
 }
 
@@ -47013,7 +48010,7 @@ fn mkReceiverDispatchConstraint(
     );
 
     _ = try self.unify(constrained_var, receiver_var, env);
-    try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(receiver_var, .creation, constraintIntroExpr(constraint), .value);
     try self.linkPendingReceiverDispatch(receiver_var, constraint_fn_var);
     return constraint_fn_var;
@@ -47053,7 +48050,7 @@ fn mkTypeMethodCallConstraint(
     );
 
     _ = try self.unify(constrained_var, dispatcher_var, env);
-    try self.recordSchemeRequirementCandidate(dispatcher_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(dispatcher_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(dispatcher_var, .creation, constraintIntroExpr(constraint), .value);
     return constraint_fn_var;
 }
@@ -47408,6 +48405,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             .constraint = constraint,
             .deferred_generated_codec = is_codec,
             .pristine_codec_is_scheme_only = is_codec,
+            .validation_only = source_requirement.validation_only != 0,
             .holds_unrooted_var = !is_codec,
             .failure_expr = .none,
             .structural_origin = .{
@@ -49857,7 +50855,7 @@ const Probe = struct {
 /// Every other checker list's length when a probe began, which a discarded
 /// probe leaves unchanged. Debug builds only.
 const ProbeSideLists = if (std.debug.runtime_safety) [probe_side_list_count]usize else void;
-const probe_side_list_count = 39;
+const probe_side_list_count = 40;
 
 fn probeSideLists(self: *Self) ProbeSideLists {
     if (!std.debug.runtime_safety) return {};
@@ -49899,6 +50897,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.derived_comparison_exprs.items.len,
         self.component_derived_relations.items.len,
         self.derived_applications.items.len,
+        self.reported_component_failures.count(),
         self.dispatch_relation_owner_log.items.len,
         self.problems.len(),
     };
@@ -50175,13 +51174,12 @@ fn pendingAccessJudgmentCounts(self: *const Self) PendingAccessJudgmentCounts {
 }
 
 /// The judgments every value generalization boundary runs before it
-/// generalizes: field kinds, then the tuple accesses whose results it owns,
-/// then the exhaustiveness of the matches and destructures that waited for
-/// its method choices.
+/// generalizes: field kinds, then the tuple accesses whose results it owns.
+/// The matches and destructures that waited for its method choices were
+/// judged earlier, by its literal defaulting (`judgePostponedExhaustivenessAtBoundary`).
 fn judgePendingAccessesAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.judgeFieldKindsAtBoundary(env);
     try self.judgeTupleAccessesAtBoundary(env);
-    try self.judgePostponedExhaustiveness(.boundary, env);
 }
 
 fn judgeRecordUpdates(self: *Self, env: *Env) std.mem.Allocator.Error!void {
@@ -50875,7 +51873,7 @@ fn checkDefaultRestrictions(self: *Self) std.mem.Allocator.Error!void {
             // A shared use copies no vars (it shares the in-flight
             // definition's), so it has no fresh pairs to seed; the walk
             // reaches the shared body through the ordinary reference edge.
-            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .platform_requirement => {},
+            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .platform_requirement => {},
             // A where-method use carries a complete structural copy map, but
             // only to relate callable identities during checked-artifact construction.
             // It has no child dispatch requirements and is not an edge in the default walk.
@@ -51888,7 +52886,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // matches and destructures that waited for one are judged against the
     // settled types, and the rows they close are closed before any method on
     // a plain tag union is decided below.
-    try self.judgePostponedExhaustiveness(.module_end, env);
+    _ = try self.judgePostponedExhaustiveness(.module_end, env);
 
     // Every definition has reached its boundary, so the methods called on the
     // plain records and tag unions still waiting are decided now, against
@@ -52292,6 +53290,10 @@ const LiteralDefaultUniverse = union(enum) {
 /// consume-or-re-defer contract (see `anyDeferredDispatchReceiverResolved`)
 /// and its semantic dispatch-cycle detection.
 fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUniverse) std.mem.Allocator.Error!void {
+    const defaulting_boundary_before = self.defaulting_boundary_literals;
+    self.defaulting_boundary_literals = universe == .boundary;
+    defer self.defaulting_boundary_literals = defaulting_boundary_before;
+
     // Round zero: semantic judgments immediately before this boundary can
     // ground a deferred receiver without adding an ordinary constraint. Let
     // every such relation propagate through its callable signature before we
@@ -52692,7 +53694,7 @@ fn emitBoundaryWarningAfterCommit(
     // main defaulted them (silently)—so flagging it is just noise.
     if (pending.kind != .numeral) return;
     if (!pending.leaks_into_signature) return;
-    const default_snapshot = try self.snapshotVarForError(snapshot_var);
+    const default_snapshot = try self.snapshotVarNamingDefaults(snapshot_var);
     _ = try self.problems.appendProblem(.{ .literal_defaulted = .{
         .literal_var = literal_root,
         .kind = pending.kind,
@@ -53136,6 +54138,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 retained.deferred_generated_codec = retained.deferred_generated_codec or requirement.deferred_generated_codec;
                 retained.pristine_codec_is_scheme_only = retained.pristine_codec_is_scheme_only or requirement.pristine_codec_is_scheme_only;
                 retained.validates_final_instance = retained.validates_final_instance or requirement.validates_final_instance;
+                retained.validation_only = retained.validation_only and requirement.validation_only;
                 continue;
             }
         } else {
@@ -53150,7 +54153,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     self.type_schemes.items[scheme_idx].dispatch_requirements.shrinkRetainingCapacity(write);
 }
 
-test "row union normalization relates repeated labels and omits outer copies" {
+test "row union normalization relates repeated tags and rejects repeated fields" {
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("RowUnion", "1.U64");
     defer test_env.deinit();
@@ -53161,7 +54164,8 @@ test "row union normalization relates repeated labels and omits outer copies" {
     const a = try test_env.module_env.insertIdent(Ident.for_text("a"));
     const b = try test_env.module_env.insertIdent(Ident.for_text("b"));
 
-    // A record part whose only field repeats further out denotes its extension.
+    // A field repeated along a record row conflicts, and its occurrences stay
+    // unrelated.
     {
         const outer_value = try store.fresh();
         const inner_value = try store.fresh();
@@ -53176,9 +54180,10 @@ test "row union normalization relates repeated labels and omits outer copies" {
             .fields = try store.appendRecordFields(&.{.{ .name = a, .presence = .required(outer_value) }}),
             .ext = inner,
         } } });
-        try std.testing.expectEqual(@as(?RowLabelConflict, null), try checker.normalizeRowUnion(row, &env));
-        try std.testing.expectEqual(store.resolveVar(outer_value).var_, store.resolveVar(inner_value).var_);
-        try std.testing.expectEqual(store.resolveVar(inner).var_, store.resolveVar(row).var_);
+        const conflict = (try checker.normalizeRowUnion(row, &env)) orelse return error.TestExpectedConflict;
+        try std.testing.expect(conflict.name.eql(a));
+        try std.testing.expect(!store.sameClass(outer_value, inner_value));
+        try std.testing.expect(!store.sameClass(row, inner));
     }
 
     // A tag part keeps its other tags; the shared inner part is unchanged.
@@ -54224,6 +55229,7 @@ fn publishBindingSchemeCodecRequirement(
                 .constraint_index = constraint_index,
                 .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
                 .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
+                .validation_only = @intFromBool(requirement.validation_only),
             });
             continue;
         }
@@ -54234,6 +55240,7 @@ fn publishBindingSchemeCodecRequirement(
             constraint_index,
             requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance,
             self.synthetic_binding_schemes.contains(indexed_var),
+            requirement.validation_only,
         );
     }
 }
@@ -54256,6 +55263,7 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
             requirement.constraint_index,
             requirement.requires_instantiation != 0,
             requirement.is_synthetic != 0,
+            requirement.validation_only != 0,
         );
     }
 
@@ -54350,6 +55358,7 @@ fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot, env
                 .{ .scheme_copy = requirement.failure_expr.get() },
                 requirement.structural_origin,
                 requirement.deferred_generated_codec,
+                requirement.validation_only,
             );
         }
         self.removeTypeSchemeAt(scheme_idx);
@@ -54397,30 +55406,43 @@ fn activateSchemeDeferredCodecConstraints(
 /// activates the relation, and a boundary outside that one has it already.
 fn activateSchemeDeferredCodecConstraint(self: *Self, requirement: *SchemeDispatchRequirement, reach: enum { outward, within_scheme }, env: *Env) Allocator.Error!void {
     const parked = !requirement.pristine_codec_is_scheme_only and
-        self.parkedCodecPhase(requirement.constraint.fn_var) == .final;
+        switch (self.parkedCodecPhase(requirement.constraint.fn_var) orelse .boundary) {
+            .final, .use => true,
+            .boundary => false,
+        };
     const hands_outward = reach == .outward and hasEnclosingDefinition(env.rank());
     if (parked or (requirement.pristine_codec_is_scheme_only and hands_outward)) {
         if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
             // A relation still parked for finalization that reaches this
             // scheme's quantified variables is a template too: validating it
             // in place would rewrite variables its uses already copied.
+            const awaits_use = if (parked)
+                try self.codecShapeAwaitsUse(requirement.*)
+            else
+                try self.codecInputsAwaitUse(requirement.constraint);
             if (parked) {
                 requirement.pristine_codec_is_scheme_only = true;
-                requirement.validates_final_instance = true;
+                requirement.validates_final_instance = !awaits_use;
+                // A private instance of it would never learn the type a use
+                // chooses.
+                if (awaits_use) self.final_codec_dispatch_constraint_fns.getPtr(requirement.constraint.fn_var).?.phase = .use;
             }
-            if (hands_outward and (parked or !try self.codecInputsAwaitUse(requirement.constraint))) {
+            if (hands_outward and !awaits_use) {
                 try self.copyRelationToEnclosingScope(requirement.*, env);
             }
         } else if (hands_outward and try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
             // One that names no variable of this scheme is the enclosing
             // scope's own relation, which its scheme carries whether or not
-            // anything uses this definition.
+            // anything uses this definition. As in
+            // `copyRelationToEnclosingScope`, only a use of this definition
+            // reads evidence for it there.
             try self.recordSchemeRequirementCandidate(
                 requirement.receiver_var,
                 requirement.constraint,
                 .{ .scheme_copy = requirement.failure_expr.get() },
                 requirement.structural_origin,
                 requirement.deferred_generated_codec,
+                true,
             );
         }
     }
@@ -54447,7 +55469,10 @@ fn relationAwaitsEnclosingInference(self: *Self, requirement: SchemeDispatchRequ
 /// scope receives one copy of the relation, made as a use's would be: its
 /// variables quantified here are fresh, the enclosing scope's stay shared. A
 /// definition nothing uses has no other way to reach the enclosing scheme,
-/// whose uses validate the copy at their own types.
+/// whose uses validate the copy at their own types. No edge of the enclosing
+/// body hands the copy on or dispatches it, so it is validation-only: the
+/// definition's body reads its own scheme's requirement, which each use of
+/// the definition supplies.
 ///
 /// A variable the definition's annotation declares is rigid in the copy, with
 /// its `where` clause, and belongs to no scheme: only a use of the definition
@@ -54470,7 +55495,9 @@ fn copyRelationToEnclosingScope(
     try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
     if (!self.enclosingVarsAwaitInference(&relation_vars, rank)) return;
     const region = if (requirement.failure_expr.get()) |expr| self.cir.store.getExprRegion(expr) else self.getRegionAt(requirement.receiver_var);
-    try self.copyRelationsOutward(&.{requirement}, &.{}, &relation_vars, requirement.failure_expr.get(), region, env);
+    var validated = requirement;
+    validated.validation_only = true;
+    try self.copyRelationsOutward(&.{validated}, &.{}, &relation_vars, requirement.failure_expr.get(), region, env);
     self.scratch_evidence_pairs.clearRetainingCapacity();
 }
 
@@ -54623,6 +55650,12 @@ fn recordInFlightLookup(
         .expr = .some(expr_idx),
         .use = .{ .value = expr_idx },
     });
+    try self.noteHoistInFlightLookupDependency(expr_idx);
+}
+
+/// An expression is closed only if no lookup in it takes a requirement from
+/// the scheme around it, which is known once every scheme is.
+fn noteHoistInFlightLookupDependency(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
     if (self.hoist_frames.items.len == 0 or !self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
     const proof: HoistPromotionDependencyId = @fromBackingInt(@intCast(self.hoist_promotion_dependencies.items.len));
     try self.hoist_promotion_dependencies.append(self.gpa, .{ .proof = .{ .in_flight_lookup = expr_idx } });
@@ -54777,9 +55810,15 @@ const RequirementSharing = struct {
     /// One row per requirement, one column per member: what the member's type
     /// says of the requirement, and whether the member needs it.
     standings: std.ArrayListUnmanaged(SharedRequirement.Standing) = .empty,
-    needed: std.ArrayListUnmanaged(bool) = .empty,
+    needed: std.ArrayListUnmanaged(Needed) = .empty,
     /// The cells of `needed` whose references have not been followed.
     pending: std.ArrayListUnmanaged(Need) = .empty,
+    /// The members whose schemes hold a requirement as validation-only.
+    /// They are followed once every need for evidence has been, so a member
+    /// that needs a requirement's evidence through any path takes it.
+    validating: std.ArrayListUnmanaged(Need) = .empty,
+    /// What the needs being followed ask for.
+    following: enum { evidence, validation } = .evidence,
 
     /// The pairs each reference's record gains.
     gained_pairs: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair)) = .empty,
@@ -54792,6 +55831,14 @@ const RequirementSharing = struct {
 
     const Substituted = struct { reference: u32, root: Var };
     const Need = struct { requirement: u32, member: u32 };
+    const Needed = enum {
+        no,
+        /// The member's uses supply evidence for the requirement.
+        evidence,
+        /// The member's uses only validate the requirement
+        /// (`SchemeDispatchRequirement.validation_only`).
+        validation,
+    };
     const no_reference = std.math.maxInt(u32);
 
     fn deinit(self: *RequirementSharing, gpa: Allocator) void {
@@ -54808,6 +55855,7 @@ const RequirementSharing = struct {
         self.standings.deinit(gpa);
         self.needed.deinit(gpa);
         self.pending.deinit(gpa);
+        self.validating.deinit(gpa);
         for (self.gained_pairs.values()) |*pairs| pairs.deinit(gpa);
         self.gained_pairs.deinit(gpa);
         for (self.own_copies.values()) |*requirements| requirements.deinit(gpa);
@@ -54842,8 +55890,11 @@ const RequirementSharing = struct {
 
     fn need(self: *RequirementSharing, gpa: Allocator, requirement: usize, member: usize) Allocator.Error!void {
         const needed = &self.needed.items[self.cell(requirement, member)];
-        if (needed.*) return;
-        needed.* = true;
+        if (needed.* != .no) return;
+        needed.* = switch (self.following) {
+            .evidence => .evidence,
+            .validation => .validation,
+        };
         try self.pending.append(gpa, .{ .requirement = @intCast(requirement), .member = @intCast(member) });
     }
 
@@ -54852,7 +55903,9 @@ const RequirementSharing = struct {
         for (slot.value_ptr.items) |existing| {
             if (existing.constraint.fn_var == requirement.constraint.fn_var) return;
         }
-        try slot.value_ptr.append(gpa, requirement);
+        var left = requirement;
+        left.validation_only = self.following == .validation;
+        try slot.value_ptr.append(gpa, left);
     }
 
     fn gainPairs(self: *RequirementSharing, gpa: Allocator, reference: u32, pairs: []const ModuleEnv.SchemeUsePair) Allocator.Error!void {
@@ -54904,7 +55957,23 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         };
         if (reference.user.get() != target or reference.binding != .none or self.predeclaredSchemeVar(target) != null) break;
         if (!self.scheme_owner_defs.contains(reference.owner.get() orelse break)) break;
-    } else return;
+    } else {
+        // Each passes on what its definition's own scheme requires.
+        var function: ?CIR.Def.Idx = null;
+        var takes_requirements = false;
+        for (references) |reference| {
+            const target = switch (reference.target) {
+                .def => |def_idx| def_idx,
+                .local => continue, // an annotated function, which each use instantiates
+            };
+            if (function != target) {
+                function = target;
+                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(self.cir.store.getDef(target).expr));
+            }
+            if (takes_requirements) try self.scheme_supplied_references.append(self.gpa, reference.use);
+        }
+        return;
+    }
 
     var sharing: RequirementSharing = .{ .references = references };
     defer sharing.deinit(self.gpa);
@@ -54943,29 +56012,29 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
 
-    while (sharing.pending.pop()) |needed| {
-        var reference = sharing.first_to_target[needed.member];
-        while (reference != RequirementSharing.no_reference) : (reference = sharing.next_to_target[reference]) {
-            try self.shareAcrossReference(&sharing, needed.requirement, reference);
-        }
-    }
+    try self.followRequirementNeeds(&sharing);
+    sharing.following = .validation;
+    for (sharing.validating.items) |holder| try sharing.need(self.gpa, holder.requirement, holder.member);
+    try self.followRequirementNeeds(&sharing);
 
     for (sharing.shared.items, 0..) |shared, requirement| {
         for (sharing.members.keys(), 0..) |member, member_index| {
             const cell = sharing.cell(requirement, member_index);
-            const needed = sharing.needed.items[cell];
+            const needed = sharing.needed.items[cell] != .no;
+            var taken = shared.requirement;
+            taken.validation_only = sharing.needed.items[cell] == .validation;
             switch (member) {
                 .def => |def_idx| switch (sharing.standings.items[cell]) {
                     // The member's type carries an attached relation.
-                    .held => if (needed and shared.kind == .explicit) try self.addSharedRequirement(def_idx, shared.requirement),
-                    .decided_per_use => if (needed) try self.addSharedRequirement(def_idx, shared.requirement),
+                    .held => if (needed and shared.kind == .explicit) try self.addSharedRequirement(def_idx, taken),
+                    .decided_per_use => if (needed) try self.addSharedRequirement(def_idx, taken),
                     .undetermined => self.removeSharedRequirement(self.defTypeSchemeIndex(def_idx), shared),
                     .vacuous => {},
                     .enclosing => unreachable, // only a local binding has a requirement held around it
                 },
                 .local => |pattern| switch (sharing.standings.items[cell]) {
-                    .held => if (needed and shared.kind == .explicit) try self.addLocalSharedRequirement(pattern, shared.requirement),
-                    .decided_per_use => if (needed) try self.addLocalSharedRequirement(pattern, shared.requirement),
+                    .held => if (needed and shared.kind == .explicit) try self.addLocalSharedRequirement(pattern, taken),
+                    .decided_per_use => if (needed) try self.addLocalSharedRequirement(pattern, taken),
                     .undetermined => self.removeSharedRequirement(self.typeSchemeIndexForRoot(ModuleEnv.varFrom(pattern)), shared),
                     .enclosing, .vacuous => {},
                 },
@@ -54999,6 +56068,16 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
     for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |reference_index, *gained| {
         try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained, sharing.own_copies.contains(reference_index));
+    }
+}
+
+/// Carry each pending need of a member to the members that refer to it.
+fn followRequirementNeeds(self: *Self, sharing: *RequirementSharing) Allocator.Error!void {
+    while (sharing.pending.pop()) |needed| {
+        var reference = sharing.first_to_target[needed.member];
+        while (reference != RequirementSharing.no_reference) : (reference = sharing.next_to_target[reference]) {
+            try self.shareAcrossReference(sharing, needed.requirement, reference);
+        }
     }
 }
 
@@ -55156,6 +56235,7 @@ fn shareAcrossReference(
                     .scheme_value = shared.requirement.constraint.openRowValue(),
                     .constraint = relation.constraint,
                     .deferred_generated_codec = relation.deferred_generated_codec,
+                    .validation_only = sharing.following == .validation,
                     .carried_by_receiver = false,
                     .structural_origin = relation.structural_origin,
                 }});
@@ -55163,7 +56243,7 @@ fn shareAcrossReference(
                 self.scratch_evidence_pairs.clearRetainingCapacity();
             }
             if (reference.binding == .none) try self.noteSharedRequirementForLocalProcedures(sharing, reference, sharing.shared.items[user_requirement], sharing.members.keys()[user_index]);
-            try self.scheme_supplied_references.append(self.gpa, reference.use);
+            if (sharing.following == .evidence) try self.scheme_supplied_references.append(self.gpa, reference.use);
             try sharing.need(self.gpa, user_requirement, user_index);
         },
         .undetermined => try sharing.leaveToReference(self.gpa, supplier, shared.requirement),
@@ -55200,6 +56280,8 @@ fn noteSharedRequirementForLocalProcedures(
     shared: SharedRequirement,
     user: ?InFlightTarget,
 ) Allocator.Error!void {
+    // A body reads no evidence for a requirement its uses only validate.
+    if (sharing.following == .validation) return;
     var current = reference.owner.get();
     while (current) |owner| {
         if (self.scheme_owner_defs.contains(owner)) return;
@@ -55385,7 +56467,7 @@ fn collectReferenceSubstitutions(self: *Self, sharing: *RequirementSharing, sche
         const use: InFlightReference.Use = switch (@as(ModuleEnv.SchemeUseRecord.Slot, @fromBackingInt(record.slot_kind))) {
             .value_use, .shared_value_use => .{ .value = @fromBackingInt(record.node_idx) },
             .dispatch_target, .recursive_dispatch_target => .{ .dispatch = @fromBackingInt(record.slot_data) },
-            .nested_function_use, .recursive_reference, .platform_requirement, .recursive_value_reference, .where_method_use => continue,
+            .nested_function_use, .recursive_reference, .platform_requirement, .where_method_use => continue,
         };
         const reference_index = by_use.get(use) orelse continue;
         if (sharing.records[reference_index] != null) continue;
@@ -55475,7 +56557,7 @@ fn rejectInFlightReference(self: *Self, reference: InFlightReference) Allocator.
 /// what each member's type says of them. The members that hold one need it.
 fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocator.Error!void {
     const members = sharing.members.keys();
-    var holders: std.ArrayListUnmanaged(RequirementSharing.Need) = .empty;
+    var holders: std.ArrayListUnmanaged(struct { need: RequirementSharing.Need, validation_only: bool }) = .empty;
     defer holders.deinit(self.gpa);
     var seen: collections.DenseMapUnmanaged(Var, u32) = .empty;
     defer seen.deinit(self.gpa);
@@ -55496,7 +56578,10 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
                 slot.value_ptr.* = @intCast(sharing.shared.items.len);
                 try sharing.shared.append(self.gpa, try self.sharedExplicitRequirement(requirement, &sharing.relation_vars));
             }
-            try holders.append(self.gpa, .{ .requirement = slot.value_ptr.*, .member = @intCast(member_index) });
+            try holders.append(self.gpa, .{
+                .need = .{ .requirement = slot.value_ptr.*, .member = @intCast(member_index) },
+                .validation_only = requirement.validation_only,
+            });
         }
     }
     const explicit_count = sharing.shared.items.len;
@@ -55539,10 +56624,18 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
     if (sharing.shared.items.len == 0) return;
     try self.judgeSharedRequirements(sharing, 0);
 
-    for (holders.items) |holder| {
+    for (holders.items) |entry| {
+        const holder = entry.need;
         switch (sharing.standings.items[sharing.cell(holder.requirement, holder.member)]) {
-            .undetermined => try sharing.undetermined.append(self.gpa, sharing.shared.items[holder.requirement].requirement),
-            .held, .decided_per_use => try sharing.need(self.gpa, holder.requirement, holder.member),
+            .undetermined => {
+                var undetermined = sharing.shared.items[holder.requirement].requirement;
+                undetermined.validation_only = entry.validation_only;
+                try sharing.undetermined.append(self.gpa, undetermined);
+            },
+            .held, .decided_per_use => if (entry.validation_only)
+                try sharing.validating.append(self.gpa, holder)
+            else
+                try sharing.need(self.gpa, holder.requirement, holder.member),
             // The relation is at a variable the local type depends on, which
             // each use of the type gives.
             .enclosing => {},
@@ -55563,7 +56656,7 @@ fn judgeSharedRequirements(self: *Self, sharing: *RequirementSharing, first: usi
     std.debug.assert(sharing.standings.items.len == first * member_count);
     const shared = sharing.shared.items;
     try sharing.standings.resize(self.gpa, shared.len * member_count);
-    try sharing.needed.appendNTimes(self.gpa, false, (shared.len - first) * member_count);
+    try sharing.needed.appendNTimes(self.gpa, .no, (shared.len - first) * member_count);
     for (sharing.members.keys(), 0..) |member, member_index| {
         const interface_var = switch (member) {
             .def => |def_idx| ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr),
@@ -55709,13 +56802,23 @@ fn defTypeSchemeIndex(self: *Self, def_idx: CIR.Def.Idx) ?usize {
     return null;
 }
 
+/// Add `requirement` to a scheme. A scheme that holds it already takes evidence
+/// for it when either one does.
+fn takeSharedRequirement(self: *Self, scheme_idx: usize, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+    const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
+    if (self.typeSchemeRequirementIndex(scheme_idx, requirement.receiver_var, requirement.constraint)) |index| {
+        const held = &requirements.items[index];
+        held.validation_only = held.validation_only and requirement.validation_only;
+        return;
+    }
+    try requirements.append(self.gpa, requirement);
+}
+
 fn addSharedRequirement(self: *Self, member: CIR.Def.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
     const scheme_idx = self.defTypeSchemeIndex(member) orelse
         try self.ensureTypeScheme(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), .generalized);
     const scheme_root = self.type_schemes.items[scheme_idx].root_var;
-    if (!self.typeSchemeHasRequirement(scheme_idx, requirement.receiver_var, requirement.constraint)) {
-        try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, requirement);
-    }
+    try self.takeSharedRequirement(scheme_idx, requirement);
     // A binding whose scheme holds a requirement is a scheme even when its
     // type has no variable of its own.
     try self.markBindingSchemeVar(scheme_root);
@@ -55741,9 +56844,7 @@ fn addLocalSharedRequirement(self: *Self, pattern: CIR.Pattern.Idx, requirement:
         expr_var;
     try self.markBindingSchemeVar(scheme_root);
     const scheme_idx = try self.ensureTypeScheme(scheme_root, .generalized);
-    if (!self.typeSchemeHasRequirement(scheme_idx, requirement.receiver_var, requirement.constraint)) {
-        try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, requirement);
-    }
+    try self.takeSharedRequirement(scheme_idx, requirement);
     for ([_]Var{ expr_var, pattern_var, ModuleEnv.varFrom(decl) }) |alias_var| try self.bindTypeSchemeVar(scheme_root, alias_var);
 }
 
@@ -56009,6 +57110,51 @@ fn codecInputsAreSettledAtBoundary(
     return true;
 }
 
+/// Whether the value or format of a parked codec relation has a type
+/// inference left open and its definition quantifies. A tag row still open is
+/// not one: a derived codec closes it (`closeTagRowsForDerivation`).
+fn codecShapeAwaitsUse(self: *Self, requirement: SchemeDispatchRequirement) Allocator.Error!bool {
+    if (self.encoderForConstraintEncodingVar(requirement.constraint)) |format| {
+        if (self.varAwaitsUse(format)) return true;
+    }
+    const receiver = requirement.constraint.openRowValue() orelse requirement.receiver_var;
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
+    if (requirement.constraint.fn_name.eql(self.cir.idents.parser_for)) {
+        var pending: std.ArrayListUnmanaged(DerivedParseQuery) = .empty;
+        defer pending.deinit(self.gpa);
+        try pending.append(self.gpa, .{ .shape = receiver });
+        while (pending.pop()) |query| {
+            if (try self.expandDerivedParseQuery(query, &pending, &expanded) != .unresolved) continue;
+            switch (query) {
+                .shape, .field => |var_| if (self.varAwaitsUse(var_)) return true,
+                .record_ext, .tag_ext, .flat, .nominal_shape, .nominal_field, .dict_key => {},
+            }
+        }
+        return false;
+    }
+    var pending: std.ArrayListUnmanaged(DerivedEncodeQuery) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.append(self.gpa, .{ .shape = receiver });
+    while (pending.pop()) |query| {
+        if (try self.expandDerivedEncodeQuery(query, &pending, &expanded) != .unresolved) continue;
+        switch (query) {
+            .shape => |var_| if (self.varAwaitsUse(var_)) return true,
+            .record_field => |var_| {
+                const written = if (try self.missingTryInfoForVar(var_)) |info| info.ok_var else var_;
+                if (self.varAwaitsUse(written)) return true;
+            },
+            .record_ext, .tag_ext, .flat, .nominal_shape, .dict_key => {},
+        }
+    }
+    return false;
+}
+
+fn varAwaitsUse(self: *const Self, var_: Var) bool {
+    const resolved = self.types.resolveThroughAliases(var_);
+    return resolved.desc.content == .flex and resolved.desc.rank == .generalized;
+}
+
 /// Add every variable the inputs of the generated codec relation `constraint`
 /// reach to `inputs`: the arguments of its factory and of the function the
 /// factory returns. Returns false when the relation's shape is still open, so
@@ -56184,6 +57330,7 @@ fn captureSchemeDispatchRequirements(
                     const existing = &self.type_schemes.items[existing_scheme_idx].dispatch_requirements.items[requirement_idx];
                     existing.deferred_generated_codec = existing.deferred_generated_codec or scheme_codec;
                     existing.pristine_codec_is_scheme_only = existing.pristine_codec_is_scheme_only or unresolved_codec;
+                    existing.validation_only = existing.validation_only and candidate.validation_only;
                     continue;
                 }
                 break :blk existing_scheme_idx;
@@ -56193,6 +57340,7 @@ fn captureSchemeDispatchRequirements(
                 .constraint = candidate.constraint,
                 .deferred_generated_codec = scheme_codec,
                 .pristine_codec_is_scheme_only = unresolved_codec,
+                .validation_only = candidate.validation_only,
                 .failure_expr = candidate.failure_expr,
                 .structural_origin = candidate.structural_origin,
             });
@@ -56673,6 +57821,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
     }
+    try self.judgePostponedExhaustivenessAtBoundary(env);
     try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
 
     // A codec validated there, or a dispatch a default grounded, can select a
@@ -56680,6 +57829,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // and copies the literal into this boundary's pool.
     while (try self.boundaryHasLiteralCandidate(env, defaulted)) {
         defaulted = try self.defaultBoundaryPoolLiterals(roots, env, defaulted);
+        try self.judgePostponedExhaustivenessAtBoundary(env);
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
     }
 }
@@ -56712,6 +57862,21 @@ fn defaultBoundaryPoolLiterals(
     const end = env.var_pool.getVarsForRank(rank).len;
     try self.runLiteralDefaultingRounds(env, .{ .boundary = .{ .rank = rank, .start = start, .end = end } });
     return end;
+}
+
+/// Judge the matches and destructures that waited for this boundary's method
+/// choices (design.md "Exhaustiveness Waits For Pending Method Choices"), once
+/// literal defaulting has made the last of those choices. A judgment closes
+/// the rows its patterns cover, which hands each relation a closed row held
+/// to the value it is about (`entry == entry` on a row a choice decided).
+/// That is this boundary's own work, so it comes before the epilogue that
+/// decides what that work queued: a requirement it leaves on a variable this
+/// boundary quantifies then generalizes with the scheme, rather than being
+/// decided after it, against a scheme that no longer owns that variable.
+fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+    if (!try self.judgePostponedExhaustiveness(.boundary, env)) return;
+    try self.checkStaticDispatchConstraints(env, false);
+    try self.checkAllConstraints(env);
 }
 
 /// The boundary defaulting pass's shared epilogue: drive the grounded
@@ -57323,6 +58488,37 @@ fn defaultDecidedRecordOfClass(self: *const Self, var_: Var) usize {
 /// solved type is written.
 fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     std.debug.assert(self.probe_depth == 0);
+    var views = try self.preDefaultViews(stating_record, .every_recorded);
+    defer views.deinit(self.gpa);
+    self.type_writer.omit_literal_conversion_constraints = true;
+    defer self.type_writer.omit_literal_conversion_constraints = false;
+    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.by_root);
+}
+
+/// The undetermined variables that stand for default-decided classes in one
+/// snapshot, by root.
+const PreDefaultViews = struct {
+    by_root: SnapshotStore.FlexViews = .empty,
+    /// Owns the constraints `by_root` names.
+    groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty,
+
+    fn deinit(self: *PreDefaultViews, gpa: Allocator) void {
+        for (self.groups.values()) |*group| group.constraints.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.by_root.deinit(gpa);
+    }
+};
+
+/// Which classes `preDefaultViews` covers: every class holding a recorded
+/// variable, or only the numbers whose type is the default itself.
+const PreDefaultClasses = enum { every_recorded, default_numbers };
+
+/// The pre-default content of each class in `classes`, from the records of
+/// the variables it holds.
+fn preDefaultViews(self: *Self, stating_record: ?usize, classes: PreDefaultClasses) Allocator.Error!PreDefaultViews {
+    var views: PreDefaultViews = .{};
+    errdefer views.deinit(self.gpa);
+    const groups = &views.groups;
 
     // A class can hold several recorded variables (a footprint variable that
     // a later round gathered again, or two recorded classes the default
@@ -57334,14 +58530,13 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
         self.types.resolveVar(self.default_decided_records.items[idx].var_).var_
     else
         null;
-    var groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty;
-    defer {
-        for (groups.values()) |*group| group.constraints.deinit(self.gpa);
-        groups.deinit(self.gpa);
-    }
     for (self.default_decided_records.items, 0..) |record, record_idx| {
         const resolved = self.types.resolveVar(record.var_);
         if (resolved.desc.content == .flex) continue;
+        switch (classes) {
+            .every_recorded => {},
+            .default_numbers => if (!self.isDefaultNumber(resolved.desc)) continue,
+        }
         if (stating_root) |root| if (resolved.isRootedAt(root) and stating_record.? != record_idx) continue;
         const entry = try groups.getOrPut(self.gpa, resolved.var_);
         const record_name: ?Ident.Idx = if (record.name.isNone()) null else record.name;
@@ -57355,20 +58550,23 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
         }
     }
 
-    var views: SnapshotStore.FlexViews = .empty;
-    defer views.deinit(self.gpa);
-    try views.ensureTotalCapacity(self.gpa, groups.count());
+    try views.by_root.ensureTotalCapacity(self.gpa, groups.count());
     var groups_iter = groups.iterator();
     while (groups_iter.next()) |entry| {
-        views.putAssumeCapacity(entry.key_ptr.*, .{
+        views.by_root.putAssumeCapacity(entry.key_ptr.*, .{
             .name = entry.value_ptr.name,
             .constraints = entry.value_ptr.constraints.items,
         });
     }
+    return views;
+}
 
-    self.type_writer.omit_literal_conversion_constraints = true;
-    defer self.type_writer.omit_literal_conversion_constraints = false;
-    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
+/// Whether `desc` is a class a defaulting decision chose whose type is the
+/// default number type.
+fn isDefaultNumber(self: *const Self, desc: types_mod.Descriptor) bool {
+    if (!desc.flags.default_decided) return false;
+    if (desc.content != .structure or desc.content.structure != .nominal_type) return false;
+    return self.builtinNumKindFromNominalType(desc.content.structure.nominal_type) == .dec;
 }
 
 /// Snapshot `var_` for a report made once the module's types are settled,
@@ -57844,11 +59042,19 @@ fn staticDispatchConstraintAcceptsCandidate(
     ) orelse return false;
     const def_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
 
+    // A kept probe keeps this copy, and the copy's requirements derive from
+    // the constraint it answers. The dispatch pass that selects the method
+    // records the scheme use.
+    const evidence: InstantiationEvidence = .{ .dispatch_target = .{
+        .node_idx = 0,
+        .constraint_fn_var = constraint.fn_var,
+        .records_scheme_use = false,
+    } };
     const method_var = if (method_lookup.is_this_module) blk: {
-        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, .none);
+        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, evidence);
     } else blk: {
         const imported_scheme = try self.importedMethodScheme(method_lookup);
-        break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, .none);
+        break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, evidence);
     };
 
     // The real unify wrapper, not the throwaway-store probe unify: on the commit
@@ -59901,9 +61107,9 @@ fn shrinkDerivedApplicationsTo(self: *Self, new_len: usize) void {
     while (self.derived_applications.items.len > new_len) {
         const application = self.derived_applications.pop().?;
         if (application.previous.get()) |previous| {
-            self.last_derived_application.getPtr(application.lineage).?.* = previous;
+            self.last_derived_application.getPtr(application.key).?.* = previous;
         } else {
-            const did_remove = self.last_derived_application.remove(application.lineage);
+            const did_remove = self.last_derived_application.remove(application.key);
             std.debug.assert(did_remove);
         }
     }
@@ -61447,6 +62653,7 @@ fn rejectRecursiveStaticDispatch(
     failure_expr: ?CIR.Expr.Idx,
     grown_from_receiver: ?Var,
 ) Allocator.Error!void {
+    if (self.failsDerivedNeeds()) return;
     const snapshot = try self.snapshotVarForError(dispatcher_var);
     const grown_from_snapshot = if (grown_from_receiver) |ancestor_receiver|
         try self.snapshotVarForError(ancestor_receiver)
@@ -62826,14 +64033,32 @@ fn linkDeferredCallableHook(ctx: *anyopaque, placeholder: Var) Allocator.Error!v
     try self.linkUseCallables(.unifier, use_idx);
 }
 
-fn linkAllDeferredCallablesHook(ctx: *anyopaque) Allocator.Error!void {
+fn snapshotVarForErrorHook(ctx: *anyopaque, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     const self: *Self = @ptrCast(@alignCast(ctx));
-    try self.linkAllDeferredUses();
+    return self.snapshotVarForError(var_);
 }
 
 /// Snapshot a type for an error report once every deferred requirement
-/// callable it can reach is linked.
+/// callable it can reach is linked. A number whose type only a default chose
+/// shows as the program wrote it, with its literal conversion among its
+/// requirements (design.md "Diagnostics About Defaulted Types"). Only a type
+/// that holds such a class reads the default-decided records.
 fn snapshotVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    const before = self.snapshots.mark();
+    const solved = try self.snapshotVarNamingDefaults(var_);
+    if (!self.snapshots.met_default_decided) return solved;
+    var views = try self.preDefaultViews(null, .default_numbers);
+    defer views.deinit(self.gpa);
+    if (views.by_root.count() == 0) return solved;
+    self.snapshots.truncateToMark(before);
+    return self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.by_root);
+}
+
+/// Snapshot a type as it was solved, for a report whose subject is the
+/// default type itself: the warning that a literal was defaulted, and a
+/// literal the type does not fit. A report about anything else that holds a
+/// defaulted number uses `snapshotVarForError`.
+fn snapshotVarNamingDefaults(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     try self.linkAllDeferredUses();
     return self.snapshots.snapshotVarForError(self.types, &self.type_writer, var_);
 }
@@ -63253,7 +64478,7 @@ fn freezeUseReplaySource(self: *Self, source_idx: u32, env: *Env) Allocator.Erro
             .recursive_dispatch_target => {
                 if (self.scratch_freeze_map.contains(self.types.resolveVar(@fromBackingInt(@intCast(written.slot_data))).var_)) return;
             },
-            .value_use, .nested_function_use, .shared_value_use, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => {},
+            .value_use, .nested_function_use, .shared_value_use, .recursive_reference, .where_method_use, .platform_requirement => {},
         }
     }
     const frozen_root = try self.frozenUseRoot(use.instance_root);
@@ -63622,6 +64847,7 @@ fn replayDispatchTarget(
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
     try self.dispatch_replayed_edges.append(self.gpa, raw_index);
+    try self.dispatch_replayed_edge_sources.append(self.gpa, pending_source.edge);
     return method_var;
 }
 
@@ -64213,11 +65439,22 @@ fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
 
 /// Inference has finished, so judge every repeated state it left undecided:
 /// a state whose types still aren't known is a recursive dispatch error.
+///
+/// Inspection's use of an override is a function `T -> Str`: it is called at
+/// every instantiation of its owner, and the rest of the instance is fixed by
+/// nothing else. So a variable a requirement of that use still exposes is
+/// quantified, as one in the body of a function making the same call is.
 fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     self.settling_dispatch_repeats = true;
     defer self.settling_dispatch_repeats = false;
     if (env.deferred_static_dispatch_constraints.items().len > 0) {
         try self.checkStaticDispatchConstraints(env, true);
+    }
+    if (self.open_recursive_dispatches.items.len == 0) return;
+    var inspect_uses: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer inspect_uses.deinit(self.gpa);
+    for (self.cir.inspect_override_instances.items()) |instance| {
+        try inspect_uses.put(self.gpa, instance.callableVar(), {});
     }
     var index: usize = 0;
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
@@ -64225,6 +65462,7 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
         if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
             try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        if (inspect_uses.contains(self.dispatchDerivationRoot(open.constraint.fn_var))) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
     self.open_recursive_dispatches.clearRetainingCapacity();
@@ -64541,6 +65779,7 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
         if (self.settled_static_dispatch_constraint_fns.contains(pending.constraint.fn_var)) continue;
         // A boundary that rejected the relation reported it there.
         if (self.staticDispatchConstraintIsInactive(pending.constraint)) continue;
+        if (self.parkedCodecPhase(pending.constraint.fn_var) == .use) continue;
         const relation = if (self.schemeDefersGeneratedCodecConstraint(pending.constraint.fn_var))
             try self.finalCodecRelationInstance(pending, env)
         else
@@ -64586,6 +65825,7 @@ const StaticDispatchDrain = struct {
     /// later, when maybe they've been resolved.
     scratch_top: u32,
     settled_relations_before: usize,
+    derived_applications_before: usize,
     is_numeric_default_pass: bool,
     /// The children a stopped relation appended, which inherit its failure
     /// expression again once the derived-parser validations it queued have
@@ -64909,6 +66149,7 @@ fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: u
         .index = start,
         .scratch_top = self.scratch_deferred_static_dispatch_constraints.top(),
         .settled_relations_before = self.settled_static_dispatch_constraint_fns.count(),
+        .derived_applications_before = self.derived_applications.items.len,
         .is_numeric_default_pass = is_numeric_default_pass,
     };
 }
@@ -65081,6 +66322,9 @@ fn resumeStaticDispatchDrain(
         self.settled_static_dispatch_constraint_fns.count() != drain.settled_relations_before)
     {
         try self.retireResolvedTypeSchemeRequirements();
+    }
+    if (self.probe_depth == 0 and !self.commit_probe_active) {
+        try self.shareSettledApplications(drain.derived_applications_before);
     }
     return .done;
 }
@@ -65296,7 +66540,7 @@ inline fn processDeferredDispatchEntryRelations(
             for (constraints) |constraint| {
                 try self.markStaticDispatchRejected(constraint);
             }
-            try self.markErroneous(deferred_constraint.var_);
+            if (self.derived_needs == null) try self.markErroneous(deferred_constraint.var_);
             break :dispatch_resolution;
         } else if (dispatcher_content == .rigid) {
             // Get the rigid variable and the constraints it has defined
@@ -65390,10 +66634,7 @@ inline fn processDeferredDispatchEntryRelations(
             const region = self.deferredEntryRegion(deferred_constraint);
 
             // Whether a default chose this receiver's type, read once for the
-            // entry: a requirement of the entry that the default satisfies
-            // can merge the receiver's class into one shared with other uses
-            // of the same type, which carries no such flag, and the entry's
-            // remaining requirements are still requirements of the default.
+            // entry: satisfying one of its requirements never changes it.
             const receiver_default_decided = self.probe_depth == 0 and
                 self.types.varDefaultDecided(deferred_constraint.var_);
 
@@ -65690,7 +66931,7 @@ inline fn processDeferredDispatchEntryRelations(
             // type with these fields or tags: each call supplies it, so the
             // row variable holds the requirement until then (design.md
             // "Methods On Open Rows").
-            if (self.openRowOf(dispatcher_resolved.var_)) |row| {
+            if (self.suppliedRowOf(dispatcher_resolved.var_)) |row| {
                 if (self.relationsCallMethodsOn(deferred_constraint.constraints, dispatcher_resolved.var_)) {
                     try self.holdOnOpenRow(env, deferred_constraint, row);
                     break :dispatch_resolution;
@@ -66041,6 +67282,13 @@ fn relateInterpolationPartsToItem(
 
 const EqHashDerivation = enum { equality, hash };
 
+/// One selected derived `is_eq` or `to_hash`. A hash carries the instance of
+/// the Builtin `Hasher` that its own signature and every component's share.
+const EqHashRelation = union(EqHashDerivation) {
+    equality,
+    hash: Var,
+};
+
 /// The component of a structural type's shape that keeps it from supporting
 /// `is_eq` or `to_hash` at all, or null when nothing does: this classifies
 /// only the leaves that can never qualify (functions, and nominals that
@@ -66052,18 +67300,41 @@ const EqHashDerivation = enum { equality, hash };
 /// structures recurse through their components, but a nominal component is a
 /// method boundary: it must explicitly declare the active method. A derived
 /// marker on that nominal is valid only when its backing shape also qualifies.
+///
+/// The result can be part of a declaration's backing template, written in that
+/// declaration's formals. A report passes `formal_args` to learn what each
+/// formal on the way there stands for.
 fn typeStructuralDeriveBlocker(
     self: *Self,
     derivation: EqHashDerivation,
     receiver: Var,
     flat_type: types_mod.FlatType,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation)) return receiver;
-    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen);
+    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation, formal_args)) return receiver;
+    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen, formal_args);
+}
+
+/// Record the argument each formal of `nominal`'s declaration stands for in
+/// this application. A receiver that applies one declaration several times
+/// contains its backing with each application's arguments, so the first
+/// application's describe a part the receiver really has.
+fn recordFormalArgs(self: *Self, formal_args: *snapshot_mod.Store.FormalArgs, nominal: types_mod.NominalType) Allocator.Error!void {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return;
+    const formals = self.types.sliceVars(self.types.getNominalDecl(decl_idx).formals);
+    const args = self.types.sliceNominalArgs(nominal);
+    std.debug.assert(formals.len == args.len);
+    for (formals, args) |formal, arg| {
+        // A declaration in a function body has the function's own variables
+        // among its formals, and an application there passes them unchanged.
+        if (self.types.sameClass(formal, arg)) continue;
+        const entry = try formal_args.getOrPut(self.gpa, self.types.resolveVar(formal).var_);
+        if (!entry.found_existing) entry.value_ptr.* = arg;
+    }
 }
 
 /// Push a structure's components in order (last-first on the stack), or
@@ -66073,6 +67344,7 @@ fn pushStructuralDeriveComponents(
     pending: *std.ArrayList(Var),
     flat_type: types_mod.FlatType,
     derivation: EqHashDerivation,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!bool {
     const start = pending.items.len;
     switch (flat_type) {
@@ -66111,7 +67383,10 @@ fn pushStructuralDeriveComponents(
             if (self.methodUse(method_lookup) != .derived_method) return true;
             if (self.nominalIsBuiltinDecl(nominal, .box)) return false;
             try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
-            if (self.nominalDeclBackingTemplate(nominal)) |template| try pending.append(self.gpa, template);
+            if (self.nominalDeclBackingTemplate(nominal)) |template| {
+                if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal);
+                try pending.append(self.gpa, template);
+            }
         },
     }
     std.mem.reverse(Var, pending.items[start..]);
@@ -66125,13 +67400,14 @@ fn drainStructuralDerive(
     pending: *std.ArrayList(Var),
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         switch (resolved.desc.content) {
-            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation)) return var_,
+            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation, formal_args)) return var_,
             .flex, .rigid => {},
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
@@ -66546,11 +67822,12 @@ fn varStructuralDeriveBlockerInternal(
     var_: Var,
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
     try pending.append(self.gpa, var_);
-    return try self.drainStructuralDerive(&pending, derivation, visited);
+    return try self.drainStructuralDerive(&pending, derivation, visited, formal_args);
 }
 
 fn nominalEqHashMethod(self: *Self, nominal_type: types_mod.NominalType, derivation: EqHashDerivation) ?StaticDispatchMethodBinding {
@@ -66578,16 +67855,18 @@ fn nominalStructuralDeriveBlocker(
     derivation: EqHashDerivation,
     receiver: Var,
     nominal_type: types_mod.NominalType,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     if (self.nominalIsBuiltinNumberType(nominal_type)) return null;
     if (self.nominalIsBuiltinDecl(nominal_type, .box)) return receiver;
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     for (self.types.sliceNominalArgs(nominal_type)) |arg_var| {
-        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen)) |blocker| return blocker;
+        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen, formal_args)) |blocker| return blocker;
     }
     const template = self.nominalDeclBackingTemplate(nominal_type) orelse return null;
-    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen);
+    if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal_type);
+    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen, formal_args);
 }
 
 /// Decompose a supported derived `is_eq`/`to_hash` comparison into
@@ -66595,15 +67874,15 @@ fn nominalStructuralDeriveBlocker(
 /// leaves that can never qualify (functions, nominals declaring neither
 /// derivation); this pass then resolves every remaining component comparison
 /// exactly as if it were written directly: structural components and
-/// derived-marker nominals recurse, while a generic (flex/rigid) component or
-/// a nominal component with its own method enqueues a child static-dispatch
-/// obligation on the component. Without this pass the parent comparison is
-/// satisfied structurally even though a component's comparability was never
-/// resolved, and lowering panics later (issue 11575).
+/// derived-marker nominals recurse, the latter through their backing at the
+/// application's own arguments, while a generic (flex/rigid) component or a
+/// nominal component with its own method enqueues a child static-dispatch
+/// obligation on the component. A component whose comparability is never
+/// resolved here has no valid lowering (issues 11575 and 14889).
 fn deriveStructuralEqHashComponentObligations(
     self: *Self,
     dispatcher_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     owner: DeferredDispatchObligationOwner,
@@ -66611,88 +67890,183 @@ fn deriveStructuralEqHashComponentObligations(
     // The components belong to the relation, not to the queue entry carrying
     // it: a relation queued both by the unification that grounded its
     // receiver and by its instantiation dispatcher derives them once.
+    const root = self.dispatchDerivationRoot(parent_constraint.fn_var);
     try self.component_derived_relations.ensureUnusedCapacity(self.gpa, 1);
     const derived = try self.component_derived_relation_set.getOrPut(self.gpa, parent_constraint.fn_var);
     if (derived.found_existing) return;
+    const components_start: u32 = @intCast(self.component_derivations.items.len);
+    derived.value_ptr.* = .{ .root = root, .components_start = components_start, .components_end = components_start };
     self.component_derived_relations.appendAssumeCapacity(parent_constraint.fn_var);
     const saved_scheme_root = self.active_scheme_root;
     self.active_scheme_root = self.dispatchRelationOwner(parent_constraint.fn_var);
     defer self.active_scheme_root = saved_scheme_root;
-    try self.varDeriveComponentObligations(dispatcher_var, derivation, env, parent_constraint, owner);
+    try self.varDeriveComponentObligations(dispatcher_var, relation, env, parent_constraint, owner);
+    self.component_derived_relation_set.getPtr(parent_constraint.fn_var).?.components_end = @intCast(self.component_derivations.items.len);
+}
+
+/// Whether `nominal` is a builtin scalar. Its `is_eq` or `to_hash` has the
+/// derived type, no `where` clause, and no reference to this module, so
+/// comparing or hashing it has nothing to resolve.
+fn nominalIsBuiltinScalar(self: *Self, nominal: types_mod.NominalType) bool {
+    return self.nominalIsBuiltinNumberType(nominal) or
+        self.nominalIsBuiltinStrType(nominal) or
+        self.nominalIsBuiltinBoolType(nominal);
 }
 
 /// Whether a derived `is_eq` or `to_hash` of `nominal`'s declaration
 /// dispatches components of its backing at each application's own arguments
 /// (design.md "Derived Comparison Evidence"). It does when the declaration's
 /// backing, or the backing of a derived-marker nominal inside it, holds a
-/// nominal with a method of its own whose requirements an application's
-/// arguments can change or whose signature no builtin declaration vouches for:
-/// any nominal the program declares, and a builtin container of a formal.
-/// Every other component is a structure, a formal, whose argument is a
-/// component of its own, or a builtin at closed builtin arguments, which
-/// answers the same way at every application.
+/// nominal with a method of its own that is no builtin scalar: that method can
+/// have a `where` clause its arguments fail, or the wrong type. Every other
+/// component is a structure, a formal, whose argument is a component of its
+/// own, or a builtin scalar, which always succeeds.
 fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!bool {
     const decl_idx = self.types.lookupNominalDecl(nominal) orelse return false;
     if (self.derived_backing_dispatches.get(.{ .decl = decl_idx, .derivation = derivation })) |known| return known;
     const backing = self.nominalDeclBackingTemplate(nominal) orelse return false;
 
-    const Item = struct { var_: Var, in_container: bool };
-    var pending: std.ArrayList(Item) = .empty;
+    var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    // A var reached both inside and outside a builtin container is walked
-    // once for each.
     var visited = self.reach_marks.acquire();
     defer self.reach_marks.release(&visited);
-    var visited_in_container = self.reach_marks.acquire();
-    defer self.reach_marks.release(&visited_in_container);
 
-    try pending.append(self.gpa, .{ .var_ = backing, .in_container = false });
-    const dispatches = while (pending.pop()) |item| {
-        const resolved = self.types.resolveVar(item.var_);
-        const seen = if (item.in_container) &visited_in_container else &visited;
-        if (try seen.testAndInsert(resolved.var_)) continue;
+    try pending.append(self.gpa, backing);
+    const dispatches = while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (try visited.testAndInsert(resolved.var_)) continue;
         switch (resolved.desc.content) {
-            .flex, .rigid => if (item.in_container) break true,
-            .err, .field_presence => {},
-            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .in_container = item.in_container }),
+            .flex, .rigid, .err, .field_presence => {},
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .structure => |flat_type| switch (flat_type) {
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
                 .record => |record| {
                     for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .in_container = item.in_container });
+                        try pending.append(self.gpa, presence.typeVar());
                     }
-                    try pending.append(self.gpa, .{ .var_ = record.ext, .in_container = item.in_container });
+                    try pending.append(self.gpa, record.ext);
                 },
                 .tag_union => |tag_union| {
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
-                        for (self.types.sliceVars(args)) |arg| {
-                            try pending.append(self.gpa, .{ .var_ = arg, .in_container = item.in_container });
-                        }
+                        try pending.appendSlice(self.gpa, self.types.sliceVars(args));
                     }
-                    try pending.append(self.gpa, .{ .var_ = tag_union.ext, .in_container = item.in_container });
+                    try pending.append(self.gpa, tag_union.ext);
                 },
-                .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| {
-                    try pending.append(self.gpa, .{ .var_ = elem, .in_container = item.in_container });
-                },
+                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
                 .nominal_type => |component| {
                     const method_lookup = self.nominalEqHashMethod(component, derivation) orelse continue;
-                    const derived = self.methodUse(method_lookup) == .derived_method;
-                    if (!derived and !component.originIsBuiltin()) break true;
-                    if (derived and self.nominalIsBuiltinDecl(component, .box)) continue;
-                    for (self.types.sliceNominalArgs(component)) |arg| {
-                        try pending.append(self.gpa, .{ .var_ = arg, .in_container = item.in_container or !derived });
+                    if (self.methodUse(method_lookup) != .derived_method) {
+                        if (self.nominalIsBuiltinScalar(component)) continue;
+                        break true;
                     }
+                    if (self.nominalIsBuiltinDecl(component, .box)) continue;
+                    try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(component));
                     // A formal of the component's declaration stands for an
                     // argument walked above.
-                    if (derived) if (self.nominalDeclBackingTemplate(component)) |template| {
-                        try pending.append(self.gpa, .{ .var_ = template, .in_container = false });
-                    };
+                    if (self.nominalDeclBackingTemplate(component)) |template| try pending.append(self.gpa, template);
                 },
             },
         }
     } else false;
     try self.derived_backing_dispatches.put(self.gpa, .{ .decl = decl_idx, .derivation = derivation }, dispatches);
     return dispatches;
+}
+
+/// The words naming `nominal`'s application in `settled_applications`, or null
+/// when an argument is not a nominal type without arguments of its own. The
+/// words last until the next call.
+fn settledApplicationKey(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!?[]const u32 {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return null;
+    const key = &self.scratch_settled_application_key;
+    key.clearRetainingCapacity();
+    try key.appendSlice(self.gpa, &.{ @backingInt(derivation), @backingInt(decl_idx) });
+    for (self.types.sliceNominalArgs(nominal)) |arg| {
+        const arg_nominal = self.types.resolveThroughAliases(arg).desc.content.unwrapNominalType() orelse return null;
+        if (types_mod.Store.getNominalArgsRange(arg_nominal).count != 0) return null;
+        const arg_decl = self.types.lookupNominalDecl(arg_nominal) orelse return null;
+        try key.append(self.gpa, @backingInt(arg_decl));
+    }
+    return key.items;
+}
+
+/// Whether every component of `nominal`'s derived method is known to succeed
+/// wherever the application is compared or hashed.
+fn applicationIsSettled(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!bool {
+    if (self.settled_applications.keys.count() == 0) return false;
+    const key = try self.settledApplicationKey(nominal, derivation) orelse return false;
+    return self.settled_applications.contains(key);
+}
+
+/// Let later comparisons and hashes skip the closed applications whose
+/// components were derived since `derived_applications` had `start` entries,
+/// when every relation of the comparison or hash that derived them succeeded
+/// and needs nothing of its own use (`comparisonSettledElsewhere`). A closed
+/// application's components are the same relations at every site, so they
+/// succeed there too, and their types determine their evidence.
+fn shareSettledApplications(self: *Self, start: usize) Allocator.Error!void {
+    std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
+    if (self.derived_applications.items.len <= start) return;
+    const roots = &self.scratch_settled_roots;
+    roots.clearRetainingCapacity();
+    for (self.derived_applications.items[start..]) |application| {
+        const key = try self.settledApplicationKey(application.nominal, application.key.derivation) orelse continue;
+        if (self.settled_applications.contains(key)) continue;
+        const judged = try roots.getOrPut(self.gpa, application.key.lineage);
+        if (!judged.found_existing) judged.value_ptr.* = try self.comparisonSettledElsewhere(application.key.lineage);
+        if (judged.value_ptr.*) try self.settled_applications.add(self.gpa, key);
+    }
+}
+
+/// Whether the comparison or hash at `root` and every relation derived beneath
+/// it have settled without rejection, selecting only derived methods and
+/// methods that every other site would select with nothing of its own to
+/// record. A rejected relation is reported and retired at each site, a method
+/// of this module is referenced by each site that selects it, a method that
+/// performs effects makes each site effectful, and an imported method with
+/// requirements can need evidence its type does not determine (design.md
+/// "Derived Comparison Evidence"); a builtin's comparison or hash requires
+/// only those of its arguments, which are relations of the same tree.
+fn comparisonSettledElsewhere(self: *Self, root: Var) Allocator.Error!bool {
+    const pending = &self.scratch_settled_relations;
+    pending.clearRetainingCapacity();
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |fn_var| {
+        if (!self.settled_static_dispatch_constraint_fns.contains(fn_var)) return false;
+        if (self.types.varStaticDispatchRejected(fn_var)) return false;
+        if (self.component_derived_relation_set.get(fn_var)) |derived| {
+            // The range holds the components of every application the relation
+            // derived, and a repeated application's belong to an earlier
+            // relation of the tree.
+            for (self.component_derivations.items[derived.components_start..derived.components_end]) |component| {
+                switch (component.kind) {
+                    .dispatch => try pending.append(self.gpa, component.child_fn_var),
+                    .application, .repeated_application => {},
+                }
+            }
+        }
+        const raw_index = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse continue;
+        const target_env = self.dispatch_target_instantiations.items[raw_index].target_env;
+        if (target_env == self.cir) return false;
+        if (self.types.resolveThroughAliases(fn_var).desc.content.unwrapFuncFull()) |func| {
+            if (func.ext == .effectful) return false;
+        }
+        const instantiation = self.dispatch_target_instantiations.items[self.replayedEdgeSource(raw_index)];
+        const requirements = self.dispatch_derivations.items[instantiation.derivations_start..instantiation.derivations_end];
+        if (requirements.len != 0 and target_env.module_role != .builtin) return false;
+        for (requirements) |requirement| try pending.append(self.gpa, requirement.child_fn_var);
+    }
+    return true;
+}
+
+/// The edge that instantiated the target of edge `raw_index`: the one it
+/// replayed, or itself.
+fn replayedEdgeSource(self: *const Self, raw_index: u32) u32 {
+    const found = std.sort.binarySearch(u32, self.dispatch_replayed_edges.items, raw_index, compareEdges) orelse return raw_index;
+    return self.dispatch_replayed_edge_sources.items[found];
+}
+
+fn compareEdges(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
 }
 
 /// Derive the component obligations of the relation `root_constraint` over
@@ -66703,11 +68077,12 @@ fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivat
 /// comparison's lineage: checking accepts only declarations whose applications
 /// reach finitely many argument lists (`validateNominalDeclArgumentGrowth`),
 /// so the derivation is finite, and a recursive nominal's occurrence inside
-/// its own components names the relation that holds them.
+/// its own components names the relation that holds them. An application known
+/// to succeed at every site (`applicationIsSettled`) has nothing to derive.
 fn varDeriveComponentObligations(
     self: *Self,
     root: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     env: *Env,
     root_constraint: StaticDispatchConstraint,
     owner: DeferredDispatchObligationOwner,
@@ -66717,20 +68092,22 @@ fn varDeriveComponentObligations(
 
     // The relation holds the components of its own receiver, unless the
     // lineage already has them.
-    if (try self.dispatchingApplication(root, derivation)) |nominal| {
-        if (try self.findDerivedApplication(nominal, derivation, root_constraint.fn_var)) |earlier| {
-            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = root_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
+    if (try self.dispatchingApplication(root, relation)) |nominal| {
+        if (try self.applicationIsSettled(nominal, relation)) return;
+        const key = self.derivedApplicationKey(nominal, relation, root_constraint.fn_var);
+        if (try self.findDerivedApplication(nominal, key)) |earlier| {
+            try self.recordRepeatedApplication(earlier, relation, root_constraint);
             return;
         }
-        try self.recordDerivedApplication(nominal, derivation, root_constraint.fn_var);
+        try self.recordDerivedApplication(nominal, key, root_constraint.fn_var);
         try applications.append(self.gpa, .{ .nominal = nominal, .constraint = root_constraint });
     } else {
-        try self.deriveComponentsWithin(.{ .value = root }, derivation, env, root_constraint, owner, &applications);
+        try self.deriveComponentsWithin(.{ .value = root }, relation, env, root_constraint, owner, &applications);
     }
     var next: usize = 0;
     while (next < applications.items.len) : (next += 1) {
         const application = applications.items[next];
-        try self.deriveComponentsWithin(.{ .application = application.nominal }, derivation, env, application.constraint, owner, &applications);
+        try self.deriveComponentsWithin(.{ .application = application.nominal }, relation, env, application.constraint, owner, &applications);
     }
 }
 
@@ -66756,17 +68133,24 @@ fn dispatchingApplication(self: *Self, var_: Var, derivation: EqHashDerivation) 
     return if (try self.derivedBackingDispatches(nominal, derivation)) nominal else null;
 }
 
-/// The relation of the lineage of `fn_var` that already holds the components
-/// of `nominal`, or null.
-fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!?Var {
-    const owner: collections.OptionalId(Var) = .of(self.active_scheme_root);
-    var index: ?u32 = self.last_derived_application.get(self.dispatchDerivationRoot(fn_var));
+/// The key in `last_derived_application` of `nominal`, which has a
+/// declaration, for the lineage of `fn_var`.
+fn derivedApplicationKey(self: *const Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) DerivedApplication.Key {
+    return .{
+        .lineage = self.dispatchDerivationRoot(fn_var),
+        .owner = .of(self.active_scheme_root),
+        .decl = self.types.lookupNominalDecl(nominal).?,
+        .derivation = derivation,
+    };
+}
+
+/// The relation that already holds the components of `nominal`, or null.
+/// `key` is the application's `derivedApplicationKey`.
+fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, key: DerivedApplication.Key) Allocator.Error!?Var {
+    var index: ?u32 = self.last_derived_application.get(key);
     next: while (index) |i| {
         const earlier = self.derived_applications.items[i];
         index = earlier.previous.get();
-        if (earlier.derivation != derivation or earlier.owner != owner or
-            earlier.nominal.origin_module != nominal.origin_module or
-            !std.meta.eql(earlier.nominal.source, nominal.source)) continue;
         const args = types_mod.Store.getNominalArgsRange(nominal);
         const earlier_args = types_mod.Store.getNominalArgsRange(earlier.nominal);
         std.debug.assert(args.count == earlier_args.count);
@@ -66780,20 +68164,28 @@ fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivatio
     return null;
 }
 
-fn recordDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!void {
-    const lineage = self.dispatchDerivationRoot(fn_var);
+fn recordDerivedApplication(self: *Self, nominal: types_mod.NominalType, key: DerivedApplication.Key, fn_var: Var) Allocator.Error!void {
     try self.derived_applications.ensureUnusedCapacity(self.gpa, 1);
-    const last = try self.last_derived_application.getOrPut(self.gpa, lineage);
+    const last = try self.last_derived_application.getOrPut(self.gpa, key);
     const index: u32 = @intCast(self.derived_applications.items.len);
     self.derived_applications.appendAssumeCapacity(.{
         .nominal = nominal,
-        .derivation = derivation,
-        .owner = .of(self.active_scheme_root),
+        .key = key,
         .fn_var = fn_var,
-        .lineage = lineage,
         .previous = if (last.found_existing) .some(last.value_ptr.*) else .none,
     });
     last.value_ptr.* = index;
+}
+
+/// Record that the components of an application met while deriving
+/// `parent_constraint` belong to the relation `earlier`.
+fn recordRepeatedApplication(self: *Self, earlier: Var, derivation: EqHashDerivation, parent_constraint: StaticDispatchConstraint) Allocator.Error!void {
+    try self.component_derivations.append(self.gpa, .{
+        .child_fn_var = earlier,
+        .parent_fn_var = parent_constraint.fn_var,
+        .derivation = derivation,
+        .kind = .repeated_application,
+    });
 }
 
 /// Derive the components of `source` for the relation `parent_constraint`,
@@ -66801,7 +68193,7 @@ fn recordDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivat
 fn deriveComponentsWithin(
     self: *Self,
     source: union(enum) { value: Var, application: types_mod.NominalType },
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     env: *Env,
     parent_constraint: StaticDispatchConstraint,
     owner: DeferredDispatchObligationOwner,
@@ -66815,32 +68207,26 @@ fn deriveComponentsWithin(
     // components last-first. Deriving a component obligation appends type
     // variables, so components are read by index rather than through a held
     // slice.
-    const Item = struct {
-        var_: Var,
-        /// Whether the var belongs to the backing template of a declaration
-        /// that dispatches none of its components
-        /// (`derivedBackingDispatches`).
-        admit_rigids: bool,
-    };
-    var pending: std.ArrayList(Item) = .empty;
+    var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
     switch (source) {
-        .value => |root| try pending.append(self.gpa, .{ .var_ = root, .admit_rigids = false }),
+        .value => |root| try pending.append(self.gpa, root),
         .application => |nominal| {
+            // An invalid declaration has no backing to open and was reported
+            // where it is written.
             if (try self.openNominalBackingForApp(nominal, env, self.getRegionAt(parent_constraint.fn_var))) |backing| {
-                try pending.append(self.gpa, .{ .var_ = backing, .admit_rigids = false });
+                try pending.append(self.gpa, backing);
             }
             const nominal_args = types_mod.Store.getNominalArgsRange(nominal);
             var offset = nominal_args.count;
             while (offset > 0) {
                 offset -= 1;
-                try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(nominal_args, @intCast(offset)), .admit_rigids = false });
+                try pending.append(self.gpa, self.types.getVarAt(nominal_args, @intCast(offset)));
             }
         },
     }
-    while (pending.pop()) |item| {
-        const admit_rigids = item.admit_rigids;
-        const resolved = self.types.resolveVar(item.var_);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         const start = pending.items.len;
@@ -66849,21 +68235,21 @@ fn deriveComponentsWithin(
                 // The boolean walk already rejected these; nothing to delegate.
                 .fn_pure, .fn_effectful, .fn_unbound => {},
                 .empty_record, .empty_tag_union => {},
-                .record, .tag_union => if (self.openRowOf(resolved.var_) != null) {
+                .record, .tag_union => if (self.suppliedRowOf(resolved.var_) != null) {
                     // A record or tag union whose row ends in a row variable
                     // is answered as a whole by the value each call supplies
                     // (design.md "Methods On Open Rows").
-                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                 } else {
                     // Compared as the plain type: its uncommitted tail commits.
-                    try self.commitComparedRowTail(resolved.var_, env);
+                    if (self.openRowOf(resolved.var_) == null) try self.commitComparedRowTail(resolved.var_, env);
                     // A further segment of the same row adds its own fields
                     // or tags.
                     const ext = switch (flat_type) {
                         .record => |record| ext: {
                             for (0..record.fields.count) |offset| {
                                 const presence = self.types.getRecordFieldAt(record.fields, @intCast(offset)).presence;
-                                try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .admit_rigids = admit_rigids });
+                                try pending.append(self.gpa, presence.typeVar());
                             }
                             break :ext record.ext;
                         },
@@ -66871,7 +68257,7 @@ fn deriveComponentsWithin(
                             for (0..tag_union.tags.count) |tag_offset| {
                                 const tag_args = self.types.getTagAt(tag_union.tags, @intCast(tag_offset)).args;
                                 for (0..tag_args.count) |offset| {
-                                    try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(tag_args, @intCast(offset)), .admit_rigids = admit_rigids });
+                                    try pending.append(self.gpa, self.types.getVarAt(tag_args, @intCast(offset)));
                                 }
                             }
                             break :ext tag_union.ext;
@@ -66886,56 +68272,53 @@ fn deriveComponentsWithin(
                         => unreachable, // this arm matched only .record and .tag_union
                     };
                     switch (self.types.resolveVar(ext).desc.content) {
-                        .structure, .alias => try pending.append(self.gpa, .{ .var_ = ext, .admit_rigids = admit_rigids }),
-                        .flex, .rigid, .err, .field_presence => {},
+                        .structure, .alias => try pending.append(self.gpa, ext),
+                        // The rest of a row the derivation leaves open is
+                        // compared like the fields or tags before it.
+                        .flex => if (self.openDerivationNeeds(ext) != null) try pending.append(self.gpa, ext),
+                        .rigid, .err, .field_presence => {},
                     }
                 },
                 .tuple => |tuple| {
                     for (0..tuple.elems.count) |offset| {
-                        try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(tuple.elems, @intCast(offset)), .admit_rigids = admit_rigids });
+                        try pending.append(self.gpa, self.types.getVarAt(tuple.elems, @intCast(offset)));
                     }
                 },
                 .nominal_type => |nominal| blk: {
-                    const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
+                    const method_lookup = self.nominalEqHashMethod(nominal, relation) orelse break :blk;
                     if (self.methodUse(method_lookup) != .derived_method) {
-                        if (admit_rigids) break :blk;
+                        if (self.nominalIsBuiltinScalar(nominal)) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
-                        _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                        _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value);
                         break :blk;
                     }
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
-                    if (try self.derivedBackingDispatches(nominal, derivation)) {
-                        std.debug.assert(!admit_rigids);
-                        if (try self.findDerivedApplication(nominal, derivation, parent_constraint.fn_var)) |earlier| {
-                            try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
+                    if (try self.derivedBackingDispatches(nominal, relation)) {
+                        if (try self.applicationIsSettled(nominal, relation)) break :blk;
+                        const key = self.derivedApplicationKey(nominal, relation, parent_constraint.fn_var);
+                        if (try self.findDerivedApplication(nominal, key)) |earlier| {
+                            try self.recordRepeatedApplication(earlier, relation, parent_constraint);
                             break :blk;
                         }
-                        const constraint = try self.mkComponentRelation(resolved.var_, derivation, parent_constraint, env, .application);
-                        try self.recordDerivedApplication(nominal, derivation, constraint.fn_var);
+                        const constraint = try self.mkComponentRelation(resolved.var_, relation, parent_constraint, env, .application);
+                        try self.recordDerivedApplication(nominal, key, constraint.fn_var);
                         try applications.append(self.gpa, .{ .nominal = nominal, .constraint = constraint });
                         break :blk;
                     }
+                    // The backing's formals stand for the arguments, and
+                    // nothing else in it needs an answer.
                     const nominal_args = types_mod.Store.getNominalArgsRange(nominal);
                     for (0..nominal_args.count) |offset| {
-                        try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(nominal_args, @intCast(offset)), .admit_rigids = admit_rigids });
-                    }
-                    // The formals stand for the args checked above, and
-                    // nothing else in the backing needs an answer here.
-                    if (self.nominalDeclBackingTemplate(nominal)) |template| {
-                        try pending.append(self.gpa, .{ .var_ = template, .admit_rigids = true });
+                        try pending.append(self.gpa, self.types.getVarAt(nominal_args, @intCast(offset)));
                     }
                 },
             },
-            .flex, .rigid => {
-                if (!admit_rigids) {
-                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
-                }
-            },
-            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .admit_rigids = admit_rigids }),
+            .flex, .rigid => _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value),
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
         }
-        std.mem.reverse(Item, pending.items[start..]);
+        std.mem.reverse(Var, pending.items[start..]);
     }
 }
 
@@ -66955,13 +68338,13 @@ fn deriveComponentsWithin(
 fn mkDerivedComponentConstraint(
     self: *Self,
     component_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     owner: DeferredDispatchObligationOwner,
     position: AmbiguityCandidate.Position,
 ) Allocator.Error!Var {
-    const constraint = try self.mkComponentRelation(component_var, derivation, parent_constraint, env, .dispatch);
+    const constraint = try self.mkComponentRelation(component_var, relation, parent_constraint, env, .dispatch);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
     const constrained_var = try self.freshFromContent(
@@ -66970,7 +68353,7 @@ fn mkDerivedComponentConstraint(
         self.getRegionAt(parent_constraint.fn_var),
     );
     _ = try self.runUnifyWithDispatchOwner(constrained_var, component_var, env, &.{}, owner);
-    try self.recordSchemeRequirementCandidate(component_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(component_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(component_var, .creation, constraintIntroExpr(constraint), position);
     return constraint.fn_var;
 }
@@ -66981,31 +68364,21 @@ fn mkDerivedComponentConstraint(
 fn mkComponentRelation(
     self: *Self,
     component_var: Var,
-    derivation: EqHashDerivation,
+    relation: EqHashRelation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
     kind: ComponentDerivation.Kind,
 ) Allocator.Error!StaticDispatchConstraint {
-    const method_name = switch (derivation) {
+    const method_name = switch (relation) {
         .equality => self.cir.idents.is_eq,
         .hash => self.cir.idents.to_hash,
     };
     const region = self.getRegionAt(parent_constraint.fn_var);
-    const arg1_var = switch (derivation) {
+    const arg1_var = switch (relation) {
         .equality => component_var,
-        // The component is hashed with the parent comparison's own hasher: share
-        // the hasher argument from the parent's `to_hash : _, Hasher -> Hasher`
-        // signature when it has one, so the child contract is the real one.
-        .hash => blk: {
-            const resolved_parent = self.types.resolveThroughAliases(parent_constraint.fn_var);
-            if (resolved_parent.desc.content.unwrapFunc()) |parent_func| {
-                const parent_args = self.types.sliceVars(parent_func.args);
-                if (parent_args.len == 2) break :blk parent_args[1];
-            }
-            break :blk try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
-        },
+        .hash => |hasher_var| hasher_var,
     };
-    const ret_var = switch (derivation) {
+    const ret_var = switch (relation) {
         .equality => try self.freshBool(env, region),
         // `to_hash` threads its Hasher argument straight through to the return.
         .hash => arg1_var,
@@ -67026,21 +68399,26 @@ fn mkComponentRelation(
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
     try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
-    self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = kind });
+    self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var, .derivation = relation, .kind = kind });
     return constraint;
 }
 
 /// The part of a type variable's type that keeps it from supporting is_eq or
 /// to_hash, or null when nothing does. See `typeStructuralDeriveBlocker`.
-fn varStructuralDeriveBlocker(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!?Var {
+fn varStructuralDeriveBlocker(
+    self: *Self,
+    derivation: EqHashDerivation,
+    var_: Var,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
+) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen);
+    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen, formal_args);
 }
 
 /// Check if a type variable supports is_eq or to_hash.
 fn varSupportsStructuralDerive(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!bool {
-    return try self.varStructuralDeriveBlocker(derivation, var_) == null;
+    return try self.varStructuralDeriveBlocker(derivation, var_, null) == null;
 }
 
 fn varSupportsStringRenderedDictKey(self: *Self, var_: Var) std.mem.Allocator.Error!bool {
@@ -67141,7 +68519,7 @@ fn closeDerivedCodecUnitTagDictKeyRow(
             },
             .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
             .flex => {
-                if (!has_tag) return false;
+                if (!has_tag or self.openDerivationNeeds(current) != null) return false;
                 const empty = try self.freshFromContent(.{ .structure = .empty_tag_union }, env, region);
                 return (try self.unify(current, empty, env)).isEstablished();
             },
@@ -67309,6 +68687,7 @@ fn closeTagRowsForDerivationHelp(
                 const ext_resolved = self.types.resolveVar(ext_var);
                 switch (ext_resolved.desc.content) {
                     .flex => |flex| {
+                        if (self.openDerivationNeeds(ext_resolved.var_) != null) continue;
                         if (!self.rowDefaultDischargesConstraints(flex.constraints) or
                             (mode == .annotation_rows and !ext_resolved.desc.flags.annotation_tag_ext))
                         {
@@ -67478,7 +68857,7 @@ fn expandDerivedParseQuery(
                     try self.expandDerivedParseQuery(.{ .flat = structure }, pending, expanded),
                 .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
                 .err => .supported,
-                .flex => .unresolved,
+                .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
                 .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) .supported else .unsupported,
                 .field_presence => .unsupported,
             };
@@ -67493,7 +68872,7 @@ fn expandDerivedParseQuery(
             },
             .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
             .err => .supported,
-            .flex => .unresolved,
+            .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
             .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.parser_for) != null) .supported else .unsupported,
             .field_presence => .unsupported,
         },
@@ -67515,7 +68894,7 @@ fn expandDerivedParseQuery(
                 => .unsupported,
             },
             .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-            .flex => .unresolved,
+            .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
             .err => .supported,
             .rigid, .field_presence => .unsupported,
         },
@@ -67541,7 +68920,7 @@ fn expandDerivedParseQuery(
             // (polarity); closeTagRowsForDerivation grounds reachable rows
             // before this check, so a still-flex ext is a genuinely
             // unresolved row.
-            .flex => .unresolved,
+            .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
             .rigid, .field_presence => .unsupported,
         },
         .flat => |flat_type| switch (flat_type) {
@@ -67649,7 +69028,7 @@ fn derivedParseTagUnionHasAnyTag(self: *Self, tag_union: types_mod.TagUnion) All
             },
             .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
             .err => return .supported,
-            .flex => return .unresolved,
+            .flex => return if (self.openDerivationNeeds(current.ext) != null) .supported else .unresolved,
             .rigid, .field_presence => return .unsupported,
         }
     }
@@ -67826,6 +69205,13 @@ fn openRowOf(self: *Self, var_: Var) ?Var {
     };
 }
 
+/// The row `openRowOf` finds, unless it is a variable the derivation leaves
+/// open (`DerivedNeedsRun`), whose value is compared part by part.
+fn suppliedRowOf(self: *Self, var_: Var) ?Var {
+    const row = self.openRowOf(var_) orelse return null;
+    return if (self.openDerivationNeeds(row) != null) null else row;
+}
+
 /// Hold `entry`'s relations on the flex open row `row` its receiver ends in,
 /// as requirements about that receiver.
 fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Var) Allocator.Error!void {
@@ -67841,7 +69227,7 @@ fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Va
         const range = try self.types.appendStaticDispatchConstraints(&.{held});
         const holder = try self.freshFromContent(.{ .flex = Flex{ .name = null, .constraints = range } }, env, self.getRegionAt(row));
         _ = try self.runUnifyWithDispatchOwner(holder, row, env, &.{}, .{ .recorded = entry.owner_group_index });
-        try self.recordSchemeRequirementCandidate(row, held, .creation, null, false);
+        try self.recordSchemeRequirementCandidate(row, held, .creation, null, false, false);
     }
     try self.open_row_holders.append(self.gpa, row);
 }
@@ -68239,6 +69625,30 @@ fn satisfyDerivedForShape(
     return .done;
 }
 
+/// The component that keeps a receiver of `shape` from deriving `derivation`,
+/// or null when nothing does. See `typeStructuralDeriveBlocker`.
+fn derivedEqHashBlocker(
+    self: *Self,
+    comptime derivation: EqHashDerivation,
+    shape: DerivedReceiverShape,
+    receiver: Var,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
+) Allocator.Error!?Var {
+    return switch (shape) {
+        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal, formal_args),
+        .shape => try self.varStructuralDeriveBlocker(derivation, receiver, formal_args),
+        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat, formal_args),
+    };
+}
+
+/// The part of a receiver's type that keeps a derived method from being built.
+const DeriveBlockerPart = struct {
+    var_: Var,
+    /// What each formal in `var_` stands for, when `var_` is part of a
+    /// declaration's backing template.
+    formal_args: *const snapshot_mod.Store.FormalArgs,
+};
+
 fn satisfyDerivedEqHashForShape(
     self: *Self,
     comptime derivation: EqHashDerivation,
@@ -68249,45 +69659,56 @@ fn satisfyDerivedEqHashForShape(
     region: Region,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    const settled = switch (shape) {
+        .nominal_shape => |nominal| try self.applicationIsSettled(nominal, derivation),
+        .shape, .flat => false,
+    };
+    const relation: EqHashRelation = switch (derivation) {
+        .equality => .equality,
+        .hash => .{ .hash = try self.freshHasher(env, region) },
+    };
+    if (settled) {
+        try self.satisfyDerivedStructuralConstraint(relation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
+        return;
+    }
     const receiver = switch (shape) {
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
     };
-    const blocker = switch (shape) {
-        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal),
-        .shape => try self.varStructuralDeriveBlocker(derivation, receiver),
-        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat),
-    };
-    if (blocker) |blocking_var| {
+    if (try self.derivedEqHashBlocker(derivation, shape, receiver, null)) |blocking_var| {
+        var formal_args: snapshot_mod.Store.FormalArgs = .empty;
+        defer formal_args.deinit(self.gpa);
+        const reported = try self.derivedEqHashBlocker(derivation, shape, receiver, &formal_args);
+        std.debug.assert(reported == blocking_var);
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
+        const component: ?DeriveBlockerPart = if (self.types.sameClass(blocking_var, receiver))
             null
         else
-            blocking_var;
+            .{ .var_ = blocking_var, .formal_args = &formal_args };
         switch (derivation) {
             // The equality report already explains each function inside an
             // anonymous structure, so there it names only a nominal part.
             .equality => try self.reportEqualityError(deferred.var_, constraint, env, failure_expr, switch (shape) {
                 .nominal_shape => component,
-                .shape, .flat => if (component) |component_var|
-                    (if (self.types.resolveThroughAliases(component_var).desc.content.unwrapNominalType() != null) component_var else null)
+                .shape, .flat => if (component) |part|
+                    (if (self.types.resolveThroughAliases(part.var_).desc.content.unwrapNominalType() != null) part else null)
                 else
                     null,
             }),
             .hash => try self.reportConstraintError(
                 deferred.var_,
                 constraint,
-                if (component) |component_var| .{ .derive_blocked = component_var } else .{ .missing_method = .nominal },
+                if (component) |part| .{ .derive_blocked = part } else .{ .missing_method = .nominal },
                 env,
                 failure_expr,
             ),
         }
         return;
     }
-    try self.deriveStructuralEqHashComponentObligations(receiver, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
-    try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
+    try self.deriveStructuralEqHashComponentObligations(receiver, relation, constraint, env, .{ .recorded = deferred.owner_group_index });
+    try self.satisfyDerivedStructuralConstraint(relation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
 /// A nominal or var-shaped receiver relates the codec's expected shape and
@@ -68349,16 +69770,19 @@ fn satisfyDerivedCodecForShape(
                 try self.scratch_deferred_static_dispatch_constraints.append(deferred);
                 return .redeferred;
             }
-            if (!anonymous) {
-                try self.scratch_scheme_owned_codec_fns.append(self.gpa, constraint.fn_var);
-                try self.settleUndeterminedDerivedCodec(deferred, constraint, env);
-            } else if (try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
+            if (anonymous and try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
                 // Nothing further will arrive to close the row, so the
                 // fields it has are the fields it gets.
                 if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
                 try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+            } else if (self.defaulting_boundary_literals) {
+                // The boundary's scheme captures the relation, for each use
+                // to decide at its own types.
+                try self.scratch_deferred_static_dispatch_constraints.append(deferred);
+                return .redeferred;
             } else {
-                try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
+                try self.scratch_scheme_owned_codec_fns.append(self.gpa, constraint.fn_var);
+                try self.settleUndeterminedDerivedCodec(deferred, constraint, env);
             }
         },
         .unsupported => return .unsupported,
@@ -68579,7 +70003,7 @@ fn derivedSupportFromBool(value: bool) DerivedSupport {
 /// as their only argument.
 fn generatedCodecFormatSupport(self: *Self, constraint: StaticDispatchConstraint) DerivedSupport {
     const format_var = self.encoderForConstraintEncodingVar(constraint) orelse return .supported;
-    return if (self.types.resolveVar(format_var).desc.content == .flex) .unresolved else .supported;
+    return if (self.types.resolveVar(format_var).desc.content == .flex and self.openDerivationNeeds(format_var) == null) .unresolved else .supported;
 }
 
 fn combineDerivedSupport(a: DerivedSupport, b: DerivedSupport) DerivedSupport {
@@ -68653,7 +70077,7 @@ fn expandDerivedEncodeQuery(
                 },
                 .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
                 .err => .supported,
-                .flex => .unresolved,
+                .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
                 .rigid => |rigid| if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) .supported else .unsupported,
                 .field_presence => .unsupported,
             };
@@ -68680,7 +70104,7 @@ fn expandDerivedEncodeQuery(
                 => .unsupported,
             },
             .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
-            .flex => .unresolved,
+            .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
             .err => .supported,
             .rigid, .field_presence => .unsupported,
         },
@@ -68702,7 +70126,7 @@ fn expandDerivedEncodeQuery(
             },
             .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
             .err => .supported,
-            .flex => .unresolved,
+            .flex => if (self.openDerivationNeeds(var_) != null) .supported else .unresolved,
             .rigid, .field_presence => .unsupported,
         },
         .flat => |flat_type| switch (flat_type) {
@@ -69022,7 +70446,7 @@ fn appendInvalidBuiltinNumeralProblem(
     dispatcher_var: Var,
     num_literal: types_mod.NumeralInfo,
 ) Allocator.Error!void {
-    const expected_snapshot = try self.snapshotVarForError(dispatcher_var);
+    const expected_snapshot = try self.snapshotVarNamingDefaults(dispatcher_var);
     _ = try self.problems.appendProblem(.{ .invalid_numeric_literal = .{
         .literal_var = dispatcher_var,
         .expected_type = expected_snapshot,
@@ -69072,7 +70496,7 @@ fn reportUnmaterializableNumeralLiteral(
         return true;
     }
 
-    const expected_snapshot = try self.snapshotVarForError(dispatcher_var);
+    const expected_snapshot = try self.snapshotVarNamingDefaults(dispatcher_var);
     _ = try self.problems.appendProblem(.{ .invalid_numeric_literal = .{
         .literal_var = dispatcher_var,
         .expected_type = expected_snapshot,
@@ -71168,6 +72592,9 @@ fn declaredMapArgsAreEligible(self: *Self, args: DeclaredMapArgs, env: *Env, reg
     return true;
 }
 
+/// Find the payload a derived `map` maps. What this reads of a declaration is
+/// recorded for each derived `map` (`collectDerivedMapNeeds`), so a change to
+/// what it reads changes that too.
 fn analyzeDerivedMap(
     self: *Self,
     dispatcher_var: Var,
@@ -71388,11 +72815,11 @@ fn satisfyDerivedMapConstraint(
 
 /// Satisfy a derived `is_eq` or `to_hash` constraint for an anonymous
 /// structural type. `is_eq : self, self -> Bool`. `to_hash : self, Hasher ->
-/// Hasher`—the receiver is the dispatcher, and the Hasher argument is threaded
-/// straight through to the return type.
+/// Hasher`—the receiver is the dispatcher, and the argument and the return
+/// type are the Builtin `Hasher`.
 fn satisfyDerivedStructuralConstraint(
     self: *Self,
-    comptime derivation: EqHashDerivation,
+    relation: EqHashRelation,
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     constraint_fn_var: Var,
@@ -71408,20 +72835,17 @@ fn satisfyDerivedStructuralConstraint(
 
     const args = self.types.sliceVars(resolved_func.args);
     if (args.len != 2) {
-        const expected_content = switch (derivation) {
+        const expected_content = switch (relation) {
             .equality => blk: {
                 const bool_var = try self.freshBool(env, region);
                 break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, dispatcher_var }, bool_var);
             },
-            .hash => blk: {
-                const hasher_var = try self.freshFromContent(.{ .flex = Flex.init() }, env, region);
-                break :blk try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var);
-            },
+            .hash => |hasher_var| try self.types.mkFuncUnbound(&.{ dispatcher_var, hasher_var }, hasher_var),
         };
         const expected_fn_var = try self.freshFromContent(expected_content, env, region);
 
         _ = try self.unifyInContext(expected_fn_var, constraint_fn_var, env, .{ .fn_call_arity = .{
-            .fn_name = switch (derivation) {
+            .fn_name = switch (relation) {
                 .equality => self.cir.idents.is_eq,
                 .hash => self.cir.idents.to_hash,
             },
@@ -71439,17 +72863,20 @@ fn satisfyDerivedStructuralConstraint(
     const arg1 = args[1];
     const ret = resolved_func.ret;
     const arg0_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, dispatcher_var, arg0, true);
-    const rest_related = switch (derivation) {
+    const rest_related = switch (relation) {
         .equality => blk: {
             const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, dispatcher_var, arg1, arg0_related);
             const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, try self.freshBool(env, region), ret, arg0_related and arg1_related);
             break :blk arg1_related and ret_related;
         },
-        // The Hasher argument is threaded through unchanged to the return type.
-        .hash => try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, arg1, ret, arg0_related),
+        .hash => |hasher_var| blk: {
+            const arg1_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, arg1, arg0_related);
+            const ret_related = try self.relateDerivedDispatchOperand(dispatcher_var, constraint, env, failure_expr, hasher_var, ret, arg0_related and arg1_related);
+            break :blk arg1_related and ret_related;
+        },
     };
     if (!(arg0_related and rest_related)) return;
-    try self.recordDerivedComparisonExpr(derivation, constraint);
+    try self.recordDerivedComparisonExpr(relation, constraint);
 }
 
 /// Relate one operand or the result of a derived structural dispatch. They are
@@ -71457,7 +72884,8 @@ fn satisfyDerivedStructuralConstraint(
 /// of poisoning them, and is reported once per requirement like any
 /// other dispatch failure. Every relation still runs after a mismatch, so the
 /// dispatch's result keeps its type; only the first mismatch reports, which
-/// `report_mismatch` selects. Returns whether this relation was accepted.
+/// `report_mismatch` selects, at the operand, or at the use when the dispatch
+/// is a copy that use instantiated. Returns whether this relation was accepted.
 fn relateDerivedDispatchOperand(
     self: *Self,
     dispatcher_var: Var,
@@ -71472,7 +72900,14 @@ fn relateDerivedDispatchOperand(
     if (!result.isProblem()) return true;
     if (!report_mismatch) return false;
     if (!try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) {
-        _ = try self.appendTypeMismatch(expected, actual, self.mismatchContext(.none, actual));
+        const problem_idx = try self.appendTypeMismatch(expected, actual, self.mismatchContext(.none, actual));
+        // An operand of a copy a use made out of a definition's scheme has the
+        // definition's region; the use is what fails.
+        if (self.constraintWasInstantiated(constraint)) {
+            if (self.constraintOwnerRegion(failure_expr)) |region| {
+                self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = region;
+            }
+        }
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
         try self.markStaticDispatchRejected(constraint);
     }
@@ -71978,6 +73413,7 @@ fn rejectNeverRecurringCodec(
     ancestor_dispatcher: Var,
     requirement_fn_var: Var,
 ) Allocator.Error!void {
+    if (self.failsDerivedNeeds()) return;
     if ((try self.reported_codec_chains.getOrPut(self.gpa, requirement_fn_var)).found_existing) {
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
         try self.markStaticDispatchRejected(constraint);
@@ -72077,6 +73513,7 @@ fn recordGeneratedCodecDerivationSnapshot(
     env: *Env,
     region: Region,
 ) Allocator.Error!void {
+    if (self.derived_needs != null) return;
     const fixed_vars = [_]Var{
         constraint_fn_var,
         runtime_fn_var,
@@ -72926,6 +74363,9 @@ const FormatMethodLookup = union(enum) {
     /// is declared, so a codec that needs the method is rejected without
     /// another report.
     erroneous,
+    /// The derivation leaves the format open (`DerivedNeedsRun`), so the
+    /// method is one its format must have.
+    open,
 };
 
 const BuiltinEncodeSpecDecl = enum {
@@ -73127,7 +74567,11 @@ fn formatMethodForEncoding(
         },
         .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
         .err => .missing,
-        .flex, .rigid, .field_presence => .missing,
+        .flex => if (self.openDerivationNeeds(encoding_var)) |run| open: {
+            try run.needFormatMethod(self.gpa, encoding_var, method_name);
+            break :open .open;
+        } else .missing,
+        .rigid, .field_presence => .missing,
     };
 }
 
@@ -73157,6 +74601,7 @@ fn reportDerivedCodecMissingMethod(
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!DerivedParseValidation {
+    if (self.failsDerivedNeeds()) return .reported_error;
     const resolved_content = self.types.resolveVar(dispatcher_var).desc.content;
     const dispatcher_type: problem.DispatcherDoesNotImplMethod.DispatcherType = switch (resolved_content) {
         .rigid => .rigid,
@@ -73230,6 +74675,7 @@ fn beginParseFormatMethod(
         .method => |method| method,
         .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
+        .open => return .{ .done = .ok },
     };
     // Settle the format's declared error before relating it to the contract,
     // including methods which call generated tag-payload parsers.
@@ -73309,6 +74755,7 @@ fn validateEncodeFormatMethod(
         .method => |method| method,
         .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),
         .erroneous => return .reported_error,
+        .open => return .ok,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = switch (spec_decl) {
@@ -73376,6 +74823,7 @@ fn validateEncodeKeyStartMethod(
         .method => |method| method,
         .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr),
         .erroneous => return .reported_error,
+        .open => return .ok,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, inputs.err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
@@ -73427,6 +74875,7 @@ fn beginParseDictProtocolMethod(
         .method => |method| method,
         .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
+        .open => return .{ .done = .ok },
     };
     const parent_result = self.tryArgsFromVar(expected_ret).?;
     const child_err_var = try self.fresh(env, region);
@@ -73476,6 +74925,7 @@ fn beginParseKeyMethod(
         .method => |method| method,
         .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
+        .open => return .{ .done = .ok },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(key_var, state_var, child_err_var, env, region);
@@ -73521,6 +74971,7 @@ fn validateEncodeKeyMethod(
         .method => |method| method,
         .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),
         .erroneous => return .reported_error,
+        .open => return .ok,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, key_var, state_var }, expected_ret), env, region);
@@ -73547,6 +74998,7 @@ fn reportDerivedParserErrorRow(
     failure_expr: ?CIR.Expr.Idx,
     region: Region,
 ) Allocator.Error!void {
+    if (self.failsDerivedNeeds()) return;
     const owner_region = self.derivedCodecDiagnosticRegion(constraint, failure_expr, region);
     const tags_snapshot = try self.snapshotVarForError(tags_var);
     const row_snapshot = try self.snapshotVarForError(row_var);
@@ -73671,6 +75123,7 @@ fn beginParseErrorMethod(
         .method => |method| method,
         .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, inputs.constraint, env, inputs.failure_expr) },
         .erroneous => return .{ .done = .reported_error },
+        .open => return .{ .done = .ok },
     };
     const argument_var = switch (kind) {
         .missing_field => try self.freshStr(env, region),
@@ -73718,6 +75171,7 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
         .method => |method| method,
         .missing => return .{ .done = try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr) },
         .erroneous => return .{ .done = .reported_error },
+        .open => return .{ .done = .ok },
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region);
@@ -73761,6 +75215,7 @@ fn validateRenameFieldMethod(
         .method => |method| method,
         .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),
         .erroneous => return .reported_error,
+        .open => return .ok,
     };
     const str_var = try self.freshStr(env, region);
     const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, str_var }, str_var), env, region);
@@ -74176,6 +75631,10 @@ const DerivedCodecInputs = struct {
     region: Region,
     walk: *DerivedCodecWalk,
     failure_expr: ?CIR.Expr.Idx,
+
+    fn roles(self: DerivedCodecInputs) DerivedCodecRoles {
+        return .{ .encoding_var = self.encoding_var, .state_var = self.state_var, .err_var = self.err_var };
+    }
 };
 
 /// One position of a derived-parser validation walk.
@@ -74476,6 +75935,7 @@ fn derivedCodecFailed(input: ?DerivedParseValidation) ?DerivedParseValidation {
     };
 }
 
+/// Advance one position of a derived parser.
 fn stepDerivedParse(
     self: *Self,
     inputs: DerivedCodecInputs,
@@ -74514,7 +75974,14 @@ fn stepDerivedParse(
                 // for an application's argument (`derivedParseBackingVariable`).
                 // Anywhere else the shape gate has already decided such a
                 // variable, so reaching one here is unsupported.
-                .flex => .{ .done = if (walk.nominal_backing_depth > 0) self.derivedParseBackingVariable(resolved.var_) else .unsupported },
+                .flex => .{
+                    .done = if (self.openDerivationNeeds(resolved.var_) != null)
+                        try self.requireOpenVariableCodec(.parse, resolved.var_, inputs)
+                    else if (walk.nominal_backing_depth > 0)
+                        self.derivedParseBackingVariable(resolved.var_)
+                    else
+                        .unsupported,
+                },
                 // A type variable the enclosing definition constrains is read
                 // through its declared `parser_for`, even inside a nominal's
                 // backing. Inside a backing, an unconstrained parameter stands
@@ -74525,9 +75992,7 @@ fn stepDerivedParse(
                             // Every occurrence of the variable within one derivation is
                             // read by one validated call on it.
                             if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.parser_for, walk)) break :blk .ok;
-                            const expected_ret = try self.freshParseResultTryVar(task.var_, inputs.state_var, inputs.err_var, inputs.env, inputs.region);
-                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
-                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
+                            const expected_fn = try self.freshDerivedCodecCallable(.parse, task.var_, inputs.roles(), inputs.env, inputs.region);
                             break :blk try self.validateDerivedCodecVariable(task.var_, self.cir.idents.parser_for, expected_fn, inputs.constraint, inputs.env, inputs.failure_expr);
                         }
                         break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
@@ -74549,7 +76014,9 @@ fn stepDerivedParse(
                 },
                 .fields => {
                     frame.stage = .components;
-                    if (try self.validateDerivedParseRecordFields(inputs, record_var, &frame.presences)) |failed| return .{ .done = failed };
+                    var open_ext: ?Var = null;
+                    if (try self.validateDerivedParseRecordFields(inputs, record_var, &frame.presences, &open_ext)) |failed| return .{ .done = failed };
+                    if (open_ext) |ext| try frame.vars.append(self.gpa, ext);
                     if (try self.recordParseNeedsRequiredFieldError(frame.presences.items)) {
                         return try self.startParseMethodChecks(frame, &.{.missing_field});
                     }
@@ -74567,7 +76034,10 @@ fn stepDerivedParse(
                 => unreachable, // record frames advance only through .start, .fields, and .components
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (frame.index == frame.presences.items.len) return .{ .done = .ok };
+            if (frame.index == frame.presences.items.len) {
+                const ext = frame.vars.pop() orelse return .{ .done = .ok };
+                return .{ .tail = .{ .var_ = .{ .var_ = ext, .context = .shape } } };
+            }
             const presence = frame.presences.items[frame.index];
             frame.index += 1;
             return .{ .child = .{ .var_ = .{
@@ -74652,7 +76122,12 @@ fn stepDerivedParse(
                     .alias => |alias| return .{ .tail = .{ .tag_ext = self.types.getAliasBackingVar(alias) } },
                     .err => return .{ .done = .ok },
                     // Eligibility requires the complete settled row.
-                    .flex => return .{ .done = .unsupported },
+                    // A row variable the derivation leaves open is read as the
+                    // tags it stands for.
+                    .flex => return if (self.openDerivationNeeds(ext_var) != null)
+                        .{ .tail = .{ .var_ = .{ .var_ = ext_var, .context = .shape } } }
+                    else
+                        .{ .done = .unsupported },
                     .rigid, .field_presence => return .{ .done = .unsupported },
                 }
             }
@@ -74718,6 +76193,7 @@ fn validateDerivedParseRecordFields(
     inputs: DerivedCodecInputs,
     record_var: Var,
     field_presences: *std.ArrayListUnmanaged(types_mod.RecordField.Presence),
+    open_ext: *?Var,
 ) Allocator.Error!?DerivedParseValidation {
     const encoding_var = inputs.encoding_var;
     const constraint = inputs.constraint;
@@ -74727,7 +76203,7 @@ fn validateDerivedParseRecordFields(
     const failure_expr = inputs.failure_expr;
     var collected = std.ArrayList(types_mod.RecordField.Presence).empty;
     defer collected.deinit(self.gpa);
-    if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &collected, env))) |result| return result;
+    if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &collected, open_ext, env))) |result| return result;
     try field_presences.appendSlice(self.gpa, collected.items);
     if (field_presences.items.len > 0) {
         if (derivedCodecFailed(try self.validateRenameFieldMethod(encoding_var, constraint, env, region, failure_expr, walk))) |result| return result;
@@ -74772,6 +76248,12 @@ fn stepDerivedParseNominal(
         },
         .dict_keys => {
             const args = self.nominalDictKeyValueVars(nominal).?;
+            if (self.openDerivationNeeds(args.key)) |run| {
+                // The key's type decides how the key is read.
+                try run.needDictKeyCodec(self.gpa, args.key, self.cir.idents.parser_for, try self.freshDerivedCodecCallable(.parse, args.key, inputs.roles(), env, region));
+                frame.stage = .dict_construction;
+                return try self.stepDerivedParseNominal(inputs, frame, nominal_var, nominal, context, input);
+            }
             const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
             const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
             frame.nominal.dict_key_route = route;
@@ -74970,6 +76452,65 @@ fn stepDerivedParseNominal(
     return try self.finishDerivedParseNominal(&frame.nominal, nominal_var);
 }
 
+/// The types a derived codec's signature names besides its value's.
+const DerivedCodecRoles = struct {
+    encoding_var: Var,
+    state_var: Var,
+    err_var: Var,
+};
+
+/// The callable a derived codec gives the codec method of a variable it
+/// reaches: `encoding -> (variable, state -> Try(state, err))` when encoding,
+/// `encoding -> (state -> Try({ value : variable, rest : state }, err))` when
+/// parsing.
+fn freshDerivedCodecCallable(
+    self: *Self,
+    direction: DerivedCodecDirection,
+    var_: Var,
+    roles: DerivedCodecRoles,
+    env: *Env,
+    region: Region,
+) Allocator.Error!Var {
+    const runtime_fn = switch (direction) {
+        .parse => parse: {
+            const ret = try self.freshParseResultTryVar(var_, roles.state_var, roles.err_var, env, region);
+            break :parse try self.freshFromContent(try self.types.mkFuncUnbound(&.{roles.state_var}, ret), env, region);
+        },
+        .encode => encode: {
+            const ret = try self.freshFromContent(try self.mkTryContent(roles.state_var, roles.err_var), env, region);
+            break :encode try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, roles.state_var }, ret), env, region);
+        },
+    };
+    return try self.freshFromContent(try self.types.mkFuncUnbound(&.{roles.encoding_var}, runtime_fn), env, region);
+}
+
+/// Require the codec method of `var_`, a variable the derivation leaves open
+/// (`DerivedNeedsRun`): whatever type a use puts there must have it.
+fn requireOpenVariableCodec(
+    self: *Self,
+    direction: DerivedCodecDirection,
+    var_: Var,
+    inputs: DerivedCodecInputs,
+) Allocator.Error!DerivedParseValidation {
+    const method = switch (direction) {
+        .parse => self.cir.idents.parser_for,
+        .encode => self.cir.idents.encoder_for,
+    };
+    // Every occurrence of the variable within one derivation is one call.
+    if (self.hasSubjectGeneratedCodecCall(var_, method, inputs.walk)) return .ok;
+    const callable = try self.freshDerivedCodecCallable(direction, var_, inputs.roles(), inputs.env, inputs.region);
+    try self.recordDispatchRelationOwner(callable);
+    const constraints = try self.types.appendStaticDispatchConstraints(&.{.{
+        .fn_name = method,
+        .fn_var = callable,
+        .origin = .{ .where_clause = .{} },
+    }});
+    const required = try self.freshFromContent(.{ .flex = Flex.init().withConstraints(constraints) }, inputs.env, inputs.region);
+    if (!(try self.unify(required, var_, inputs.env)).isEstablished()) return .reported_error;
+    try self.recordGeneratedCodecCall(method, var_, callable, callable, var_);
+    return .ok;
+}
+
 /// A type variable of the enclosing definition that a derived codec reaches
 /// outside any nominal backing. Its values are written or read through the
 /// requirement for `method` its where clause declares: the leaf's expected
@@ -75068,11 +76609,13 @@ fn finishDerivedParseNominal(
 /// nothing can add a field to a row that is still open, so the row closes
 /// with the fields it has (design.md "Derived Structural Codec Record-Row
 /// Closure"). A row a use can still extend was reported at the boundary that
-/// publishes it (`reportDerivedCodecOpenRecord`).
+/// publishes it (`reportDerivedCodecOpenRecord`). A row variable the
+/// derivation leaves open (`DerivedNeedsRun`) is given back in `open_ext`.
 fn collectDerivedRecordFields(
     self: *Self,
     record_var: Var,
     field_presences: *std.ArrayList(types_mod.RecordField.Presence),
+    open_ext: *?Var,
     env: *Env,
 ) Allocator.Error!DerivedParseValidation {
     var current = record_var;
@@ -75092,6 +76635,10 @@ fn collectDerivedRecordFields(
             },
             .err => return .ok,
             .flex => {
+                if (self.openDerivationNeeds(current) != null) {
+                    open_ext.* = current;
+                    return .ok;
+                }
                 if (!self.checking_final_codec_dispatch_constraints or
                     self.varLiteralKind(current) != null) return .unsupported;
                 try self.unifyWith(current, .{ .structure = .empty_record }, env);
@@ -75375,6 +76922,7 @@ fn validateDerivedEncodeVar(
     }
 }
 
+/// Advance one position of a derived encoder.
 fn stepDerivedEncode(
     self: *Self,
     inputs: DerivedCodecInputs,
@@ -75422,16 +76970,21 @@ fn stepDerivedEncode(
                 // its encoder, and the generated encoder gives a tag that
                 // carries it no branch. Anywhere else a type variable is
                 // encodable only as a use's own obligation.
-                .flex => .{ .done = if (walk.nominal_backing_depth > 0 or self.codecInstanceTemplateVar(resolved.var_) != null) .ok else .unsupported },
+                .flex => .{
+                    .done = if (self.openDerivationNeeds(resolved.var_) != null)
+                        try self.requireOpenVariableCodec(.encode, resolved.var_, inputs)
+                    else if (walk.nominal_backing_depth > 0 or self.codecInstanceTemplateVar(resolved.var_) != null)
+                        .ok
+                    else
+                        .unsupported,
+                },
                 .rigid => |rigid| .{
                     .done = blk: {
                         if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) {
                             // Every occurrence of the variable within one derivation is
                             // written by one validated call on it.
                             if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.encoder_for, walk)) break :blk .ok;
-                            const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
-                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
-                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
+                            const expected_fn = try self.freshDerivedCodecCallable(.encode, var_, inputs.roles(), env, region);
                             break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, inputs.failure_expr);
                         }
                         break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
@@ -75443,13 +76996,18 @@ fn stepDerivedEncode(
         .record => |record_var| {
             if (frame.stage == .start) {
                 frame.stage = .components;
-                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &frame.presences, env))) |result| return .{ .done = result };
+                var open_ext: ?Var = null;
+                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &frame.presences, &open_ext, env))) |result| return .{ .done = result };
+                if (open_ext) |ext| try frame.vars.append(self.gpa, ext);
 
                 const has_fields = frame.presences.items.len > 0;
                 if (derivedCodecFailed(try self.validateDerivedEncodeRecordMethods(record_var, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr, has_fields, walk))) |result| return .{ .done = result };
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (frame.index == frame.presences.items.len) return .{ .done = .ok };
+            if (frame.index == frame.presences.items.len) {
+                const ext = frame.vars.pop() orelse return .{ .done = .ok };
+                return .{ .tail = .{ .var_ = ext } };
+            }
             const presence = frame.presences.items[frame.index];
             frame.index += 1;
             if (self.codecFieldMayUseMissingTry(presence)) {
@@ -75506,7 +77064,12 @@ fn stepDerivedEncode(
                     },
                     .alias => |alias| return .{ .tail = .{ .tag_ext = self.types.getAliasBackingVar(alias) } },
                     .err => return .{ .done = .ok },
-                    .flex => return .{ .done = .unsupported },
+                    // A row variable the derivation leaves open is written as
+                    // the tags it stands for.
+                    .flex => return if (self.openDerivationNeeds(ext_var) != null)
+                        .{ .tail = .{ .var_ = ext_var } }
+                    else
+                        .{ .done = .unsupported },
                     .rigid, .field_presence => return .{ .done = .unsupported },
                 }
             }
@@ -75594,6 +77157,12 @@ fn stepDerivedEncodeNominal(
     if (self.nominalDictKeyValueVars(nominal)) |args| {
         const dict_calls_start = self.scratch_generated_codec_calls.items.len;
         if (derivedCodecFailed(try self.validateEncodeFormatMethod(encoding_var, state_var, nominal_var, .dict, err_var, constraint, env, region, inputs.failure_expr))) |result| return .{ .done = result };
+        if (self.openDerivationNeeds(args.key)) |run| {
+            // The key's type decides how the key is written.
+            try run.needDictKeyCodec(self.gpa, args.key, self.cir.idents.encoder_for, try self.freshDerivedCodecCallable(.encode, args.key, inputs.roles(), env, region));
+            if (derivedCodecFailed(try self.validateDictToListMethod(nominal_var, nominal, args.key, args.value, .none, env, region))) |result| return .{ .done = result };
+            return component(args.value);
+        }
         const closed_unit_tag_key = try self.closeDerivedCodecUnitTagDictKeyRow(args.key, env, region);
         const route = try self.dictKeyRouteForDictKeyVar(args.key, closed_unit_tag_key);
         self.setDictKeyRouteForSubject(dict_calls_start, nominal_var, route);
@@ -76243,12 +77812,12 @@ fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const 
 /// Record a branch-vs-`mismatch_against` diagnostic (actual = the expression
 /// producing the branch body's value, region on it) and queue that expression
 /// for replacement with a runtime error, so only taking this branch crashes.
-/// `mismatch_against` is rendered as "the previous branch(es) result"—either
-/// the annotated return type or the branch accumulator, whichever the body
-/// failed against. No solved type changes: the rejected body is never folded
-/// into the accumulator, so the expected return type and every class the body
-/// shares with other code keep the types they were checked at, and Monotype
-/// lowers the runtime error at the enclosing expression's result type.
+/// `mismatch_against` is either the expected return type or the branch
+/// accumulator, whichever the body failed against, and `ctx` says which. No
+/// solved type changes: the rejected body is never folded into the
+/// accumulator, so the expected return type and every class the body shares
+/// with other code keep the types they were checked at, and Monotype lowers
+/// the runtime error at the enclosing expression's result type.
 fn reportBranchMismatchAndPoison(
     self: *Self,
     body_expr_idx: CIR.Expr.Idx,
@@ -76296,6 +77865,11 @@ const BranchBodyRelation = enum { related, rejected };
 ///      snapshots), leaving `body_var` and `acc` pristine, and the mismatch is
 ///      reported against `acc`.
 /// `expected_ret` stays untouched on every path.
+///
+/// `ctx` names the expected type as what the body is compared with, which also
+/// holds for a relation the body leaves for an enclosing scope
+/// (`DeferredResultRelation`). `fitting_branches` counts the branches that fit
+/// the expected type, so a step-(2) report names the ones it describes.
 fn checkBranchBodyAgainstExpected(
     self: *Self,
     body_expr_idx: CIR.Expr.Idx,
@@ -76305,6 +77879,7 @@ fn checkBranchBodyAgainstExpected(
     env: *Env,
     target: ResultTarget,
     branch_lifts_start: usize,
+    fitting_branches: *u32,
 ) std.mem.Allocator.Error!BranchBodyRelation {
     const body_var = ModuleEnv.varFrom(body_expr_idx);
 
@@ -76315,7 +77890,10 @@ fn checkBranchBodyAgainstExpected(
     // this accumulator design exists to avoid).
     const rb = self.types.resolveVar(body_var);
     const re = self.types.resolveVar(expected_ret);
-    if (rb.sameClassAs(re)) return .related;
+    if (rb.sameClassAs(re)) {
+        fitting_branches.* += 1;
+        return .related;
+    }
     if (rb.desc.content == .err or re.desc.content == .err) return .related;
     // An erroneous body already owns its report and does not join the result
     // (Every Rejection Is Explicit Recovery).
@@ -76366,6 +77944,7 @@ fn checkBranchBodyAgainstExpected(
             try self.probeYes(&probe);
             if (widening) |w| try self.recordResultWidening(w, acc, ctx);
             try self.claimRecordedProblems();
+            fitting_branches.* += 1;
             return .related;
         }
         try self.probeNo(&probe);
@@ -76376,9 +77955,27 @@ fn checkBranchBodyAgainstExpected(
     // already folded into `acc`; rollback has restored everything the failed unify
     // touched. (Distinct from a step-(1) failure only when the annotation is looser
     // than `acc`.)
-    try self.reportBranchMismatchAndPoison(body_expr_idx, acc, ctx);
+    try self.reportBranchMismatchAndPoison(body_expr_idx, acc, contextAgainstEarlierBranches(ctx, fitting_branches.*));
     try self.claimRecordedProblems();
     return .rejected;
+}
+
+/// `ctx`, a branch's context against the expected type, for a branch that the
+/// accumulator rejected after `fitting_branches` earlier branches fit the
+/// expected type.
+fn contextAgainstEarlierBranches(ctx: problem.Context, fitting_branches: u32) problem.Context {
+    var against = ctx;
+    if (against == .if_branch) against.if_branch.compared_with = earlierBranchComparison(ctx.if_branch.branch_index, fitting_branches);
+    if (against == .match_branch) against.match_branch.compared_with = earlierBranchComparison(ctx.match_branch.branch_index, fitting_branches);
+    return against;
+}
+
+/// Which earlier branches gave the accumulator its type, for the branch at
+/// `branch_index`. When none did, it is only a copy of the expected type.
+fn earlierBranchComparison(branch_index: u32, fitting_branches: u32) problem.Context.BranchComparison {
+    if (fitting_branches == 0) return .expected_type;
+    if (fitting_branches == branch_index) return .previous_branches;
+    return if (fitting_branches == 1) .previous_fitting_branch else .previous_fitting_branches;
 }
 
 /// The branch relation a branch's problem context names.
@@ -76482,6 +78079,7 @@ fn markStaticDispatchRejected(self: *Self, constraint: StaticDispatchConstraint)
 /// callable unified into an already-rejected class is rejected too and needs no
 /// second durable record.
 fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
+    if (self.failsDerivedNeeds()) return;
     if (!try self.types.markVarStaticDispatchRejected(fn_var)) return;
     try self.cir.recordRejectedStaticDispatch(fn_var);
 }
@@ -76518,7 +78116,7 @@ const ConstraintErrorKind = union(enum) {
     missing_method: problem.DispatcherDoesNotImplMethod.DispatcherType,
     /// The dispatcher's type derives the method, but this part of the type
     /// can never support it, so the derivation fails.
-    derive_blocked: Var,
+    derive_blocked: DeriveBlockerPart,
     not_nominal,
 };
 
@@ -76603,7 +78201,7 @@ fn reportConstraintErrorAt(
                         .not_nominal => unreachable, // this prong handles only missing_method and derive_blocked
                     },
                     .derive_blocker = switch (kind) {
-                        .derive_blocked => |component| try self.deriveBlockerForError(component),
+                        .derive_blocked => |part| try self.deriveBlockerForError(part),
                         .missing_method, .not_nominal => null,
                     },
                     .fn_var = constraint.fn_var,
@@ -76620,7 +78218,7 @@ fn reportConstraintErrorAt(
                         .none,
                     .local_type_escape = local_type_escape,
                     .annotated_row = if (self.reporting_annotated_row_value) |value| .{
-                        .value_snapshot = try self.snapshots.snapshotVarForError(self.types, &self.type_writer, value),
+                        .value_snapshot = try self.snapshotVarForError(value),
                         .row_name = self.annotatedRowName(dispatcher_var),
                         .kind = switch (self.types.resolveThroughAliases(value).desc.content) {
                             .structure => |flat| switch (flat) {
@@ -76663,9 +78261,11 @@ fn reportConstraintErrorAt(
 /// a method the receiver lacks is a mistake of its own. The platform's use of
 /// a definition copies each requirement twice (`rejectedInPlatformUse`), and a
 /// use of an enclosing function reports what fixes that function's variables
-/// (`contextUseReportsRequirement`). When this requirement was already reported,
-/// poison this replay's failure site and return true so
-/// the caller reports nothing new.
+/// (`contextUseReportsRequirement`). The components of one structural
+/// comparison or hash are one use of it, however many of them reach the same
+/// type (`componentFailureAlreadyReported`). When this requirement was already
+/// reported, poison this replay's failure site and return true so the caller
+/// reports nothing new.
 fn constraintErrorAlreadyReported(
     self: *Self,
     dispatcher_var: Var,
@@ -76673,14 +78273,46 @@ fn constraintErrorAlreadyReported(
     env: *Env,
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
+    if (self.failsDerivedNeeds()) return true;
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
-        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint) and
-            !self.contextUseReportsRequirement(constraint.fn_var)) return false;
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and
+            !self.rejectedInPlatformUse(constraint) and
+            !self.contextUseReportsRequirement(constraint.fn_var) and
+            !try self.componentFailureAlreadyReported(dispatcher_var, constraint)) return false;
         try self.markStaticDispatchRejected(constraint);
     }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
     return true;
+}
+
+/// Record that `constraint`, an `is_eq` or `to_hash`, fails on
+/// `dispatcher_var` in the structural comparison or hash it is derived from,
+/// returning whether that comparison or hash already reported the same type
+/// for the same method. A type argument, for example, is reached both as an
+/// argument and inside the backing that uses it. Any other method is one that
+/// a component's own method calls, and each such call is a mistake of its own.
+fn componentFailureAlreadyReported(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (!constraint.fn_name.eql(self.cir.idents.is_eq) and !constraint.fn_name.eql(self.cir.idents.to_hash)) return false;
+    if (!self.derivesFromComponent(constraint.fn_var)) return false;
+    const reported = try self.reported_component_failures.getOrPut(self.gpa, .{
+        .root = self.dispatchDerivationRoot(constraint.fn_var),
+        .component = self.types.resolveVar(dispatcher_var).var_,
+        .method_name = constraint.fn_name,
+    });
+    return reported.found_existing;
+}
+
+/// Whether `fn_var` is a component relation of a structural comparison or
+/// hash, or descends from one.
+fn derivesFromComponent(self: *const Self, fn_var: Var) bool {
+    var current = fn_var;
+    var guard = types_mod.debug.IterationGuard.init("derivesFromComponent");
+    while (true) {
+        guard.tick();
+        if (self.component_derivation_by_child_fn_var.contains(current)) return true;
+        current = self.dispatchDerivationParent(current) orelse return false;
+    }
 }
 
 /// Whether `constraint` converts a literal to the type of an expression that
@@ -76704,11 +78336,14 @@ fn constraintOwnerRegion(self: *Self, owner_expr: ?CIR.Expr.Idx) ?Region {
 }
 
 /// The part of a type that keeps a derived `is_eq` or `to_hash` from being
-/// built, for a report.
-fn deriveBlockerForError(self: *Self, component: Var) Allocator.Error!problem.DeriveBlocker {
+/// built, for a report. A part of a declaration's backing is shown as the
+/// receiver has it, with the receiver's arguments for the declaration's formals.
+fn deriveBlockerForError(self: *Self, part: DeriveBlockerPart) Allocator.Error!problem.DeriveBlocker {
+    self.snapshots.formal_args = part.formal_args;
+    defer self.snapshots.formal_args = null;
     return .{
-        .snapshot = try self.snapshotVarForError(component),
-        .kind = switch (self.types.resolveThroughAliases(component).desc.content) {
+        .snapshot = try self.snapshotVarForError(part.var_),
+        .kind = switch (self.types.resolveThroughAliases(part.var_).desc.content) {
             .structure => |flat| switch (flat) {
                 .fn_pure, .fn_effectful, .fn_unbound => .function,
                 .nominal_type => .missing_method,
@@ -76727,7 +78362,7 @@ fn reportEqualityError(
     constraint: StaticDispatchConstraint,
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
-    derive_blocker: ?Var,
+    derive_blocker: ?DeriveBlockerPart,
 ) Allocator.Error!void {
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) return;
 
@@ -76736,7 +78371,7 @@ fn reportEqualityError(
         .type_does_not_support_equality = .{
             .dispatcher_var = dispatcher_var,
             .dispatcher_snapshot = snapshot,
-            .derive_blocker = if (derive_blocker) |component| try self.deriveBlockerForError(component) else null,
+            .derive_blocker = if (derive_blocker) |part| try self.deriveBlockerForError(part) else null,
             .fn_var = constraint.fn_var,
             .fn_region = self.getRegionAt(constraint.fn_var),
             .origin = constraint.origin,

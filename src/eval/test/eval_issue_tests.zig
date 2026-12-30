@@ -290,7 +290,7 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "\"232\"" },
     },
     .{
-        .name = "issue 11992: local value captures itself through a function field",
+        .name = "issue 11992: local value holding a function that refers to it is rejected",
         .source_kind = .module,
         .source =
         \\Thing := { call : {} -> [Again(Thing), Done] }
@@ -298,147 +298,15 @@ pub const tests = [_]TestCase{
         \\    thing : Thing
         \\    thing = { call: |{}| Again(thing) }
         \\    match (thing.call)({}) {
-        \\        Again(next) => match (next.call)({}) {
-        \\            Again(_) => "again twice"
-        \\            Done => "done"
-        \\        }
+        \\        Again(_) => "again"
         \\        Done => "done"
         \\    }
         \\}
         ,
-        .expected = .{ .inspect_str = "\"again twice\"" },
+        .expected = .{ .problem = {} },
     },
     .{
-        .name = "issue 11992: recursive local value also captures runtime values",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], name : Str }
-        \\walk : Thing, U64, Str -> Str
-        \\walk = |t, n, acc| if n == 0 acc else match (t.call)({}) {
-        \\    Again(next) => walk(next, n - 1, acc.concat(next.name))
-        \\    Done => acc
-        \\}
-        \\make : Str -> Thing
-        \\make = |name| {
-        \\    thing : Thing
-        \\    thing = { call: |{}| Again(thing), name: name.concat("!") }
-        \\    thing
-        \\}
-        \\main = walk(make(Str.repeat("ab", 2)), 3, "")
-        ,
-        .expected = .{ .inspect_str = "\"abab!abab!abab!\"" },
-    },
-    .{
-        .name = "issue 11992: recursive tuple destructure captures a sibling binder",
-        .source_kind = .module,
-        .source =
-        \\make : U64 -> U64
-        \\make = |base| {
-        \\    (f, n) = (|{}| n + 1, base)
-        \\    f({})
-        \\}
-        \\main = make(41)
-        ,
-        .expected = .{ .inspect_str = "42" },
-    },
-    .{
-        .name = "issue 11992: recursive record destructure binds mutually recursive functions",
-        .source_kind = .module,
-        .source =
-        \\parity : U64 -> (Bool, Bool)
-        \\parity = |k| {
-        \\    { even, odd } = {
-        \\        even: |x| if x == 0 Bool.True else odd(x - 1),
-        \\        odd: |x| if x == 0 Bool.False else even(x - 1),
-        \\    }
-        \\    (even(k), odd(k))
-        \\}
-        \\main = parity(7)
-        ,
-        .expected = .{ .inspect_str = "(False, True)" },
-    },
-    .{
-        .name = "issue 11992: recursive destructure with record rest and nested tuple",
-        .source_kind = .module,
-        .source =
-        \\sums : U64 -> (U64, U64)
-        \\sums = |k| {
-        \\    { get, ..rest } = { get: |{}| rest.n + k, n: 5 }
-        \\    (g, (m, z)) = (|{}| m + z, (k, 3))
-        \\    (get({}), g({}))
-        \\}
-        \\main = sums(10)
-        ,
-        .expected = .{ .inspect_str = "(15, 13)" },
-    },
-    .{
-        .name = "issue 11992: recursive value from an if that reassigns a var",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], n : U64 }
-        \\run : U64 -> (U64, U64)
-        \\run = |k| {
-        \\    var $count = 0
-        \\    thing : Thing
-        \\    thing = if k == 0 {
-        \\        $count = 5
-        \\        { call: |{}| Again(thing), n: 1 }
-        \\    } else {
-        \\        { call: |{}| Done, n: 2 }
-        \\    }
-        \\    match (thing.call)({}) {
-        \\        Again(next) => (next.n, $count)
-        \\        Done => (thing.n, $count)
-        \\    }
-        \\}
-        \\main = (run(0), run(1))
-        ,
-        .expected = .{ .inspect_str = "((1, 5), (2, 0))" },
-    },
-    .{
-        .name = "issue 11992: recursive value from a match that reassigns a var",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], n : U64 }
-        \\run : U64 -> (U64, U64)
-        \\run = |k| {
-        \\    var $hits = 0
-        \\    thing : Thing
-        \\    thing = match k {
-        \\        10 => {
-        \\            $hits = $hits + 1
-        \\            { call: |{}| Again(thing), n: 7 }
-        \\        }
-        \\        _ => { call: |{}| Done, n: 8 }
-        \\    }
-        \\    match (thing.call)({}) {
-        \\        Again(next) => (next.n, $hits)
-        \\        Done => (thing.n, $hits)
-        \\    }
-        \\}
-        \\main = (run(10), run(3))
-        ,
-        .expected = .{ .inspect_str = "((7, 1), (8, 0))" },
-    },
-    .{
-        .name = "issue 11992: recursive tag destructure of a nominal value",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], n : U64 }
-        \\run : U64 -> U64
-        \\run = |k| {
-        \\    Wrapped(t) = Wrapped(Thing.{ call: |{}| Again(t), n: k + 3 })
-        \\    match (t.call)({}) {
-        \\        Again(next) => next.n
-        \\        Done => 0
-        \\    }
-        \\}
-        \\main = run(4)
-        ,
-        .expected = .{ .inspect_str = "7" },
-    },
-    .{
-        .name = "issue 11992: unannotated local recursive value reports anonymous recursion",
+        .name = "issue 11992: unannotated local value holding a function that refers to it is rejected",
         .source_kind = .module,
         .source =
         \\main = {
@@ -4643,6 +4511,39 @@ pub const tests = [_]TestCase{
         \\main = Json.to_str(B.W)
         ,
         .expected = .{ .inspect_str = "\"{\\\"x\\\":1}\"" },
+    },
+    .{
+        // repro for https://github.com/roc-lang/roc/issues/14292
+        // The encoder relation waits for the match to close the tag row, and
+        // its payload type is each use's to choose, so the definition has no
+        // derivation of its own to publish.
+        .name = "issue 14292: unannotated function encodes a tag union before matching on it",
+        .source_kind = .module,
+        .source =
+        \\f = |x| {
+        \\    json = Json.to_str(x)
+        \\    match x {
+        \\        None => (json, 0)
+        \\        Some(n) => (json, n)
+        \\    }
+        \\}
+        \\
+        \\main = f(Some(3.U8))
+        ,
+        .expected = .{ .inspect_str = "(\"{\\\"Some\\\":3}\", 3)" },
+    },
+    .{
+        // repro for https://github.com/roc-lang/roc/issues/14554
+        // The literal takes its default at the function's boundary, while the
+        // field beside it is encoded at the type each use supplies.
+        .name = "issue 14554: unannotated function encodes a literal beside its parameter at two types",
+        .source_kind = .module,
+        .source =
+        \\log_line = |text| Json.to_str({ level: "info", text })
+        \\
+        \\main = (log_line("started"), log_line(5.U8))
+        ,
+        .expected = .{ .inspect_str = "(\"{\\\"level\\\":\\\"info\\\",\\\"text\\\":\\\"started\\\"}\", \"{\\\"level\\\":\\\"info\\\",\\\"text\\\":5}\")" },
     },
     .{
         // repro for https://github.com/roc-lang/roc/issues/11770
