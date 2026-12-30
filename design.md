@@ -23016,16 +23016,11 @@ is filed per strategy only because of its stored images, Stored Images).
   whose literal requirements are those its forwarded lookup, itself an edge,
   gives it. Boxy passes each alias's arguments down the chain as it does
   dictionaries, reading each lookup's edge in that alias's scope. A dispatch
-  edge bound to an alias holds the target's arguments composed through the
-  chain (`aliasChainSubstitution`), resolved in the scope holding the edge.
-  Only the module declaring the alias records that composition. A dispatch
-  edge of another module bound to it reads the chain the way a use does,
-  each lookup's edge in that alias's scope, so a lookup at a closed type
-  reads the alias module's root (`U64.range_iter = range_iter_standard`
-  reached through `Range.iter`'s dictionary converts no literal at run
-  time), when the first alias's scope takes no literal argument; when it
-  takes some, which no edge of the dispatching module supplies, the
-  target's arguments derive from its instantiation (below). A module's
+  edge bound to an alias, of this module or an imported one, is a use of the
+  alias too, keyed by its evidence node: it instantiates the alias's scheme
+  and holds the alias's arguments. A lookup at a closed type reads the
+  alias module's root (`U64.range_iter = range_iter_standard` reached
+  through `Range.iter`'s dictionary converts no literal at run time). A module's
   object exports the entry wrappers of the roots its alias lookups read, so
   another unit can read them (`recordExports`).
 - The root's value type is the conversion's `Ok` payload type at the closed
@@ -27417,9 +27412,25 @@ reaches, and the method target records the alias binding it was reached
 through. The dispatch edge instantiates the alias's scheme, whose requirements
 are not the target's, so the target's evidence follows from its instantiated
 callable (`from_callable`). The edge's node carries its substitution of the
-alias scope's variables. Monotype seeds the alias's scope with it and
+alias scope's variables, which is what its literal arguments are for too
+("Literal Arguments"). Monotype seeds the alias's scope with it and
 instantiates the forwarded lookup's own recorded substitution there, alias by
 alias along the chain, which composes the target's substitution exactly.
+The chain can end at a local procedure, for a method of a type declared in a
+generic function: `show = show_with`, where `show_with` is another method of
+the type with a `where` clause of its own. Its method target records the
+alias as any other does, and its declaration context is the one the type's
+methods share, that of the type's declaration. Monotype and Boxy enter the
+scopes of the chain and use the procedure as its last lookup does
+(`methodTargetContextAtEdge`, `enterLocalMethod`).
+
+A dispatch through an alias is `direct_closed` when its callable is
+specialization-independent, the evidence it gives the alias's scope is
+closed, and the chain names nothing an enclosing function's specialization
+decides. A top-level alias's never does. A block-local alias's does when the
+evidence of a lookup of the chain names a requirement of an enclosing
+function or a local procedure (`localAliasIsClosed`). So a literal whose
+`from_numeral` is an alias has a conversion root as any closed literal does.
 A recursive dispatch that checking closed as a backedge (`go = loop`, where
 `loop` calls `x.go(..)`) instantiated no scheme, so its node names the
 procedure alone and the node whose evidence it repeats (Recursive Dispatch
