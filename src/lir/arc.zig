@@ -6142,8 +6142,15 @@ const Inserter = struct {
                                 carrier = assign.target;
                             }
                         },
-                        .field => if (aliases.contains(assign.op.source) and self.localContainsRefcounted(assign.target)) return null,
-                        .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => if (aliases.contains(assign.op.source)) return null,
+                        // The carrier holds what the root did, so looking at a
+                        // part of the root before the call is no use of its
+                        // unit.
+                        .field => if (aliases.contains(assign.op.source) and self.localContainsRefcounted(assign.target)) {
+                            if (!self.isBindingBorrowed(assign.target)) return null;
+                            try aliases.put(allocator, assign.target, {});
+                        },
+                        .discriminant => {},
+                        .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => if (aliases.contains(assign.op.source)) return null,
                     }
                     cursor = assign.next;
                 },

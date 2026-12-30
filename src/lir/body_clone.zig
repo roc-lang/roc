@@ -635,6 +635,79 @@ pub fn forEachStmtRead(
     }
 }
 
+/// Have the statement `stmt_id` read `named(ctx, local)` wherever it reads a
+/// refcounted `local` by name. For passes that run before ARC.
+pub fn renameReads(
+    allocator: Allocator,
+    store: *LirStore,
+    stmt_id: CFStmtId,
+    ctx: anytype,
+    comptime named: fn (@TypeOf(ctx), LocalId) LocalId,
+) Allocator.Error!void {
+    const Names = struct {
+        allocator: Allocator,
+        store: *LirStore,
+        ctx: @TypeOf(ctx),
+        found: bool = false,
+
+        fn visit(self: *@This(), local: LocalId) void {
+            if (named(self.ctx, local) != local) self.found = true;
+        }
+
+        fn operand(self: *@This(), local: LocalId) Allocator.Error!LocalId {
+            return named(self.ctx, local);
+        }
+
+        fn span(self: *@This(), locals: LIR.LocalSpan) Allocator.Error!LIR.LocalSpan {
+            const renamed = try self.allocator.alloc(LocalId, self.store.getLocalSpan(locals).len);
+            defer self.allocator.free(renamed);
+            for (renamed, 0..) |*local, index| local.* = named(self.ctx, GuardedList.at(self.store.getLocalSpan(locals), index));
+            return self.store.addLocalSpan(renamed);
+        }
+    };
+    var names = Names{ .allocator = allocator, .store = store, .ctx = ctx };
+    var stmt = store.getCFStmt(stmt_id);
+    forEachStmtRead(store, stmt, &names, Names.visit);
+    if (!names.found) return;
+    switch (stmt) {
+        .assign_ref => |*assign| assign.op.source = named(ctx, assign.op.source),
+        inline .assign_call, .assign_low_level => |*assign| assign.args = try names.span(assign.args),
+        .assign_list => |*assign| assign.elems = try names.span(assign.elems),
+        inline .assign_struct, .store_struct => |*assign| assign.fields = try names.span(assign.fields),
+        inline .assign_tag, .store_tag => |*assign| assign.payload = named(ctx, assign.payload.?),
+        .assign_call_erased => |assign| {
+            var call = store.stmtRow(assign.data);
+            call.closure = named(ctx, call.closure);
+            call.args = try names.span(call.args);
+            if (call.reuse_source.get()) |source| call.reuse_source = .some(named(ctx, source));
+            store.replaceStmtRow(assign.data, call);
+        },
+        .assign_packed_erased_fn => |assign| {
+            var callable = store.stmtRow(assign.data);
+            if (callable.capture.get()) |capture| callable.capture = .some(named(ctx, capture));
+            if (callable.reuse.get()) |reuse| callable.reuse = .some(named(ctx, reuse));
+            store.replaceStmtRow(assign.data, callable);
+        },
+        .dyn => |assign| store.replaceStmtRow(assign.data, try DynOps.remapOperands(store, store.stmtRow(assign.data), &names, Names.operand)),
+        inline .set_local, .ret => |*read| read.value = named(ctx, read.value),
+        inline .debug, .expect_err => |*read| read.message = named(ctx, read.message),
+        inline .str_match, .str_match_set => |*read| read.source = named(ctx, read.source),
+        .crash => |*crash| crash.msg = .{ .local = named(ctx, crash.msg.local) },
+        .expect,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .init_uninitialized,
+        .assign_literal,
+        .join,
+        .jump,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        => unreachable, // these read no refcounted value by name
+        .incref, .decref, .decref_if_initialized, .free => unreachable, // only ARC adds these
+    }
+    store.getCFStmtPtr(stmt_id).* = stmt;
+}
+
 /// Like `countReachableDefs`, using the procedure task's scratch allocator.
 pub fn countReachableDefsWithAllocator(store: *LirStore, body: CFStmtId, allocator: Allocator) Allocator.Error!ReadCounts {
     return countReachable(store, body, allocator, null, .defs);
