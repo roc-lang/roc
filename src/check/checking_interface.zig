@@ -407,6 +407,7 @@ const Publication = struct {
             try self.value(constraint.origin);
             try self.value(requirement.requires_instantiation);
             try self.value(requirement.is_synthetic);
+            try self.value(requirement.validation_only);
             if (!first_publication) continue;
             // An importer places its own copy of the relation, so provenance
             // that names this module's expressions stays here.
@@ -422,6 +423,7 @@ const Publication = struct {
                 .constraint_index = @backingInt(range.start),
                 .requires_instantiation = requirement.requires_instantiation,
                 .is_synthetic = requirement.is_synthetic,
+                .validation_only = requirement.validation_only,
             });
         }
     }
