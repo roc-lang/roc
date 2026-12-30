@@ -2376,11 +2376,12 @@ fn testSequentialLoopsWork(count: usize) (ResourceError || error{ TestExpectedEq
             const stmt = store.getCFStmt(cursor);
             // Threading leaves no parameter write on the edge.
             try testing.expect(edgeTarget(stmt) != null);
-            cursor = switch (stmt) {
-                .assign_ref => |assign| assign.next,
-                .assign_tag => |assign| assign.next,
-                else => return error.TestUnexpectedResult,
-            };
+            cursor = if (stmt == .assign_ref)
+                stmt.assign_ref.next
+            else if (stmt == .assign_tag)
+                stmt.assign_tag.next
+            else
+                return error.TestUnexpectedResult;
         }
         try testing.expectEqual(edge.exit, store.getCFStmt(cursor).jump.target);
     }
