@@ -2170,13 +2170,17 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Lay out `proc`'s arguments in its tail group's storage: consecutive,
-    /// each at its own alignment. A tail-group member also stores every
-    /// argument its target's argument registers cannot hold, so its `tailcc`
-    /// function never takes stack arguments: LLVM's x86-64 backend emits a
-    /// `musttail` call without storing its stack arguments, and its AArch64
-    /// backend can address a spill reload placed between such a call and the
-    /// caller's stack readjustment from the stack pointer before the pop
-    /// (#12191).
+    /// each at its own alignment and with room for its whole layout. A callee
+    /// can use a stored argument in place as the parameter's slot, and passing
+    /// a slot's value on in registers loads whole words, which reach past a
+    /// tag union's discriminant into its padding.
+    ///
+    /// A tail-group member also stores every argument its target's argument
+    /// registers cannot hold, so its `tailcc` function never takes stack
+    /// arguments: LLVM's x86-64 backend emits a `musttail` call without
+    /// storing its stack arguments, and its AArch64 backend can address a
+    /// spill reload placed between such a call and the caller's stack
+    /// readjustment from the stack pointer before the pop (#12191).
     fn tailArgs(
         self: *MonoLlvmCodeGen,
         arena: std.mem.Allocator,
@@ -2217,7 +2221,8 @@ pub const MonoLlvmCodeGen = struct {
         var cursor: TailScratchCursor = .{};
         for (lowered.args, arg_layouts, offsets, stored) |placement, arg_layout, *offset, is_stored| {
             if (!is_stored and (placement != .indirect or own_storage)) continue;
-            offset.* = cursor.place(self.layoutDataSize(arg_layout), @intCast(@max(self.sizeAlignOf(arg_layout).alignment.toByteUnits(), 1)));
+            const size_align = self.sizeAlignOf(arg_layout);
+            offset.* = cursor.place(size_align.size, @intCast(@max(size_align.alignment.toByteUnits(), 1)));
         }
         return .{
             .offsets = offsets,
@@ -17676,6 +17681,52 @@ test "a tag union field's discriminant and trailing padding are one store" {
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i8 0, ptr"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i16 0, ptr"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i32 0, ptr"));
+}
+
+test "issue 15156: a stored argument has room for its layout's trailing padding" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    // A U64 payload, its discriminant at byte 8, and a 7-byte tail.
+    const union_layout = try layouts.putTagUnion(&.{ .zst, .u64 });
+    // More words than any target has argument registers, so both unions and
+    // the Bool between them are stored.
+    var args: [11]LocalId = undefined;
+    for (args[0..8]) |*arg| arg.* = try store.addLocal(.{ .layout_idx = .u64 });
+    args[8] = try store.addLocal(.{ .layout_idx = union_layout });
+    args[9] = try store.addLocal(.{ .layout_idx = .bool });
+    args[10] = try store.addLocal(.{ .layout_idx = union_layout });
+    const body = try store.addCFStmt(.{ .ret = .{ .value = args[0] } }, .test_fixture);
+    const proc_id = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&args),
+        .body = .some(body),
+        .ret_layout = .u64,
+    }, .none);
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+        const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = arch, .os_tag = .linux });
+        var codegen = MonoLlvmCodeGen.initWithTarget(gpa, &store, target);
+        defer codegen.deinit();
+        codegen.layout_store = &layouts;
+        try std.testing.expectEqual(@as(u32, 9), codegen.layoutDataSize(union_layout));
+        try std.testing.expectEqual(@as(u32, 16), codegen.layoutByteSize(union_layout));
+        var arena = Base.SingleThreadArena.init(gpa);
+        defer arena.deinit();
+        const sig = try codegen.computeFastSignature(arena.allocator(), store.getProcSpec(proc_id));
+        for (args[8..], 8..) |_, i| try std.testing.expect(sig.tail_args.stored[i]);
+        // Every stored argument ends before the next begins, and the last
+        // one ends inside the storage.
+        var end: u32 = 0;
+        for (sig.tail_args.stored, sig.tail_args.offsets, sig.arg_layouts) |stored, offset, arg_layout| {
+            if (!stored) continue;
+            try std.testing.expect(offset >= end);
+            end = offset + codegen.layoutByteSize(arg_layout);
+        }
+        try std.testing.expect(end <= sig.scratch.size);
+    }
 }
 
 test "issue 12819: large join parameter reads share storage" {

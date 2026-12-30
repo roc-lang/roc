@@ -129,5 +129,6 @@ test "eval tests" {
     std.testing.refAllDecls(@import("test/wasm_runner_bounds_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13546_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14057_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15156_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_adapt_invariant_test.zig"));
 }
