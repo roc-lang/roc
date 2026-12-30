@@ -31,6 +31,7 @@ const core = @import("lir_core");
 const base = @import("base");
 const body_clone = @import("body_clone.zig");
 const collections = @import("collections");
+const SplitLoops = @import("split_loops.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -81,19 +82,75 @@ const Exit = union(enum) {
 /// its value.
 pub fn runProc(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex) ResourceError!void {
     var stats: WorkStats = .{};
-    try runProcWithStats(store, proc, allocator, joins, &stats);
+    _ = try runProcWithStats(store, proc, allocator, joins, null, &stats);
+}
+
+/// `runProc`, also splitting every loop whose jumps name the state they carry
+/// (`split_loops.zig`). Splitting reads the analysis threading's last round
+/// leaves, and threading then runs over the copies. Returns whether it split
+/// a loop.
+pub fn runProcSplittingLoops(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, scratch: *body_clone.AnalysisScratch) ResourceError!bool {
+    var stats: WorkStats = .{};
+    return runProcWithStats(store, proc, allocator, joins, scratch, &stats);
 }
 
 /// What a local bound exactly once is bound to, as far as folding a switch
 /// on it needs.
-const KnownDef = union(enum) {
+pub const KnownDef = union(enum) {
     /// A tag with this discriminant.
     tag: u32,
+    /// A `bool` literal, the tag with its value as the discriminant.
+    literal: u32,
+    /// `bool_not` of this local.
+    not: LocalId,
     /// `ref.local` of this local.
     alias: LocalId,
     /// `ref.discriminant` of this local.
     discriminant_of: LocalId,
 };
+
+/// What `stmt` binds its target to, when that is one of the definitions
+/// `KnownDef` describes.
+pub fn knownDefOf(store: *const LirStore, stmt: LIR.CFStmt) ?KnownDef {
+    return switch (stmt) {
+        .assign_tag => |tag| .{ .tag = tag.discriminant },
+        .assign_literal => |literal| .{ .literal = boolLiteralDiscriminant(store, literal.value) orelse return null },
+        .assign_low_level => |assign| if (assign.op == .bool_not) .{ .not = GuardedList.at(store.getLocalSpan(assign.args), 0) } else null,
+        .assign_ref => |assign| if (store.stmtRowOrDefault(assign.extra).take_kind != .none) null else switch (assign.op.kind) {
+            .local => .{ .alias = assign.op.source },
+            .discriminant => .{ .discriminant_of = assign.op.source },
+            .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => null,
+        },
+        .init_uninitialized,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_list,
+        .assign_struct,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .dyn,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => null,
+    };
+}
 
 /// The discriminant a switch on `cond` reads, when `cond` is bound once to
 /// a known tag's discriminant (or is such a tag itself), through locals each
@@ -105,6 +162,10 @@ fn knownDiscriminant(known: *const collections.DenseMap(LocalId, KnownDef), defs
         if (defs.get(local) != 1) return null;
         switch (known.get(local) orelse return null) {
             .tag => |discriminant| return discriminant,
+            // Only a tag build: the phase admits a procedure without join
+            // parameters by its tag builds, so folding a switch on anything
+            // else could rewrite a procedure the phase never admitted.
+            .literal, .not => return null,
             .alias => |source| local = source,
             .discriminant_of => |source| {
                 // A discriminant is a number, never a tag to read again.
@@ -116,7 +177,7 @@ fn knownDiscriminant(known: *const collections.DenseMap(LocalId, KnownDef), defs
     }
 }
 
-fn selectedArmOf(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) CFStmtId {
+pub fn selectedArmOf(store: *const LirStore, switch_stmt: @FieldType(LIR.CFStmt, "switch_stmt"), discriminant: u32) CFStmtId {
     const branches = store.getCFSwitchBranches(switch_stmt.branches);
     for (0..branches.len) |index| {
         const branch = GuardedList.at(branches, index);
@@ -134,8 +195,8 @@ const WorkStats = struct {
     rounds: usize = 0,
 };
 
-fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, stats: *WorkStats) ResourceError!void {
-    const body = body_clone.rewritableProcBody(store, proc) orelse return;
+fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allocator, joins: *body_clone.JoinParamIndex, splitting: ?*body_clone.AnalysisScratch, stats: *WorkStats) ResourceError!bool {
+    const body = body_clone.rewritableProcBody(store, proc) orelse return false;
     // A round analyzes the procedure in one walk and tries every jump in
     // turn, rewriting each edge it can thread. A rewrite keeps the analysis
     // exact for the jumps after it, apart from `tag_defs`, which can lack a
@@ -150,6 +211,9 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
     // What one jump's check allocates, given back before the next jump.
     var scratch = collections.SingleThreadArena.init(allocator);
     defer scratch.deinit();
+    var progress = SplitLoops.Progress.init(allocator);
+    defer progress.deinit();
+    var split = false;
     while (true) {
         _ = arena.reset(.retain_capacity);
         stats.rounds += 1;
@@ -165,7 +229,16 @@ fn runProcWithStats(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Alloca
         }
         // A round that rewrote nothing leaves its analysis exact for the
         // body as it stands, so folding reads it instead of walking again.
-        if (!rewrote) return analysis.foldKnownSwitches(stats);
+        // Copies are never split again, so the splitting rounds end.
+        if (rewrote) continue;
+        if (splitting) |clone_scratch| {
+            if (analysis.jumps.items.len != 0 and try SplitLoops.splitRound(&analysis, proc, allocator, joins, clone_scratch, &progress)) {
+                split = true;
+                continue;
+            }
+        }
+        try analysis.foldKnownSwitches(stats);
+        return split;
     }
 }
 
@@ -174,7 +247,7 @@ const OutlinedScope = struct {
     arm: CFStmtId,
 };
 
-const Analysis = struct {
+pub const Analysis = struct {
     store: *LirStore,
     body: CFStmtId,
     stats: *WorkStats,
@@ -381,49 +454,18 @@ const Analysis = struct {
         }
     }
 
+    /// Whether `stmt` lies in the part of the procedure reached only through
+    /// `scope`.
+    pub fn encloses(self: *const Analysis, scope: CFStmtId, stmt: CFStmtId) bool {
+        const outer = self.rpo_index.get(scope).?;
+        const inner = self.rpo_index.get(stmt).?;
+        return self.dom_tin[outer] <= self.dom_tin[inner] and self.dom_tout[inner] <= self.dom_tout[outer];
+    }
+
     /// Record what folding a switch needs to know about one statement.
     fn noteKnownDef(self: *Analysis, stmt_id: CFStmtId, stmt: LIR.CFStmt) ResourceError!void {
-        switch (stmt) {
-            // Only a tag build: the phase admits a procedure without join
-            // parameters by its tag builds, so folding a switch on anything
-            // else could rewrite a procedure the phase never admitted.
-            .assign_tag => |tag| try self.known.put(tag.target, .{ .tag = tag.discriminant }),
-            .assign_ref => |assign| if (self.store.stmtRowOrDefault(assign.extra).take_kind == .none) switch (assign.op.kind) {
-                .local => try self.known.put(assign.target, .{ .alias = assign.op.source }),
-                .discriminant => try self.known.put(assign.target, .{ .discriminant_of = assign.op.source }),
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
-            },
-            .switch_stmt => try self.switches.append(self.allocator, stmt_id),
-            .init_uninitialized,
-            .assign_literal,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .store_struct,
-            .store_tag,
-            .set_local,
-            .dyn,
-            .debug,
-            .expect,
-            .expect_err,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .incref,
-            .decref,
-            .decref_if_initialized,
-            .free,
-            .switch_initialized_payload,
-            .str_match,
-            .str_match_set,
-            .join,
-            .jump,
-            .ret,
-            .crash,
-            => {},
-        }
+        if (knownDefOf(self.store, stmt)) |def| return self.known.put(body_clone.definedTarget(stmt).?, def);
+        if (stmt == .switch_stmt) try self.switches.append(self.allocator, stmt_id);
     }
 
     /// Replace every switch on the discriminant of a tag bound exactly once
@@ -1792,7 +1834,7 @@ fn testThreadingWork(count: usize) (ResourceError || error{TestExpectedEqual})!W
     var loops = try FlagLoopSwitch.init(count, .steps);
     defer loops.deinit();
     var stats: WorkStats = .{};
-    try runProcWithStats(&loops.store, loops.proc, testing.allocator, &loops.joins, &stats);
+    _ = try runProcWithStats(&loops.store, loops.proc, testing.allocator, &loops.joins, null, &stats);
     // One round threads every loop's exit edge, and one finds nothing left.
     try testing.expectEqual(@as(usize, 2), stats.rounds);
     return stats;
@@ -2224,7 +2266,7 @@ fn testNestedSwitchWork(depth: usize) ResourceError!WorkStats {
     try joins.record(&store, store.getCFStmtImmediate(header_join).join);
 
     var stats: WorkStats = .{};
-    try runProcWithStats(&store, proc, testing.allocator, &joins, &stats);
+    _ = try runProcWithStats(&store, proc, testing.allocator, &joins, null, &stats);
     return stats;
 }
 

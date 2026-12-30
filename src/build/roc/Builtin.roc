@@ -2652,7 +2652,7 @@ Builtin :: [].{
 				byte_count = Str.count_utf8_bytes(str)
 
 				Iter.{
-					len_if_known: Ok(byte_count - index),
+					len_if_known: Ok(byte_count.minus_wrap(index)),
 					step: {
 						||
 							if index == byte_count {
@@ -3413,7 +3413,7 @@ Builtin :: [].{
 					Ok(n) => if n == 18446744073709551615 {
 						Err(Unknown)
 					} else {
-						Ok(n + 1)
+						Ok(n.plus_wrap(1))
 					}
 					Err(Unknown) => Err(Unknown)
 				},
@@ -3433,10 +3433,10 @@ Builtin :: [].{
 				Iter.{
 					len_if_known: match remaining_first.len_if_known {
 						Ok(first_len) => match remaining_second.len_if_known {
-							Ok(second_len) => if second_len > 18446744073709551615 - first_len {
+							Ok(second_len) => if second_len > 18446744073709551615.U64.minus_wrap(first_len) {
 								Err(Unknown)
 							} else {
-								Ok(first_len + second_len)
+								Ok(first_len.plus_wrap(second_len))
 							}
 							Err(Unknown) => Err(Unknown)
 						}
@@ -3483,7 +3483,7 @@ Builtin :: [].{
 								if len == 18446744073709551615 {
 									Err(Unknown)
 								} else {
-									Ok(len + 1)
+									Ok(len.plus_wrap(1))
 								}
 							Err(Unknown) => Err(Unknown)
 						}
@@ -4219,7 +4219,7 @@ Builtin :: [].{
 				length = List.len(list)
 
 				Iter.{
-					len_if_known: Ok(length - index),
+					len_if_known: Ok(length.minus_wrap(index)),
 					step: {
 						||
 							if index == length {
@@ -8381,7 +8381,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						Ok(U8.to_u64(end) - U8.to_u64(start) + 1)
+						Ok(U8.to_u64(end).minus_wrap(U8.to_u64(start)).plus_wrap(1))
 					},
 					step: {
 						||
@@ -9146,7 +9146,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						Ok(I64.to_u64_wrap(I8.to_i64(end) - I8.to_i64(start) + 1))
+						Ok(I64.to_u64_wrap(I8.to_i64(end).minus_wrap(I8.to_i64(start)).plus_wrap(1)))
 					},
 					step: {
 						||
@@ -9976,7 +9976,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						Ok(U16.to_u64(end) - U16.to_u64(start) + 1)
+						Ok(U16.to_u64(end).minus_wrap(U16.to_u64(start)).plus_wrap(1))
 					},
 					step: {
 						||
@@ -10886,7 +10886,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						Ok(I64.to_u64_wrap(I16.to_i64(end) - I16.to_i64(start) + 1))
+						Ok(I64.to_u64_wrap(I16.to_i64(end).minus_wrap(I16.to_i64(start)).plus_wrap(1)))
 					},
 					step: {
 						||
@@ -11732,7 +11732,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						Ok(U32.to_u64(end) - U32.to_u64(start) + 1)
+						Ok(U32.to_u64(end).minus_wrap(U32.to_u64(start)).plus_wrap(1))
 					},
 					step: {
 						||
@@ -12676,7 +12676,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						Ok(I64.to_u64_wrap(I32.to_i64(end) - I32.to_i64(start) + 1))
+						Ok(I64.to_u64_wrap(I32.to_i64(end).minus_wrap(I32.to_i64(start)).plus_wrap(1)))
 					},
 					step: {
 						||
@@ -13564,7 +13564,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						match U64.plus_try(end - start, 1) {
+						match U64.plus_try(end.minus_wrap(start), 1) {
 							Ok(len) => Ok(len)
 							Err(Overflow) => Err(Unknown)
 						}
@@ -15430,7 +15430,7 @@ Builtin :: [].{
 					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						match U128.to_u64_try(end - start) {
+						match U128.to_u64_try(end.minus_wrap(start)) {
 							Ok(diff_u64) => match U64.plus_try(diff_u64, 1) {
 								Ok(len) => Ok(len)
 								Err(Overflow) => Err(Unknown)
@@ -15475,7 +15475,7 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match U128.to_u64_try(end - start) {
+						match U128.to_u64_try(end.minus_wrap(start)) {
 							Ok(len) => Ok(len)
 							Err(OutOfRange) => Err(Unknown)
 						}

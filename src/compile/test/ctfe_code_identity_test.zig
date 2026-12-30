@@ -388,6 +388,7 @@ test "every procedure compile-time evaluation shares with a dev build is the bui
             .site_code_keys = true,
             .tag_reachability = false,
             .prove_ranges = false,
+            .split_loops = false,
             .reuse_boxes = false,
             .thread_confined_rc = false,
         },

@@ -1005,6 +1005,7 @@ fn compileTimeTarget(options: Options, solved_policy: lir.CheckedPipeline.Solved
         .erased_capture_prefix = if (compilerHostMustUseInterpreterForCtfe()) 0 else builtins.erased_callable.hot_reload_capture_prefix_size,
         .reuse_boxes = false,
         .reads_branch_expectations = false,
+        .split_loops = false,
         // Specialization records procedure names for every consumer of the
         // program; a runtime consumer's diagnostics read them.
         .site_code_keys = true,
@@ -2089,6 +2090,7 @@ fn boxyCompileTimeTarget(options: Options) lir.CheckedPipeline.TargetConfig {
         .inline_expects = .run,
         .list_in_place_map = true,
         .reads_branch_expectations = false,
+        .split_loops = false,
         .erased_capture_prefix = if (compilerHostMustUseInterpreterForCtfe()) 0 else builtins.erased_callable.hot_reload_capture_prefix_size,
         .post_check_executor = options.post_check_executor,
         .timing = if (options.timing) |timing| &timing.lowering else null,

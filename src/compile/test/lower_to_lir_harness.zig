@@ -1291,6 +1291,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .site_code_keys = opts.dev_lir,
         .zero_dict_seed = opts.dev_lir,
         .reuse_boxes = !opts.dev_lir,
+        .split_loops = !opts.dev_lir and opts.spec_constr_call_pattern_copies == .beside_original,
         .reads_branch_expectations = !opts.dev_lir,
         .scoped_gvn = opts.optimized_lir,
         .sink_pure = opts.optimized_lir,

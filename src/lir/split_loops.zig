@@ -1,0 +1,1297 @@
+//! Give a loop one copy of its body per state its jumps already name.
+//!
+//! A loop that carries a tag in a parameter tests that tag on every pass,
+//! even when every jump back to the loop writes a literal tag into it. A
+//! first-pass flag, a hand-written state machine and an iterator with several
+//! phases all have this shape. The outcome of the test is explicit in the LIR
+//! on each such jump, so the loop is copied once per distinct state the jumps
+//! name, the tests on that state are decided inside each copy, and each jump
+//! goes to the copy for the state it writes.
+//!
+//! The state often reaches the loop's head through other joins: the code a
+//! loop runs for each item is usually a join several arms jump to, which
+//! takes the next state as a parameter and passes it on. Those joins are
+//! copied per state too, for exactly the parameters that carry it.
+//!
+//! The rewrite is exact and predicts nothing. A state is the discriminants
+//! the jumps write, or unknown where a jump writes a computed value; the copy
+//! for an unknown discriminant keeps the test. Copies are made only for the
+//! states a jump reaches, found by following the procedure's own control flow
+//! from the loop's entries. A loop is left as it is when its copies would
+//! exceed `max_copies` or `max_added_stmts`, or when no nesting of lexically
+//! scoped joins expresses the jumps between them.
+
+const std = @import("std");
+const core = @import("lir_core");
+const base = @import("base");
+const body_clone = @import("body_clone.zig");
+const collections = @import("collections");
+const KnownTagJump = @import("known_tag_jump.zig");
+
+const LIR = core.LIR;
+const LirStore = core.LirStore;
+const GuardedList = LirStore.GuardedList;
+const Allocator = std.mem.Allocator;
+const LocalId = LIR.LocalId;
+const CFStmtId = LIR.CFStmtId;
+const JoinPointId = LIR.JoinPointId;
+const Join = @FieldType(LIR.CFStmt, "join");
+
+/// Allocation failures produced while splitting loops.
+pub const ResourceError = Allocator.Error;
+
+/// The most copies one loop and the joins inside it are split into.
+pub const max_copies: usize = 64;
+
+/// The most statements splitting one loop adds to its procedure.
+pub const max_added_stmts: usize = 1024;
+
+/// What splitting one procedure remembers between its rounds.
+pub const Progress = struct {
+    /// The copies made so far. Every test a copy's state decides is already
+    /// decided in it, so a copy is never split again.
+    copies: collections.DenseMap(JoinPointId, void),
+    /// Loops whose exits are already moved out of their bodies.
+    shared_exits: collections.DenseMap(JoinPointId, void),
+
+    /// Nothing split yet.
+    pub fn init(allocator: Allocator) Progress {
+        return .{
+            .copies = collections.DenseMap(JoinPointId, void).init(allocator),
+            .shared_exits = collections.DenseMap(JoinPointId, void).init(allocator),
+        };
+    }
+
+    /// Release what the rounds recorded.
+    pub fn deinit(self: *Progress) void {
+        self.copies.deinit();
+        self.shared_exits.deinit();
+    }
+};
+
+/// Split every loop of the procedure worth splitting that `analysis` still
+/// describes once the ones before it are split, which is every one that
+/// neither lies in another of them nor is entered from one. Returns whether
+/// the procedure changed, which leaves `analysis` stale and may leave more
+/// loops to split. `analysis` must describe the procedure as it stands, with
+/// its scopes indexed.
+pub fn splitRound(
+    analysis: *const KnownTagJump.Analysis,
+    proc: LIR.LirProcSpecId,
+    allocator: Allocator,
+    joins: *body_clone.JoinParamIndex,
+    scratch: *body_clone.AnalysisScratch,
+    progress: *Progress,
+) ResourceError!bool {
+    if (!analysis.store.getProcSpecImmediate(proc).shapes.merged(analysis.store.shapes).loop) return false;
+    var arena = collections.SingleThreadArena.init(allocator);
+    defer arena.deinit();
+    var plan = try Plan.init(analysis, arena.allocator()) orelse return false;
+    var changed = std.ArrayList(Scope).empty;
+    // An enclosing loop comes before the loops in its body.
+    for (try plan.loops()) |loop| {
+        if (progress.copies.contains(loop.id)) continue;
+        if (changed.items.len != 0 and changed.items[changed.items.len - 1].holds(loop.scope)) continue;
+        const tags = try plan.stateOf(loop) orelse continue;
+        var region = try Region.init(&plan, loop, tags) orelse continue;
+        if (region.enteredFrom(changed.items)) continue;
+        switch (try region.explore()) {
+            .rejected => continue,
+            .accepted => {},
+        }
+        if (region.exit_reached_twice and !progress.shared_exits.contains(loop.id)) {
+            try progress.shared_exits.put(loop.id, {});
+            if (try shareExits(analysis.store, analysis.body, proc, loop.stmt, allocator, joins, scratch)) {
+                try changed.append(plan.arena, loop.scope);
+                continue;
+            }
+        }
+        if (region.added_stmts > max_added_stmts) continue;
+        if (!try region.placeCopies()) continue;
+        if (!try region.assignHomes()) continue;
+        try region.rewrite(proc, joins);
+        for (region.copies.items) |copy| try progress.copies.put(copy.join_id, {});
+        try changed.append(plan.arena, loop.scope);
+    }
+    return changed.items.len != 0;
+}
+
+/// Move the statements the loop at `join_stmt` runs only after it has exited
+/// out of its body, so its copies continue into the same statements.
+fn shareExits(
+    store: *LirStore,
+    proc_body: CFStmtId,
+    proc: LIR.LirProcSpecId,
+    join_stmt: CFStmtId,
+    allocator: Allocator,
+    joins: *body_clone.JoinParamIndex,
+    scratch: *body_clone.AnalysisScratch,
+) ResourceError!bool {
+    var exits = std.ArrayList(body_clone.LoopExit).empty;
+    defer exits.deinit(allocator);
+    var new_locals = std.ArrayList(LocalId).empty;
+    defer new_locals.deinit(allocator);
+    const join = store.getCFStmt(join_stmt).join;
+    var origin = store.stmtOrigin(join_stmt);
+    try body_clone.shareLoopExits(store, join, proc_body, &joins.next_join_point, scratch, allocator, &exits, &new_locals, .split_loops);
+    if (exits.items.len == 0) return false;
+    const loop_stmt = try store.addCFStmt(.{ .join = join }, origin);
+    origin.kind = .split_loops;
+    const outermost = exits.items[exits.items.len - 1];
+    const inner = try body_clone.declareLoopExits(store, exits.items[0 .. exits.items.len - 1], loop_stmt, origin);
+    try store.replaceCFStmt(join_stmt, .{ .join = .{
+        .id = outermost.id,
+        .params = outermost.params,
+        .body = outermost.body,
+        .remainder = inner,
+    } }, origin);
+    try addFrameLocals(store, proc, new_locals.items, allocator);
+    return true;
+}
+
+fn addFrameLocals(store: *LirStore, proc: LIR.LirProcSpecId, new_locals: []const LocalId, allocator: Allocator) ResourceError!void {
+    if (new_locals.len == 0) return;
+    const frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
+    var combined = std.ArrayList(LocalId).empty;
+    defer combined.deinit(allocator);
+    try combined.ensureTotalCapacityPrecise(allocator, GuardedList.borrowLen(frame) + new_locals.len);
+    for (0..GuardedList.borrowLen(frame)) |index| combined.appendAssumeCapacity(GuardedList.at(frame, index));
+    combined.appendSliceAssumeCapacity(new_locals);
+    const span = try store.addLocalSpan(combined.items);
+    store.getProcSpecPtr(proc).frame_locals = span;
+}
+
+/// A join parameter, by its join and position.
+const ParamRef = struct { join: JoinPointId, index: u32 };
+
+/// The value a jump writes into a parameter.
+const Written = union(enum) {
+    /// A tag with this discriminant.
+    known: u32,
+    /// What this parameter holds, through a Bool negation when `negated`.
+    param: struct { local: LocalId, negated: bool },
+    /// A value the LIR computes.
+    computed,
+};
+
+/// One jump to a join with parameters.
+const Edge = struct {
+    jump: CFStmtId,
+    /// The statement writing each parameter, in parameter order, or null for
+    /// one that a jump back to a loop leaves as it is.
+    writes: []const ?CFStmtId,
+    values: []const Written,
+};
+
+/// The part of the procedure reached only through one statement, as an
+/// interval of the analysis's dominator tree.
+const Scope = struct {
+    first: u32,
+    last: u32,
+
+    fn of(analysis: *const KnownTagJump.Analysis, stmt: CFStmtId) Scope {
+        const index = analysis.rpo_index.get(stmt).?;
+        return .{ .first = analysis.dom_tin[index], .last = analysis.dom_tout[index] };
+    }
+
+    fn holds(self: Scope, inner: Scope) bool {
+        return self.first <= inner.first and inner.last <= self.last;
+    }
+};
+
+const Loop = struct {
+    id: JoinPointId,
+    stmt: CFStmtId,
+    /// What the loop's `join` statement encloses, and what its body does.
+    scope: Scope,
+    body: Scope,
+};
+
+/// A switch deciding on what a join parameter holds.
+const Test = struct { at: u32, param: LocalId };
+
+/// The jumps, parameters and tests of the procedure the analysis describes.
+const Plan = struct {
+    analysis: *const KnownTagJump.Analysis,
+    store: *LirStore,
+    arena: Allocator,
+    param_of: collections.DenseMap(LocalId, ParamRef),
+    /// The jumps to each join with parameters, in walk order.
+    jumps_to: collections.DenseMap(JoinPointId, std.ArrayList(CFStmtId)),
+    /// The jumps to each join whose parameters were asked about, or none for
+    /// a join some jump to which does not have the shape a copy needs
+    /// (`edgeAt`).
+    edges: collections.DenseMap(JoinPointId, []const Edge),
+    /// The tests, in the dominator tree's order, so those one scope holds
+    /// are consecutive.
+    tests: []const Test,
+
+    /// Null when no switch decides on a join parameter.
+    fn init(analysis: *const KnownTagJump.Analysis, arena: Allocator) ResourceError!?Plan {
+        var self: Plan = .{
+            .analysis = analysis,
+            .store = analysis.store,
+            .arena = arena,
+            .param_of = collections.DenseMap(LocalId, ParamRef).init(arena),
+            .jumps_to = collections.DenseMap(JoinPointId, std.ArrayList(CFStmtId)).init(arena),
+            .edges = collections.DenseMap(JoinPointId, []const Edge).init(arena),
+            .tests = &.{},
+        };
+        for (analysis.jumps.items) |jump| {
+            const id = self.store.getCFStmtImmediate(jump).jump.target;
+            const jumps = try self.jumps_to.getOrPut(id);
+            if (jumps.found_existing) {
+                try jumps.value_ptr.append(arena, jump);
+                continue;
+            }
+            jumps.value_ptr.* = .empty;
+            try jumps.value_ptr.append(arena, jump);
+            const params = self.store.getLocalSpan(self.joinOf(id).params);
+            for (0..params.len) |index| {
+                try self.param_of.put(GuardedList.at(params, index), .{ .join = id, .index = @intCast(index) });
+            }
+        }
+        var tests = std.ArrayList(Test).empty;
+        for (analysis.switches.items) |switch_id| {
+            switch (self.trace(self.store.getCFStmtImmediate(switch_id).switch_stmt.cond)) {
+                .param => |param| if (self.param_of.contains(param.local)) {
+                    try tests.append(arena, .{ .at = Scope.of(analysis, switch_id).first, .param = param.local });
+                },
+                .known, .computed => {},
+            }
+        }
+        if (tests.items.len == 0) return null;
+        std.mem.sort(Test, tests.items, {}, struct {
+            fn before(_: void, a: Test, b: Test) bool {
+                return a.at < b.at;
+            }
+        }.before);
+        self.tests = tests.items;
+        return self;
+    }
+
+    /// Every loop with parameters whose body holds a test, an enclosing loop
+    /// before the loops in its body.
+    fn loops(self: *Plan) ResourceError![]const Loop {
+        var found = std.ArrayList(Loop).empty;
+        var targets = self.jumps_to.constIterator();
+        while (targets.next()) |entry| {
+            const id = entry.key_ptr.*;
+            const stmt = self.analysis.joins.get(id).?;
+            const body = Scope.of(self.analysis, self.joinOf(id).body);
+            if (self.testsIn(body).len == 0) continue;
+            for (entry.value_ptr.items) |jump| {
+                if (!body.holds(Scope.of(self.analysis, jump))) continue;
+                try found.append(self.arena, .{ .id = id, .stmt = stmt, .scope = Scope.of(self.analysis, stmt), .body = body });
+                break;
+            }
+        }
+        std.mem.sort(Loop, found.items, {}, struct {
+            fn before(_: void, a: Loop, b: Loop) bool {
+                return a.scope.first < b.scope.first;
+            }
+        }.before);
+        return found.items;
+    }
+
+    fn testsIn(self: *const Plan, scope: Scope) []const Test {
+        const after = struct {
+            fn order(at: u32, item: Test) std.math.Order {
+                return std.math.order(at, item.at);
+            }
+        }.order;
+        const first = std.sort.lowerBound(Test, self.tests, scope.first, after);
+        const end = std.sort.upperBound(Test, self.tests, scope.last, after);
+        return self.tests[first..end];
+    }
+
+    /// The parameters that carry the loop's state: those of the loop and of
+    /// the joins in its body whose value a test in the body decides on,
+    /// directly or by being written into another of them, and into which some
+    /// jump in the body writes a tag it names, directly or by writing another
+    /// of them. Null when none of the loop's own parameters is one.
+    fn stateOf(self: *Plan, loop: Loop) ResourceError!?[]const LocalId {
+        var tested = std.ArrayList(LocalId).empty;
+        // The tested parameters each parameter is written into.
+        var feeds = collections.DenseMap(LocalId, std.ArrayList(LocalId)).init(self.arena);
+        for (self.testsIn(loop.body)) |found| try self.noteTested(loop, found.param, &tested, &feeds);
+        var named = collections.DenseMap(LocalId, void).init(self.arena);
+        var work = std.ArrayList(LocalId).empty;
+        var next: usize = 0;
+        while (next < tested.items.len) : (next += 1) {
+            const local = tested.items[next];
+            const param = self.param_of.get(local).?;
+            for (try self.edgesOf(param.join)) |edge| {
+                if (!loop.body.holds(Scope.of(self.analysis, edge.jump))) continue;
+                switch (edge.values[param.index]) {
+                    .known => if (!(try named.getOrPut(local)).found_existing) try work.append(self.arena, local),
+                    .param => |source| if (source.local != local and self.param_of.contains(source.local)) {
+                        try self.noteTested(loop, source.local, &tested, &feeds);
+                        if (feeds.getPtr(source.local)) |fed| try fed.append(self.arena, local);
+                    },
+                    .computed => {},
+                }
+            }
+        }
+        while (work.pop()) |local| {
+            for (feeds.get(local).?.items) |fed| {
+                if (!(try named.getOrPut(fed)).found_existing) try work.append(self.arena, fed);
+            }
+        }
+        var state = std.ArrayList(LocalId).empty;
+        var loop_carries = false;
+        for (tested.items) |local| {
+            if (!named.contains(local)) continue;
+            try state.append(self.arena, local);
+            if (self.param_of.get(local).?.join == loop.id) loop_carries = true;
+        }
+        return if (loop_carries) state.items else null;
+    }
+
+    fn noteTested(self: *Plan, loop: Loop, local: LocalId, tested: *std.ArrayList(LocalId), feeds: *collections.DenseMap(LocalId, std.ArrayList(LocalId))) ResourceError!void {
+        const join = self.param_of.get(local).?.join;
+        if (join != loop.id and !loop.body.holds(Scope.of(self.analysis, self.analysis.joins.get(join).?))) return;
+        const entry = try feeds.getOrPut(local);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = .empty;
+        try tested.append(self.arena, local);
+    }
+
+    fn joinOf(self: *const Plan, id: JoinPointId) Join {
+        return self.store.getCFStmtImmediate(self.analysis.joins.get(id).?).join;
+    }
+
+    /// The jumps to `id`, or none when some jump to it does not have the
+    /// shape a copy needs (`edgeAt`).
+    fn edgesOf(self: *Plan, id: JoinPointId) ResourceError![]const Edge {
+        if (self.edges.get(id)) |existing| return existing;
+        const edges = try self.collectEdges(id);
+        try self.edges.put(id, edges);
+        return edges;
+    }
+
+    fn collectEdges(self: *Plan, id: JoinPointId) ResourceError![]const Edge {
+        const join = self.joinOf(id);
+        const extra = self.store.stmtRowOrDefault(join.extra);
+        if (extra.retained.len != 0 or extra.maybe_uninitialized_params.len != 0) return &.{};
+        const params = self.store.getLocalSpan(join.params);
+        var edges = std.ArrayList(Edge).empty;
+        const jumps = self.jumps_to.get(id).?;
+        for (jumps.items) |jump| {
+            try edges.append(self.arena, try self.edgeAt(jump, id, params.len) orelse return &.{});
+        }
+        for (0..params.len) |index| {
+            const param = GuardedList.at(params, index);
+            const local = self.store.getLocal(param);
+            if (local.dyn != null or local.product != .none) return &.{};
+            // The join's own declaration, and the writes before its jumps.
+            var defs: usize = 1;
+            for (edges.items) |edge| defs += @intFromBool(edge.writes[index] != null);
+            if (self.analysis.defs.get(param) != defs) return &.{};
+        }
+        return edges.items;
+    }
+
+    /// The jump's parameter writes, when each parameter is written in the
+    /// straight line of statements ending at the jump and not read again
+    /// before it. A jump back to the join from its own body may leave a
+    /// parameter unwritten, which keeps the value it has.
+    fn edgeAt(self: *Plan, jump: CFStmtId, id: JoinPointId, param_count: usize) ResourceError!?Edge {
+        const writes = try self.arena.alloc(?CFStmtId, param_count);
+        @memset(writes, null);
+        const values = try self.arena.alloc(Written, param_count);
+        const read_later = try self.arena.alloc(bool, param_count);
+        @memset(read_later, false);
+        var missing = param_count;
+        var cursor = jump;
+        while (missing > 0) {
+            cursor = self.analysis.single_pred.get(cursor) orelse break;
+            const stmt = self.store.getCFStmtImmediate(cursor);
+            if (body_clone.linearNextOrNull(stmt.*) == null) break;
+            if (body_clone.definedTarget(stmt.*)) |target| {
+                if (self.param_of.get(target)) |param| if (param.join == id) {
+                    if (writes[param.index] != null or read_later[param.index]) return null;
+                    if (stmt.* != .set_local and body_clone.stmtReadsLocal(self.store, stmt.*, target)) return null;
+                    missing -= 1;
+                    writes[param.index] = cursor;
+                    values[param.index] = self.writtenValue(stmt.*);
+                };
+            }
+            var reads: LaterReads = .{ .plan = self, .join = id, .writes = writes, .read_later = read_later };
+            body_clone.forEachStmtRead(self.store, stmt.*, &reads, LaterReads.note);
+        }
+        if (missing > 0) {
+            const join = self.joinOf(id);
+            if (!self.analysis.encloses(join.body, jump)) return null;
+            const params = self.store.getLocalSpan(join.params);
+            for (writes, values, 0..) |write, *value, index| {
+                if (write == null) value.* = .{ .param = .{ .local = GuardedList.at(params, index), .negated = false } };
+            }
+        }
+        return .{ .jump = jump, .writes = writes, .values = values };
+    }
+
+    /// Notes the parameters of the jump's join a statement of the line reads.
+    /// An earlier statement of the line may not write one of them: the read
+    /// would be of the value for the next pass.
+    const LaterReads = struct {
+        plan: *const Plan,
+        join: JoinPointId,
+        writes: []const ?CFStmtId,
+        read_later: []bool,
+
+        fn note(self: *LaterReads, local: LocalId) void {
+            const param = self.plan.param_of.get(local) orelse return;
+            if (param.join == self.join and self.writes[param.index] == null) self.read_later[param.index] = true;
+        }
+    };
+
+    fn writtenValue(self: *const Plan, stmt: LIR.CFStmt) Written {
+        if (stmt == .set_local) return self.trace(stmt.set_local.value);
+        return switch (KnownTagJump.knownDefOf(self.store, stmt) orelse return .computed) {
+            .tag, .literal => |discriminant| .{ .known = discriminant },
+            .alias, .discriminant_of => |source| self.trace(source),
+            .not => |source| negate(self.trace(source)),
+        };
+    }
+
+    /// What `local` holds wherever it is read, followed back through locals
+    /// each bound once to a tag or to a parameter.
+    fn trace(self: *const Plan, local: LocalId) Written {
+        var current = local;
+        var negated = false;
+        while (true) {
+            const value: Written = if (self.analysis.defs.get(current) != 1)
+                .{ .param = .{ .local = current, .negated = false } }
+            else switch (self.analysis.known.get(current) orelse return .computed) {
+                .tag, .literal => |discriminant| .{ .known = discriminant },
+                .alias, .discriminant_of => |source| {
+                    current = source;
+                    continue;
+                },
+                .not => |source| {
+                    current = source;
+                    negated = !negated;
+                    continue;
+                },
+            };
+            return if (negated) negate(value) else value;
+        }
+    }
+
+    fn negate(value: Written) Written {
+        return switch (value) {
+            .known => |discriminant| if (discriminant > 1) .computed else .{ .known = 1 - discriminant },
+            .param => |param| .{ .param = .{ .local = param.local, .negated = !param.negated } },
+            .computed => .computed,
+        };
+    }
+};
+
+/// A join copied per state: the loop being split, or a join in its body that
+/// carries the state.
+const Unit = struct {
+    id: JoinPointId,
+    stmt: CFStmtId,
+    edges: []const Edge,
+    /// Positions of the parameters whose tags make up this join's state.
+    tags: std.ArrayList(u32),
+    /// The unit whose body declares this one, or null for the loop.
+    parent: ?u32,
+};
+
+/// One declaration of a unit: the loop's own, or a carrying join's within
+/// one copy of the unit around it.
+const Declaration = struct {
+    unit: u32,
+    /// The copy whose body holds this declaration, or null for the loop.
+    container: ?u32,
+    copies: std.ArrayList(u32) = .empty,
+    /// The cloned declaration and its remainder, once cloned.
+    stmt: CFStmtId = undefined,
+    remainder: CFStmtId = undefined,
+};
+
+const Copy = struct {
+    declaration: u32,
+    /// The known discriminant of each of the unit's tags, or null.
+    state: []const ?u32,
+    /// The statements this copy runs.
+    seen: collections.DenseMap(CFStmtId, void),
+    /// Where each jump to a unit goes.
+    targets: collections.DenseMap(CFStmtId, u32),
+    /// The declarations in this copy's body.
+    declarations: std.ArrayList(u32) = .empty,
+    /// The other joins this copy declares and some jump reaches.
+    live_joins: collections.DenseMap(JoinPointId, void),
+    /// The identity this copy gives each of those joins.
+    join_ids: collections.DenseMap(JoinPointId, JoinPointId),
+    join_id: JoinPointId = undefined,
+    params: LIR.LocalSpan = .empty(),
+    locals: collections.DenseMap(LocalId, LocalId),
+    body: CFStmtId = undefined,
+    /// Copies of the same declaration declared directly inside this one's
+    /// body, outermost first.
+    nested: []const u32 = &.{},
+};
+
+const Region = struct {
+    plan: *Plan,
+    loop: Loop,
+    store: *LirStore,
+    arena: Allocator,
+    units: std.ArrayList(Unit) = .empty,
+    unit_of: collections.DenseMap(JoinPointId, u32),
+    /// The unit and state position of each tag parameter.
+    tag_of: collections.DenseMap(LocalId, struct { unit: u32, index: u32 }),
+    declarations: std.ArrayList(Declaration) = .empty,
+    copies: std.ArrayList(Copy) = .empty,
+    /// Join bodies some jump reaches, each in the copy it runs in, whose
+    /// statements are not followed yet.
+    unexplored: std.ArrayList(Start) = .empty,
+    /// Jumps between copies, and from outside every copy of a declaration
+    /// (null) into it.
+    links: std.ArrayList(Link) = .empty,
+    entry_targets: collections.DenseMap(CFStmtId, u32),
+    /// Copies of the loop declared around its entries, outermost first.
+    outermost: collections.DenseMap(u32, []const u32),
+    added_stmts: usize = 0,
+    exit_reached_twice: bool = false,
+    /// The unit each local a copy renames belongs to.
+    homes: collections.DenseMap(LocalId, u32),
+    /// Which jump each parameter write belongs to.
+    write_edges: collections.DenseMap(CFStmtId, struct { unit: u32, jump: CFStmtId, param: u32 }),
+
+    const Start = struct { copy: u32, stmt: CFStmtId };
+    const Link = struct { declaration: u32, from: ?u32, to: u32 };
+
+    /// The loop and the joins in its body whose parameters are `state`
+    /// (`Plan.stateOf`), or null when some jump to one of them does not have
+    /// the shape a copy needs or there are more of them than copies allowed.
+    fn init(plan: *Plan, loop: Loop, state: []const LocalId) ResourceError!?Region {
+        const arena = plan.arena;
+        var self: Region = .{
+            .plan = plan,
+            .loop = loop,
+            .store = plan.store,
+            .arena = arena,
+            .unit_of = collections.DenseMap(JoinPointId, u32).init(arena),
+            .tag_of = .init(arena),
+            .entry_targets = collections.DenseMap(CFStmtId, u32).init(arena),
+            .outermost = .init(arena),
+            .homes = collections.DenseMap(LocalId, u32).init(arena),
+            .write_edges = .init(arena),
+        };
+        for (state) |local| {
+            const param = plan.param_of.get(local).?;
+            const unit = try self.unit_of.getOrPut(param.join);
+            if (!unit.found_existing) {
+                unit.value_ptr.* = @intCast(self.units.items.len);
+                if (self.units.items.len == max_copies) return null;
+                const edges = try plan.edgesOf(param.join);
+                if (edges.len == 0) return null;
+                try self.units.append(arena, .{
+                    .id = param.join,
+                    .stmt = plan.analysis.joins.get(param.join).?,
+                    .edges = edges,
+                    .tags = .empty,
+                    .parent = null,
+                });
+            }
+            const tags = &self.units.items[unit.value_ptr.*].tags;
+            try self.tag_of.put(local, .{ .unit = unit.value_ptr.*, .index = @intCast(tags.items.len) });
+            try tags.append(arena, param.index);
+        }
+        for (self.units.items, 0..) |*unit, index| {
+            for (self.units.items, 0..) |outer, outer_index| {
+                if (index == outer_index) continue;
+                if (!plan.analysis.encloses(plan.joinOf(outer.id).body, unit.stmt)) continue;
+                const nearer = if (unit.parent) |parent| plan.analysis.encloses(plan.joinOf(self.units.items[parent].id).body, outer.stmt) else true;
+                if (nearer) unit.parent = @intCast(outer_index);
+            }
+            for (unit.edges) |edge| for (edge.writes, 0..) |write, param| {
+                try self.write_edges.put(write orelse continue, .{ .unit = @intCast(index), .jump = edge.jump, .param = @intCast(param) });
+            };
+        }
+        return self;
+    }
+
+    /// Whether one of `scopes`, which are disjoint and in order, holds a
+    /// jump that enters the loop.
+    fn enteredFrom(self: *const Region, scopes: []const Scope) bool {
+        if (scopes.len == 0) return false;
+        for (self.units.items[self.unit_of.get(self.loop.id).?].edges) |edge| {
+            const jump = Scope.of(self.plan.analysis, edge.jump);
+            const after = std.sort.upperBound(Scope, scopes, jump.first, struct {
+                fn order(at: u32, scope: Scope) std.math.Order {
+                    return std.math.order(at, scope.first);
+                }
+            }.order);
+            if (after != 0 and scopes[after - 1].holds(jump)) return true;
+        }
+        return false;
+    }
+
+    /// Find every copy the loop's entries reach, following each copy's
+    /// control flow with the tests on its state decided.
+    fn explore(self: *Region) ResourceError!enum { accepted, rejected } {
+        const root = self.unit_of.get(self.loop.id).?;
+        try self.declarations.append(self.arena, .{ .unit = root, .container = null });
+        for (self.units.items[root].edges) |edge| {
+            if (self.plan.analysis.encloses(self.plan.joinOf(self.units.items[root].id).body, edge.jump)) continue;
+            const to = try self.copyFor(0, root, edge, null);
+            try self.entry_targets.put(edge.jump, to);
+            try self.links.append(self.arena, .{ .declaration = 0, .from = null, .to = to });
+        }
+        var visits = collections.DenseMap(CFStmtId, void).init(self.arena);
+        while (self.unexplored.pop()) |start| {
+            try self.exploreFrom(start, &visits);
+            if (self.copies.items.len > max_copies) return .rejected;
+            // The exits a later round shares are not charged twice, so only
+            // a region many times over the budget stops here.
+            if (self.added_stmts > max_added_stmts * 8) return .rejected;
+        }
+        return .accepted;
+    }
+
+    /// The statements a copy runs from `start` on, the copies they jump to,
+    /// and the joins they need.
+    fn exploreFrom(self: *Region, start: Start, visits: *collections.DenseMap(CFStmtId, void)) ResourceError!void {
+        const index = start.copy;
+        var work = std.ArrayList(CFStmtId).empty;
+        try work.append(self.arena, start.stmt);
+        while (work.pop()) |stmt_id| {
+            if ((try self.copies.items[index].seen.getOrPut(stmt_id)).found_existing) continue;
+            const again = (try visits.getOrPut(stmt_id)).found_existing;
+            if (again) self.added_stmts += 1;
+            const stmt = self.store.getCFStmt(stmt_id);
+            switch (stmt) {
+                .join => |join| {
+                    if (self.unit_of.get(join.id)) |inner| {
+                        const declaration: u32 = @intCast(self.declarations.items.len);
+                        try self.declarations.append(self.arena, .{ .unit = inner, .container = index });
+                        try self.copies.items[index].declarations.append(self.arena, declaration);
+                    }
+                    try work.append(self.arena, join.remainder);
+                },
+                .jump => |jump| if (self.unit_of.get(jump.target)) |target_unit| {
+                    const declaration = self.declarationInScope(index, target_unit);
+                    const edge = self.edgeOf(self.units.items[target_unit], stmt_id);
+                    const to = try self.copyFor(declaration, target_unit, edge, index);
+                    try self.copies.items[index].targets.put(stmt_id, to);
+                    try self.links.append(self.arena, .{ .declaration = declaration, .from = self.ancestorIn(index, declaration), .to = to });
+                } else if (self.insideLoop(jump.target)) {
+                    // The join belongs to the copy that declares it, which
+                    // may be one around this copy.
+                    const owner = self.ownerOf(index, jump.target);
+                    if (!(try self.copies.items[owner].live_joins.getOrPut(jump.target)).found_existing) {
+                        try self.unexplored.append(self.arena, .{ .copy = owner, .stmt = self.plan.joinOf(jump.target).body });
+                    }
+                } else if (again) {
+                    self.exit_reached_twice = true;
+                },
+                .switch_stmt => |switch_stmt| if (self.knownTag(switch_stmt.cond, index)) |discriminant| {
+                    try work.append(self.arena, KnownTagJump.selectedArmOf(self.store, switch_stmt, discriminant));
+                } else {
+                    try body_clone.appendSuccessors(self.store, &work, stmt_id, self.arena);
+                },
+                .ret => if (again) {
+                    self.exit_reached_twice = true;
+                },
+                .init_uninitialized,
+                .assign_ref,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .dyn,
+                .debug,
+                .expect,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .crash,
+                => try body_clone.appendSuccessors(self.store, &work, stmt_id, self.arena),
+            }
+        }
+    }
+
+    fn edgeOf(_: *const Region, unit: Unit, jump: CFStmtId) Edge {
+        for (unit.edges) |edge| if (edge.jump == jump) return edge;
+        base.invariant("{s}", .{"jump to a split join has no recorded edge"});
+    }
+
+    fn insideLoop(self: *const Region, id: JoinPointId) bool {
+        return self.loop.body.holds(Scope.of(self.plan.analysis, self.plan.analysis.joins.get(id).?));
+    }
+
+    /// Copy `index` or the nearest copy around it whose unit's body holds the
+    /// declaration of the join `id`.
+    fn ownerOf(self: *const Region, index: u32, id: JoinPointId) u32 {
+        const stmt = self.plan.analysis.joins.get(id).?;
+        var current = index;
+        while (!self.plan.analysis.encloses(self.plan.joinOf(self.units.items[self.unitOfCopy(current)].id).body, stmt)) {
+            current = self.declarations.items[self.copies.items[current].declaration].container orelse
+                base.invariant("{s}", .{"jump to a join outside its scope"});
+        }
+        return current;
+    }
+
+    fn unitOfCopy(self: *const Region, index: u32) u32 {
+        return self.declarations.items[self.copies.items[index].declaration].unit;
+    }
+
+    /// The declaration of `unit` a jump in copy `index` targets.
+    fn declarationInScope(self: *const Region, index: u32, unit: u32) u32 {
+        var current = index;
+        while (true) {
+            for (self.copies.items[current].declarations.items) |declaration| {
+                if (self.declarations.items[declaration].unit == unit) return declaration;
+            }
+            const declaration = self.copies.items[current].declaration;
+            if (self.declarations.items[declaration].unit == unit) return declaration;
+            current = self.declarations.items[declaration].container orelse
+                base.invariant("{s}", .{"jump to a split join outside its scope"});
+        }
+    }
+
+    /// The copy of `declaration` that copy `index` is, or is inside of.
+    fn ancestorIn(self: *const Region, index: u32, declaration: u32) ?u32 {
+        var current = index;
+        while (true) {
+            const own = self.copies.items[current].declaration;
+            if (own == declaration) return current;
+            current = self.declarations.items[own].container orelse return null;
+        }
+    }
+
+    /// The copy of `declaration` for the state `edge` writes when it runs in
+    /// copy `from`, or outside the loop when that is null.
+    fn copyFor(self: *Region, declaration: u32, unit: u32, edge: Edge, from: ?u32) ResourceError!u32 {
+        const tags = self.units.items[unit].tags.items;
+        const state = try self.arena.alloc(?u32, tags.len);
+        for (tags, state) |param, *tag| tag.* = self.knownValue(edge.values[param], from);
+        for (self.declarations.items[declaration].copies.items) |existing| {
+            if (sameState(self.copies.items[existing].state, state)) return existing;
+        }
+        const index: u32 = @intCast(self.copies.items.len);
+        try self.copies.append(self.arena, .{
+            .declaration = declaration,
+            .state = state,
+            .targets = collections.DenseMap(CFStmtId, u32).init(self.arena),
+            .live_joins = collections.DenseMap(JoinPointId, void).init(self.arena),
+            .locals = collections.DenseMap(LocalId, LocalId).init(self.arena),
+            .join_ids = collections.DenseMap(JoinPointId, JoinPointId).init(self.arena),
+            .seen = collections.DenseMap(CFStmtId, void).init(self.arena),
+        });
+        try self.unexplored.append(self.arena, .{ .copy = index, .stmt = self.plan.joinOf(self.units.items[unit].id).body });
+        try self.declarations.items[declaration].copies.append(self.arena, index);
+        return index;
+    }
+
+    fn sameState(a: []const ?u32, b: []const ?u32) bool {
+        for (a, b) |left, right| if (left != right) return false;
+        return true;
+    }
+
+    fn knownTag(self: *const Region, local: LocalId, copy: ?u32) ?u32 {
+        return self.knownValue(self.plan.trace(local), copy);
+    }
+
+    fn knownValue(self: *const Region, value: Written, copy: ?u32) ?u32 {
+        switch (value) {
+            .computed => return null,
+            .known => |discriminant| return discriminant,
+            .param => |param| {
+                const tag = self.tag_of.get(param.local) orelse return null;
+                var current = copy orelse return null;
+                while (self.unitOfCopy(current) != tag.unit) {
+                    current = self.declarations.items[self.copies.items[current].declaration].container orelse return null;
+                }
+                const discriminant = self.copies.items[current].state[tag.index] orelse return null;
+                if (!param.negated) return discriminant;
+                return if (discriminant > 1) null else 1 - discriminant;
+            },
+        }
+    }
+
+    /// Nest each declaration's copies so that every jump between them
+    /// targets a join around it: a copy is declared in the body of the copy
+    /// every path to it runs through last, and beside its siblings in an
+    /// order that puts a jump's target around its source. Returns false when
+    /// siblings jump to each other in a cycle, which no nesting expresses.
+    fn placeCopies(self: *Region) ResourceError!bool {
+        for (self.declarations.items, 0..) |declaration, declaration_index| {
+            const copies = declaration.copies.items;
+            const count = copies.len + 1;
+            // Node 0 stands for the declaration's remainder.
+            const reaches = try self.arena.alloc(bool, count * count);
+            @memset(reaches, false);
+            for (self.links.items) |link| {
+                if (link.declaration != declaration_index) continue;
+                const from = if (link.from) |from| 1 + std.mem.findScalar(u32, copies, from).? else 0;
+                const to = 1 + std.mem.findScalar(u32, copies, link.to).?;
+                reaches[from * count + to] = true;
+            }
+            // `dominated[a * count + b]`: every path to `b` runs through `a`.
+            const dominated = try self.arena.alloc(bool, count * count);
+            const reached = try self.arena.alloc(bool, count);
+            var work = std.ArrayList(usize).empty;
+            for (0..count) |without| {
+                @memset(reached, false);
+                if (without != 0) {
+                    reached[0] = true;
+                    try work.append(self.arena, 0);
+                }
+                while (work.pop()) |node| {
+                    for (0..count) |to| {
+                        if (!reaches[node * count + to] or reached[to] or to == without) continue;
+                        reached[to] = true;
+                        try work.append(self.arena, to);
+                    }
+                }
+                for (0..count) |node| dominated[without * count + node] = !reached[node] and node != without;
+            }
+            const parents = try self.arena.alloc(usize, count);
+            parents[0] = 0;
+            for (1..count) |node| {
+                var parent: usize = 0;
+                for (1..count) |candidate| {
+                    if (dominated[candidate * count + node] and dominated[parent * count + candidate]) parent = candidate;
+                }
+                parents[node] = parent;
+            }
+            for (0..count) |parent| {
+                var children = std.ArrayList(usize).empty;
+                for (1..count) |node| if (parents[node] == parent) try children.append(self.arena, node);
+                const ordered = try self.arena.alloc(u32, children.items.len);
+                for (ordered) |*slot| {
+                    // The outermost of the remaining siblings jumps to none
+                    // of the others.
+                    const chosen = for (children.items, 0..) |child, child_index| {
+                        const blocked = for (children.items) |other| {
+                            if (other == child) continue;
+                            const jumps = for (1..count) |node| {
+                                if ((node == child or dominated[child * count + node]) and reaches[node * count + other]) break true;
+                            } else false;
+                            if (jumps) break true;
+                        } else false;
+                        if (!blocked) break child_index;
+                    } else return false;
+                    slot.* = copies[children.orderedRemove(chosen) - 1];
+                }
+                if (parent == 0) {
+                    try self.outermost.put(@intCast(declaration_index), ordered);
+                } else {
+                    self.copies.items[copies[parent - 1]].nested = ordered;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Decide which locals each copy makes its own: a unit's parameters, and
+    /// every local defined in one unit's body only and read there or in the
+    /// units inside it. Every other local keeps its identity in every copy.
+    /// Returns false when something outside a unit reads its parameters.
+    fn assignHomes(self: *Region) ResourceError!bool {
+        var defs = collections.DenseMap(LocalId, u32).init(self.arena);
+        var reads = collections.DenseMap(LocalId, u32).init(self.arena);
+        var mixed = collections.DenseMap(LocalId, void).init(self.arena);
+        for (self.units.items, 0..) |unit, index| {
+            const params = self.store.getLocalSpan(self.plan.joinOf(unit.id).params);
+            for (0..params.len) |param| try self.homes.put(GuardedList.at(params, param), @intCast(index));
+        }
+        const UnitUses = struct {
+            region: *Region,
+            unit: u32,
+            counts: *collections.DenseMap(LocalId, u32),
+            mixed: *collections.DenseMap(LocalId, void),
+            nested_allowed: bool,
+            failure: ?Allocator.Error = null,
+
+            fn note(uses: *@This(), local: LocalId) void {
+                uses.noteLocal(local) catch |err| {
+                    uses.failure = err;
+                };
+            }
+
+            fn noteLocal(uses: *@This(), local: LocalId) Allocator.Error!void {
+                const count = try uses.counts.getOrPut(local);
+                count.value_ptr.* = if (count.found_existing) count.value_ptr.* + 1 else 1;
+                const home = try uses.region.homes.getOrPut(local);
+                if (!home.found_existing) {
+                    home.value_ptr.* = uses.unit;
+                    // A local read before any definition was seen is one its
+                    // unit does not define.
+                    if (uses.nested_allowed) try uses.mixed.put(local, {});
+                } else if (home.value_ptr.* != uses.unit and !(uses.nested_allowed and uses.region.unitInside(uses.unit, home.value_ptr.*))) {
+                    try uses.mixed.put(local, {});
+                }
+            }
+        };
+        const unit_stmts = try self.arena.alloc(std.ArrayList(CFStmtId), self.units.items.len);
+        for (unit_stmts, 0..) |*stmts, index| stmts.* = try self.unitStmts(@intCast(index));
+        for (unit_stmts, 0..) |stmts, index| {
+            var uses: UnitUses = .{ .region = self, .unit = @intCast(index), .counts = &defs, .mixed = &mixed, .nested_allowed = false };
+            for (stmts.items) |stmt_id| {
+                if (self.write_edges.contains(stmt_id)) continue;
+                const stmt = self.store.getCFStmt(stmt_id);
+                if (stmt == .join and self.unit_of.contains(stmt.join.id)) continue;
+                body_clone.forEachStmtDef(self.store, stmt, &uses, UnitUses.note);
+                if (uses.failure) |err| return err;
+            }
+        }
+        for (unit_stmts, 0..) |stmts, index| {
+            var uses: UnitUses = .{ .region = self, .unit = @intCast(index), .counts = &reads, .mixed = &mixed, .nested_allowed = true };
+            for (stmts.items) |stmt_id| {
+                body_clone.forEachStmtRead(self.store, self.store.getCFStmt(stmt_id), &uses, UnitUses.note);
+                if (uses.failure) |err| return err;
+            }
+        }
+        for (self.units.items) |unit| {
+            const params = self.store.getLocalSpan(self.plan.joinOf(unit.id).params);
+            for (0..params.len) |param| {
+                const local = GuardedList.at(params, param);
+                if (mixed.contains(local) or (reads.get(local) orelse 0) != self.plan.analysis.reads.get(local)) return false;
+                try defs.put(local, self.plan.analysis.defs.get(local));
+            }
+        }
+        var homes = self.homes.constIterator();
+        while (homes.next()) |entry| {
+            const local = entry.key_ptr.*;
+            if ((defs.get(local) orelse 0) != self.plan.analysis.defs.get(local) or
+                (reads.get(local) orelse 0) != self.plan.analysis.reads.get(local)) try mixed.put(local, {});
+        }
+        var shared = mixed.constIterator();
+        while (shared.next()) |entry| _ = self.homes.remove(entry.key_ptr.*);
+        return true;
+    }
+
+    fn unitInside(self: *const Region, unit: u32, outer: u32) bool {
+        var current = unit;
+        while (true) {
+            if (current == outer) return true;
+            current = self.units.items[current].parent orelse return false;
+        }
+    }
+
+    /// The statements of a unit's body outside the units inside it.
+    fn unitStmts(self: *Region, index: u32) ResourceError!std.ArrayList(CFStmtId) {
+        var stmts = std.ArrayList(CFStmtId).empty;
+        var seen = collections.DenseMap(CFStmtId, void).init(self.arena);
+        const root = self.plan.joinOf(self.units.items[index].id).body;
+        try stmts.append(self.arena, root);
+        try seen.put(root, {});
+        var successors = std.ArrayList(CFStmtId).empty;
+        var next: usize = 0;
+        while (next < stmts.items.len) : (next += 1) {
+            const stmt = self.store.getCFStmt(stmts.items[next]);
+            successors.clearRetainingCapacity();
+            if (stmt == .join and self.unit_of.contains(stmt.join.id)) {
+                try successors.append(self.arena, stmt.join.remainder);
+            } else {
+                try body_clone.appendSuccessors(self.store, &successors, stmts.items[next], self.arena);
+            }
+            for (successors.items) |successor| {
+                if (!(try seen.getOrPut(successor)).found_existing) try stmts.append(self.arena, successor);
+            }
+        }
+        return stmts;
+    }
+
+    /// Clone every copy, declare them where they belong, and send the loop's
+    /// entries to theirs.
+    fn rewrite(self: *Region, proc: LIR.LirProcSpecId, joins: *body_clone.JoinParamIndex) ResourceError!void {
+        var new_locals = std.ArrayList(LocalId).empty;
+        for (0..self.copies.items.len) |index| {
+            const copy = &self.copies.items[index];
+            copy.join_id = joins.freshJoinPoint();
+            const source = self.plan.joinOf(self.units.items[self.unitOfCopy(@intCast(index))].id).params;
+            const params = try self.arena.alloc(LocalId, source.len);
+            for (params, 0..) |*param, param_index| {
+                const old = GuardedList.at(self.store.getLocalSpan(source), param_index);
+                param.* = try self.store.addLocal(self.store.getLocal(old));
+                try copy.locals.put(old, param.*);
+            }
+            try new_locals.appendSlice(self.arena, params);
+            copy.params = try self.store.addLocalSpan(params);
+        }
+        // A copy is explored after the copy that contains it, so every local
+        // an inner copy reads from around it is already renamed there.
+        for (0..self.copies.items.len) |index| {
+            const copy = &self.copies.items[index];
+            var cloner = try body_clone.BodyCloner(CopyRewriter).initWithAllocator(self.store, .{
+                .region = self,
+                .index = @intCast(index),
+                .joins = joins,
+            }, self.arena);
+            defer cloner.deinit();
+            std.mem.swap(collections.DenseMap(LocalId, LocalId), &cloner.local_map, &copy.locals);
+            copy.body = try cloner.cloneStmt(self.plan.joinOf(self.units.items[self.unitOfCopy(@intCast(index))].id).body);
+            std.mem.swap(collections.DenseMap(LocalId, LocalId), &cloner.local_map, &copy.locals);
+            try new_locals.appendSlice(self.arena, cloner.new_locals.items);
+        }
+
+        for (self.units.items[self.declarations.items[0].unit].edges) |edge| {
+            const target = self.entry_targets.get(edge.jump) orelse continue;
+            const copy = &self.copies.items[target];
+            // An entry to the loop writes every parameter (`edgeAt`).
+            for (edge.writes, 0..) |write, param| {
+                setTarget(self.store.getCFStmtPtr(write.?), GuardedList.at(self.store.getLocalSpan(copy.params), param));
+            }
+            self.store.getCFStmtPtr(edge.jump).jump.target = copy.join_id;
+        }
+        self.declarations.items[0].stmt = self.loop.stmt;
+        self.declarations.items[0].remainder = self.store.getCFStmtImmediate(self.loop.stmt).join.remainder;
+        for (self.declarations.items, 0..) |declaration, index| {
+            if (declaration.copies.items.len == 0) continue;
+            var origin = self.store.stmtOrigin(self.units.items[declaration.unit].stmt);
+            origin.kind = .split_loops;
+            const roots = self.outermost.get(@intCast(index)).?;
+            // An inner copy is found after the copy it is nested in, or
+            // before it; either way its own body is built once, from the
+            // innermost nesting outwards.
+            var order = std.ArrayList(u32).empty;
+            try order.appendSlice(self.arena, roots);
+            var next: usize = 0;
+            while (next < order.items.len) : (next += 1) try order.appendSlice(self.arena, self.copies.items[order.items[next]].nested);
+            while (order.pop()) |copy_index| {
+                const copy = &self.copies.items[copy_index];
+                copy.body = try self.declareAround(copy.nested, copy.body, origin);
+            }
+            const outer = try self.declareAround(roots[1..], declaration.remainder, origin);
+            const first = &self.copies.items[roots[0]];
+            try self.store.replaceCFStmt(declaration.stmt, .{ .join = .{
+                .id = first.join_id,
+                .params = first.params,
+                .body = first.body,
+                .remainder = outer,
+            } }, origin);
+        }
+        try addFrameLocals(self.store, proc, new_locals.items, self.arena);
+    }
+
+    /// Declare `copies`, outermost first, around `inner`.
+    fn declareAround(self: *Region, copies: []const u32, inner: CFStmtId, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        var stmt = inner;
+        var index = copies.len;
+        while (index > 0) {
+            index -= 1;
+            const copy = &self.copies.items[copies[index]];
+            stmt = try self.store.addCFStmt(.{ .join = .{
+                .id = copy.join_id,
+                .params = copy.params,
+                .body = copy.body,
+                .remainder = stmt,
+            } }, origin);
+        }
+        return stmt;
+    }
+};
+
+/// Rebind an assigning statement's one target.
+fn setTarget(stmt: *LIR.CFStmt, target: LocalId) void {
+    switch (stmt.*) {
+        inline .init_uninitialized,
+        .assign_ref,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .set_local,
+        => |*s| s.target = target,
+        .dyn => |*s| s.target = target,
+        .join,
+        .jump,
+        .store_struct,
+        .store_tag,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .ret,
+        .crash,
+        => unreachable, // `edgeAt` accepts only writes with one defined target
+    }
+}
+
+/// Clones one copy's body.
+const CopyRewriter = struct {
+    region: *Region,
+    index: u32,
+    joins: *body_clone.JoinParamIndex,
+
+    /// The local a copy around this one gave `old`, or `old` itself when no
+    /// copy renames it. Null when this copy makes its own.
+    pub fn outerLocal(self: *CopyRewriter, old: LocalId) ?LocalId {
+        const region = self.region;
+        const home = region.homes.get(old) orelse return old;
+        var current = self.index;
+        if (region.unitOfCopy(current) == home) return null;
+        while (region.unitOfCopy(current) != home) {
+            current = region.declarations.items[region.copies.items[current].declaration].container orelse
+                base.invariant("{s}", .{"split loop reads a renamed local outside its unit"});
+        }
+        return region.copies.items[current].locals.get(old) orelse
+            base.invariant("{s}", .{"split loop reads a local its enclosing copy never defines"});
+    }
+
+    pub fn interceptStmt(self: *CopyRewriter, cloner: anytype, old_id: CFStmtId, stmt: LIR.CFStmt, origin: LIR.StmtOrigin) Allocator.Error!body_clone.Intercept {
+        const region = self.region;
+        const copy = &region.copies.items[self.index];
+        if (region.write_edges.contains(old_id)) return .one(body_clone.linearNext(stmt));
+        switch (stmt) {
+            .join => |join| {
+                if (region.unit_of.contains(join.id)) return .one(join.remainder);
+                if (!copy.live_joins.contains(join.id)) return .one(join.remainder);
+                try copy.join_ids.put(join.id, self.joins.freshJoinPoint());
+                return .two(join.body, join.remainder);
+            },
+            .jump => |jump| {
+                const target = if (copy.targets.get(old_id)) |to|
+                    region.copies.items[to].join_id
+                else if (region.insideLoop(jump.target))
+                    region.copies.items[region.ownerOf(self.index, jump.target)].join_ids.get(jump.target).?
+                else
+                    jump.target;
+                var done = try cloner.store.addCFStmt(.{ .jump = .{ .target = target } }, origin);
+                if (copy.targets.get(old_id)) |to| {
+                    // The parameters the jump leaves as they are live in
+                    // another copy's locals when it goes to another copy.
+                    const unit = region.units.items[region.unitOfCopy(to)];
+                    const edge = region.edgeOf(unit, old_id);
+                    const source = region.plan.joinOf(unit.id).params;
+                    for (edge.writes, 0..) |write, param| {
+                        if (write != null) continue;
+                        const own = try cloner.mapLocal(GuardedList.at(cloner.store.getLocalSpan(source), param));
+                        const next = GuardedList.at(cloner.store.getLocalSpan(region.copies.items[to].params), param);
+                        if (own == next) continue;
+                        done = try cloner.store.addCFStmt(.{ .set_local = .{ .target = next, .value = own, .mode = .initialize_join_param, .next = done } }, origin);
+                    }
+                }
+                return .{ .done = done };
+            },
+            .switch_stmt => |switch_stmt| {
+                const discriminant = region.knownTag(switch_stmt.cond, self.index) orelse return .none;
+                return .one(KnownTagJump.selectedArmOf(region.store, switch_stmt, discriminant));
+            },
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .ret,
+            .crash,
+            => return .none,
+        }
+    }
+
+    pub fn finishIntercept(
+        self: *CopyRewriter,
+        cloner: anytype,
+        old_id: CFStmtId,
+        stmt: LIR.CFStmt,
+        origin: LIR.StmtOrigin,
+        cloned: []const CFStmtId,
+    ) Allocator.Error!CFStmtId {
+        const region = self.region;
+        const copy = &region.copies.items[self.index];
+        if (region.write_edges.get(old_id)) |write| {
+            const target = &region.copies.items[copy.targets.get(write.jump).?];
+            const param = GuardedList.at(cloner.store.getLocalSpan(target.params), write.param);
+            // The write names the target copy's parameter, whose source local
+            // may be one this copy reads as its own parameter.
+            const old = body_clone.definedTarget(stmt).?;
+            const own = cloner.local_map.get(old);
+            try cloner.local_map.put(old, param);
+            var built = try cloner.mapLinearHead(withoutOwnValue(stmt, old));
+            if (own) |local| try cloner.local_map.put(old, local) else _ = cloner.local_map.remove(old);
+            if (stmt == .set_local) built.set_local.value = try cloner.mapLocal(stmt.set_local.value);
+            body_clone.setLinearNext(&built, cloned[0]);
+            return try cloner.store.addCFStmt(built, origin);
+        }
+        switch (stmt) {
+            .join => |join| {
+                const unit = region.unit_of.get(join.id) orelse {
+                    if (cloned.len == 1) return cloned[0];
+                    return try cloner.store.addCFStmt(.{ .join = .{
+                        .id = copy.join_ids.get(join.id).?,
+                        .params = try cloner.mapLocalSpan(join.params),
+                        .body = cloned[0],
+                        .remainder = cloned[1],
+                        .extra = try cloner.mapJoinExtra(join.extra),
+                    } }, origin);
+                };
+                const declaration = for (copy.declarations.items) |index| {
+                    if (region.declarations.items[index].unit == unit) break &region.declarations.items[index];
+                } else base.invariant("{s}", .{"split loop cloned a declaration it never explored"});
+                if (declaration.copies.items.len == 0) return cloned[0];
+                declaration.remainder = cloned[0];
+                // `Region.rewrite` replaces this with the declaration's
+                // copies once their bodies exist.
+                declaration.stmt = try cloner.store.addCFStmt(.{ .jump = .{ .target = join.id } }, origin);
+                return declaration.stmt;
+            },
+            .switch_stmt => return cloned[0],
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => unreachable, // interceptStmt returns children only for parameter writes, joins and switches
+        }
+    }
+
+    /// `stmt` with a `set_local`'s value replaced by its target, which is
+    /// mapped already, so mapping the head maps nothing the caller does not.
+    fn withoutOwnValue(stmt: LIR.CFStmt, target: LocalId) LIR.CFStmt {
+        if (stmt != .set_local) return stmt;
+        var head = stmt;
+        head.set_local.value = target;
+        return head;
+    }
+};

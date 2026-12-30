@@ -2288,6 +2288,9 @@ pub const CloneScratch = struct {
 ///     Retains an uncached local's original identity instead of allocating a
 ///     clone. This lets subtree rewrites preserve external inputs by default
 ///     without seeding a map over the entire store.
+///   * `outerLocal(self: *Rewriter, old: LocalId) ?LocalId`—optional. The
+///     local an uncached `old` stands for when something outside this clone
+///     decided it, or `null` when the clone allocates its own.
 ///
 /// `origin` is the provenance of the source statement being cloned, with its
 /// inline scope already mapped into the destination; a hook's statements
@@ -2655,7 +2658,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
 
         /// Map every field of a single-successor statement except `next`,
         /// which the frame fills once the successor's clone returns.
-        fn mapLinearHead(self: *Self, stmt: LIR.CFStmt) Allocator.Error!LIR.CFStmt {
+        pub fn mapLinearHead(self: *Self, stmt: LIR.CFStmt) Allocator.Error!LIR.CFStmt {
             return switch (stmt) {
                 .init_uninitialized => |s| .{ .init_uninitialized = .{
                     .target = try self.mapLocal(s.target),
@@ -3114,6 +3117,12 @@ pub fn BodyCloner(comptime Rewriter: type) type {
         /// on first encounter.
         pub fn mapLocal(self: *Self, old: LocalId) Allocator.Error!LocalId {
             if (self.local_map.get(old)) |existing| return existing;
+            if (@hasDecl(Rewriter, "outerLocal")) {
+                if (self.rewriter.outerLocal(old)) |outer| {
+                    try self.local_map.put(old, outer);
+                    return outer;
+                }
+            }
             if (@hasDecl(Rewriter, "preserveLocal")) {
                 if (self.rewriter.preserveLocal(old)) {
                     try self.local_map.put(old, old);

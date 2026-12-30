@@ -21744,6 +21744,7 @@ fn lirPassParallelCounters(parallel: lir.CheckedPipeline.LirPassParallelMetrics)
             .trmc => "TRMC",
             .tag_fusion => "Tag-case fusion",
             .prune_join_params => "Join parameter pruning",
+            .split_loops => "Loop splitting",
             .scalarize => "Join scalarization",
             .loop_append => "Loop append promotion",
             .range => "Range proving",

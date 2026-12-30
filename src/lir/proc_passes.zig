@@ -35,6 +35,7 @@ pub const Phase = enum {
     trmc,
     tag_fusion,
     prune_join_params,
+    split_loops,
     scalarize,
     loop_append,
     range,
@@ -52,7 +53,7 @@ pub const phase_count = @typeInfo(Phase).@"enum".field_names.len;
 /// one of them, whichever phase allocated it.
 pub fn fusible(phase: Phase) bool {
     return switch (phase) {
-        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .range, .box_reuse => true,
+        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .split_loops, .range, .box_reuse => true,
         .loop_append => false,
     };
 }
@@ -60,7 +61,7 @@ pub fn fusible(phase: Phase) bool {
 /// Whether a phase allocates fresh join identities.
 fn allocatesJoins(phase: Phase) bool {
     return switch (phase) {
-        .trmc, .tag_fusion, .range => true,
+        .trmc, .tag_fusion, .split_loops, .range => true,
         .branch_expectation, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
     };
 }
@@ -174,7 +175,7 @@ fn phaseBody(store: *const LirStore, phase: Phase, proc: LIR.LirProcSpecId) ?LIR
     return switch (phase) {
         .tag_fusion => TagCaseFusion.rewritableProcBody(store, proc),
         .scalarize => ScalarizeJoins.rewritableProcBody(store, proc),
-        .branch_expectation, .trmc, .prune_join_params, .loop_append, .range, .box_reuse => BodyClone.rewritableProcBody(store, proc),
+        .branch_expectation, .trmc, .prune_join_params, .split_loops, .loop_append, .range, .box_reuse => BodyClone.rewritableProcBody(store, proc),
     };
 }
 
@@ -263,7 +264,7 @@ const TaskContext = struct {
 
     fn runPhase(self: *TaskContext, shard: *LirStore, phase: Phase, next_join: *u32, scratch_allocator: Allocator, lane: *TaskExecutor.LaneState) Allocator.Error!void {
         const analysis = switch (phase) {
-            .tag_fusion, .loop_append, .range, .box_reuse => try laneScratch(BodyClone.AnalysisScratch, lane),
+            .tag_fusion, .split_loops, .loop_append, .range, .box_reuse => try laneScratch(BodyClone.AnalysisScratch, lane),
             .branch_expectation, .trmc, .prune_join_params, .scalarize => null,
         };
         switch (phase) {
@@ -283,6 +284,17 @@ const TaskContext = struct {
                 next_join.* = joins.next_join_point;
             },
             .prune_join_params => try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),
+            .split_loops => {
+                var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
+                defer joins.deinit();
+                joins.next_join_point = next_join.*;
+                // A copy whose state is decided no longer reads the
+                // parameters that carried it.
+                if (try KnownTagJump.runProcSplittingLoops(shard, self.proc, scratch_allocator, &joins, analysis.?)) {
+                    try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads);
+                }
+                next_join.* = joins.next_join_point;
+            },
             .scalarize => try ScalarizeJoins.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(ScalarizeJoins.LaneScratch, lane)),
             .loop_append => try LoopAppendPromote.runProcInLane(shard, self.layouts, self.proc, try laneScratch(LoopAppendPromote.LaneScratch, lane), analysis.?, self.owned_gate_callees),
             .range => {
@@ -384,7 +396,7 @@ pub fn runSegmentTimed(
     for (phases) |phase| switch (phase) {
         .trmc => try Trmc.prepareLayouts(store, layouts),
         .box_reuse => try BoxReuse.prepareLayouts(store, layouts),
-        .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .loop_append, .range => {},
+        .branch_expectation, .tag_fusion, .prune_join_params, .split_loops, .scalarize, .loop_append, .range => {},
     };
     var contexts = std.ArrayList(TaskContext).empty;
     defer {
@@ -572,6 +584,7 @@ fn shapesAdmit(shapes: LIR.ProcShapes, phase: Phase) bool {
         .trmc => shapes.self_call,
         .loop_append => shapes.loop,
         .prune_join_params => shapes.join_param,
+        .split_loops => shapes.loop and shapes.switch_stmt and shapes.join_param,
         .tag_fusion => shapes.switch_stmt and (shapes.join_param or shapes.tag_build),
         .scalarize => shapes.join_aggregate_param or shapes.struct_build or shapes.tag_build,
         .range => shapes.checked_arithmetic or shapes.checked_division or shapes.switch_stmt or shapes.unsigned_compare or shapes.simd_concat_shift,
