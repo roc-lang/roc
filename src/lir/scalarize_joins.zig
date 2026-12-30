@@ -1552,11 +1552,13 @@ const Pass = struct {
     /// discriminant or of the payload of the variant it builds, direct,
     /// through transparent aliases, or through `inherited` aliases left by the
     /// tag it was the payload of, plus `payload_uses` whole-value uses as that
-    /// tag's payload.
+    /// tag's payload. A build a join parameter is initialized with is handed
+    /// on whole, so it stays.
     fn eliminateTag(self: *Pass, local: LIR.LocalId, build: TagBuild, payload_uses: u32, inherited: []const LIR.CFStmtId) ScalarizeError!bool {
         const other_uses = self.use_other.contains(local) and
             !(payload_uses != 0 and build.whole_uses == payload_uses and build.payload_uses == payload_uses);
         if (self.join_params.contains(local) or self.write_other.contains(local) or other_uses or self.alias_defs.contains(local)) return false;
+        if (build.init_uses != 0) return false;
         const sites = self.tag_sites.slice(local);
         if (sites.len != 1) return false;
         const site = sites[0];
@@ -3356,6 +3358,39 @@ test "scalarize reads the payload and discriminant of the variant a local tag ho
     _, const d, const n = try testLocalTagReads(1);
     try testing.expectEqual(1, d.assign_literal.value.i64_literal.value);
     try testing.expectEqual(LIR.RefOp.Kind.local, n.assign_ref.op.kind);
+}
+
+test "scalarize keeps a local tag that a join parameter is initialized with" {
+    // `t = B(x); d = discriminant t; join j [param] { ret param }; param := t; jump j`
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const union_layout = try f.layouts.putTagUnion(&.{ .i64, .i64 });
+    const x = try store.addLocal(.{ .layout_idx = .i64 });
+    const t = try store.addLocal(.{ .layout_idx = union_layout });
+    const param = try store.addLocal(.{ .layout_idx = union_layout });
+    const d = try store.addLocal(.{ .layout_idx = .u32 });
+    const join_id = f.freshJoinPointId();
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = param } }, .test_fixture);
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const write = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = t, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{param}), .body = ret, .remainder = write } }, .test_fixture);
+    const debug = try store.addCFStmt(.{ .debug = .{ .message = d, .next = join } }, .test_fixture);
+    const read_d = try store.addCFStmt(.{ .assign_ref = .{ .target = d, .op = .discriminant(t), .next = debug } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_tag = .{ .target = t, .variant_index = 1, .discriminant = 1, .payload = x, .next = read_d } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(17),
+        .args = try store.addLocalSpan(&.{x}),
+        .body = .some(build),
+        .ret_layout = union_layout,
+    }, .none);
+    try run(store, &f.layouts);
+
+    try testing.expectEqual(build, store.getProcSpecImmediate(proc).body.get().?);
+    try testing.expectEqual(t, store.getCFStmtImmediate(build).assign_tag.target);
+    try testing.expectEqual(t, store.getCFStmtImmediate(write).set_local.value);
 }
 
 test "scalarize keeps a local tag that is read as another variant" {

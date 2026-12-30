@@ -124,9 +124,14 @@ cd "$repo_root"
 # On 64-bit ARM Linux every function a host can call through a pointer starts
 # with a Branch Target Identification landing pad, and roc_main is one: its
 # first instruction is `bti c`, 90 to 91. The loops are unchanged.
+# Matching the `Try` that `from_le_bytes` returns folds into the bounds check
+# that built it, so one comparison both admits the two reads and ends the loop:
+# nine instructions per eight bytes on x64musl and ten on arm64musl. The byte
+# tail tests its bound against one precomputed end. The totals are 108 on
+# x64musl and 85 on arm64musl.
 expectations=(
-    "x64musl:114"
-    "arm64musl:91"
+    "x64musl:108"
+    "arm64musl:85"
 )
 
 failed=0
