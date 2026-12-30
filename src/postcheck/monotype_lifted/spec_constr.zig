@@ -5486,11 +5486,230 @@ const Cloner = struct {
     }
 
     /// Remember the constructor `local` is bound to, when `value` is one
-    /// whose every component may be read again.
+    /// whose every component may be read again, or when every path through
+    /// `value` builds one with a part in common.
     fn recordConstructorLocal(self: *Cloner, local: Ast.LocalId, value: Ast.ExprId) Allocator.Error!void {
-        if (try self.constructorReads(value) != .again) return;
-        try self.constructor_locals.putNoClobber(local, value);
+        const constructor = switch (try self.constructorReads(value)) {
+            .again => value,
+            .once => return,
+            .not_constructor => (try self.branchedConstructor(local, value) orelse return).constructor,
+        };
+        try self.constructor_locals.putNoClobber(local, constructor);
         try self.recorded_value_keys.append(self.pass.allocator, .{ .constructor_local = local });
+    }
+
+    const BranchedConstructor = struct { local: Ast.LocalId, constructor: Ast.ExprId };
+
+    /// The record or tuple a local bound to `value` holds, when `value` is an
+    /// `if`, a `match` or a block and each of its paths that yields a value
+    /// builds that record or tuple with some component the same constant. Such
+    /// a component is the constant, and every other one is a read of the
+    /// local, which is `bound` or a new one.
+    fn branchedConstructor(self: *Cloner, bound: ?Ast.LocalId, value: Ast.ExprId) Allocator.Error!?BranchedConstructor {
+        const program = self.pass.program;
+        const allocator = self.pass.allocator;
+        switch (program.getExpr(value).data) {
+            .if_, .match_, .block, .let_ => {},
+            else => return null,
+        }
+        const ty = program.getExpr(value).ty;
+        if (try self.pass.holdsCallable(ty)) return null;
+
+        // The components on the first path that yields a value, with null for
+        // each that is not the same constant on every path.
+        var field_names = std.ArrayList(names.RecordFieldNameId).empty;
+        defer field_names.deinit(allocator);
+        var common = std.ArrayList(?Ast.ExprId).empty;
+        defer common.deinit(allocator);
+        var component_types = std.ArrayList(Type.TypeId).empty;
+        defer component_types.deinit(allocator);
+        var constants: usize = 0;
+        var nominal_types: ?[]const Type.TypeId = null;
+
+        var paths = std.ArrayList(Ast.ExprId).empty;
+        defer paths.deinit(allocator);
+        try paths.append(allocator, value);
+        while (paths.pop()) |path| {
+            const data = program.getExpr(path).data;
+            if (data.transfersControl()) continue;
+            switch (data) {
+                .if_ => |if_| {
+                    try paths.append(allocator, if_.final_else);
+                    const branches = program.ifBranchSpan(if_.branches);
+                    for (0..branches.len) |index| try paths.append(allocator, GuardedList.at(branches, index).body);
+                    continue;
+                },
+                .match_ => |match| {
+                    const branches = program.branchSpan(match.branches);
+                    for (0..branches.len) |index| try paths.append(allocator, GuardedList.at(branches, index).body);
+                    continue;
+                },
+                .block => |block| {
+                    try paths.append(allocator, block.final_expr);
+                    continue;
+                },
+                .let_ => |let_| {
+                    try paths.append(allocator, let_.rest);
+                    continue;
+                },
+                else => {},
+            }
+            var built = try self.openedConstructor(path) orelse return null;
+            var wrappers = std.ArrayList(Type.TypeId).empty;
+            defer wrappers.deinit(allocator);
+            while (built == .nominal) {
+                try wrappers.append(allocator, built.nominal.ty);
+                built = built.nominal.backing.*;
+            }
+            const first = nominal_types == null;
+            if (first) {
+                nominal_types = try self.arena.allocator().dupe(Type.TypeId, wrappers.items);
+            } else if (!std.mem.eql(Type.TypeId, nominal_types.?, wrappers.items)) return null;
+            switch (built) {
+                .record => |record| {
+                    if (first) {
+                        for (record.fields) |field| {
+                            const constant = try self.constantComponent(field.value);
+                            try field_names.append(allocator, field.name);
+                            try common.append(allocator, constant);
+                            try component_types.append(allocator, valueType(program, field.value));
+                            constants += @intFromBool(constant != null);
+                        }
+                    } else for (field_names.items, common.items) |name, *constant| {
+                        const field = fieldFromRecord(program, record, name) orelse return null;
+                        constants -= try self.keepCommonConstant(constant, field);
+                    }
+                },
+                .tuple => |tuple| {
+                    if (first) {
+                        for (tuple.items) |item| {
+                            const constant = try self.constantComponent(item);
+                            try common.append(allocator, constant);
+                            try component_types.append(allocator, valueType(program, item));
+                            constants += @intFromBool(constant != null);
+                        }
+                    } else for (tuple.items, common.items) |item, *constant| {
+                        constants -= try self.keepCommonConstant(constant, item);
+                    }
+                },
+                .expr, .tag, .nominal, .callable, .runtime_anchor, .static_data_candidate => return null,
+            }
+            if (constants == 0) return null;
+        }
+        const wrappers = nominal_types orelse return null;
+
+        const local = bound orelse try program.addLocal(self.pass.symbols.fresh(), ty);
+        const read = try self.addExpr(.{ .ty = ty, .data = .{ .local = local } });
+        var built_ty = ty;
+        if (wrappers.len != 0) built_ty = switch (program.types.get(wrappers[wrappers.len - 1])) {
+            .named => |named| named.backing.get().?.ty,
+            else => unreachable, // a nominal value has a named type
+        };
+        var result = if (field_names.items.len != 0) blk: {
+            const fields = try self.arena.allocator().alloc(Ast.FieldExpr, common.items.len);
+            for (fields, field_names.items, common.items, component_types.items) |*field, name, constant, component_ty| {
+                field.* = .{ .name = name, .value = constant orelse try self.addFieldAccessExpr(component_ty, read, name) };
+            }
+            break :blk try self.addExpr(.{ .ty = built_ty, .data = .{ .record = try program.addFieldExprSpan(fields) } });
+        } else blk: {
+            const items = try self.arena.allocator().alloc(Ast.ExprId, common.items.len);
+            for (items, common.items, component_types.items, 0..) |*item, constant, component_ty, index| {
+                item.* = constant orelse try self.addExpr(.{ .ty = component_ty, .data = .{ .tuple_access = .{ .tuple = read, .elem_index = @intCast(index) } } });
+            }
+            break :blk try self.addExpr(.{ .ty = built_ty, .data = .{ .tuple = try program.addExprSpan(items) } });
+        };
+        var index = wrappers.len;
+        while (index > 0) {
+            index -= 1;
+            result = try self.addExpr(.{ .ty = wrappers[index], .data = .{ .nominal = result } });
+        }
+        return .{ .local = local, .constructor = result };
+    }
+
+    /// Forget `constant` unless `component` is the same constant. Returns how
+    /// many constants that loses.
+    fn keepCommonConstant(self: *Cloner, constant: *?Ast.ExprId, component: Value) Allocator.Error!usize {
+        const known = constant.* orelse return 0;
+        if (try self.constantComponent(component)) |other| {
+            if (try self.sameConstant(known, other)) return 0;
+        }
+        constant.* = null;
+        return 1;
+    }
+
+    /// The expression of a component that is a tag built from constants alone,
+    /// which reads no local.
+    fn constantComponent(self: *Cloner, component: Value) Allocator.Error!?Ast.ExprId {
+        const program = self.pass.program;
+        if (component != .expr) return null;
+        var root = component.expr;
+        while (localExpr(program, root)) |local| root = self.constructor_locals.get(local) orelse return null;
+        var pending = std.ArrayList(Ast.ExprId).empty;
+        defer pending.deinit(self.pass.allocator);
+        try pending.append(self.pass.allocator, root);
+        var is_tag = false;
+        while (pending.pop()) |id| switch (program.getExpr(id).data) {
+            .unit, .int_lit, .dec_lit => if (!is_tag) return null,
+            .static_data_candidate => |candidate| try pending.append(self.pass.allocator, candidate.value.subexpression() orelse return null),
+            .nominal => |backing| try pending.append(self.pass.allocator, backing),
+            .tag => |tag| {
+                is_tag = true;
+                const payloads = program.exprSpan(tag.payloads);
+                for (0..payloads.len) |index| try pending.append(self.pass.allocator, GuardedList.at(payloads, index));
+            },
+            else => return null,
+        };
+        return root;
+    }
+
+    /// Whether two constants `constantComponent` admits are the same value.
+    fn sameConstant(self: *const Cloner, lhs_root: Ast.ExprId, rhs_root: Ast.ExprId) Allocator.Error!bool {
+        const program = self.pass.program;
+        const Pair = struct { lhs: Ast.ExprId, rhs: Ast.ExprId };
+        var pending = std.ArrayList(Pair).empty;
+        defer pending.deinit(self.pass.allocator);
+        try pending.append(self.pass.allocator, .{ .lhs = lhs_root, .rhs = rhs_root });
+        while (pending.pop()) |pair| {
+            const lhs = constantForm(program, pair.lhs);
+            const rhs = constantForm(program, pair.rhs);
+            if (program.getExpr(lhs).ty != program.getExpr(rhs).ty) return false;
+            switch (program.getExpr(lhs).data) {
+                .unit => if (program.getExpr(rhs).data != .unit) return false,
+                .int_lit => |literal| {
+                    const other = program.getExpr(rhs).data;
+                    if (other != .int_lit or !std.meta.eql(literal, other.int_lit)) return false;
+                },
+                .dec_lit => |literal| {
+                    const other = program.getExpr(rhs).data;
+                    if (other != .dec_lit or !std.meta.eql(literal, other.dec_lit)) return false;
+                },
+                .nominal => |backing| {
+                    const other = program.getExpr(rhs).data;
+                    if (other != .nominal) return false;
+                    try pending.append(self.pass.allocator, .{ .lhs = backing, .rhs = other.nominal });
+                },
+                .tag => |tag| {
+                    const other = program.getExpr(rhs).data;
+                    if (other != .tag or other.tag.name != tag.name or other.tag.payloads.len != tag.payloads.len) return false;
+                    const payloads = program.exprSpan(tag.payloads);
+                    const other_payloads = program.exprSpan(other.tag.payloads);
+                    for (0..payloads.len) |index| {
+                        try pending.append(self.pass.allocator, .{ .lhs = GuardedList.at(payloads, index), .rhs = GuardedList.at(other_payloads, index) });
+                    }
+                },
+                else => unreachable, // `constantComponent` admits only these forms
+            }
+        }
+        return true;
+    }
+
+    /// A constant's expression with no static-data candidate around it.
+    fn constantForm(program: *const Ast.Program, expr_id: Ast.ExprId) Ast.ExprId {
+        var current = expr_id;
+        while (program.getExpr(current).data == .static_data_candidate) {
+            current = program.getExpr(current).data.static_data_candidate.value.subexpression().?;
+        }
+        return current;
     }
 
     /// Whether `expr_id` is a constructor, and if so whether each component
@@ -9464,6 +9683,7 @@ const Cloner = struct {
             } } })),
             CallProcCursor.analyzed_arg => {
                 task.analyzed[frame.index] = input.?.get(.cloned);
+                try self.nameBranchedArg(&task.analyzed[frame.index]);
                 task.values[frame.index] = task.analyzed[frame.index].value;
                 frame.index += 1;
             },
@@ -9543,6 +9763,19 @@ const Cloner = struct {
         try task.out.resize(self.pass.allocator, task.values.len);
         frame.index = 0;
         return try self.nextResidualCallArg(frame, task);
+    }
+
+    /// Name a call argument whose paths all build one record or tuple with a
+    /// constant in common, so that the call pattern sees the constant.
+    fn nameBranchedArg(self: *Cloner, arg: *ClonedValue) Allocator.Error!void {
+        if (arg.value != .expr) return;
+        const expr = arg.value.expr;
+        const named = try self.branchedConstructor(null, expr) orelse return;
+        const ty = self.pass.program.getExpr(expr).ty;
+        try arg.bindings.appendBinding(self.arena.allocator(), .{ .local = named.local, .ty = ty, .value = expr });
+        try self.constructor_locals.putNoClobber(named.local, named.constructor);
+        try self.recorded_value_keys.append(self.pass.allocator, .{ .constructor_local = named.local });
+        arg.value = .{ .expr = try self.addExpr(.{ .ty = ty, .data = .{ .local = named.local } }) };
     }
 
     fn nextSpecializedCallArg(self: *Cloner, frame: *CloneFrame, task: *CallProcTask) Common.LowerError!CloneStep {
