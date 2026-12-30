@@ -7764,7 +7764,7 @@ pub const InstGraph = struct {
         const ext_content = try self.rootContent(ext);
         if (ext_content == .unresolved or ext_content == .empty_tag_union) {
             self.sortTagHead(root);
-            ext = self.tailBeyondTags(row.tags, ext);
+            if (ext_content == .unresolved) ext = self.tailBeyondTags(row.tags, ext);
             if (row.ext != ext) {
                 const flattened: InstNode = .{ .tag_union = .{ .tags = row.tags, .ext = ext, .tags_sorted = true } };
                 _ = try self.replaceContentWithoutSnapshotInvalidation(root, flattened);
@@ -8336,8 +8336,16 @@ pub const InstGraph = struct {
         };
     }
 
+    /// What a flattened row's tail can still hold. It runs for both rows of
+    /// every tag relation, so it reads the tail's node in place.
     fn tagTailSide(self: *InstGraph, row: FlatTagRow) Allocator.Error!TagTailSide {
-        return switch (try self.content(row.ext)) {
+        const root = self.find(row.ext);
+        if (self.nodes.items[@backingInt(root)] == .leaf) {
+            // Expanding replaces the node this leaf is read from.
+            const leaf = self.nodes.items[@backingInt(root)].leaf;
+            _ = try self.expandLeafContent(root, leaf);
+        }
+        return switch (self.nodes.items[@backingInt(root)]) {
             .empty_tag_union => .closed,
             .unresolved => |variable| if (variable.repeats) |repeats| .{ .repeats = repeats } else .open,
             .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
@@ -8571,13 +8579,12 @@ pub const InstGraph = struct {
         const left = try self.flattenTagRow(left_row);
         const right = try self.flattenTagRow(right_row);
         if (self.sameClass(left.ext, right.ext)) return null;
-        const left_closed = (try self.content(left.ext)) == .empty_tag_union;
-        const right_closed = (try self.content(right.ext)) == .empty_tag_union;
+        const left_side = try self.tagTailSide(left);
+        const right_side = try self.tagTailSide(right);
         return .{
             .left = left.ext,
             .right = right.ext,
-            .repeat_heads = left_closed != right_closed or
-                self.tagRepeats(left.ext) != null or self.tagRepeats(right.ext) != null,
+            .repeat_heads = left_side == .repeats or std.meta.activeTag(left_side) != std.meta.activeTag(right_side),
         };
     }
 
