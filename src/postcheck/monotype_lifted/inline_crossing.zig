@@ -806,6 +806,9 @@ const BuiltOracle = struct {
 /// leaves the query.
 pub const RootFrame = struct { fn_id: Ast.FnId, call_expr: ?Ast.ExprId };
 
+/// What a body binds a value to.
+pub const Binding = union(enum) { pattern: Ast.PatId, local: Ast.LocalId };
+
 /// Query state owned by one task. Its memo tables live as long as the task;
 /// a query's walk state lives for one query.
 pub const Session = struct {
@@ -1149,6 +1152,21 @@ pub const Session = struct {
             Common.invariant("a crossing query's call lies outside the body its inline frames name");
         }
         try self.walk.enterCall(.{ .entry = root, .call = call_expr }, callee, slot, .root, 0);
+        return self.walk.run();
+    }
+
+    /// Whether a known part of the value `binding` names meets an argument
+    /// consumer in the innermost of `frames`' bodies, or, through that body's
+    /// result, in the continuation up through `frames`, as for
+    /// `argumentCrosses`.
+    pub fn bindingCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, binding: Binding) Allocator.Error!bool {
+        if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
+        try self.walk.begin(self, oracle, argument_consumers, root_fn, frames);
+        defer self.walk.end();
+        try self.walk.addConfig(try self.walk.rootEntry(frames.len), switch (binding) {
+            .pattern => |pat| Item.pat(pat),
+            .local => |local| Item.local(local),
+        }, .root, 0);
         return self.walk.run();
     }
 
