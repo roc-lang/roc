@@ -2603,9 +2603,9 @@ const OperandReads = struct {
     /// The reads that can take the local's unit or keep it past the statement.
     holding: []u32,
     /// The other reads of refcounted locals, by statements that only look at
-    /// them: a call that borrows the local, a low-level that neither keeps nor
-    /// consumes it, or a read of a part of it that holds nothing refcounted,
-    /// each with a result that holds nothing of it either.
+    /// them: a call that borrows the local, or a low-level that neither keeps
+    /// nor consumes it, with a result that holds nothing of it, or a read of a
+    /// field of it.
     looks: std.ArrayList(Look) = .empty,
     /// Whether `looks` is in order.
     sorted: bool = false,
@@ -2613,6 +2613,10 @@ const OperandReads = struct {
     const Look = struct {
         local: LIR.LocalId,
         stmt: LIR.CFStmtId,
+        /// The binding of a field read that borrows the field, whose own reads
+        /// look at the local too. A read that binds the field owned gives it a
+        /// unit of its own.
+        view: collections.OptionalId(LIR.LocalId) = .none,
 
         fn lessThan(_: void, lhs: Look, rhs: Look) bool {
             if (lhs.local != rhs.local) return @backingInt(lhs.local) < @backingInt(rhs.local);
@@ -2660,7 +2664,18 @@ const OperandReads = struct {
                     if ((holds >> @intCast(position)) & 1 == 0) try self.look(gpa, rc_local, GuardedList.at(args, position), stmt_id);
                 }
             },
-            .assign_ref => |assign| if (assign.op.kind != .local and !rc_local[@backingInt(assign.target)]) try self.look(gpa, rc_local, assign.op.source, stmt_id),
+            .assign_ref => |assign| {
+                if (assign.op.kind == .local) return;
+                if (!rc_local[@backingInt(assign.target)]) return self.look(gpa, rc_local, assign.op.source, stmt_id);
+                if (assign.op.kind != .field or !rc_local[@backingInt(assign.op.source)]) return;
+                if (solution.multiple_definitions.isSet(@backingInt(assign.target)) or solution.isJoinParam(assign.target)) return;
+                self.holding[@backingInt(assign.op.source)] -= 1;
+                try self.looks.append(gpa, .{
+                    .local = assign.op.source,
+                    .stmt = stmt_id,
+                    .view = if (solution.isBorrowed(assign.target)) .some(assign.target) else .none,
+                });
+            },
             .init_uninitialized,
             .assign_literal,
             .assign_call_erased,
@@ -2721,9 +2736,10 @@ fn soleOperandCarrier(
     }
 }
 
-/// Whether nothing looks at `local`'s value, under that name or one its unit
-/// moved on to, once `call_stmt` has taken it: no path from the call reads one
-/// of those names before `definition` binds `local` again.
+/// Whether nothing looks at `local`'s value, under that name, one its unit
+/// moved on to, or a view of a part of it, once `call_stmt` has taken it: no
+/// path from the call reads one of those names before `definition` binds
+/// `local` again.
 fn unreadAfterCall(
     gpa: Allocator,
     store: *const LirStore,
@@ -2736,12 +2752,24 @@ fn unreadAfterCall(
 ) Error!bool {
     var reads = std.ArrayList(LIR.CFStmtId).empty;
     defer reads.deinit(gpa);
+    var views = std.ArrayList(LIR.LocalId).empty;
+    defer views.deinit(gpa);
     var carrier = local;
     while (true) {
-        for (operand_reads.looksAt(carrier)) |look| try reads.append(gpa, look.stmt);
+        try views.append(gpa, carrier);
         const stmt = store.getCFStmtImmediate(@fromBackingInt(carrying_stmt[@backingInt(carrier)].get().?));
         if (stmt.* != .assign_ref) break;
         carrier = stmt.assign_ref.target;
+    }
+    const names = views.items.len;
+    var index: usize = 0;
+    while (index < views.items.len) : (index += 1) {
+        const view = views.items[index];
+        if (index >= names and operand_reads.holding[@backingInt(view)] != 0) return false;
+        for (operand_reads.looksAt(view)) |look| {
+            try reads.append(gpa, look.stmt);
+            if (look.view.get()) |part| try views.append(gpa, part);
+        }
     }
     if (reads.items.len == 0) return true;
     try reads.append(gpa, call_stmt);
@@ -6943,10 +6971,11 @@ fn computeInto(
                         // A structurally ownership-complete read transfers its
                         // root's unit, which a root receipt returns; it never
                         // records a partial-field receipt for the same call
-                        // position. A view and a read through one only name
-                        // the container's slots, and transfer no root's unit.
+                        // position. A view and a read through one that does
+                        // not cover its record only name the container's
+                        // slots, and transfer no root's unit.
                         const read_assign = store.getCFStmtImmediate(read.stmt).assign_ref;
-                        if (read.through == .none and !readsRecordView(store, layouts, solution, read_assign)) {
+                        if (!analysis.isView(coveredRecord(store, layouts, solution, read_assign.op.source)) and !readsRecordView(store, layouts, solution, read_assign)) {
                             const projection = encodeProjection(read_assign.op);
                             if (projection != null and projectionOwnsAllRc(store, layouts, read_assign.op.source, read.target, projection.?)) continue;
                         }
