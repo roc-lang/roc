@@ -7828,8 +7828,15 @@ pub const InstGraph = struct {
     /// row ends in the empty tag union.
     fn tailBeyondTags(self: *InstGraph, tags: []const InstTag, ext: NodeId) NodeId {
         const repeats = self.tagRepeats(ext) orelse return ext;
-        var iter = RowTagIterator{ .left = repeats.tags, .right = tags, .name_store = self.name_store };
-        while (iter.next()) |entry| if (entry.right == null) return ext;
+        // Both lists are sorted by label and name each label once, so the row
+        // names every tag the tail can repeat exactly when that list is a
+        // subsequence of the row's.
+        var index: usize = 0;
+        for (repeats.tags) |tag| {
+            while (index < tags.len and tags[index].name != tag.name) index += 1;
+            if (index == tags.len) return ext;
+            index += 1;
+        }
         return repeats.closed_tail;
     }
 
