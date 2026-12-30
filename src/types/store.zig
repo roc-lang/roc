@@ -7171,6 +7171,40 @@ test "a record with a marked field keeps it and takes the field kind of a frozen
     try std.testing.expect(!store.sameClass(own, frozen));
 }
 
+test "a kept part named by a frozen class's alias takes the rank of that alias" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const name: base.Ident.Idx = .{ .attributes = .{ .effectful = false, .ignored = false, .reserved = false }, .idx = 7 };
+    const unit: Content = .{ .structure = .empty_record };
+    const young_rank = Rank.outermost.next();
+    const tail = try store.freshFromContentWithRank(unit, Rank.outermost);
+    const backing = try store.freshFromContentWithRank(unit, Rank.outermost);
+    const alias = try store.freshFromContentWithRank(
+        try store.mkAlias(.{ .ident_idx = name }, backing, &.{}, @as(base.ModuleIdentity.Idx, @fromBackingInt(1))),
+        Rank.outermost,
+    );
+    const frozen_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .required(alias) }});
+    const merged: Content = .{ .structure = .{ .record = .{ .fields = frozen_fields, .ext = tail } } };
+    const frozen = try store.freshFromContentWithRank(merged, Rank.outermost);
+    for ([_]Var{ tail, backing, alias, frozen }) |part| try store.freezeClass(part);
+
+    // The default's mark keeps this field out of the frozen record's.
+    const marked_field = try store.freshFromContentWithRank(unit, young_rank);
+    try store.markVarDefaultDecided(marked_field);
+    const own_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .required(marked_field) }});
+    const own = try store.freshFromContentWithRank(.{ .structure = .{ .record = .{ .fields = own_fields, .ext = tail } } }, young_rank);
+    try store.union_(own, frozen, .{ .content = merged, .rank = Rank.outermost });
+
+    const record = store.resolveVar(own).desc.content.structure.record;
+    const view = store.getRecordFieldsSlice(record.fields).items(.presence)[0].typeVar();
+    try std.testing.expect(store.resolveVar(view).desc.content == .alias);
+    try std.testing.expect(store.sameClass(marked_field, store.getAliasBackingVar(store.resolveVar(view).desc.content.alias)));
+    try std.testing.expectEqual(Rank.outermost, store.rankOf(view));
+    try std.testing.expectEqual(Rank.outermost, store.rankOf(marked_field));
+}
+
 test "a merge of two frozen classes keeps both anchors" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);

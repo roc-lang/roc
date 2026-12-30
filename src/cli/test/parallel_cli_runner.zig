@@ -2065,9 +2065,18 @@ const issue_15073_shared_error_rows_stdout =
     "same row: NoContext\n" ++
     "nested: NoHost(\"h\")\n";
 
+const issue_15301_shared_tag_tail_stdout =
+    "First, Second 2\n" ++
+    "Second 9, Second 9\n" ++
+    "Boom 3, Boom 3\n" ++
+    "[Third, Fourth(4), Seed(\"s\")]\n";
+
 const issue_15303_recursive_method_errors_stdout = "Ok(1)\nOk(5)\nErr(Odd)\nErr(Odd)\nErr(Long)\n";
 
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 15301: rows sharing one open tail meet in a list (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_15301_shared_tag_tail.roc", .stdout_exact = issue_15301_shared_tag_tail_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15301: rows sharing one open tail meet in a list (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_15301_shared_tag_tail.roc", .stdout_exact = issue_15301_shared_tag_tail_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15301: rows sharing one open tail meet in a list (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_15301_shared_tag_tail.roc", .stdout_exact = issue_15301_shared_tag_tail_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15303: a recursive unannotated method passes on its callees' errors (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_15303_recursive_method_errors.roc", .stdout_exact = issue_15303_recursive_method_errors_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15303: a recursive unannotated method passes on its callees' errors (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_15303_recursive_method_errors.roc", .stdout_exact = issue_15303_recursive_method_errors_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 15303: a recursive unannotated method passes on its callees' errors (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_15303_recursive_method_errors.roc", .stdout_exact = issue_15303_recursive_method_errors_stdout } } },

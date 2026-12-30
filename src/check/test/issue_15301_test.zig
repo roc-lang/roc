@@ -9,8 +9,8 @@ const shared_tail_source =
     \\pair : [..e] -> ([First, ..e], [Second, ..e])
     \\pair = |_| (First, Second)
     \\
-    \\both = |rest| {
-    \\    (a, b) = pair(rest)
+    \\both = |seed| {
+    \\    (a, b) = pair(seed)
     \\    [a, b]
     \\}
     \\
@@ -76,7 +76,7 @@ test "issue 15301 - a closed row without the tags cannot be the tail two tag row
 test "issue 15301 - record rows sharing a rest cannot each name a field the other lacks" {
     var env = try TestEnv.init("Test",
         \\pair : { ..r } -> ({ a : U8, ..r }, { b : U8, ..r })
-        \\pair = |rest| ({ a: 1, ..rest }, { b: 2, ..rest })
+        \\pair = |_| { crash "not called" }
         \\
         \\both = |rest| {
         \\    (a, b) = pair(rest)
