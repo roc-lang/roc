@@ -70,7 +70,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
             pass = null;
         };
         if (pass == null) {
-            pass = .{ .allocator = allocator, .store = store, .layouts = layouts, .proc = call.proc, .places = .init(allocator), .given = .init(allocator), .order = undefined };
+            pass = .{ .allocator = allocator, .store = store, .layouts = layouts, .proc = call.proc, .places = .init(allocator), .given = .init(allocator), .before_frame = .init(allocator), .order = undefined };
             errdefer pass = null;
             errdefer pass.?.deinitPlaces();
             pass.?.order = try UseOrder.initFromStore(allocator, store, call.proc);
@@ -172,12 +172,15 @@ const Pass = struct {
     /// The parameters of the procedure and of its joins, which are given values
     /// no statement defining them shows.
     given: collections.DenseMap(LocalId, void),
+    /// The locals defined before the procedure allocates its dynamic frame.
+    before_frame: collections.DenseMap(LocalId, void),
 
     fn deinitPlaces(self: *Pass) void {
         self.stmts.deinit(self.allocator);
         self.places.deinit();
         self.fields.deinit(self.allocator);
         self.given.deinit();
+        self.before_frame.deinit();
     }
 
     fn deinit(self: *Pass) void {
@@ -196,6 +199,7 @@ const Pass = struct {
             const stmt = self.store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .join) try self.giveAll(stmt.join.params);
         }
+        try self.collectBeforeFrame();
     }
 
     fn giveAll(self: *Pass, span: LIR.LocalSpan) Allocator.Error!void {
@@ -203,9 +207,73 @@ const Pass = struct {
         for (0..GuardedList.borrowLen(locals)) |index| try self.given.put(GuardedList.at(locals, index), {});
     }
 
+    /// Collect the locals the procedure defines before it allocates its dynamic
+    /// frame, which it does at its start.
+    fn collectBeforeFrame(self: *Pass) Allocator.Error!void {
+        const proc = self.store.getProcSpecImmediate(self.proc);
+        const params = self.store.getLocalSpan(proc.args);
+        for (0..GuardedList.borrowLen(params)) |index| try self.before_frame.put(GuardedList.at(params, index), {});
+        var cursor = proc.body.get().?;
+        while (true) {
+            const stmt = self.store.getCFStmtImmediate(cursor);
+            if (stmt.* == .dyn and self.store.stmtRow(stmt.dyn.data) == .frame_alloc) return;
+            const target = BodyClone.definedTarget(stmt.*) orelse return;
+            try self.before_frame.put(target, {});
+            cursor = switch (stmt.*) {
+                .dyn => |dyn_stmt| dyn_stmt.next,
+                .assign_literal => |assign| assign.next,
+                .init_uninitialized,
+                .assign_ref,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .ret,
+                .crash,
+                => return,
+            };
+        }
+    }
+
+    /// Whether `local` holds a part read out of a dynamic product, in the
+    /// procedure's own frame or in a view that can be held there instead.
+    fn isDynamicPart(self: *const Pass, local: LocalId) bool {
+        const dyn = self.store.getLocal(local).dyn orelse return false;
+        switch (dyn.storage) {
+            .frame => {},
+            .view => if (!self.before_frame.contains(dyn.desc)) return false,
+            .param, .result, .frame_callable => return false,
+        }
+        const definitions = self.order.topology.defs_of.row(local);
+        if (definitions.len != 1) return false;
+        const stmt = self.store.getCFStmtImmediate(@fromBackingInt(definitions[0]));
+        return stmt.* == .assign_ref and stmt.assign_ref.op.kind == .field;
+    }
+
     /// The field or alias read that is `local`'s one definition.
     fn readDefining(self: *const Pass, local: LocalId) ?@FieldType(LIR.CFStmt, "assign_ref") {
-        if (self.given.contains(local) or self.store.getLocal(local).dyn != null) return null;
+        if (self.given.contains(local) or (self.store.getLocal(local).dyn != null and !self.isDynamicPart(local))) return null;
         const definitions = self.order.topology.defs_of.row(local);
         if (definitions.len != 1) return null;
         const stmt = self.store.getCFStmtImmediate(@fromBackingInt(definitions[0]));
@@ -214,13 +282,13 @@ const Pass = struct {
             .field, .local => {},
             .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
         }
-        return if (self.store.getLocal(stmt.assign_ref.op.source).dyn == null) stmt.assign_ref else null;
+        return stmt.assign_ref;
     }
 
     /// Whether each statement defining `local` gives it a value of its own, so
     /// that a read among them can be made elsewhere.
     fn isRead(self: *const Pass, local: LocalId) bool {
-        return !self.given.contains(local) and self.store.getLocal(local).dyn == null;
+        return !self.given.contains(local) and (self.store.getLocal(local).dyn == null or self.isDynamicPart(local));
     }
 
     fn countsValue(self: *const Pass, local: LocalId) bool {
@@ -303,8 +371,14 @@ const Pass = struct {
         return first;
     }
 
+    fn slotCount(self: *const Pass, local: LocalId) u32 {
+        const value = self.store.getLocal(local);
+        if (value.product != .none) return ProductFields.of(self.store, self.layouts, local).?.slotCount();
+        return if (value.dyn != null) 1 else self.layouts.ownershipSlotCount(value.layout_idx);
+    }
+
     fn changesIn(self: *const Pass, record: Record, first: u32, local: LocalId) bool {
-        const count = self.layouts.ownershipSlotCount(self.store.getLocal(local).layout_idx);
+        const count = self.slotCount(local);
         return count != 0 and (record.changed >> @intCast(first)) & arc_read_slots.allSlots(count) != 0;
     }
 
@@ -355,7 +429,7 @@ const Pass = struct {
             needs: bool = false,
 
             fn note(reads: *@This(), local: LocalId) Allocator.Error!void {
-                if (reads.needs or reads.pass.store.getLocal(local).dyn != null) return;
+                if (reads.needs) return;
                 reads.needs = switch (reads.pass.relate(reads.record, try reads.pass.placeOf(local), null)) {
                     .apart => false,
                     .around => true,
@@ -370,8 +444,6 @@ const Pass = struct {
 
     fn moveReads(self: *Pass, call: Call, result_switch: CFStmtId) Allocator.Error!bool {
         const store = self.store;
-        const value = store.getLocal(call.record);
-        if (value.dyn != null or value.product != .none) return false;
         const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .changed = call.changed, .holds_root = self.holdsRoot(call.record) };
         if (self.order.defines(@backingInt(call.call), record.place.root)) return false;
         // Only the call may lead to the switch.
@@ -400,7 +472,8 @@ const Pass = struct {
             if (arm.needs_record or (can_hand_back and !arm.uses_record)) break true;
         } else false;
         if (!gains and !uses_record) return false;
-        const reads_record = try self.sharesRecord(record, call.call);
+        // A dynamic view holds no unit a call could take.
+        const reads_record = store.getLocal(call.record).dyn == null and try self.sharesRecord(record, call.call);
         if (!gains and !reads_record) return false;
 
         var moving = std.ArrayList(u32).empty;
@@ -541,7 +614,7 @@ const Pass = struct {
         for (0..GuardedList.borrowLen(fields)) |index| {
             const field = GuardedList.at(fields, index);
             if (!self.countsValue(field)) continue;
-            const count = self.layouts.ownershipSlotCount(self.store.getLocal(field).layout_idx);
+            const count = self.slotCount(field);
             const within = (slots >> @intCast(product.slotBase(@intCast(index)))) & arc_read_slots.allSlots(count);
             if (within != 0 and (self.isParam(proc, field) or self.isBuiltOfParams(proc, field, within))) return true;
         }
@@ -763,7 +836,18 @@ const Moved = struct {
 
     fn read(self: *Moved, target: LocalId, source: LocalId, index: u32) Allocator.Error!void {
         try self.parts.append(self.pass.allocator, .{ .source = source, .index = index, .local = target });
-        try self.before.append(self.pass.allocator, .{ .assign_ref = .{ .target = target, .op = .field(source, index), .next = undefined } });
+        const store = self.pass.store;
+        const value = store.getLocal(target);
+        if (value.dyn == null or value.dyn.?.storage != .view or std.mem.findScalar(LocalId, self.added.items, target) != null) {
+            return self.before.append(self.pass.allocator, .{ .assign_ref = .{ .target = target, .op = .field(source, index), .next = undefined } });
+        }
+        // The call takes the storage a view points into, so what is read
+        // after it is held in the procedure's own frame.
+        const view = try store.addLocal(value);
+        try self.added.append(self.pass.allocator, view);
+        try self.before.append(self.pass.allocator, .{ .assign_ref = .{ .target = view, .op = .field(source, index), .next = undefined } });
+        try self.before.append(self.pass.allocator, .{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(view), .next = undefined } });
+        store.getLocalPtr(target).dyn_storage = .frame;
     }
 
     /// Give the call a record it reads itself.
