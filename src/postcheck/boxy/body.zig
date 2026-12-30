@@ -11589,7 +11589,7 @@ pub const Builder = struct {
             .list => |elem| elem,
             .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariantFmt("list low-level {s} has no List operand or result", .{@tagName(op)}),
         };
-        const with_desc = try std.mem.concat(self.allocator, LocalId, &.{ args, &.{try self.descOf(elem)} });
+        const with_desc = try std.mem.concat(self.allocator, LocalId, &.{ args, &.{try self.listItemDesc(elem, op)} });
         defer self.allocator.free(with_desc);
         const target = try self.localOf(result_ty, .frame);
         try self.emitLinear(.{ .assign_low_level = .{
@@ -12937,11 +12937,26 @@ pub const Builder = struct {
         };
     }
 
+    /// A list read, for example, needs the width of an item but cannot
+    /// demand callbacks from any instantiation. Use the runtime's own set
+    /// of operations that take callbacks, in LIR low-level numbering.
+    fn listItemDesc(self: *Builder, elem: TypeId, op: LIR.LowLevel) Allocator.Error!LocalId {
+        const callback_ops = comptime blk: {
+            const ListOp = @import("boxy_runtime").compiled.ListOp;
+            var set: std.EnumSet(LIR.LowLevel) = .empty;
+            for (std.enums.values(ListOp)) |operation| {
+                if (operation.usesCallbacks()) set.insert(@field(LIR.LowLevel, "list_" ++ @tagName(operation)));
+            }
+            break :blk set;
+        };
+        return if (callback_ops.contains(op)) self.opDescOf(elem, .list_item) else self.descOf(elem);
+    }
+
     /// A list low-level over a list of `elem_ty`: an ordinary low-level for
     /// closed items, the descriptor-carrying form otherwise.
     pub fn emitListLowLevel(self: *Builder, target: LocalId, op: LIR.LowLevel, args: []const LocalId, elem_ty: TypeId, list_ty: TypeId) Allocator.Error!void {
         if (try self.closed(list_ty)) return try self.emitLowLevel(target, op, args);
-        const with_desc = try std.mem.concat(self.allocator, LocalId, &.{ args, &.{try self.descOf(elem_ty)} });
+        const with_desc = try std.mem.concat(self.allocator, LocalId, &.{ args, &.{try self.listItemDesc(elem_ty, op)} });
         defer self.allocator.free(with_desc);
         try self.emitLinear(.{ .assign_low_level = .{
             .target = target,

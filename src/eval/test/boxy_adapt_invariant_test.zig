@@ -12,13 +12,6 @@ const RocOps = builtins.host_abi.RocOps;
 const desc_mod = boxy.desc;
 const compiled = boxy.compiled;
 
-fn name(comptime text: []const u8) boxy.Name {
-    // The id is a SHA-256 digest; computing one at compile time takes far
-    // more branches than the default quota allows.
-    @setEvalBranchQuota(200_000);
-    return .{ .id = desc_mod.labelId(text), .len = text.len, .bytes = text.ptr };
-}
-
 /// A test host whose `roc_crashed` records the message and jumps back to the
 /// boundary the test set.
 const CrashHost = struct {
@@ -54,14 +47,12 @@ test "adapting a box of a zero-sized payload into a box of a sized payload viola
     var descs: boxy.test_descs.Builder = .init(testing.allocator, .native);
     defer descs.deinit();
 
-    const name_a = name("a");
-    const name_missing = name("#Missing");
-    const name_present = name("#Present");
-    const optional_wide = descs.presenceSlot(&name_missing, &name_present, desc_mod.scalarDesc(.u64));
+    const name = boxy.test_descs.nameLiteral;
+    const optional_wide = descs.presenceSlot(name("#Missing"), name("#Present"), desc_mod.scalarDesc(.u64));
     // `Box({})` to `Box({ a ?: U64 })`: the source box holds no allocation.
     const empty = descs.record(&.{});
     const from = descs.box(empty);
-    const to_payload = descs.record(&.{.{ .name = &name_a, .desc = optional_wide }});
+    const to_payload = descs.record(&.{.{ .name = name("a"), .desc = optional_wide }});
     const to = descs.box(to_payload);
     const missing: desc_mod.AdaptPlan = .{ .kind = .missing, .count = 0, .discriminant = 0, .from = null, .to = optional_wide, .child = null, .entries = null };
     const fields = [_]desc_mod.AdaptField{

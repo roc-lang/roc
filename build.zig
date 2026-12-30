@@ -2286,6 +2286,7 @@ const WasmStaticLibCart = struct {
 };
 
 const wasm_static_lib_carts = [_]WasmStaticLibCart{
+    .{ .app = "issue_14481_boxy_runtime_app.roc", .options = &.{ "--opt=size", "--specialize=no" }, .output = "issue_14481_boxy_runtime.wasm", .run_args = &.{ "--expected", "{ count: 3, tag: Some(0) }", "--max-bytes", "32768" } },
     .{ .app = "list_builtin_static_lib_app.roc", .options = &.{}, .output = "list_builtin_static_lib_app.wasm", .run_args = &.{ "--expected", "ok" } },
     .{ .app = "builtin_routing_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "builtin_routing_static_lib_app.wasm.a", .run_args = null },
     .{ .app = "builtin_routing_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "builtin_routing_static_lib_app_v1.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
@@ -7107,6 +7108,18 @@ fn addBoxyRuntimeObject(
     target: ResolvedTarget,
     wasm_stack_checks: bool,
 ) *Step.Compile {
+    return addOptimizedBoxyRuntimeObject(b, roc_modules, name, root_source_file, target, wasm_stack_checks, .fast);
+}
+
+fn addOptimizedBoxyRuntimeObject(
+    b: *std.Build,
+    roc_modules: modules.RocModules,
+    name: []const u8,
+    root_source_file: []const u8,
+    target: ResolvedTarget,
+    wasm_stack_checks: bool,
+    optimize: OptimizeMode,
+) *Step.Compile {
     std.debug.assert(!wasm_stack_checks or target.result.cpu.arch == .wasm32);
     const builtins_module = b.createModule(.{ .root_source_file = b.path("src/builtins/mod.zig") });
     addBuiltinsImports(b, roc_modules, builtins_module);
@@ -7123,7 +7136,7 @@ fn addBoxyRuntimeObject(
         .root_module = b.createModule(.{
             .root_source_file = b.path(root_source_file),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
             .unwind_tables = programObjectUnwindTables(target),
@@ -7860,6 +7873,13 @@ fn addMainExe(
                 cross_boxy_runtime_bin,
                 b.pathJoin(&.{ "targets", cross_target.name, boxy_runtime_ext }),
             );
+            // LLVM links a finished object, so its size pipeline cannot
+            // optimize the runtime. Keep the dev support image on the fast one.
+            const small_runtime = addOptimizedBoxyRuntimeObject(b, roc_modules, b.fmt("roc_boxy_runtime_size_{s}", .{cross_target.name}), "src/boxy_runtime/static_lib.zig", cross_resolved_target, false, .small);
+            _ = embedded_assets.addCopyFile(
+                bti_objects.bin(small_runtime),
+                b.pathJoin(&.{ "targets", cross_target.name, if (dev_target.isWindows()) "roc_boxy_runtime_size.obj" else "roc_boxy_runtime_size.o" }),
+            );
             // A fast dev link of a 64-bit x86 or ARM executable (Linux,
             // FreeBSD, NetBSD, macOS or Windows; `fastDevLinkFormat` in
             // src/cli/main.zig) places the builtins and the Boxy runtime as
@@ -7901,6 +7921,11 @@ fn addMainExe(
             _ = embedded_assets.addCopyFile(
                 checked_boxy_runtime_obj.getEmittedBin(),
                 b.pathJoin(&.{ "targets", cross_target.name, "roc_boxy_runtime_stack_checked.o" }),
+            );
+            const checked_small_runtime = addOptimizedBoxyRuntimeObject(b, roc_modules, b.fmt("roc_boxy_runtime_size_stack_checked_{s}", .{cross_target.name}), "src/boxy_runtime/static_lib_stack_checked.zig", cross_resolved_target, true, .small);
+            _ = embedded_assets.addCopyFile(
+                checked_small_runtime.getEmittedBin(),
+                b.pathJoin(&.{ "targets", cross_target.name, "roc_boxy_runtime_size_stack_checked.o" }),
             );
         }
 

@@ -21,7 +21,6 @@ const collections = @import("collections");
 const base = @import("base");
 const check = @import("check");
 const Common = @import("../common.zig");
-const boxy_runtime = @import("boxy_runtime");
 
 const Allocator = std.mem.Allocator;
 const checked = check.CheckedModule;
@@ -135,7 +134,7 @@ pub const ErrorTypes = struct {
     }
 };
 
-/// The name each module of one link gives its workers and nominal types
+/// The name each module of one link gives its workers
 /// (design.md "Caching Under `.boxy`"): what lets a module's object survive an
 /// edit to another module's bodies. A module is named by its module name and
 /// checking interface, which a body edit leaves alone. Modules with different
@@ -244,7 +243,7 @@ pub const Modules = struct {
         return .{ .module = declaring, .ordinal = @intCast(ordinal) };
     }
 
-    /// The name module `index`'s workers and nominal types are digested
+    /// The name module `index`'s workers are digested
     /// under, the same in every object of one link.
     pub fn linkName(self: *const Modules, index: ModuleIndex) [32]u8 {
         return self.get(index).link_name;
@@ -270,37 +269,8 @@ pub const Modules = struct {
     }
 };
 
-/// A label (record field or tag name), interned program-wide by text.
+/// A label interned by text, or a nominal name interned by declaration.
 pub const NameId = enum(u32) { _ };
-
-/// The content id of the label or tag `text`: the runtime's definition
-/// (`boxy_runtime.labelId`) computed with the compiler's SHA-256.
-pub fn labelContentId(text: []const u8) boxy_runtime.NameId {
-    var hasher = base.Sha256.init(.{});
-    hasher.update(boxy_runtime.desc.label_name_domain);
-    hasher.update(text);
-    return boxy_runtime.desc.nameIdFromDigest(hasher.finalResult());
-}
-
-/// The content id of the `same_name_ordinal`th nominal declaration named
-/// `text` of the module with link name `module_name`
-/// (`boxy_runtime.nominalId`).
-pub fn nominalContentId(module_name: [32]u8, same_name_ordinal: u32, text: []const u8) boxy_runtime.NameId {
-    var hasher = base.Sha256.init(.{});
-    hasher.update(boxy_runtime.desc.nominal_name_domain);
-    hasher.update(&module_name);
-    var index_bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &index_bytes, same_name_ordinal, .little);
-    hasher.update(&index_bytes);
-    hasher.update(text);
-    return boxy_runtime.desc.nameIdFromDigest(hasher.finalResult());
-}
-
-test "name content ids agree with the runtime's definition" {
-    try std.testing.expectEqual(boxy_runtime.labelId("field"), labelContentId("field"));
-    try std.testing.expectEqual(boxy_runtime.labelId(""), labelContentId(""));
-    try std.testing.expectEqual(boxy_runtime.nominalId(@splat(7), 3, "Point"), nominalContentId(@splat(7), 3, "Point"));
-}
 
 /// An interned type node.
 pub const TypeId = enum(u32) { _ };
@@ -341,7 +311,7 @@ pub const FieldKind = enum(u8) {
 /// A `??` default's immutable identity, rebased into this program's modules:
 /// its declaring module and its place among that module's defaults, which
 /// an edit elsewhere in the module leaves alone (design.md "Caching Under
-/// `.boxy`"). Defaults affect codec semantics, not the field's inline
+/// `.boxy`"). Defaults affect codec behavior, not the field's inline
 /// representation.
 pub const FieldDefault = struct { module: ModuleIndex, ordinal: u32 };
 
@@ -841,12 +811,8 @@ pub const Store = struct {
     scratch_key: std.ArrayList(u8) = .empty,
 
     name_texts: std.ArrayList([]const u8) = .empty,
-    /// Each name's content id (design.md "Name Identity"), by `NameId`.
-    name_content_ids: std.ArrayList(boxy_runtime.NameId) = .empty,
     name_ids: std.StringHashMapUnmanaged(NameId) = .empty,
-    /// Each nominal declaration's name, its own whatever its text: a
-    /// descriptor compares nominals by name, and two declarations can share
-    /// a name's text.
+    /// Two distinct nominal declarations can share a name's text.
     decl_name_ids: std.AutoHashMapUnmanaged(NominalDeclKey, NameId) = .empty,
     name_arena: std.heap.ArenaAllocator,
 
@@ -945,7 +911,6 @@ pub const Store = struct {
         self.key_bytes.deinit(self.allocator);
         self.scratch_key.deinit(self.allocator);
         self.name_texts.deinit(self.allocator);
-        self.name_content_ids.deinit(self.allocator);
         self.name_ids.deinit(self.allocator);
         self.decl_name_ids.deinit(self.allocator);
         self.name_arena.deinit();
@@ -1045,35 +1010,22 @@ pub const Store = struct {
         const id: NameId = @fromBackingInt(@intCast(self.name_texts.items.len));
         try self.name_texts.append(self.allocator, owned);
         errdefer _ = self.name_texts.pop();
-        try self.name_content_ids.append(self.allocator, labelContentId(text));
-        errdefer _ = self.name_content_ids.pop();
         try self.name_ids.put(self.allocator, owned, id);
         return id;
     }
 
-    /// The name of nominal declaration `decl`, whose text is `text`:
-    /// `module_name` is the declaring module's link name and
-    /// `same_name_ordinal` the declaration's position among those it shares
-    /// `text` with.
-    pub fn internDeclName(self: *Store, decl: NominalDeclKey, module_name: [32]u8, same_name_ordinal: u32, text: []const u8) Allocator.Error!NameId {
+    fn internDeclName(self: *Store, decl: NominalDeclKey, text: []const u8) Allocator.Error!NameId {
         if (self.decl_name_ids.get(decl)) |existing| return existing;
         const owned = try self.name_arena.allocator().dupe(u8, text);
         const id: NameId = @fromBackingInt(@intCast(self.name_texts.items.len));
         try self.name_texts.append(self.allocator, owned);
         errdefer _ = self.name_texts.pop();
-        try self.name_content_ids.append(self.allocator, nominalContentId(module_name, same_name_ordinal, text));
-        errdefer _ = self.name_content_ids.pop();
         try self.decl_name_ids.put(self.allocator, decl, id);
         return id;
     }
 
     pub fn nameText(self: *const Store, id: NameId) []const u8 {
         return self.name_texts.items[@backingInt(id)];
-    }
-
-    /// The content id the runtime `Name` node of `id` carries.
-    pub fn nameContentId(self: *const Store, id: NameId) boxy_runtime.NameId {
-        return self.name_content_ids.items[@backingInt(id)];
     }
 
     pub fn nameCount(self: *const Store) usize {
@@ -2186,10 +2138,11 @@ pub const Converter = struct {
                 }
                 const decl = try self.declarationKey(view, nominal);
                 const decl_key = decl orelse NominalDeclKey{ .module = module, .decl = .none };
+                const text = name_store.typeNameText(nominal.name);
                 return try self.store.intern(.{ .nominal = .{
                     .decl = decl_key,
                     .args = children,
-                    .name = if (decl != null) try self.declName(decl_key, name_store.typeNameText(nominal.name)) else try self.store.internName(name_store.typeNameText(nominal.name)),
+                    .name = if (decl != null) try self.store.internDeclName(decl_key, text) else try self.store.internName(text),
                     .is_opaque = nominal.is_opaque,
                     .builtin = nominal.builtin,
                     .has_backing = decl != null,
@@ -2442,24 +2395,6 @@ pub const Converter = struct {
         return frame;
     }
 
-    /// The name of nominal declaration `decl`, which is its own name
-    /// whatever its text (design.md "Name Identity"): the runtime node's id
-    /// digests the declaring module's link name and the declaration.
-    fn declName(self: Converter, decl: NominalDeclKey, text: []const u8) Allocator.Error!NameId {
-        if (self.store.decl_name_ids.get(decl)) |existing| return existing;
-        const view = self.modules.get(decl.module);
-        const decl_id = decl.decl.get().?;
-        const declaration = view.types().nominalDeclarationById(decl_id);
-        // Declarations sharing a name are told apart by their order, which
-        // the rest of the module's source leaves alone.
-        var ordinal: u32 = 0;
-        const name = view.types().nominalDeclarationName(declaration);
-        for (view.types().nominal_declarations[0..@backingInt(decl_id)]) |earlier| {
-            if (view.types().nominalDeclarationName(earlier) == name) ordinal += 1;
-        }
-        return try self.store.internDeclName(decl, self.modules.linkName(decl.module), ordinal, text);
-    }
-
     pub fn backing(self: Converter, nominal_ty: TypeId) Allocator.Error!TypeId {
         if (self.store.backing_memo.get(nominal_ty)) |memo| return memo;
         const nominal = switch (self.store.get(nominal_ty)) {
@@ -2526,6 +2461,21 @@ test "interning shares structurally equal nodes" {
     const v = try store.variable(0);
     const list_v = try store.intern(.{ .list = v });
     try std.testing.expect(!store.isClosed(list_v));
+}
+
+test "Boxy interns labels by text and nominal names by declaration" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const label = try store.internName("Point");
+    try std.testing.expectEqual(label, try store.internName("Point"));
+
+    // Sparse declaration keys are independent of the order we intern text.
+    const decl: NominalDeclKey = .{ .module = @fromBackingInt(3), .decl = .some(@fromBackingInt(17)) };
+    const first = try store.internDeclName(decl, "Point");
+    try std.testing.expectEqual(first, try store.internDeclName(decl, "Point"));
+    try std.testing.expect(first != label);
+    try std.testing.expect(first != try store.internDeclName(.{ .module = @fromBackingInt(1), .decl = decl.decl }, "Point"));
+    try std.testing.expect(first != try store.internDeclName(.{ .module = decl.module, .decl = .some(@fromBackingInt(1)) }, "Point"));
 }
 
 test "record interning preserves immutable field default identities" {

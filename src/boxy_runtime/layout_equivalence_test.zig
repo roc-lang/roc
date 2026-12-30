@@ -48,8 +48,7 @@ const Builder = struct {
 
     fn name(self: *Builder, text: []const u8) TestError!*const Name {
         if (self.names.get(text)) |existing| return existing;
-        const created = try self.arena.create(Name);
-        created.* = .{ .id = boxy.labelId(text), .len = @intCast(text.len), .bytes = text.ptr };
+        const created = try test_descs.allocName(self.arena, text);
         try self.names.put(self.arena, text, created);
         return created;
     }
