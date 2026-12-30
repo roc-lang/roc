@@ -32375,8 +32375,12 @@ generates constraints per statement:
   unit of it keeps the count above 1 until the lender is released. When every
   read of the lender's place at the consume or after it goes through a
   detachable link, each of those links is demanded, so the lender's release no
-  longer waits for the read; a lender that is a borrowed parameter is then
-  released early as Early Releases describes. A
+  longer waits for the read. Owning a component retains all of it in every
+  emission, and a lender that is a borrowed parameter is released early only in
+  an emission that owns it (Early Releases). So its links are demanded only
+  when some caller can hand it over: a caller that passes a value of its own at
+  its last use, or passes a parameter one of its own callers can hand over, or
+  any caller in another unit. A
   demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
   lender that is already owned and never reach a parameter signature.

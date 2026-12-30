@@ -5401,8 +5401,10 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
 /// component keeps it shared until the lender is released. The lender is
 /// weighed as a consumed one is, by what reads its place at the consume or
 /// after it: a component read there is demanded, so the lender's release no
-/// longer waits for that read (`EarlyReleases` weighs a lender that is a
-/// borrowed parameter).
+/// longer waits for that read. A lender that is a borrowed parameter is
+/// released early only in an emission owning it (`EarlyReleases`), so its
+/// components are demanded only where some caller can give it up
+/// (`ParamOwners`).
 /// Demands only flip false to true and every demanded local leaves its
 /// lender's place, so the demands are settled to a fixpoint. Returns whether
 /// any was demanded.
@@ -5422,6 +5424,8 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
     defer detachable.deinit(allocator);
     var holding: std.ArrayList(u32) = .empty;
     defer holding.deinit(allocator);
+    var owners: ParamOwners = .{ .solver = solver, .binding = binding };
+    defer owners.deinit();
     var anchors = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, binding.leader.len);
     defer anchors.deinit(allocator);
     var demanded: std.ArrayList(u32) = .empty;
@@ -5498,6 +5502,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
                 if (!pinned) for (detachable.items) |entry| {
                     if (solver.demand[entry.root]) continue;
                     if (!try heldAtOrAfter(solver, &order.?, entry.member, site.stmt, &holding)) continue;
+                    if (paramIsBorrowed(solver, lender) and !try owners.mayOwn(lender)) break;
                     solver.demand[entry.root] = true;
                     try demanded.append(allocator, entry.root);
                 };
@@ -5508,6 +5513,83 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         try updateBindings(solver, updates, binding, demanded.items);
     }
 }
+
+/// Which borrowed parameters some caller can hand over: one that passes a
+/// value of its own there and does not use it again, or passes its own
+/// parameter that a caller of it can hand over. Another unit's callers are
+/// not known here, and an exported procedure's base signature owns the
+/// parameters it benefits from, so those can always be.
+const ParamOwners = struct {
+    solver: *const Solver,
+    binding: *const BindingResult,
+    callers: ?CallsByCallee = null,
+    order: ProcOrder = .{},
+    work: std.ArrayList(u32) = .empty,
+    seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    fn deinit(self: *ParamOwners) void {
+        const allocator = self.solver.allocator;
+        if (self.callers) |*callers| callers.deinit(allocator);
+        self.order.deinit();
+        self.work.deinit(allocator);
+        self.seen.deinit(allocator);
+    }
+
+    fn mayOwn(self: *ParamOwners, param: u32) SolveError!bool {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        if (self.callers == null) self.callers = try CallsByCallee.build(allocator, solver);
+        self.work.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
+        try self.reach(param);
+        while (self.work.pop()) |reached| {
+            const proc = solver.param_proc[reached].get().?;
+            const spec = solver.store.getProcSpecImmediate(@fromBackingInt(proc));
+            if (spec.exported or spec.module_worker) return true;
+            const position = solver.param_position.get(reached);
+            for (self.callers.?.of(proc)) |call_index| {
+                const call = solver.direct_calls.items[call_index];
+                const args = solver.store.getLocalSpan(call.args);
+                if (position >= GuardedList.borrowLen(args)) continue;
+                const arg = solver.domain.indexOf(GuardedList.at(args, position)) orelse continue;
+                // A borrowed argument is handed over by its lender's death.
+                const holder = if (self.binding.borrowed.isSet(arg)) self.binding.leader[arg] else arg;
+                if (paramIsBorrowed(solver, holder)) {
+                    try self.reach(holder);
+                    continue;
+                }
+                const order = try self.order.of(solver, call.caller);
+                if (!try order.usesAfter(@backingInt(call.stmt), @fromBackingInt(solver.domain.localAt(holder)))) return true;
+            }
+        }
+        return false;
+    }
+
+    fn reach(self: *ParamOwners, param: u32) Allocator.Error!void {
+        if ((try self.seen.getOrPut(self.solver.allocator, param)).found_existing) return;
+        try self.work.append(self.solver.allocator, param);
+    }
+};
+
+/// The use order of the procedure it was last asked about.
+const ProcOrder = struct {
+    order: ?UseOrder = null,
+    proc: u32 = 0,
+
+    fn of(self: *ProcOrder, solver: *const Solver, proc: u32) SolveError!*UseOrder {
+        if (self.order == null or self.proc != proc) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.order = try UseOrder.initFromStore(solver.allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(proc)));
+            self.proc = proc;
+        }
+        return &self.order.?;
+    }
+
+    fn deinit(self: *ProcOrder) void {
+        if (self.order) |*order| order.deinit();
+    }
+};
 
 /// A member of a lender's place, and the component borrow whose demand takes
 /// it out of the place.
@@ -5700,26 +5782,6 @@ const EarlyReleases = struct {
     returns: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     /// The reads `collectHoldingReads` last found.
     reads: std.ArrayList(u32) = .empty,
-
-    /// The use order of the procedure it was last asked about.
-    const ProcOrder = struct {
-        order: ?UseOrder = null,
-        proc: u32 = 0,
-
-        fn of(self: *ProcOrder, solver: *const Solver, proc: u32) SolveError!*UseOrder {
-            if (self.order == null or self.proc != proc) {
-                if (self.order) |*order| order.deinit();
-                self.order = null;
-                self.order = try UseOrder.initFromStore(solver.allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(proc)));
-                self.proc = proc;
-            }
-            return &self.order.?;
-        }
-
-        fn deinit(self: *ProcOrder) void {
-            if (self.order) |*order| order.deinit();
-        }
-    };
 
     /// A value on a walk, and the field of it the walk came through, absent
     /// when the walk follows the whole value.

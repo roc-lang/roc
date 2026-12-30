@@ -2455,7 +2455,8 @@ const ArcPlanStep = struct {
     pre_release: ?ReleaseDecision = null,
     pre_release_extra: PlanSpan = .{},
     /// Why `pre_release_extra` was filled: the tail-call frame release of an
-    /// `assign_call`, or the dying lenders of the arguments it retains. Set by the planner that fills the list.
+    /// `assign_call`, or the dying lenders of the arguments it retains. Set
+    /// by the planner that fills the list.
     pre_release_extra_reason: collections.OptionalEnum(LIR.RcReason) = .none,
     pre_retain: PlanSpan = .{},
     retain_assign_ref_target: bool = true,
@@ -19357,6 +19358,30 @@ test "RC a record item keeps its other field across the update that releases its
     try x.expectTrace(reached, "retain item, release list, update first");
 }
 
+test "RC a record item stays borrowed when every caller keeps its list" {
+    // Owning the item would retain both of its fields in the only emission
+    // there is, and the list would hold the first one shared all the same.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const pairs = try x.f.layouts.insertList(x.f.pair_list);
+    const list = try x.f.local(pairs);
+    const item = try x.named(x.f.pair_list, "item");
+    const first = try x.named(x.f.list_i64, "first");
+    const second = try x.f.local(x.f.list_i64);
+    const grown = try x.f.local(x.f.list_i64);
+    const read_second = try x.f.assignRefField(second, item, 1, try x.f.expectStmt(second, try x.f.ret(grown)));
+    const body = try x.getItem(item, list, try x.f.assignRefField(first, item, 0, try x.update(grown, first, read_second)));
+    const step = try x.f.addProc(&.{list}, body, x.f.list_i64);
+
+    const kept = try x.f.local(pairs);
+    const result = try x.f.local(x.f.list_i64);
+    const passed = try x.call(result, step, &.{kept}, try x.f.expectStmt(kept, try x.f.ret(result)));
+    const caller = try x.f.addProc(&.{}, try x.f.assignList(kept, &.{}, passed), x.f.list_i64);
+    _ = try insert(&x.f.store, &x.f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(step, (try x.f.directCallTo(caller, result)).proc);
+    try x.expectTrace(step, "retain first, update first");
+}
+
 test "RC a record item's number read after an update does not hold its list" {
     // The number is copied out of the record's own words, which outlive the
     // list, so nothing is retained for it.
@@ -19732,6 +19757,35 @@ test "RC Box.unbox normalizes consuming ownership to explicit RC statements" {
     try f.expectRc(payload, 1, 0, 0);
 }
 
+/// Expects a straight-line body to retain `view`, then release another value,
+/// before passing `view` to an owned variant of `callee`.
+fn expectViewOwnedBeforeCall(f: *const ArcTest, body: LIR.CFStmtId, view: LIR.LocalId, callee: LIR.LirProcSpecId) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    var retained = false;
+    var released = false;
+    var cursor = body;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        switch (stmt) {
+            .incref => |rc| {
+                try testing.expectEqual(view, rc.value);
+                retained = true;
+            },
+            .decref => {
+                try testing.expect(retained);
+                released = true;
+            },
+            .assign_call => |call| {
+                try testing.expect(released);
+                try testing.expect(call.proc != callee);
+                try testing.expectEqual(view, GuardedList.at(f.store.getLocalSpan(call.args), 0));
+                return;
+            },
+            else => {},
+        }
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+    }
+}
+
 test "RC a consuming operand borrowed onward from a field read observes the field" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -19756,9 +19810,11 @@ test "RC a consuming operand borrowed onward from a field read observes the fiel
     // union of pairs, unboxes the union, borrowed, and passes the matched
     // variant's payload view to the consumer. The view is a value inside the
     // box, not the record's box field: that call observes the box field
-    // rather than taking it at the operand, so the view stays lent to the
-    // consumer's borrowed base procedure and the record parameter earns no
-    // owned variant from the caller's dying record.
+    // rather than taking it at the operand, so the borrowed dispatcher lends
+    // the view to the consumer's borrowed base procedure. The caller's record
+    // dies at its call, and the dispatcher owning it hands the consumer's
+    // owned variant the pair's only unit: it retains the view and releases
+    // the whole record, box included, ahead of the call.
     const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ f.pair_list, f.pair_list });
     const box_tag = try f.layouts.insertBox(tag_layout);
     const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
@@ -19839,14 +19895,21 @@ test "RC a consuming operand borrowed onward from a field read observes the fiel
     const assign_pair = try f.assignStruct(pair, &.{ a, b }, tag_assign);
     const b_assign = try f.assignList(b, &.{}, assign_pair);
     const caller_body = try f.assignList(a, &.{}, b_assign);
-    _ = try f.addProc(&.{}, caller_body, .i64);
+    const caller = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true, .consume_dead_boxes = false });
 
-    // No variant is emitted: the consumer's owned variant is demanded only by
-    // a dying pair, and the dispatcher's parameter has no take to activate.
-    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    // The dispatcher's and the consumer's owned variants are the only ones.
+    try testing.expectEqual(base_proc_count + 2, f.store.procSpecCount());
+    const owning_dispatcher = (try f.directCallTo(caller, outer)).proc;
+    try testing.expect(owning_dispatcher != dispatcher);
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(owning_dispatcher).rc_borrowed_params);
+    const owning_switch = f.walkToSwitch(f.store.getProcSpecImmediate(owning_dispatcher).body.get().?);
+    const owning_branches = f.store.getCFSwitchBranches(owning_switch.branches);
+    for (0..GuardedList.borrowLen(owning_branches)) |index| {
+        try expectViewOwnedBeforeCall(&f, GuardedList.at(owning_branches, index).body, views[index], consumer);
+    }
     var unbox_ops: usize = 0;
     {
         var work = std.ArrayList(LIR.CFStmtId).empty;
@@ -19858,6 +19921,8 @@ test "RC a consuming operand borrowed onward from a field read observes the fiel
             if (seen.isSet(@backingInt(cursor))) continue;
             seen.set(@backingInt(cursor));
             const stmt = f.store.getCFStmt(cursor);
+            // It borrows the record, the box, the union and the view alike.
+            try testing.expect(stmt != .incref and stmt != .decref and stmt != .free);
             if (stmt == .assign_low_level and stmt.assign_low_level.target == unboxed) {
                 try testing.expectEqual(LIR.LowLevel.box_unbox_borrowed, stmt.assign_low_level.op);
                 unbox_ops += 1;
@@ -19866,10 +19931,9 @@ test "RC a consuming operand borrowed onward from a field read observes the fiel
         }
     }
     try testing.expectEqual(@as(usize, 1), unbox_ops);
-    for (views) |view| try f.expectRc(view, 0, 0, 0);
     try f.expectRc(unboxed, 0, 0, 0);
     try f.expectRc(read_box, 0, 0, 0);
-    try f.expectRc(record, 0, 1, 0);
+    try f.expectRc(record, 0, 0, 0);
 }
 
 test "RC Box.unbox keeps the payload borrowed while the box survives" {
