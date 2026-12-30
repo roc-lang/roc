@@ -2374,7 +2374,6 @@ const TestProgram = struct {
         return self.program.addPat(.{ .ty = self.ty, .data = .{ .tag = .{ .name = try self.tagName(name), .payloads = try self.program.addPatSpan(payloads) } } });
     }
 
-    /// `match scrutinee { pat => body, _ => unit }`.
     /// A loop that starts from `initial` and ends at once.
     fn loopFrom(self: *TestProgram, initial: Ast.ExprId) Allocator.Error!Ast.ExprId {
         return self.expr(.{ .loop_ = .{
@@ -2384,6 +2383,7 @@ const TestProgram = struct {
         } });
     }
 
+    /// `match scrutinee { pat => body, _ => unit }`.
     fn matchOne(self: *TestProgram, scrutinee: Ast.ExprId, pat: Ast.PatId, body: Ast.ExprId) Allocator.Error!Ast.ExprId {
         const fallback = try self.unit();
         return self.expr(.{ .match_ = .{

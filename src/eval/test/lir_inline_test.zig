@@ -18243,3 +18243,14 @@ test "optimized shape: a list updated through Try-returning helpers is never sha
         \\}
     , .{ .tags = 0, .structs = 0, .calls = 10 });
 }
+
+test "optimized shape: a fold over a Dict updates the dict it owns" {
+    // A repeated key updates the entry the loop's dict holds, which it does in
+    // place only when the dict's fields travel through the loop separately.
+    // Its key and the list's item are the only counts taken: a third would
+    // hold the entries across their own update and copy them.
+    try expectShapeWithin(
+        \\main : List(Str) -> Dict(Str, U64)
+        \\main = |items| items.tally()
+    , .{ .tags = 16, .structs = 23, .calls = 28, .increfs = 2 });
+}
