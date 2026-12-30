@@ -785,6 +785,7 @@ const CustomCase = enum {
     issue_14421_backtrace_names_only_callers,
     issue_14421_backtrace_names_failing_function_once,
     issue_13338_coff_host_dwarf_sections_contiguous,
+    issue_14422_dev_debug_info_addresses,
     bidi_source_security,
     fmt_reformats_file,
     fmt_does_not_change_file,
@@ -963,6 +964,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_stack_overflow_x64musl,
         .issue_14421_backtrace_names_only_callers,
         .issue_14421_backtrace_names_failing_function_once,
+        .issue_14422_dev_debug_info_addresses,
         => .{ .target = .x64musl },
         .default_platform_float_libcalls_x64v1musl => .{ .target = .x64v1musl },
         .default_platform_build_x64glibc,
@@ -4583,6 +4585,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is shared with a field, argument or list (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenSharedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (7) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is shared with a field, argument or list (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenSharedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (7) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is shared with a field, argument or list (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/WidenSharedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (7) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is a matched argument's (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenMatchedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is a matched argument's (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenMatchedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is a matched argument's (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/WidenMatchedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "stored values read at rows that repeat a label (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/RepeatedLabelStoredValue.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "stored values read at rows that repeat a label (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/RepeatedLabelStoredValue.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "stored values read at rows that repeat a label (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/RepeatedLabelStoredValue.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -5445,6 +5450,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "default platform crash prints debug backtrace on x64win", .body = .{ .custom = .default_platform_crash_x64win } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform crash prints debug backtrace on arm64win", .body = .{ .custom = .default_platform_crash_arm64win } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13338: a fast dev link of a Windows host with DWARF keeps section addresses contiguous", .body = .{ .custom = .issue_13338_coff_host_dwarf_sections_contiguous } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14422: dev build debug info gives every source file the addresses of its code", .body = .{ .custom = .issue_14422_dev_debug_info_addresses } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64musl", .body = .{ .custom = .default_platform_stack_overflow_x64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on arm64musl", .body = .{ .custom = .default_platform_stack_overflow_arm64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64mac", .body = .{ .custom = .default_platform_stack_overflow_x64mac } },
@@ -5857,6 +5863,21 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints a function's uncommitted records and tag unions as each use has them (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/PrintingFollowsUse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (43) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints a function's uncommitted records and tag unions as each use has them (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/PrintingFollowsUse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (43) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints a function's uncommitted records and tag unions as each use has them (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/PrintingFollowsUse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (43) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps a local function's nominal type apart from the enclosing function's (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInLocalFunction.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where two method requirements give them to equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInRequirements.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps the nominal types two calls of one function give it apart when one worker compiles both (specialize=yes, one job)", .body = .{ .command = .{ .args = &.{ "test", "--jobs=1", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsAcrossCalls.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps the nominal types two calls of one function give it apart when one worker compiles both (specialize=no, one job)", .body = .{ .command = .{ .args = &.{ "test", "--jobs=1", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsAcrossCalls.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where an imported function or method takes equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsThroughImport.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where an imported function or method takes equal tag unions (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsThroughImport.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where a function reads a constant at equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsThroughConstants.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints the value ? meets inside an expect as the expect's type has it (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache", "--no-color" }, .roc_file = "test/cli/printing_follows_use/QuestionInExpect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "The value was:\nErr(shown 3)" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints the value ? meets inside an expect as the expect's type has it (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache", "--no-color" }, .roc_file = "test/cli/printing_follows_use/QuestionInExpect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "The value was:\nErr(shown 3)" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints the value ? meets inside an expect as the expect's type has it (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache", "--no-color" }, .roc_file = "test/cli/printing_follows_use/QuestionInExpect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "The value was:\nErr(shown 3)" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &no_panic_or_invariant_needles } } },
@@ -8945,6 +8966,7 @@ fn runCustomCase(
         .default_platform_crash_x64win => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64win, .crash),
         .default_platform_crash_arm64win => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64win, .crash),
         .issue_13338_coff_host_dwarf_sections_contiguous => customIssue13338CoffHostDwarfSectionsContiguous(io, allocator, &env, &timer, timeout_ms),
+        .issue_14422_dev_debug_info_addresses => customIssue14422DevDebugInfoAddresses(io, allocator, &env, &timer, timeout_ms),
         .default_platform_stack_overflow_x64musl => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64musl, .stack_overflow),
         .default_platform_stack_overflow_arm64musl => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64musl, .stack_overflow),
         .default_platform_stack_overflow_x64mac => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64mac, .stack_overflow),
@@ -12395,6 +12417,237 @@ fn issue13338SectionGap(allocator: Allocator, exe: []const u8) ?[]const u8 {
         return std.fmt.allocPrint(allocator, "the sections end at 0x{x}, but SizeOfImage is 0x{x}", .{ expected, size_of_image }) catch "SizeOfImage does not match the sections";
     }
     return null;
+}
+
+const issue_14422_app_source =
+    \\main! = |args| {
+    \\    r = outer({ name: "abc", count: args.len() + 5 })
+    \\    echo!("${Str.inspect(r)}\n")
+    \\    Ok({})
+    \\}
+    \\
+    \\outer : { name : Str, count : U64 } -> [Found(U64), Missing]
+    \\outer = |rec| {
+    \\    if rec.count > 9 {
+    \\        crash rec.name
+    \\    }
+    \\    if rec.count > 3 { Found(rec.count) } else { Missing }
+    \\}
+    \\
+;
+
+/// Repro for https://github.com/roc-lang/roc/issues/14422
+///
+/// In a `--opt=dev --debug` executable, every compile unit and every line
+/// sequence has the address of the code it describes, and a line of the app
+/// has an address inside the function it is written in.
+fn customIssue14422DevDebugInfoAddresses(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "thing.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "thing_app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_14422_app_source }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app source: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--debug", "--opt=dev", "--target=x64musl", out_arg },
+        .roc_file = app_path,
+        .exit = .success,
+    })) |failure| return failure;
+
+    const exe = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .limited(64 * 1024 * 1024)) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read linked executable: {}", .{err});
+    const problems = issue14422AddressProblems(allocator, exe) catch |err|
+        return customFailure(allocator, timer, "failed to read the executable's debug info: {}", .{err});
+    if (problems.len != 0) return customFailure(allocator, timer, "{s}", .{problems});
+    return null;
+}
+
+const Issue14422Error = std.debug.Dwarf.OpenError || error{
+    MalformedExecutable,
+    MalformedLineTable,
+    UnsupportedLineTableVersion,
+};
+
+/// Describes each compile unit and each line sequence that lies outside the
+/// executable's code segments, and line 10 of the app if it has no address
+/// inside `outer`. Empty when the debug info is right.
+fn issue14422AddressProblems(allocator: Allocator, exe: []const u8) Issue14422Error![]const u8 {
+    const elf = std.elf;
+    if (exe.len < @sizeOf(elf.Elf64_Ehdr)) return error.MalformedExecutable;
+    const header = std.mem.bytesToValue(elf.Elf64_Ehdr, exe[0..@sizeOf(elf.Elf64_Ehdr)]);
+    if (!std.mem.eql(u8, header.e_ident[0..4], elf.MAGIC)) return error.MalformedExecutable;
+
+    const CodeSegments = struct {
+        items: []const elf.Elf64.Phdr,
+
+        fn contain(self: @This(), start: u64, end: u64) bool {
+            for (self.items) |segment| {
+                if (start >= segment.vaddr and end <= segment.vaddr + segment.memsz) return true;
+            }
+            return false;
+        }
+    };
+    var segments: std.ArrayListUnmanaged(elf.Elf64.Phdr) = .empty;
+    for (0..header.e_phnum) |index| {
+        const at: usize = @intCast(header.e_phoff + index * header.e_phentsize);
+        const segment = std.mem.bytesToValue(elf.Elf64.Phdr, exe[at..][0..@sizeOf(elf.Elf64.Phdr)]);
+        if (segment.type == .LOAD and segment.flags.X) try segments.append(allocator, segment);
+    }
+    const code: CodeSegments = .{ .items = segments.items };
+
+    const sections = try allocator.alloc(elf.Elf64_Shdr, header.e_shnum);
+    for (sections, 0..) |*section, index| {
+        const at: usize = @intCast(header.e_shoff + index * header.e_shentsize);
+        section.* = std.mem.bytesToValue(elf.Elf64_Shdr, exe[at..][0..@sizeOf(elf.Elf64_Shdr)]);
+    }
+    if (header.e_shstrndx >= sections.len) return error.MalformedExecutable;
+    const names = exe[@intCast(sections[header.e_shstrndx].sh_offset)..];
+    var dwarf: std.debug.Dwarf = .{};
+    for (sections) |section| {
+        const name = std.mem.sliceTo(names[section.sh_name..], 0);
+        inline for (@typeInfo(std.debug.Dwarf.Section.Id).@"enum".field_names, 0..) |id, index| {
+            if (std.mem.eql(u8, name, "." ++ id)) {
+                dwarf.sections[index] = .{
+                    .data = exe[@intCast(section.sh_offset)..][0..@intCast(section.sh_size)],
+                    .owned = false,
+                };
+            }
+        }
+    }
+    if (dwarf.section(.debug_info) == null or dwarf.section(.debug_line) == null) return error.MissingDebugInfo;
+    try dwarf.open(allocator, .little);
+
+    var problems: std.ArrayListUnmanaged(u8) = .empty;
+    for (dwarf.compile_unit_list.items, 0..) |unit, index| {
+        const range = unit.pc_range orelse continue;
+        if (range.start != range.end and !code.contain(range.start, range.end)) {
+            try problems.print(allocator, "compile unit {d} covers 0x{x}..0x{x}, which is not in a code segment\n", .{ index, range.start, range.end });
+        }
+    }
+
+    const lines = try issue14422ReadLines(allocator, dwarf.section(.debug_line).?);
+    for (lines.sequences) |sequence| {
+        if (!code.contain(sequence.start, sequence.end)) {
+            try problems.print(allocator, "a line sequence covers 0x{x}..0x{x}, which is not in a code segment\n", .{ sequence.start, sequence.end });
+        }
+    }
+    var line_10_in_outer = false;
+    var line_10_elsewhere: std.ArrayListUnmanaged(u8) = .empty;
+    for (lines.rows) |row| {
+        if (row.line != 10 or !std.mem.eql(u8, std.fs.path.stem(row.file), "thing")) continue;
+        const function = dwarf.getSymbolName(row.address) orelse "no function";
+        if (std.mem.eql(u8, function, "outer")) line_10_in_outer = true;
+        try line_10_elsewhere.print(allocator, "line 10 of the app is at 0x{x}, in {s}\n", .{ row.address, function });
+    }
+    if (!line_10_in_outer) {
+        try problems.appendSlice(allocator, "line 10 of the app has no address inside outer\n");
+        try problems.appendSlice(allocator, line_10_elsewhere.items);
+    }
+    return problems.items;
+}
+
+const Issue14422Lines = struct {
+    const Sequence = struct { start: u64, end: u64 };
+    const Row = struct { address: u64, file: []const u8, line: i64 };
+
+    sequences: []const Sequence,
+    rows: []const Row,
+};
+
+/// Runs every line program of a 32-bit DWARF 4 `.debug_line` section.
+fn issue14422ReadLines(allocator: Allocator, debug_line: []const u8) Issue14422Error!Issue14422Lines {
+    var sequences: std.ArrayListUnmanaged(Issue14422Lines.Sequence) = .empty;
+    var rows: std.ArrayListUnmanaged(Issue14422Lines.Row) = .empty;
+
+    var section: std.Io.Reader = .fixed(debug_line);
+    while (section.bufferedLen() != 0) {
+        const unit_length = try section.takeInt(u32, .little);
+        var unit: std.Io.Reader = .fixed(try section.take(unit_length));
+        if (try unit.takeInt(u16, .little) != 4) return error.UnsupportedLineTableVersion;
+        const header_length = try unit.takeInt(u32, .little);
+        const program_start = unit.seek + header_length;
+        const minimum_instruction_length: u64 = try unit.takeByte();
+        _ = try unit.takeByte(); // maximum_operations_per_instruction
+        _ = try unit.takeByte(); // default_is_stmt
+        const line_base: i64 = try unit.takeByteSigned();
+        const line_range = try unit.takeByte();
+        const opcode_base = try unit.takeByte();
+        const operand_counts = try unit.take(opcode_base - 1);
+        while ((try unit.takeSentinel(0)).len != 0) {} // include_directories
+        var files: std.ArrayListUnmanaged([]const u8) = .empty;
+        while (true) {
+            const file = try unit.takeSentinel(0);
+            if (file.len == 0) break;
+            try files.append(allocator, file);
+            for (0..3) |_| _ = try unit.takeLeb128(u64); // directory, time, size
+        }
+        unit.seek = program_start;
+
+        var address: u64 = 0;
+        var file: u64 = 1;
+        var line: i64 = 1;
+        var sequence_start: ?u64 = null;
+        while (unit.bufferedLen() != 0) {
+            const opcode = try unit.takeByte();
+            var emits_row = false;
+            if (opcode >= opcode_base) {
+                const adjusted = opcode - opcode_base;
+                address += minimum_instruction_length * (adjusted / line_range);
+                line += line_base + adjusted % line_range;
+                emits_row = true;
+            } else switch (opcode) {
+                // DW_LNS_extended_op
+                0 => {
+                    const operands = try unit.take(try unit.takeLeb128(usize));
+                    switch (operands[0]) {
+                        // DW_LNE_set_address
+                        2 => {
+                            address = std.mem.readInt(u64, operands[1..9], .little);
+                            if (sequence_start == null) sequence_start = address;
+                        },
+                        // DW_LNE_end_sequence
+                        1 => {
+                            try sequences.append(allocator, .{ .start = sequence_start orelse 0, .end = address });
+                            address = 0;
+                            file = 1;
+                            line = 1;
+                            sequence_start = null;
+                        },
+                        else => {},
+                    }
+                },
+                // DW_LNS_copy
+                1 => emits_row = true,
+                // DW_LNS_advance_pc
+                2 => address += minimum_instruction_length * try unit.takeLeb128(u64),
+                // DW_LNS_advance_line
+                3 => line += try unit.takeLeb128(i64),
+                // DW_LNS_set_file
+                4 => file = try unit.takeLeb128(u64),
+                // DW_LNS_const_add_pc
+                8 => address += minimum_instruction_length * ((255 - opcode_base) / line_range),
+                // DW_LNS_fixed_advance_pc
+                9 => address += try unit.takeInt(u16, .little),
+                else => for (0..operand_counts[opcode - 1]) |_| {
+                    _ = try unit.takeLeb128(u64);
+                },
+            }
+            if (emits_row) {
+                if (file == 0 or file > files.items.len) return error.MalformedLineTable;
+                try rows.append(allocator, .{ .address = address, .file = files.items[@intCast(file - 1)], .line = line });
+            }
+        }
+    }
+    return .{ .sequences = sequences.items, .rows = rows.items };
 }
 
 const undefined_provides_app_source =

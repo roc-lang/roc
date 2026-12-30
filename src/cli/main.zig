@@ -211,6 +211,7 @@ comptime {
         std.testing.refAllDecls(coff_patch_link);
         std.testing.refAllDecls(run_image_link);
         std.testing.refAllDecls(@import("patch_fanout.zig"));
+        std.testing.refAllDecls(@import("debug_link.zig"));
         std.testing.refAllDecls(@import("link_output.zig"));
         std.testing.refAllDecls(patch_link);
         std.testing.refAllDecls(wasm_link);
@@ -21445,7 +21446,7 @@ fn demandCounters(demand: lir.CheckedPipeline.DemandMetrics) [13]progress.Counte
     };
 }
 
-fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [28]progress.Counter {
+fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [29]progress.Counter {
     const counters = diagnostics.specialization;
     return .{
         .{ .name = "Template requests", .count = counters.template_requests },
@@ -21468,6 +21469,7 @@ fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnost
         .{ .name = "Interface replay digest node misses", .count = counters.interface_replay_digest_node_misses },
         .{ .name = "Interface relation requests", .count = counters.interface_relation_requests },
         .{ .name = "Interface replay hits", .count = counters.interface_replay_hits },
+        .{ .name = "Interface signature-decided requests", .count = counters.interface_signature_decided_requests },
         .{ .name = "Interface closed expansions", .count = counters.interface_closed_expansions },
         .{ .name = "Template dispatch relation replays", .count = counters.template_dispatch_relation_replays },
         .{ .name = "Evidence contract relations", .count = counters.evidence_contract_relations },
