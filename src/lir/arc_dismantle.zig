@@ -6876,10 +6876,11 @@ fn computeInto(
                 else
                     local;
                 // A borrowed parameter holds its unit only in the owned variant,
-                // which gains from an early release where a read that keeps
-                // what it read is a field's last.
+                // as does what is projected out of one. The variant gains from
+                // an early release where a read that keeps what it read is a
+                // field's last.
                 keeping_reads.clearRetainingCapacity();
-                if (is_param[candidate_index]) try collectKeepingReads(gpa, store, solution, &analysis, rc_local, local, candidate.reads.items, &keeping_reads);
+                if (is_param[@backingInt(holding_root)]) try collectKeepingReads(gpa, store, solution, &analysis, rc_local, local, candidate.reads.items, &keeping_reads);
                 const passes_unit_on = holding_root != local and for (candidate.reads.items) |read| {
                     if (analysis.projected_root[@backingInt(read.target)].get() == @backingInt(holding_root)) break true;
                 } else false;
