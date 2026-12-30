@@ -13919,6 +13919,11 @@ const recursive_literal_requirements_stdout =
     \\big big big
     \\10 10.0
     \\7 7.0
+    \\{"tag":1,"xs":[]} {"tag":1,"xs":[5]}
+    \\{"tag":2,"xs":[]} {"tag":2,"xs":[5]}
+    \\{"tag":3,"xs":[]} {"tag":3,"xs":[5]}
+    \\[9, 9] ["a"]
+    \\{"tag":4,"xs":[]}
     \\big
     \\2 1.0
     \\big

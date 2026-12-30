@@ -6140,9 +6140,8 @@ fn markCandidatesNeedingEnclosingRequirements(self: *Self, ref_lists: []const []
         if (function != outer.referenced) {
             function = outer.referenced;
             required.clearRetainingCapacity();
-            const function_var = ModuleEnv.varFrom(outer.referenced);
-            has_explicit = self.schemeHasSuppliedRequirement(function_var);
-            try self.appendConstrainedVars(function_var, &required);
+            has_explicit = self.finishedSchemeSuppliesRelation(outer.referenced);
+            try self.appendConstrainedVars(ModuleEnv.varFrom(outer.referenced), &required);
         }
         if (has_explicit) {
             candidate.contextual = true;
@@ -6177,25 +6176,40 @@ fn appendConstrainedVars(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Va
     }
 }
 
-/// Whether the scheme rooted at `root_var` holds a relation of its own that
-/// each use supplies, such as a structural codec's. A use only validates a
-/// validation-only relation.
-fn schemeHasSuppliedRequirement(self: *Self, root_var: Var) bool {
-    const scheme_idx = self.typeSchemeIndexForRoot(root_var) orelse return false;
-    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
-        if (requirement.isPublishedWithScheme() and !requirement.validation_only) return true;
+/// Whether each use of the function bound to `pattern` supplies a relation its
+/// finished scheme states apart from its type, such as a structural codec's. A
+/// use only validates a validation-only relation.
+fn finishedSchemeSuppliesRelation(self: *const Self, pattern: CIR.Pattern.Idx) bool {
+    for (self.cir.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
+        if (requirement.validation_only == 0) return true;
     }
     return false;
 }
 
-/// Whether each use of the scheme rooted at `root_var` supplies something its
-/// definition requires. A reference that shares the scheme's type passes that
-/// on, so nothing that evaluates the reference is closed.
+/// Whether each use of the function bound to `pattern`, whose scheme is
+/// finished, supplies something its definition requires. A reference that
+/// shares the scheme's type passes that on, so nothing that evaluates the
+/// reference is closed.
+fn finishedSchemeTakesRequirements(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    return self.finishedSchemeSuppliesRelation(pattern) or try self.reachesConstrainedVar(ModuleEnv.varFrom(pattern));
+}
+
+/// `finishedSchemeTakesRequirements` for the scheme rooted at `root_var` while
+/// its module is being checked.
 fn schemeTakesRequirements(self: *Self, root_var: Var) Allocator.Error!bool {
-    if (self.schemeHasSuppliedRequirement(root_var)) return true;
+    if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| {
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (requirement.isPublishedWithScheme() and !requirement.validation_only) return true;
+        }
+    }
+    return self.reachesConstrainedVar(root_var);
+}
+
+/// Whether `var_` reaches an undetermined variable with constraints.
+fn reachesConstrainedVar(self: *Self, var_: Var) Allocator.Error!bool {
     var constrained: std.ArrayListUnmanaged(Var) = .empty;
     defer constrained.deinit(self.gpa);
-    try self.appendConstrainedVars(root_var, &constrained);
+    try self.appendConstrainedVars(var_, &constrained);
     return constrained.items.len != 0;
 }
 
@@ -7296,7 +7310,7 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
         if (self.promoted_local_procedure_patterns.contains(pattern)) {
             const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
             if (!try self.dispatchSharesLocalType(outer_candidates, pattern)) continue;
-            if (!try self.schemeTakesRequirements(ModuleEnv.varFrom(pattern))) continue;
+            if (!try self.finishedSchemeTakesRequirements(pattern)) continue;
         }
         try self.markContextualDispatch(instantiation.constraint_fn_var);
     }
@@ -7307,7 +7321,7 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
         for (self.recursive_local_lookups.items) |lookup| {
             if (function != lookup.function) {
                 function = lookup.function;
-                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(lookup.function));
+                takes_requirements = try self.finishedSchemeTakesRequirements(lookup.function);
             }
             if (takes_requirements) try self.contextual_dispatch_exprs.put(self.gpa, lookup.expr, {});
         }

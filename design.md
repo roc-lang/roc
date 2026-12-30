@@ -8402,10 +8402,11 @@ declared in a function body, `is_big : U64 -> Bool` compares texts of the type
 each use of `label` chooses, and only `label`'s scheme states what that type
 must have. So a local function that refers to a function around it whose type
 was still being inferred is never promoted when that function's scheme has a
-requirement its own type does not carry
-(`Check.markCandidatesNeedingEnclosingRequirements`). This is decided once
-every type is settled, for a reference written as a name and for one a dispatch
-selects.
+requirement its own type does not carry, whether the requirement is attached to
+a type variable or is a relation the scheme states apart from its type, such as
+a structural codec's (`Check.markCandidatesNeedingEnclosingRequirements`). This
+is decided once every type is settled and every scheme is published, for a
+reference written as a name and for one a dispatch selects.
 
 A holder whose requirement is validation-only (Parked Codec Relations Validate
 A Private Instance) reads no evidence for it, so what its users take from it is
