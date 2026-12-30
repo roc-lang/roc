@@ -5641,17 +5641,13 @@ fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params:
         next -= 1;
         const container = &containers[next];
         if (container.consumed == 0) continue;
-        const consumes_every_unit = container.consumed & container.required == container.required;
         switch (container.source) {
-            .payload => |payload| if (consumes_every_unit) {
-                containers[payload.container].consumed |= payload.slots;
-            },
+            .payload => |payload| containers[payload.container].consumed |= payload.slots,
             .param => |index| {
                 if (container.never_handed_back) continue;
                 const proc_index = solver.param_proc[index].get().?;
                 const position = solver.param_position.get(index);
                 const owns_parts = solver.owned_parts[proc_index] & arc_sig.paramBit(position).? != 0;
-                if (owns_parts and !consumes_every_unit) continue;
                 if (!owns_parts and (solver.demand[index] or !paramIsBorrowed(solver, index))) continue;
                 if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
                 if (params.arguments == null) params.arguments = try ReusedArguments.init(solver);
@@ -5675,7 +5671,6 @@ fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params:
                     }
                     continue;
                 }
-                if (!consumes_every_unit) solver.owned_parts[proc_index] |= bit;
                 solver.demand[index] = true;
                 try demanded.append(solver.allocator, index);
             },

@@ -4832,6 +4832,37 @@ fn readsRecordView(store: *const LirStore, layouts: *const layout_mod.Store, sol
         storesSeveralUnits(layouts, store.getLocal(assign.target).layout_idx);
 }
 
+/// The outermost record whose every unit `record` holds, where `record` is a
+/// view read out of one through fields alone.
+fn coveredRecord(store: *const LirStore, layouts: *const layout_mod.Store, solution: *const arc_solve.Solution, record: LIR.LocalId) LIR.LocalId {
+    var covered = record;
+    while (solution.isBorrowed(covered) and !solution.multiple_definitions.isSet(@backingInt(covered))) {
+        const source = solution.borrow_source[@backingInt(covered)].get() orelse break;
+        const outer = store.getLocal(@fromBackingInt(source));
+        const inner = store.getLocal(covered);
+        if (outer.product != .none or inner.product != .none) break;
+        if (outer.layout_idx != inner.layout_idx and !onlyFieldIs(layouts, outer.layout_idx, inner.layout_idx)) break;
+        covered = @fromBackingInt(source);
+    }
+    return covered;
+}
+
+/// Whether every refcounted unit of the struct layout `outer` is in one field,
+/// of layout `field_layout`.
+fn onlyFieldIs(layouts: *const layout_mod.Store, outer: layout_mod.Idx, field_layout: layout_mod.Idx) bool {
+    const layout = layouts.getLayout(outer);
+    if (layout.tag != .struct_) return false;
+    const info = layouts.getStructInfo(layout);
+    var holds = false;
+    for (0..info.fields.len) |index| {
+        const field = info.fields.get(@intCast(index));
+        if (field.is_padding or !layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) continue;
+        if (holds or field.layout != field_layout) return false;
+        holds = true;
+    }
+    return holds;
+}
+
 /// Whether a struct layout stores more than one refcounted unit, counting the
 /// ones inside its nested structs.
 fn storesSeveralUnits(layouts: *const layout_mod.Store, layout_idx: layout_mod.Idx) bool {
@@ -4969,7 +5000,10 @@ fn placeLinkOf(
                 .local, .discriminant, .list_reinterpret, .nominal => unreachable, // the enclosing prong matched only field and tag-payload kinds
             };
             if (!projectionOwnsAllRc(store, layouts, projection_source, assign.target, projection)) return null;
-            break :blk .{ projection_source, .{ .projection = stmt_index } };
+            // An owned part of a view that covers its record moves the unit of
+            // the record.
+            const place_source = if (solution.isBorrowed(assign.target)) projection_source else coveredRecord(store, layouts, solution, projection_source);
+            break :blk .{ place_source, .{ .projection = stmt_index } };
         },
         .discriminant, .list_reinterpret, .nominal => return null,
     };
