@@ -143,3 +143,53 @@ test "issue 15131: a name taken out of a constant record compares when specializ
 test "issue 15131: a name taken out of a constant record compares when not specialized" {
     try harness.runLoweredInspection(destructured_constant_source, .{ .specialization_strategy = .boxy }, expectMainSucceeds);
 }
+
+/// A `match` on the result of a derived `is_eq` runs against `Bool`, wherever
+/// the value compared gets its plain type: when the module ends, at a
+/// function's boundary, and in an enclosing scope's constant.
+const matched_result_source =
+    \\constant = { tag: Red, count: 0.U64 }
+    \\plain = Red
+    \\
+    \\at_top = match plain.is_eq(plain) {
+    \\    True => 1.U64
+    \\    False => 2
+    \\}
+    \\
+    \\destructured = |_| {
+    \\    { tag, count } = constant
+    \\    match tag.is_eq(tag) {
+    \\        True => 10 + count
+    \\        False => 20
+    \\    }
+    \\}
+    \\
+    \\compared = |n| {
+    \\    local = if n == 0 { Red } else { Blue }
+    \\    same = local.is_eq(plain)
+    \\    if same == True { 100 } else { 200 }
+    \\}
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    if at_top + n != 1 {
+    \\        Err(Exit(1))
+    \\    } else if destructured(args) != 10 {
+    \\        Err(Exit(2))
+    \\    } else if compared(n) != 100.U64 {
+    \\        Err(Exit(3))
+    \\    } else if compared(n + 1) != 200 {
+    \\        Err(Exit(4))
+    \\    } else {
+    \\        Ok({})
+    \\    }
+    \\}
+;
+
+test "issue 15131: a match on a derived is_eq result takes the right branch when specialized" {
+    try harness.runLoweredInspection(matched_result_source, .{ .specialization_strategy = .lss }, expectMainSucceeds);
+}
+
+test "issue 15131: a match on a derived is_eq result takes the right branch when not specialized" {
+    try harness.runLoweredInspection(matched_result_source, .{ .specialization_strategy = .boxy }, expectMainSucceeds);
+}

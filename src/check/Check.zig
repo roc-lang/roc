@@ -30047,9 +30047,10 @@ fn pinVarAtRank(self: *Self, obligation_var: Var, boundary_rank: Rank, env: *Env
 
 /// Pin every class reachable from `root` at `boundary_rank`, as
 /// `pinVarAtRank` pins one class: a type whose relation to data at that rank
-/// is still pending stays monomorphic in every frame nested inside it. A
-/// rigid keeps the rank its annotation gave it, as it does when it unifies
-/// into a lower-ranked structure.
+/// is still pending stays monomorphic in every frame nested inside it. So does
+/// the result of a method an open row it reaches holds, which only that row's
+/// decision settles. A rigid keeps the rank its annotation gave it, as it does
+/// when it unifies into a lower-ranked structure.
 fn pinReachableVarsAtRank(self: *Self, root: Var, boundary_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
     const stack = &self.type_visit_stack;
     const stack_base = stack.items.len;
@@ -30063,7 +30064,8 @@ fn pinReachableVarsAtRank(self: *Self, root: Var, boundary_rank: Rank, env: *Env
         if (resolved.desc.rank == .generalized or resolved.desc.content == .rigid) continue;
         try self.pinVarAtRank(resolved.var_, boundary_rank, env);
         switch (resolved.desc.content) {
-            .flex, .rigid, .field_presence, .err => {},
+            .flex => try self.appendHeldMethodResults(resolved.var_, stack),
+            .rigid, .field_presence, .err => {},
             .alias => |alias| {
                 try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
                 try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
@@ -45924,9 +45926,10 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
 /// Append the signature of every pending method choice that can decide a
 /// variable `roots` reach: a static-dispatch constraint on a variable they
 /// reach, the constraints of every receiver whose method choice is still
-/// open (`pendingMethodReceivers`), every constraint deferred to a
+/// open (`pendingMethodReceivers`), the result of every method an open row
+/// holds (`exhaustivenessAwaitsHeldMethod`), every constraint deferred to a
 /// generalization boundary, and every generated-codec relation parked for
-/// finalization. A pending method choice decides every variable its
+/// finalization. Any other pending method choice decides every variable its
 /// signature mentions.
 fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
     {
@@ -45940,6 +45943,7 @@ fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *En
         try signature_vars.append(self.gpa, receiver);
         try self.appendReceiverConstraintSignatures(receiver, signature_vars);
     }
+    for (self.open_row_holders.items) |holder| try self.appendHeldMethodResults(holder, signature_vars);
     for (env.deferred_static_dispatch_constraints.items()) |deferred| {
         try signature_vars.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
@@ -46149,8 +46153,10 @@ const ExhaustivenessJudgment = enum {
     /// decides a row it quantifies, and a row at an enclosing rank keeps the
     /// site waiting for the boundary that owns it.
     boundary,
-    /// A postponed site judged by the module's final pass, after every method
-    /// choice the module makes.
+    /// A postponed site judged by the module's final pass, after the module's
+    /// literal defaulting. Only a method held on an open row is still to be
+    /// decided, and a row or payload variable its result decides keeps the
+    /// site waiting (`settleHeldMethodResults`).
     module_end,
 };
 
@@ -46181,7 +46187,8 @@ fn exhaustivenessAwaitsMethodChoice(
     waiting_rows: *std.ArrayListUnmanaged(Var),
 ) Allocator.Error!bool {
     switch (judgment) {
-        .settled, .module_end => return false,
+        .settled => return false,
+        .module_end => return try self.exhaustivenessAwaitsHeldMethod(result, awaiting_payloads, waiting_rows),
         .at_site, .boundary => {},
     }
     var awaits = false;
@@ -46200,11 +46207,103 @@ fn exhaustivenessAwaitsMethodChoice(
     try self.collectReachedVars(signature_vars.items, &decided);
     for (result.ext_vars_to_close) |row| {
         const resolved = self.types.resolveVar(row);
-        if (!decided.contains(resolved.var_) or !self.methodChoiceKeepsWaiting(resolved.var_, judgment, env)) continue;
+        if (!decided.contains(resolved.var_)) continue;
+        if (judgment == .boundary) try self.leaveRowToEnclosingChoice(resolved.var_, env);
+        if (!self.methodChoiceKeepsWaiting(resolved.var_, judgment, env)) continue;
         try waiting_rows.append(self.gpa, row);
         awaits = true;
     }
     return awaits;
+}
+
+/// `exhaustivenessAwaitsMethodChoice` for the module's final pass, whose only
+/// pending choices are the methods open rows hold. Only such a method's result
+/// is its choice: the record or tag union it is called on, which its other
+/// arguments may share, is what the patterns and the values say it is.
+fn exhaustivenessAwaitsHeldMethod(
+    self: *Self,
+    result: exhaustive.CheckResult,
+    awaiting_payloads: []const Var,
+    waiting_rows: *std.ArrayListUnmanaged(Var),
+) Allocator.Error!bool {
+    const payloads: []const Var = if (result.is_exhaustive) &.{} else awaiting_payloads;
+    if (payloads.len == 0 and result.ext_vars_to_close.len == 0) return false;
+    var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer decided.deinit(self.gpa);
+    for (self.open_row_holders.items) |holder| try self.collectHeldMethodResults(holder, &decided);
+    if (decided.count() == 0) return false;
+    var awaits = for (payloads) |payload| {
+        if (decided.contains(self.types.resolveVar(payload).var_)) break true;
+    } else false;
+    for (result.ext_vars_to_close) |row| {
+        if (!decided.contains(self.types.resolveVar(row).var_)) continue;
+        try waiting_rows.append(self.gpa, row);
+        awaits = true;
+    }
+    return awaits;
+}
+
+/// Add to `reached` every variable reached from the results
+/// `appendHeldMethodResults` finds for `holder`.
+fn collectHeldMethodResults(self: *Self, holder: Var, reached: *collections.DenseMapUnmanaged(Var, void)) Allocator.Error!void {
+    var results: std.ArrayListUnmanaged(Var) = .empty;
+    defer results.deinit(self.gpa);
+    try self.appendHeldMethodResults(holder, &results);
+    try self.collectReachedVars(results.items, reached);
+}
+
+/// Append the result of each method the open row `holder` still holds, unless
+/// a scheme quantified the row: its uses then make the choice.
+fn appendHeldMethodResults(self: *Self, holder: Var, results: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    const resolved = self.types.resolveVar(holder);
+    if (resolved.desc.rank == .generalized) return;
+    const flex = switch (resolved.desc.content) {
+        .flex => |flex| flex,
+        .rigid, .alias, .structure, .err, .field_presence => return,
+    };
+    for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
+        if (constraint.receiver != .open_row_value) continue;
+        const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse continue;
+        try results.append(self.gpa, func.ret);
+    }
+}
+
+/// Give the row variable `row`, which this boundary would quantify, to the
+/// outermost enclosing scope that owns a pending method choice whose signature
+/// reaches it. That scope makes the choice once for every use of this
+/// boundary's definitions, so the row is not theirs to quantify or close.
+fn leaveRowToEnclosingChoice(self: *Self, row: Var, env: *Env) Allocator.Error!void {
+    if (!env.var_pool.generalizesInnermostScope()) return;
+    var owner = env.rank();
+    var signature: std.ArrayListUnmanaged(Var) = .empty;
+    defer signature.deinit(self.gpa);
+    for (try self.pendingMethodReceivers()) |receiver| {
+        signature.clearRetainingCapacity();
+        try self.appendReceiverConstraintSignatures(receiver, &signature);
+        owner = try self.outermostOwnerOfRow(row, receiver, signature.items, owner);
+    }
+    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
+        signature.clearRetainingCapacity();
+        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature.append(self.gpa, constraint.fn_var);
+        owner = try self.outermostOwnerOfRow(row, deferred.var_, signature.items, owner);
+    }
+    for (self.open_row_holders.items) |holder| {
+        signature.clearRetainingCapacity();
+        try self.appendHeldMethodResults(holder, &signature);
+        owner = try self.outermostOwnerOfRow(row, holder, signature.items, owner);
+    }
+    try self.pinVarAtRank(row, owner, env);
+}
+
+/// The rank of `receiver` when it is outside `owner` and the types `signature`
+/// of its pending method choices reach `row`, and `owner` otherwise.
+fn outermostOwnerOfRow(self: *Self, row: Var, receiver: Var, signature: []const Var, owner: Rank) Allocator.Error!Rank {
+    const rank = self.types.resolveVar(receiver).desc.rank;
+    if (signature.len == 0 or @backingInt(rank) >= @backingInt(owner)) return owner;
+    var reached: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer reached.deinit(self.gpa);
+    try self.collectReachedVars(signature, &reached);
+    return if (reached.contains(self.types.resolveVar(row).var_)) rank else owner;
 }
 
 /// Whether a judgment waits for the pending method choice that decides
@@ -46217,7 +46316,7 @@ fn methodChoiceKeepsWaiting(self: *Self, decided: Var, judgment: ExhaustivenessJ
         .at_site => true,
         .boundary => !env.var_pool.generalizesInnermostScope() or
             @backingInt(self.types.resolveVar(decided).desc.rank) < @backingInt(env.rank()),
-        .settled, .module_end => false,
+        .settled, .module_end => unreachable, // only a site's own check and a boundary ask
     };
 }
 
@@ -46359,7 +46458,8 @@ fn postponeExhaustiveness(self: *Self, site: PostponedExhaustiveness.Site, env: 
 /// at its rank or deeper before it generalizes, after its pending method
 /// choices are made; a site whose rows a still-pending choice decides at an
 /// enclosing rank stays for that rank's boundary. The module's final pass
-/// judges every site that remains. Returns whether it judged any site: a
+/// judges every site that remains, except one waiting for a method an open row
+/// holds. Returns whether it judged any site: a
 /// judgment closes the rows its patterns cover, which hands the relations
 /// those rows held to the values they are about.
 fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!bool {
@@ -46385,7 +46485,6 @@ fn judgePostponedExhaustiveness(self: *Self, judgment: ExhaustivenessJudgment, e
             .covered, .uncovered => _ = self.postponed_exhaustiveness.orderedRemove(index),
         }
     }
-    if (judgment == .module_end) std.debug.assert(self.postponed_exhaustiveness.items.len == 0);
     return judged_any;
 }
 
@@ -52885,7 +52984,8 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // Every method choice a defaulted type decides has been made, so the
     // matches and destructures that waited for one are judged against the
     // settled types, and the rows they close are closed before any method on
-    // a plain tag union is decided below.
+    // a plain tag union is decided below. One that waits for a method an open
+    // row holds is judged after those.
     _ = try self.judgePostponedExhaustiveness(.module_end, env);
 
     // Every definition has reached its boundary, so the methods called on the
@@ -52899,6 +52999,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
         try self.checkStaticDispatchConstraints(env, true);
         try self.checkAllConstraints(env);
     }
+    try self.settleHeldMethodResults(env);
 
     if (scope == .module) {
         try self.recordInspectOverrideInstances(env);
@@ -57821,7 +57922,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
     }
-    try self.judgePostponedExhaustivenessAtBoundary(env);
+    try self.judgePostponedExhaustivenessAtBoundary(roots, env);
     try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
 
     // A codec validated there, or a dispatch a default grounded, can select a
@@ -57829,7 +57930,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // and copies the literal into this boundary's pool.
     while (try self.boundaryHasLiteralCandidate(env, defaulted)) {
         defaulted = try self.defaultBoundaryPoolLiterals(roots, env, defaulted);
-        try self.judgePostponedExhaustivenessAtBoundary(env);
+        try self.judgePostponedExhaustivenessAtBoundary(roots, env);
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
     }
 }
@@ -57873,7 +57974,16 @@ fn defaultBoundaryPoolLiterals(
 /// decides what that work queued: a requirement it leaves on a variable this
 /// boundary quantifies then generalizes with the scheme, rather than being
 /// decided after it, against a scheme that no longer owns that variable.
-fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+///
+/// The one choice made first is a method an open row holds that no use of
+/// this boundary's definitions can supply: this boundary decides it, so its
+/// result is not for the patterns that test it to decide.
+fn judgePostponedExhaustivenessAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) std.mem.Allocator.Error!void {
+    const owns_site = for (self.postponed_exhaustiveness.items) |postponed| {
+        if (@backingInt(postponed.rank) >= @backingInt(env.rank())) break true;
+    } else false;
+    if (!owns_site) return;
+    try self.decideUnreachedOpenRowsAtBoundary(roots, env, .open_results);
     if (!try self.judgePostponedExhaustiveness(.boundary, env)) return;
     try self.checkStaticDispatchConstraints(env, false);
     try self.checkAllConstraints(env);
@@ -57905,7 +58015,7 @@ fn quiesceSchemeRequirementsAtBoundary(
             try self.checkAllConstraints(env);
         }
         try self.decidePlainMethodsAtBoundary(env);
-        try self.decideUnreachedOpenRowsAtBoundary(roots, env);
+        try self.decideUnreachedOpenRowsAtBoundary(roots, env, .all);
         try self.checkGroundedSchemeRequirementsAtBoundary(env);
         try self.captureSchemeDispatchRequirements(roots, env, boundary_codecs);
         if (boundary_codecs.items.len == 0) break;
@@ -69259,11 +69369,108 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env) Allocator.Error!void {
     }
 }
 
+/// Decide, once every definition has reached its boundary, the methods open
+/// rows hold whose results are still open, and judge the matches and
+/// destructures that waited for one. No use supplies such a row's value a type
+/// any more, so the value is the plain record or tag union it has become, and
+/// its method decides the result: nothing else may close a row the result
+/// ends in first, neither the patterns that test it (design.md "Exhaustiveness
+/// Waits For Pending Method Choices") nor the end of the module, which closes
+/// the rows of its values. A method whose result is known, as every `==` is,
+/// decides no other type, and waits for `decideOpenRowsAtModuleEnd`.
+///
+/// This ends because each round decides a held method, or judges a site that
+/// waited for one another site's judgment released, and no row holds a decided
+/// method again.
+fn settleHeldMethodResults(self: *Self, env: *Env) Allocator.Error!void {
+    while (true) {
+        const decided = try self.decideOpenRowsWithOpenResults(env);
+        if (!decided and self.postponed_exhaustiveness.items.len == 0) return;
+        try self.checkStaticDispatchConstraints(env, true);
+        try self.checkAllConstraints(env);
+        if (!try self.judgePostponedExhaustiveness(.module_end, env)) continue;
+        try self.checkStaticDispatchConstraints(env, true);
+        try self.checkAllConstraints(env);
+    }
+}
+
+/// Decide, against the plain type, each open row no scheme quantified that
+/// holds a method whose result reaches an open variable, except one that waits
+/// for another (`deferRowsHeldMethodsDecide`). Returns whether it decided any.
+fn decideOpenRowsWithOpenResults(self: *Self, env: *Env) Allocator.Error!bool {
+    var rows = collections.DenseMap(Var, void).init(self.gpa);
+    defer rows.deinit();
+    for (self.open_row_holders.items) |holder| {
+        if (try self.holdsMethodWithOpenResult(holder)) try rows.put(self.types.resolveVar(holder).var_, {});
+    }
+    _ = try self.deferRowsHeldMethodsDecide(&rows);
+    var decided = false;
+    for (self.open_row_holders.items) |holder| {
+        const row = self.types.resolveVar(holder).var_;
+        if (rows.remove(row) and try self.decideOpenRowAsPlain(row, env)) decided = true;
+    }
+    return decided;
+}
+
+/// Whether the open row `holder` holds a method whose result reaches an open
+/// variable, which deciding the row decides.
+fn holdsMethodWithOpenResult(self: *Self, holder: Var) Allocator.Error!bool {
+    var results: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer results.deinit(self.gpa);
+    try self.collectHeldMethodResults(holder, &results);
+    var reached = results.keyIterator();
+    while (reached.next()) |var_| {
+        if (self.types.resolveVar(var_.*).desc.content == .flex) return true;
+    }
+    return false;
+}
+
+/// Remove from `rows`, open rows about to be decided against the plain type,
+/// each one the result of a method another of them holds reaches: that method
+/// says what the row's value is, which may be a nominal type, as `x` is a
+/// `Bool` in `x = a.is_eq(a)` before `x == True` is decided. Rows that all
+/// reach each other say nothing about which comes first, and stay. Returns
+/// whether it removed any.
+fn deferRowsHeldMethodsDecide(self: *Self, rows: *collections.DenseMap(Var, void)) Allocator.Error!bool {
+    if (rows.count() < 2) return false;
+    var awaiting: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer awaiting.deinit(self.gpa);
+    var results: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer results.deinit(self.gpa);
+    var holders = rows.keyIterator();
+    while (holders.next()) |holder| {
+        results.clearRetainingCapacity();
+        try self.collectHeldMethodResults(holder.*, &results);
+        var reached = results.keyIterator();
+        while (reached.next()) |var_| {
+            if (var_.* != holder.* and rows.contains(var_.*)) try awaiting.put(self.gpa, var_.*, {});
+        }
+    }
+    if (awaiting.count() == 0 or awaiting.count() == rows.count()) return false;
+    var removed = awaiting.keyIterator();
+    while (removed.next()) |row| _ = rows.remove(row.*);
+    return true;
+}
+
 /// A row no binding reaches is still supplied by the enclosing scope if it
 /// escaped through a capture. Only the current pool's adjusted, owned rows
 /// can be bounded here (design.md "Methods On Open Rows").
-fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
-    if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return;
+fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env, which: HeldMethodRows) Allocator.Error!void {
+    while (try self.decideReadyOpenRowsAtBoundary(roots, env, which)) {}
+}
+
+/// Which open rows holding methods to decide.
+const HeldMethodRows = enum {
+    all,
+    /// Those holding a method whose result reaches an open variable.
+    open_results,
+};
+
+/// Decide the rows `decideUnreachedOpenRowsAtBoundary` owns, except each one
+/// that waits for another (`deferRowsHeldMethodsDecide`). Returns whether any
+/// waited for a row this decided.
+fn decideReadyOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env, which: HeldMethodRows) Allocator.Error!bool {
+    if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return false;
     std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
     const rank = env.rank();
     var reached = self.reach_marks.acquire();
@@ -69287,21 +69494,32 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
         if (!reached.contains(resolved.var_)) try candidates.put(resolved.var_, {});
     }
     self.open_row_holders.shrinkRetainingCapacity(write);
-    if (candidates.count() == 0) return;
+    if (candidates.count() == 0) return false;
 
     // Numeric ranks alone do not identify a pool. Another definition can
     // be suspended at the same rank; decide only members of this boundary.
     try self.generalizer.adjustEscapes(&env.var_pool);
+    var owned = collections.DenseMap(Var, void).init(self.gpa);
+    defer owned.deinit();
+    for (env.var_pool.getVarsForRank(rank)) |pool_var| {
+        const row = self.types.resolveVarWord(pool_var);
+        if (row.word.rank != rank or !candidates.contains(row.var_)) continue;
+        try self.leaveRowToEnclosingChoice(row.var_, env);
+        if (self.types.resolveVar(row.var_).desc.rank != rank) continue;
+        if (which == .all or try self.holdsMethodWithOpenResult(row.var_)) try owned.put(row.var_, {});
+    }
+    const waiting = try self.deferRowsHeldMethodsDecide(&owned);
     var decided = false;
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const row = self.types.resolveVarWord(pool_var);
-        if (row.word.rank != rank or !candidates.remove(row.var_)) continue;
+        if (!owned.remove(row.var_)) continue;
         if (try self.decideOpenRowAsPlain(row.var_, env)) decided = true;
     }
     if (decided) {
         try self.checkStaticDispatchConstraints(env, false);
         try self.checkAllConstraints(env);
     }
+    return waiting and decided;
 }
 
 /// Decide the requirements the flex row `row` holds against the plain record

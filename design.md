@@ -17201,8 +17201,11 @@ everything that shares it, so a row that a pending method choice decides is
 not the patterns' to close: the method's signature decides it. A method
 choice is pending while its receiver's type is still unknown (the receiver
 is a flex variable carrying the constraint, such as the result of
-`"12".to_utf8()` before the literal `"12"` is defaulted) and while a
-deferred constraint has not yet related the method's signature. With `str`
+`"12".to_utf8()` before the literal `"12"` is defaulted), while an open row
+holds the method (Methods On Open Rows), and while a
+deferred constraint has not yet related the method's signature. A method an
+open row holds decides only its result: the value it is called on, which its
+other arguments may share, is what the patterns and the values say it is. With `str`
 a top-level string literal, `Ok(ids) = str.split_on(",").map_try(U64.from_str)`
 learns that `map_try` returns a `Try` only when the module's final literal
 defaulting decides `str` is a `Str`; closing the pattern's row to `[Ok(_)]`
@@ -17239,7 +17242,15 @@ first point that owns it (`Check.judgePostponedExhaustiveness`):
   quantifies it, the site is judged now: the choice stays pending into the
   scheme as a `where` requirement, so a row closes to the patterns' row, as
   it does for `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the
-  requirement reaches is not free.
+  requirement reaches is not free. The boundary first decides each method an
+  open row holds that none of its definitions' uses can supply, when the
+  method's result is still open: that choice does not stay pending, so in
+  `|_| { a = B match a.is_eq(a) { True => ... False => ... } }` the match is
+  judged against `Bool`. A row this boundary would quantify that a choice at
+  an enclosing rank decides is given that rank instead
+  (`Check.leaveRowToEnclosingChoice`): the enclosing scope makes the choice
+  once for every use, so no use has a row of its own to close, and neither
+  the patterns nor a plain-type decision of the boundary closes it.
   The judgment runs once the boundary's literal defaulting has made its last
   method choice, and before the boundary decides what its own work queued
   (`quiesceSchemeRequirementsAtBoundary`). Closing a row hands each
@@ -17254,8 +17265,13 @@ first point that owns it (`Check.judgePostponedExhaustiveness`):
   reach it, and reports as an `==` on a type that never resolved (issue
   14280).
 - The module's final pass, once literal defaulting and every method choice
-  the module makes are done and before plain-type method decisions, judges
-  every site that remains.
+  it leads to are done and before plain-type method decisions, judges
+  every site that remains, except one that waits for a method an open row
+  still holds. After the plain-type decisions it decides every such row whose
+  method's result is still open, against the plain type, and judges the sites
+  that waited (`Check.settleHeldMethodResults`). With `a = B` at the top
+  level, `match a.is_eq(a) { True => ... False => ... }` is judged against
+  `Bool`.
 
 The callers of the lambdas around a postponed site still choose what those
 lambdas' signatures reach after they have been checked, so the free-payload
@@ -18508,7 +18524,10 @@ twice and never field by field at the call site of the method:
 
 A value binding's open row closes when its module finishes checking (Value
 Rows: Uses Share One Row), which decides the requirements still pending on
-it against the plain type. An open row holding requirements that no use can
+it against the plain type. When several rows are decided together, one that
+the result of a method another holds reaches is decided after it: with
+`a = B`, `x = a.is_eq(a)` makes `x` a `Bool` before `x == True` asks what type
+`x` is. An open row holding requirements that no use can
 supply a type for is decided against the plain type too: at a definition's
 generalization boundary, a row the boundary owns after rank adjustment and
 that none of its bindings reach (`is_red(Fn(|x| x + 1))` inside `check`), and
