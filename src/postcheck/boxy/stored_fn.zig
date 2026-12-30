@@ -1600,214 +1600,227 @@ const Encoder = struct {
     /// Copy the explicit recipe, remapping its module/type-table references.
     /// This never creates a worker or reads a source body.
     fn importWorker(self: *Encoder, input: *Decoder) Allocator.Error!void {
-        const kind: Tag = @fromBackingInt(@intCast(input.byte()));
-        try self.tag(kind);
-        switch (kind) {
-            .template => {
-                const module_index = input.module();
-                try self.templateRef(module_index, input.template(module_index, .generic), .generic, null);
-            },
-            .default => {
-                try self.module(input.module());
-                try self.word(input.word());
-            },
-            .template_list_int => {
-                const module_index = input.module();
-                const ref = input.listIntTemplate(module_index);
-                try self.templateRef(module_index, ref.id, .{ .list_int = ref.item }, null);
-                try self.bytes.append(self.allocator, @backingInt(ref.item));
-            },
-            .lambda => {
-                try self.siteOwner(try input.siteOwner());
-                try self.word(input.word());
-                try self.word(input.word());
-                try self.importWorker(input);
-            },
-            .adapter => {
-                try self.typeOf(input.typeOf());
-                try self.typeOf(input.typeOf());
-                try self.importWorker(input);
-            },
-            .method_entry => try self.importWorker(input),
-            .literal_thunk => {
-                try self.typeOf(input.typeOf());
-                try self.word(input.word());
-                try self.importWorker(input);
-            },
-            .root_slot, .constant_instance => {
-                try self.module(input.module());
-                try self.word(input.word());
-                try self.typeOf(input.typeOf());
-            },
-            .callable_eval_entry => {
-                try self.module(input.module());
-                try self.module(input.module());
-                try self.word(input.word());
-            },
-            .inspect_use => {
-                try self.module(input.module());
-                try self.word(input.word());
-            },
-            .structural, .crash_dictionary => {
-                try self.module(input.module());
-                try self.bytes.append(self.allocator, input.byte());
-            },
-            .structural_map => {
-                try self.module(input.module());
-                try self.name(try input.name());
-                try self.word(input.word());
-                try self.word(input.word());
-                try self.word(input.word());
-            },
-            .codec => {
-                try self.module(input.module());
-                const piece: Codec.PieceKind = @fromBackingInt(@intCast(input.byte()));
-                try self.bytes.append(self.allocator, @backingInt(piece));
-                try self.word(input.word());
-                switch (Codec.pieceOperands(piece)) {
-                    .none => {},
-                    .types => {
-                        try self.typeOf(input.typeOf());
-                        try self.typeOf(input.typeOf());
-                    },
-                    .type_and_name => {
-                        try self.typeOf(input.typeOf());
-                        try self.name(try input.name());
-                    },
-                    .type_and_word => {
-                        try self.typeOf(input.typeOf());
-                        try self.word(input.word());
-                    },
-                }
-                try self.typeSpan(try input.typeSpan());
-                try self.typeOf(input.typeOf());
-                try self.typeSpan(try input.typeSpan());
-            },
+        // A worker naming another ends with it, so each step reads one.
+        while (true) {
+            const kind: Tag = @fromBackingInt(@intCast(input.byte()));
+            try self.tag(kind);
+            switch (kind) {
+                .template => {
+                    const module_index = input.module();
+                    try self.templateRef(module_index, input.template(module_index, .generic), .generic, null);
+                },
+                .default => {
+                    try self.module(input.module());
+                    try self.word(input.word());
+                },
+                .template_list_int => {
+                    const module_index = input.module();
+                    const ref = input.listIntTemplate(module_index);
+                    try self.templateRef(module_index, ref.id, .{ .list_int = ref.item }, null);
+                    try self.bytes.append(self.allocator, @backingInt(ref.item));
+                },
+                .lambda => {
+                    try self.siteOwner(try input.siteOwner());
+                    try self.word(input.word());
+                    try self.word(input.word());
+                    continue;
+                },
+                .adapter => {
+                    try self.typeOf(input.typeOf());
+                    try self.typeOf(input.typeOf());
+                    continue;
+                },
+                .method_entry => continue,
+                .literal_thunk => {
+                    try self.typeOf(input.typeOf());
+                    try self.word(input.word());
+                    continue;
+                },
+                .root_slot, .constant_instance => {
+                    try self.module(input.module());
+                    try self.word(input.word());
+                    try self.typeOf(input.typeOf());
+                },
+                .callable_eval_entry => {
+                    try self.module(input.module());
+                    try self.module(input.module());
+                    try self.word(input.word());
+                },
+                .inspect_use => {
+                    try self.module(input.module());
+                    try self.word(input.word());
+                },
+                .structural, .crash_dictionary => {
+                    try self.module(input.module());
+                    try self.bytes.append(self.allocator, input.byte());
+                },
+                .structural_map => {
+                    try self.module(input.module());
+                    try self.name(try input.name());
+                    try self.word(input.word());
+                    try self.word(input.word());
+                    try self.word(input.word());
+                },
+                .codec => {
+                    try self.module(input.module());
+                    const piece: Codec.PieceKind = @fromBackingInt(@intCast(input.byte()));
+                    try self.bytes.append(self.allocator, @backingInt(piece));
+                    try self.word(input.word());
+                    switch (Codec.pieceOperands(piece)) {
+                        .none => {},
+                        .types => {
+                            try self.typeOf(input.typeOf());
+                            try self.typeOf(input.typeOf());
+                        },
+                        .type_and_name => {
+                            try self.typeOf(input.typeOf());
+                            try self.name(try input.name());
+                        },
+                        .type_and_word => {
+                            try self.typeOf(input.typeOf());
+                            try self.word(input.word());
+                        },
+                    }
+                    try self.typeSpan(try input.typeSpan());
+                    try self.typeOf(input.typeOf());
+                    try self.typeSpan(try input.typeSpan());
+                },
+            }
+            return;
         }
     }
 
+    /// A worker naming another ends with it, so each step writes one.
     fn worker(self: *Encoder, id: WorkerId) Allocator.Error!void {
         const program = self.program;
-        const record = program.worker(id).*;
-        switch (record.key) {
-            .template => |key| {
-                try self.tag(switch (key.binding) {
-                    .generic => .template,
-                    .list_int => .template_list_int,
-                });
-                // A finished program's procedures are compacted, so there
-                // the identity comes from the key, not the worker's procedure.
-                try self.templateRef(key.module, key.template, key.binding, if (self.proc_identities) record.identityBytes(program) else null);
-                switch (key.binding) {
-                    .generic => {},
-                    .list_int => |item| try self.bytes.append(self.allocator, @backingInt(item)),
-                }
-            },
-            .lambda => |key| {
-                try self.tag(.lambda);
-                const site = try program.lambdaSite(key.module, key.expr);
-                try self.siteOwner(site.owner);
-                try self.word(site.ordinal);
-                try self.word(@intFromBool(key.captured_scheme));
-                try self.worker(key.outer);
-            },
-            .adapter => |key| {
-                try self.tag(.adapter);
-                try self.typeOf(key.from);
-                try self.typeOf(key.to);
-                try self.worker(key.outer);
-            },
-            .default => |key| {
-                try self.tag(.default);
-                try self.module(key.module);
-                try self.word(program.defaultOrdinal(key.module, key.expr));
-            },
-            .method_entry => |target| {
-                try self.tag(.method_entry);
-                try self.worker(target);
-            },
-            .literal_thunk => |key| {
-                try self.tag(.literal_thunk);
-                try self.typeOf(key.bound);
-                try self.word(key.literal_requirement);
-                try self.worker(key.target);
-            },
-            .root_slot => |key| {
-                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
-                    invariant("a root slot thunk's root records no literal argument");
-                if (argument.site.kind == .constant_instance) {
-                    try self.constantInstance(argument.site, record.ret);
-                } else {
-                    try self.tag(.root_slot);
+        var current = id;
+        while (true) {
+            const record = program.worker(current).*;
+            switch (record.key) {
+                .template => |key| {
+                    try self.tag(switch (key.binding) {
+                        .generic => .template,
+                        .list_int => .template_list_int,
+                    });
+                    // A finished program's procedures are compacted, so there
+                    // the identity comes from the key, not the worker's procedure.
+                    try self.templateRef(key.module, key.template, key.binding, if (self.proc_identities) record.identityBytes(program) else null);
+                    switch (key.binding) {
+                        .generic => {},
+                        .list_int => |item| try self.bytes.append(self.allocator, @backingInt(item)),
+                    }
+                },
+                .lambda => |key| {
+                    try self.tag(.lambda);
+                    const site = try program.lambdaSite(key.module, key.expr);
+                    try self.siteOwner(site.owner);
+                    try self.word(site.ordinal);
+                    try self.word(@intFromBool(key.captured_scheme));
+                    current = key.outer;
+                    continue;
+                },
+                .adapter => |key| {
+                    try self.tag(.adapter);
+                    try self.typeOf(key.from);
+                    try self.typeOf(key.to);
+                    current = key.outer;
+                    continue;
+                },
+                .default => |key| {
+                    try self.tag(.default);
                     try self.module(key.module);
-                    try self.word(@backingInt(key.root));
+                    try self.word(program.defaultOrdinal(key.module, key.expr));
+                },
+                .method_entry => |target| {
+                    try self.tag(.method_entry);
+                    current = target;
+                    continue;
+                },
+                .literal_thunk => |key| {
+                    try self.tag(.literal_thunk);
+                    try self.typeOf(key.bound);
+                    try self.word(key.literal_requirement);
+                    current = key.target;
+                    continue;
+                },
+                .root_slot => |key| {
+                    const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                        invariant("a root slot thunk's root records no literal argument");
+                    if (argument.site.kind == .constant_instance) {
+                        try self.constantInstance(argument.site, record.ret);
+                    } else {
+                        try self.tag(.root_slot);
+                        try self.module(key.module);
+                        try self.word(@backingInt(key.root));
+                        try self.typeOf(record.ret);
+                    }
+                },
+                .root_restore => |key| {
+                    const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                        invariant("a root restore thunk's root records no literal argument");
+                    try self.constantInstance(argument.site, record.ret);
+                },
+                .structural => |method| {
+                    try self.tag(.structural);
+                    try self.module(self.store_module orelse record.module);
+                    try self.bytes.append(self.allocator, @backingInt(method));
+                },
+                .structural_map => |map| {
+                    try self.tag(.structural_map);
+                    try self.module(self.store_module orelse record.module);
+                    try self.name(map.name);
+                    try self.word(map.payload_index);
+                    try self.word(map.arity);
+                    try self.word(@intFromBool(map.effectful));
+                },
+                .crash_dictionary => |kind| {
+                    try self.tag(.crash_dictionary);
+                    try self.module(self.store_module orelse record.module);
+                    try self.bytes.append(self.allocator, @backingInt(kind));
+                },
+                .callable_eval_entry => |binding| {
+                    try self.tag(.callable_eval_entry);
+                    try self.module(self.store_module orelse record.module);
+                    try self.module(binding.module);
+                    try self.word(@backingInt(binding.template));
+                },
+                .inspect_use => |use| {
+                    try self.tag(.inspect_use);
+                    try self.module(use.module);
+                    try self.word(use.entry);
+                },
+                .codec => |index| {
+                    try self.tag(.codec);
+                    const piece = program.codec.pieces.items[index];
+                    const module_index, const root = if (self.store_module) |store_module|
+                        try Codec.storedPieceHome(program, self.allocator, store_module, piece)
+                    else
+                        .{ record.module, Codec.pieceFamilyRoot(program, piece) };
+                    try self.module(module_index);
+                    try self.bytes.append(self.allocator, @backingInt(piece.kind));
+                    try self.word(@backingInt(root));
+                    switch (Codec.pieceOperands(piece.kind)) {
+                        .none => {},
+                        .types => {
+                            try self.typeOf(@fromBackingInt(piece.a));
+                            try self.typeOf(@fromBackingInt(piece.b));
+                        },
+                        .type_and_name => {
+                            try self.typeOf(@fromBackingInt(piece.a));
+                            try self.name(@fromBackingInt(piece.b));
+                        },
+                        .type_and_word => {
+                            try self.typeOf(@fromBackingInt(piece.a));
+                            try self.word(piece.b);
+                        },
+                    }
+                    try self.typeSpan(record.params);
                     try self.typeOf(record.ret);
-                }
-            },
-            .root_restore => |key| {
-                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
-                    invariant("a root restore thunk's root records no literal argument");
-                try self.constantInstance(argument.site, record.ret);
-            },
-            .structural => |method| {
-                try self.tag(.structural);
-                try self.module(self.store_module orelse record.module);
-                try self.bytes.append(self.allocator, @backingInt(method));
-            },
-            .structural_map => |map| {
-                try self.tag(.structural_map);
-                try self.module(self.store_module orelse record.module);
-                try self.name(map.name);
-                try self.word(map.payload_index);
-                try self.word(map.arity);
-                try self.word(@intFromBool(map.effectful));
-            },
-            .crash_dictionary => |kind| {
-                try self.tag(.crash_dictionary);
-                try self.module(self.store_module orelse record.module);
-                try self.bytes.append(self.allocator, @backingInt(kind));
-            },
-            .callable_eval_entry => |binding| {
-                try self.tag(.callable_eval_entry);
-                try self.module(self.store_module orelse record.module);
-                try self.module(binding.module);
-                try self.word(@backingInt(binding.template));
-            },
-            .inspect_use => |use| {
-                try self.tag(.inspect_use);
-                try self.module(use.module);
-                try self.word(use.entry);
-            },
-            .codec => |index| {
-                try self.tag(.codec);
-                const piece = program.codec.pieces.items[index];
-                const module_index, const root = if (self.store_module) |store_module|
-                    try Codec.storedPieceHome(program, self.allocator, store_module, piece)
-                else
-                    .{ record.module, Codec.pieceFamilyRoot(program, piece) };
-                try self.module(module_index);
-                try self.bytes.append(self.allocator, @backingInt(piece.kind));
-                try self.word(@backingInt(root));
-                switch (Codec.pieceOperands(piece.kind)) {
-                    .none => {},
-                    .types => {
-                        try self.typeOf(@fromBackingInt(piece.a));
-                        try self.typeOf(@fromBackingInt(piece.b));
-                    },
-                    .type_and_name => {
-                        try self.typeOf(@fromBackingInt(piece.a));
-                        try self.name(@fromBackingInt(piece.b));
-                    },
-                    .type_and_word => {
-                        try self.typeOf(@fromBackingInt(piece.a));
-                        try self.word(piece.b);
-                    },
-                }
-                try self.typeSpan(record.params);
-                try self.typeOf(record.ret);
-                try self.typeSpan(record.capture_types);
-            },
-            .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
+                    try self.typeSpan(record.capture_types);
+                },
+                .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
+            }
+            return;
         }
     }
 };
@@ -2025,6 +2038,82 @@ const Decoder = struct {
     const Role = enum { value, scope, lambda_owner };
 
     fn workerAs(self: *Decoder, role: Role) Allocator.Error!WorkerId {
+        const allocator = self.program.allocator;
+        // An encoding is the workers naming another, outermost first, then
+        // the one naming none, which the others are built from.
+        var naming: std.ArrayList(Naming) = .empty;
+        defer naming.deinit(allocator);
+        var named_role = role;
+        while (try self.namingWorker()) |entry| {
+            try naming.append(allocator, entry);
+            named_role = switch (entry) {
+                .lambda => .lambda_owner,
+                .adapter, .method_entry, .literal_thunk => .scope,
+            };
+        }
+        var id = try self.baseWorker(named_role);
+        while (naming.pop()) |entry| id = try self.namingWorkerOf(entry, id);
+        return id;
+    }
+
+    /// A decoded worker that names another, without the worker it names.
+    const Naming = union(enum) {
+        lambda: struct { expr: check.CheckedBodies.ExprId, captured_scheme: bool },
+        adapter: struct { from: TypeId, to: TypeId },
+        method_entry,
+        literal_thunk: struct { bound: []const TypeId, requirement: u32 },
+    };
+
+    /// Read what the next worker holds besides the worker it names, whose
+    /// encoding follows; null, having read nothing, when it names none.
+    fn namingWorker(self: *Decoder) Allocator.Error!?Naming {
+        const program = self.program;
+        const at = self.at;
+        const tag: Tag = @fromBackingInt(@intCast(self.byte()));
+        switch (tag) {
+            .lambda => {
+                const owner = try self.siteOwner();
+                const expr = try program.lambdaAt(owner, self.word());
+                return .{ .lambda = .{ .expr = expr, .captured_scheme = self.word() != 0 } };
+            },
+            .adapter => {
+                const from = self.typeOf();
+                return .{ .adapter = .{ .from = from, .to = self.typeOf() } };
+            },
+            .method_entry => return .method_entry,
+            .literal_thunk => {
+                const bound_ty = self.typeOf();
+                const requirement = self.word();
+                const bound = switch (program.store.get(bound_ty)) {
+                    .tuple => |items| program.store.span(items),
+                    .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored literal thunk's types are not a tuple"),
+                };
+                return .{ .literal_thunk = .{ .bound = try program.arena.allocator().dupe(TypeId, bound), .requirement = requirement } };
+            },
+            .template, .template_list_int, .default, .root_slot, .constant_instance, .structural, .structural_map, .crash_dictionary, .callable_eval_entry, .inspect_use, .codec => {
+                self.at = at;
+                return null;
+            },
+        }
+    }
+
+    /// The worker `entry` is, naming worker `named`.
+    fn namingWorkerOf(self: *Decoder, entry: Naming, named: WorkerId) Allocator.Error!WorkerId {
+        const program = self.program;
+        switch (entry) {
+            .lambda => |lambda| {
+                var builder = try body.Builder.init(program, named);
+                defer builder.deinit();
+                return try builder.storedLambdaWorker(named, lambda.expr, lambda.captured_scheme);
+            },
+            .adapter => |adapter| return try program.adapterWorker(named, adapter.from, adapter.to),
+            .method_entry => return try program.methodEntryWorker(named),
+            .literal_thunk => |thunk| return try program.literalThunkWorker(named, thunk.bound, thunk.requirement),
+        }
+    }
+
+    /// Read a worker that names no other.
+    fn baseWorker(self: *Decoder, role: Role) Allocator.Error!WorkerId {
         const program = self.program;
         const tag: Tag = @fromBackingInt(@intCast(self.byte()));
         switch (tag) {
@@ -2046,33 +2135,10 @@ const Decoder = struct {
                     .lambda_owner => try program.listIntTemplateScope(module_index, ref.id, ref.item),
                 };
             },
-            .lambda => {
-                const owner = try self.siteOwner();
-                const expr = try program.lambdaAt(owner, self.word());
-                const captured_scheme = self.word() != 0;
-                const outer = try self.workerAs(.lambda_owner);
-                var builder = try body.Builder.init(program, outer);
-                defer builder.deinit();
-                return try builder.storedLambdaWorker(outer, expr, captured_scheme);
-            },
-            .adapter => {
-                const from = self.typeOf();
-                const to = self.typeOf();
-                return try program.adapterWorker(try self.workerAs(.scope), from, to);
-            },
+            .lambda, .adapter, .method_entry, .literal_thunk => invariant("a worker naming another was read as one naming none"),
             .default => {
                 const module_index = self.module();
                 return try program.defaultWorker(module_index, try program.defaultAt(module_index, self.word()));
-            },
-            .method_entry => return try program.methodEntryWorker(try self.workerAs(.scope)),
-            .literal_thunk => {
-                const bound_ty = self.typeOf();
-                const requirement = self.word();
-                const bound = switch (program.store.get(bound_ty)) {
-                    .tuple => |items| program.store.span(items),
-                    .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored literal thunk's types are not a tuple"),
-                };
-                return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
             },
             // The compile-time program read the root's slot; the root is
             // no polymorphic constant's instance, which is written as one

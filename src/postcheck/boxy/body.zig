@@ -2245,9 +2245,11 @@ pub const Builder = struct {
     /// Null for a worker without inputs, which has no table.
     pub fn scopeTableWord(self: *Builder, scope: WorkerId) Allocator.Error!?Word {
         if (self.program.inputCount(scope) == 0) return null;
+        // A reuse variant's scope and table are those of the worker it varies.
+        const wanted = self.program.reuseOriginal(scope);
         var levels: u32 = 0;
-        var current = self.worker_id;
-        while (current != scope) : (levels += 1) {
+        var current = self.program.reuseOriginal(self.worker_id);
+        while (current != wanted) : (levels += 1) {
             switch (self.program.worker(current).key) {
                 .lambda => |key| current = key.outer,
                 .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a scope's table is read outside its chain of lambdas"),
@@ -12030,7 +12032,7 @@ pub const Builder = struct {
             }
         }
         // A procedure whose calls pass its table captures none.
-        const inputs: []const Word = if (self.program.perCall(callee)) &.{} else try self.lambdaInputs(callee, try self.scopeTableWord(self.worker_id), own_words.items);
+        const inputs: []const Word = if (self.program.perCall(callee)) &.{} else try self.lambdaInputs(callee, try self.scopeTableWord(self.program.worker(callee).key.lambda.outer), own_words.items);
         // In a step slot variant, the result's closure fills the slot.
         self.slot_packing = self.reuse_kind == .slot and self.result_exprs.contains(expr_id);
         defer self.slot_packing = false;

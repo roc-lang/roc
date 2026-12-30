@@ -406,14 +406,19 @@ pub const WorkerKey = union(enum) {
     /// A function value of type `to` calling one of type `from`, which differ
     /// in the storage of record fields (design.md "Field Kinds"); both are
     /// in the variable space of the worker `outer`, whose descriptors the
-    /// value captures after the called function.
+    /// value captures after the called function. `outer` has a scope of its
+    /// own, as a lambda's does.
     adapter: struct { outer: WorkerId, from: TypeId, to: TypeId },
     /// The `??` default expression `expr` of `module`, evaluated where a
     /// construction omits its field (design.md "Defaulted Fields").
     default: struct { module: ModuleIndex, expr: ExprId },
-    /// A lambda or closure expression of the worker `outer`, whose scope
-    /// (its type variables and their descriptors) it shares through its
-    /// captures.
+    /// A lambda or closure expression in the body of the worker `outer` or of
+    /// a lambda nested in it, whose scope (its type variables and their
+    /// descriptors) it shares through its captures. `outer` is the innermost
+    /// worker around the expression that has a scope of its own
+    /// (`Program.scopeWorker`), so a lambda without one is nobody's `outer`
+    /// and a worker's chain of creators is as long as its scopes are deep,
+    /// however deep its lambdas are.
     /// `captured_scheme` is set for a local procedure's function value whose
     /// own scheme's instantiation it captures (a value compile-time
     /// evaluation stored) rather than taking per call.
@@ -1484,7 +1489,7 @@ pub const Program = struct {
     /// module, the same in every lowering, so one object's reference to
     /// another's worker names it by symbol. A template is named by its
     /// definition's name (`ImportedModuleView.templateName`), a lambda by
-    /// its outer worker and its place among its owner's nested procedure
+    /// its creator and its place among its owner's nested procedure
     /// sites, a default by its place among its module's defaults: an edit
     /// elsewhere in the module leaves each alone.
     pub fn workerIdentity(self: *Program, key: WorkerKey) Allocator.Error!LIR.ProcIdentity {
@@ -2620,7 +2625,7 @@ pub const Program = struct {
     /// depends only on the checked scheme and its creator's scope, so every
     /// unit that names the scheme's worker gives it the same hidden inputs.
     pub fn declaredScheme(self: *Program, creator_id: WorkerId, scope_id: checked.DispatchScopeId) Allocator.Error!*const DeclaredScheme {
-        const creator = self.reuseOriginal(creator_id);
+        const creator = try self.scopeWorker(self.reuseOriginal(creator_id));
         const key: DeclaredSchemeKey = .{ .creator = creator, .scope = scope_id };
         if (self.declared_schemes.get(key)) |known| return known;
         const creator_worker = self.worker(creator).*;
@@ -3197,7 +3202,7 @@ pub const Program = struct {
         own_scheme: ?DeclaredScheme,
         own_bound: ?[]const TypeId,
     ) Allocator.Error!WorkerId {
-        const outer = self.reuseOriginal(outer_creator);
+        const outer = try self.scopeWorker(self.reuseOriginal(outer_creator));
         const outer_worker = self.worker(outer).*;
         // A lambda that checking gave a dispatch scope is a link of every
         // evidence and literal chain that reaches through it, even when the
@@ -3310,6 +3315,16 @@ pub const Program = struct {
         try self.worker_ids.put(self.allocator, key, id);
         if (!imported) try self.worklist.append(self.allocator, id);
         return id;
+    }
+
+    /// The worker whose scope the body of worker `id` runs in: `id` itself,
+    /// unless it is a lambda checking gave no dispatch scope, which has
+    /// exactly the scope of its creator.
+    pub fn scopeWorker(self: *Program, id: WorkerId) Allocator.Error!WorkerId {
+        return switch (self.worker(id).key) {
+            .lambda => |lambda| if (try self.localScope(lambda.module, lambda.expr) == null) lambda.outer else id,
+            .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => id,
+        };
     }
 
     /// The worker a reuse variant (`reuseVariant`) varies, or `id` itself:
@@ -5116,7 +5131,7 @@ pub const Program = struct {
     /// The worker of an adapter function value (see `WorkerKey.adapter`) the
     /// body of `outer_creator` packs.
     pub fn adapterWorker(self: *Program, outer_creator: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
-        const outer = self.reuseOriginal(outer_creator);
+        const outer = try self.scopeWorker(self.reuseOriginal(outer_creator));
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
 

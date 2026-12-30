@@ -22616,17 +22616,24 @@ a row node is an input, so a worker whose signature has one takes a table.
 Importing and defining units derive this ABI from the worker's signature
 alone.
 
-A worker's *scope* is the descriptors of its variables, its dictionaries,
-then its literal arguments. A lambda worker's scope extends the scope of the
-worker that creates it (`WorkerKey.lambda.outer`): its variables follow its
+A worker's *scope* is the descriptors of its variables, its dictionaries, then
+its literal arguments. A lambda worker's creator (`WorkerKey.lambda.outer`) is
+the innermost worker around the lambda expression that has a scope of its own:
+a lambda checking gave a dispatch scope, or the template or default whose body
+holds them all. A lambda without a dispatch scope runs in its creator's scope
+unchanged, so the lambdas written in it have that same creator
+(`Program.scopeWorker`), and what names, stores or walks a chain of creators
+costs one step per scope, not one per lambda. The body packing a lambda holds
+that creator's table: it is its own table or one its chain of creators reaches.
+A lambda worker's scope extends its creator's: its variables follow its
 creator's, and the dictionaries and literal arguments of its own generalized
 scope, if it has one, lead its creator's. Its table does not repeat its
-creator's scope. Its inputs are its creator's table, when the creator has
-one, followed by only the inputs its own scope adds (`Tables.InputLayout`);
-every other worker's inputs are its scope. A lambda nested in a lambda thus
-refers to a chain of tables, each holding only what its own scope adds and
-the words its own body reads, so the tables of a nest of lambdas are linear
-in its depth however many variables the outermost scheme has.
+creator's scope. Its inputs are its creator's table, when the creator has one,
+followed by only the inputs its own scope adds (`Tables.InputLayout`); every
+other worker's inputs are its scope. A lambda nested in a lambda thus refers to
+a chain of tables, each holding only what its own scope adds and the words its
+own body reads, so the tables of a nest of lambdas are linear in its depth
+however many variables the outermost scheme has.
 
 A table's words are the worker's inputs, then one word per recipe its body
 reads that the inputs determine (`postcheck/boxy/tables.zig`): the descriptor
@@ -22658,20 +22665,19 @@ keyed by its worker and its input words, when a word naming it is evaluated,
 and filled once its worker's needs list exists: lowering alternates between
 lowering queued workers and filling reserved tables until neither has work.
 Evaluating a descriptor recipe substitutes, for each variable its type
-mentions, the type that variable's descriptor describes, in the override
-scope of those descriptors and its own overrides. An `inherited` word is read
-from the creator's table, and from that table's creator's in turn until a
-table holds it; a table whose worker's scope is its creator's scope unchanged
-is passed over in one step, so the read costs one step per scope that adds
-inputs, not one per lambda. Evaluation is at compile time: a body never
-follows the chain at runtime, since every word it reads is a word of its own
-table. Recipes that lead back to one another (a dictionary whose
-requirements capture it, a descriptor whose override captures that
-descriptor) are evaluated together, their callables reserved before any is
-filled. Such a group is interned by its content, so the same group is the
-same static data wherever it is evaluated and the tables keyed by its words
-are shared; since polymorphic recursion is rejected, a program has finitely
-many tables.
+mentions, the type that variable's descriptor describes, in the override scope
+of those descriptors and its own overrides. An `inherited` word is read from
+the creator's table, and from that table's creator's in turn until a table
+holds it; a table whose worker's scope is its creator's scope unchanged is
+passed over in one step, so the read costs one step per scope that adds
+inputs. Evaluation is at compile time: a body never follows the chain at
+runtime, since every word it reads is a word of its own table. Recipes that
+lead back to one another (a dictionary whose requirements capture it, a
+descriptor whose override captures that descriptor) are evaluated together,
+their callables reserved before any is filled. Such a group is interned by its
+content, so the same group is the same static data wherever it is evaluated
+and the tables keyed by its words are shared; since polymorphic recursion is
+rejected, a program has finitely many tables.
 
 An imported worker's tables are filled in the importing unit, from the needs
 list the worker's object exports (`ExportRecord.table_needs`), in which types
@@ -23371,7 +23377,7 @@ that frame instead (Frame Callables).
 
 The captures of a compiler-created callable are the captured binders' values,
 followed by its worker's type table, whose first input is the type table of
-the enclosing worker ("Type Tables"). A closure created in a generic body
+its creator ("Type Tables"). A closure created in a generic body
 thus carries the type knowledge of its creation site, and its worker takes
 no hidden argument of its own: it reads its inputs from the table it
 captured. A stored function value records its table's inputs as a capture
@@ -24012,8 +24018,8 @@ and Per-Module Output is the invariant that makes it possible:
   the module leaves alone (`Program.workerIdentity`,
   `ImportedModuleView.templateName`): a definition's template by the
   definition's name, and a top-level constant's or callable binding's entry
-  wrapper by the constant's name; a lambda by its outer worker, the template
-  or default owning its nested procedure site, and the site's place among
+  wrapper by the constant's name; a lambda by its creator ("Type Tables"), the
+  template or default owning its nested procedure site, and the site's place among
   that owner's sites; a default by its place among its module's defaults; a
   dictionary entry by its target. A template with no name of its own (a
   promoted local procedure, a hoisted constant's or literal's entry wrapper)
