@@ -247,6 +247,8 @@ const OutlinedScope = struct {
     arm: CFStmtId,
 };
 
+/// What one walk of a procedure finds out about its joins, jumps, switches and
+/// definitions, kept exact while a round threads jumps through them.
 pub const Analysis = struct {
     store: *LirStore,
     body: CFStmtId,
