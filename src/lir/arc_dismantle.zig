@@ -6995,6 +6995,9 @@ fn computeInto(
                 const whole_site_count = move_sites.items.len;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
+                // The fields that die at a read whose binding keeps them, alone
+                // or with the container. It leaves that binding their only unit.
+                var kept_death_mask: u64 = 0;
                 const taken_mask: u64 = attempt: while (true) {
                     // A plain refcounted field read that an earlier read of
                     // the same slots dominates, with no write of the
@@ -7282,7 +7285,10 @@ fn computeInto(
                                             continue;
                                         }
                                     }
-                                    const seen_bit = if (site_use != null) bit else if (call_reads != 0) call_reads else if (shell_bit != 0) shell_bit else bit;
+                                    // A call that reads none of them keeps only
+                                    // the representation read.
+                                    const seen_bit = if (site_use != null) bit else if (call_reads != 0) call_reads else shell_bit;
+                                    if (seen_bit == 0) continue;
                                     const slot = try read_kinds.getOrPut(stmt);
                                     if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                     if (site_use) |use| {
@@ -7369,6 +7375,7 @@ fn computeInto(
                     ret_must = ~@as(u64, 0);
                     saw_ret = false;
                     death_sites.clearRetainingCapacity();
+                    kept_death_mask = 0;
                     // A view holding its slots reads them itself, so its
                     // container's observations do not cover them.
                     // A projected container whose reads observe no unit has
@@ -7472,6 +7479,11 @@ fn computeInto(
                             const param_body: ?LIR.CFStmtId = if (!is_join_param and candidate.def_count == 0 and prologue_after == null) spine_start else null;
                             const join_param_bodies: ?*const JoinParamBodies = if (is_join_param) &proc_join_param_bodies[owner] else null;
                             try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, prologue_after, param_prologue_start, param_body, join_param_bodies, rc_mask, &death_sites);
+                            for (keeping_reads.items) |keeping| {
+                                const kind = read_kinds.get(keeping) orelse continue;
+                                const next = body_clone.linearNextOrNull(store.getCFStmtImmediate(keeping).*).?;
+                                kept_death_mask |= rc_mask & kind.bit & ~future_fields.observed(next);
+                            }
                         }
                         if (candidate_mask == 0 and moved_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
@@ -7667,16 +7679,7 @@ fn computeInto(
                 }
                 var moved_mask: u64 = 0;
                 for (move_sites.items) |site| moved_mask |= site.mask;
-                if (taken_mask == 0 and moved_mask == 0 and death_sites.items.len == 0) continue;
-                // A field that dies at a read whose binding keeps it leaves
-                // that binding the field's only unit.
-                var kept_death_mask: u64 = 0;
-                for (keeping_reads.items) |keeping| {
-                    const kind = read_kinds.get(keeping) orelse continue;
-                    for (death_sites.items) |site| {
-                        if (site.point.stmt == keeping and site.point.edge == .after) kept_death_mask |= site.mask & kind.bit;
-                    }
-                }
+                if (taken_mask == 0 and moved_mask == 0 and kept_death_mask == 0 and death_sites.items.len == 0) continue;
 
                 // Accepted. The committed field-place domain is the layout's
                 // refcounted slots. ARC owns the path-sensitive residual mask

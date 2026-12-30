@@ -61,6 +61,9 @@ const Use = struct {
     /// Of a tag union in `changed`, the slots of its payload that may be
     /// updated: every one of them where that is not known.
     changed_inside: u64 = 0,
+    /// The slot's value may be in what its procedure returns, and a caller may
+    /// update it there.
+    changed_after: u64 = 0,
 
     const everything = ~@as(u64, 0);
 
@@ -75,23 +78,34 @@ const Use = struct {
     }
 
     fn merged(self: Use, other: Use) Use {
-        return .{ .read = self.read | other.read, .measured = self.measured | other.measured, .taken = self.taken | other.taken, .changed = self.changed | other.changed, .changed_inside = self.changed_inside | other.changed_inside };
+        return .{ .read = self.read | other.read, .measured = self.measured | other.measured, .taken = self.taken | other.taken, .changed = self.changed | other.changed, .changed_inside = self.changed_inside | other.changed_inside, .changed_after = self.changed_after | other.changed_after };
     }
 
     fn map(self: Use, edge: *const Edge, store: *const LirStore) Use {
         switch (edge.kind) {
             .payload => |payload| {
-                if (self.changed == 0) return .{};
-                const first = payload.first orelse return .{ .changed = payload.slots, .changed_inside = everything };
-                return switch (payload.direction) {
-                    .stored => .{ .changed = payload.slots & (self.changed_inside >> first), .changed_inside = everything },
-                    .read => .{ .changed = payload.slots, .changed_inside = self.changed << first },
+                var passed: Use = .{ .changed_after = if (self.changed_after == 0) 0 else payload.slots };
+                if (self.changed == 0) return passed;
+                passed.changed = payload.slots;
+                passed.changed_inside = everything;
+                if (payload.first) |first| switch (payload.direction) {
+                    .stored => passed.changed &= self.changed_inside >> first,
+                    .read => passed.changed_inside = self.changed << first,
                 };
+                return passed;
             },
+            .returned_apart => |slots| return .{ .changed_after = if (self.changed | self.changed_after == 0) 0 else slots },
+            .lent => unreachable, // `Pass.passed` settles what the call's argument is given back in
             .same, .returned, .field_of, .stored_in, .argument => {},
         }
         const changed = if (edge.kind == .returned) 0 else edge.slots(store, self.changed);
         return .{
+            .changed_after = switch (edge.kind) {
+                .returned => self.changed | self.changed_after,
+                .argument => 0,
+                .same, .field_of, .stored_in => edge.slots(store, self.changed_after),
+                .payload, .returned_apart, .lent => unreachable, // settled above
+            },
             .read = edge.slots(store, self.read),
             .measured = edge.slots(store, self.measured),
             .taken = edge.slots(store, self.taken),
@@ -112,11 +126,18 @@ const Edge = struct {
         field_of: Range,
         /// The source is field `first..first + count` of the target.
         stored_in: Range,
-        /// The source is an argument for a parameter of another shape.
-        argument: ParamSlots,
+        /// The source is a call's argument, and the target the parameter
+        /// that takes it.
+        argument: Argument,
+        /// The target is a call's result, and the source an argument it can
+        /// be, or be read out of.
+        lent: Lent,
         /// The source is returned, and the target is a call's result, which
         /// the caller changes only after the procedure is done with it.
         returned,
+        /// As `returned`, where the slots of the two do not match. These are
+        /// the source's.
+        returned_apart: u64,
         /// One of the two is a tag union or a dynamic value, and the other its
         /// payload or a component of it. The one that holds the other reads
         /// and takes it where it is built, and is read and taken where the
@@ -124,6 +145,18 @@ const Edge = struct {
         /// the source.
         payload: Payload,
     },
+
+    const Argument = struct {
+        slots: ParamSlots,
+        /// The entry of the call's result.
+        result: collections.OptionalU32,
+    };
+
+    const Lent = struct {
+        slots: ParamSlots,
+        /// The entry of the parameter.
+        param: u32,
+    };
 
     const Payload = struct {
         slots: u64,
@@ -143,10 +176,10 @@ const Edge = struct {
     fn slots(self: *const Edge, store: *const LirStore, target_slots: u64) u64 {
         return switch (self.kind) {
             .same, .returned => target_slots,
-            .payload => unreachable, // `Use.map` settles what a payload flow passes on
+            .payload, .returned_apart, .lent => unreachable, // `Use.map` and `Pass.passed` settle what these pass on
             .field_of => |range| (target_slots & arc_read_slots.allSlots(range.count)) << @intCast(range.first),
             .stored_in => |range| (target_slots >> @intCast(range.first)) & arc_read_slots.allSlots(range.count),
-            .argument => |held| held.read(store, target_slots).?,
+            .argument => |argument| argument.slots.read(store, target_slots).?,
         };
     }
 };
@@ -241,8 +274,8 @@ const Pass = struct {
     edges: std.ArrayList(Edge) = .empty,
     /// Each local's single definition.
     defs: []u32 = &.{},
-    /// Results of the direct calls of each procedure only direct calls enter,
-    /// chained by callee, and what each such procedure returns.
+    /// Results of the direct calls of each procedure, chained by callee, and
+    /// what each procedure returns.
     results: std.ArrayList(Result) = .empty,
     first_result: []collections.OptionalU32 = &.{},
     returned: std.ArrayList(Returned) = .empty,
@@ -477,7 +510,10 @@ const Pass = struct {
                     const target = try self.entryOf(result.target);
                     if (target != null and arc_read_slots.sameSlots(self.store, result.target, returned.value)) {
                         try self.flow(target.?, source, .returned);
-                    } else try self.keep(returned.value);
+                    } else {
+                        try self.keep(returned.value);
+                        if (target) |entry| try self.flow(entry, source, .{ .returned_apart = self.slotsOf(source) });
+                    }
                 }
                 cursor = result.next.get();
             }
@@ -599,7 +635,9 @@ const Pass = struct {
                             try self.take(arg);
                             continue;
                         };
-                        try self.flow(param, entry, .{ .argument = slots.? });
+                        const result = try self.entryOf(assign.target);
+                        try self.flow(param, entry, .{ .argument = .{ .slots = slots.?, .result = if (result) |index| .some(index) else .none } });
+                        if (result) |index| try self.flow(index, entry, .{ .lent = .{ .slots = slots.?, .param = param } });
                         if (self.entries.items[entry].kind == .list) follows = true;
                     } else {
                         // An object this one links with published which slots
@@ -614,7 +652,7 @@ const Pass = struct {
                     }
                 }
                 if (follows) try self.sites.append(self.allocator, .{ .proc = proc, .stmt = stmt_id });
-                if (self.followsResult(@backingInt(assign.proc))) {
+                if (callee.body.get() != null) {
                     const first = &self.first_result[@backingInt(assign.proc)];
                     try self.results.append(self.allocator, .{ .target = assign.target, .next = first.* });
                     first.* = .some(@intCast(self.results.items.len - 1));
@@ -644,9 +682,8 @@ const Pass = struct {
                 }
             },
             .ret => |ret| {
-                if (self.followsResult(proc)) {
-                    try self.returned.append(self.allocator, .{ .proc = proc, .value = ret.value });
-                } else try self.keep(ret.value);
+                try self.returned.append(self.allocator, .{ .proc = proc, .value = ret.value });
+                if (!self.followsResult(proc)) try self.keep(ret.value);
             },
             .assign_tag => |assign| if (assign.payload) |payload| try self.followPayload(assign.target, payload, .stored, self.payloadSlot(assign.target, payload, assign.variant_index, null)),
             .dyn => |dyn_stmt| try self.noteDyn(dyn_stmt.target, store.stmtRow(dyn_stmt.data)),
@@ -722,6 +759,28 @@ const Pass = struct {
         return op == .list_len or op == .list_slack_unique or op == .list_owned_unique;
     }
 
+    /// What `edge` passes on to its source of the uses of its target.
+    fn passed(self: *const Pass, used: Use, edge: *const Edge) Use {
+        const slots, const param_use, const result_use = switch (edge.kind) {
+            .argument => |argument| .{ argument.slots, used, if (argument.result.get()) |result| self.entries.items[result].use else return used.map(edge, self.store) },
+            .lent => |lent| .{ lent.slots, self.entries.items[lent.param].use, used },
+            .same, .field_of, .stored_in, .returned, .returned_apart, .payload => return used.map(edge, self.store),
+        };
+        // What the callee returns of the argument is changed where the
+        // call's result is.
+        const given_back = slots.read(self.store, param_use.changed_after).?;
+        var argument_use: Use = if (edge.kind == .argument) used.map(edge, self.store) else .{};
+        if (given_back == 0) return argument_use;
+        if (result_use.changed != 0) {
+            argument_use.taken |= given_back;
+            argument_use.read |= given_back;
+            argument_use.changed |= given_back;
+            argument_use.changed_inside = Use.everything;
+        }
+        if (result_use.changed_after != 0) argument_use.changed_after |= given_back;
+        return argument_use;
+    }
+
     fn solve(self: *Pass) Allocator.Error!void {
         while (self.work.pop()) |entry| {
             self.entries.items[entry].queued = false;
@@ -730,7 +789,7 @@ const Pass = struct {
             while (cursor) |index| {
                 const edge = &self.edges.items[index];
                 cursor = edge.next.get();
-                try self.use(edge.source, used.map(edge, self.store));
+                try self.use(edge.source, self.passed(used, edge));
             }
         }
     }
@@ -763,7 +822,7 @@ const Pass = struct {
             if (self.index[@backingInt(arg)] == no_entry) continue;
             if (self.paramUse(callee, position).changed == 0) continue;
             for (0..params.len) |index| {
-                switch (try self.shareOf(arg, GuardedList.at(params, index), self.readBy(proc, call, position))) {
+                switch (try self.shareOf(arg, GuardedList.at(params, index), try self.readBy(proc, call, position))) {
                     .nothing => {},
                     .part => return true,
                     .whole => changes_param = true,
@@ -781,7 +840,7 @@ const Pass = struct {
             if (item.use.taken == 0 and !item.is_stored) continue;
             for (0..args.len) |position| {
                 const is_taken = position >= callee_params.len or self.paramUse(callee, position).taken != 0;
-                if (is_taken and try self.shareOf(GuardedList.at(args, position), param, self.readBy(proc, call, position)) != .nothing) break;
+                if (is_taken and try self.shareOf(GuardedList.at(args, position), param, try self.readBy(proc, call, position)) != .nothing) break;
             } else return true;
         }
         return false;
@@ -797,10 +856,10 @@ const Pass = struct {
 
     /// The slots of `call`'s argument at `position` whose value the callee
     /// reads, where the argument is a record built here.
-    fn readBy(self: *Pass, proc: LIR.LirProcSpecId, call: CFStmtId, position: usize) u64 {
+    fn readBy(self: *Pass, proc: LIR.LirProcSpecId, call: CFStmtId, position: usize) Allocator.Error!u64 {
         const arg = GuardedList.at(self.store.getLocalSpan(self.store.getCFStmtImmediate(call).assign_call.args), position);
         if (self.index[@backingInt(arg)] == no_entry) return Use.everything;
-        const build = self.definition((self.originOf(arg) orelse return Use.everything).value) orelse return Use.everything;
+        const build = self.definition((try self.originOf(arg) orelse return Use.everything).value) orelse return Use.everything;
         if (build.* != .assign_struct) return Use.everything;
         return self.takenBy(.{ .proc = @backingInt(proc), .stmt = call, .arg = arg, .position = @intCast(position) }).read;
     }
@@ -809,13 +868,11 @@ const Pass = struct {
     /// was built of. Of a record built here only the slots in `read` count: the
     /// others will hold nothing.
     fn shareOf(self: *Pass, local: LocalId, param: LocalId, read: u64) Allocator.Error!enum { nothing, part, whole } {
-        const origin = self.originOf(local) orelse return .nothing;
+        const origin = try self.originOf(local) orelse return .nothing;
         if (origin.value == param) {
             if (self.defs[@backingInt(param)] != no_def) return .nothing;
             if (origin.is_part) return .part;
-            if (read == Use.everything or self.localKind(param) != .product) return .whole;
-            const counted = try arc_read_slots.refcountedSlots(self.allocator, self.store, self.layouts, param);
-            return if (counted & ~read == 0) .whole else .part;
+            return if (try self.isAll(param, read)) .whole else .part;
         }
         const build = self.definition(origin.value) orelse return .nothing;
         if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.shareOf(payload, param, Use.everything) else .nothing;
@@ -837,6 +894,12 @@ const Pass = struct {
         return .nothing;
     }
 
+    /// Whether `slots` are every slot of `local` that can hold a unit.
+    fn isAll(self: *Pass, local: LocalId, slots: u64) Allocator.Error!bool {
+        if (slots == Use.everything or self.localKind(local) != .product) return true;
+        return try arc_read_slots.refcountedSlots(self.allocator, self.store, self.layouts, local) & ~slots == 0;
+    }
+
     const Origin = struct {
         value: LocalId,
         /// The followed local is only a part of `value`.
@@ -846,7 +909,7 @@ const Pass = struct {
     /// What `local` names, or was read out of: the first value on the way that
     /// is neither a copy of another nor read out of one. Null when a loop hands
     /// the value on to itself.
-    fn originOf(self: *const Pass, local: LocalId) ?Origin {
+    fn originOf(self: *Pass, local: LocalId) Allocator.Error!?Origin {
         var origin = Origin{ .value = local };
         var trail = Trail{ .remembered = local };
         while (self.definition(origin.value)) |stmt| {
@@ -855,7 +918,15 @@ const Pass = struct {
                 const op = stmt.assign_ref.op;
                 switch (op.kind) {
                     .field => if (self.definition(op.source)) |build| if (build.* == .assign_struct) {
-                        break :source GuardedList.at(self.store.getLocalSpan(build.assign_struct.fields), op.index);
+                        const field = GuardedList.at(self.store.getLocalSpan(build.assign_struct.fields), op.index);
+                        // The record will hold only what something reads out of it.
+                        const record = self.index[@backingInt(op.source)];
+                        if (!origin.is_part and record != no_entry and self.entries.items[record].kind == .product and self.localKind(field) == .product) {
+                            const slots = arc_read_slots.fieldSlots(self.store, self.layouts, op.source, op.index, origin.value);
+                            const kept = self.entries.items[record].use.read & slots;
+                            if (slots != 0) origin.is_part = !try self.isAll(field, kept >> @intCast(@ctz(slots)));
+                        }
+                        break :source field;
                     },
                     .tag_payload, .tag_payload_struct => {},
                     .local, .discriminant, .list_reinterpret, .nominal => return origin,

@@ -8,16 +8,23 @@
 //! `mk`'s body leaves a record built from `s.a` and `s.b`, which every later
 //! step reads as such.
 //!
-//! A builder is a straight line of statements ending in a return, made of
-//! reads of its parameters, literals, at most one operation, calls of other
-//! builders on what it was given, and records and tags each used exactly once,
-//! inside the next one built or as the result. What a call returns is such a
-//! record, so each call makes a part of the result of its own. A builder's work
-//! is therefore bounded by its result, whatever builders it calls in turn, and
-//! substituting it never makes a chain of helpers grow faster than their
-//! results do. Passing one builder's result to another would: a chain of
-//! helpers each calling the one before twice in a row, as `f(f(x))` does,
-//! doubles with every helper while its result stays the same.
+//! A builder goes one way from its entry to a return: every other arm of a
+//! branch in it only crashes. It is made of reads of its parameters, literals,
+//! at most one operation, calls of other builders on what it was given, and
+//! records and tags each used exactly once, inside the next one built or as the
+//! result. What a call returns is such a record, so each call makes a part of
+//! the result of its own. A builder's work is therefore bounded by its result,
+//! whatever builders it calls in turn, and substituting it never makes a chain
+//! of helpers grow faster than their results do. Passing one builder's result
+//! to another would: a chain of helpers each calling the one before twice in a
+//! row, as `f(f(x))` does, doubles with every helper while its result stays the
+//! same.
+//!
+//! A reader is a builder that builds nothing: its result is a part of what it
+//! was given, such as the payload of a tag, a literal, or what one other reader
+//! returned. It calls at most that one reader, so a chain of readers grows by
+//! one body with every helper, and a call of one is a read like any other: any
+//! number of statements may use what it returns.
 
 const std = @import("std");
 const base = @import("base");
@@ -59,12 +66,25 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
     for (0..proc_count) |index| try pass.rewriteProc(@fromBackingInt(@intCast(index)));
 }
 
-const Kind = enum { unknown, open, builder, other };
+const Kind = enum {
+    unknown,
+    open,
+    reader,
+    builder,
+    other,
+
+    fn substituted(self: Kind) bool {
+        return switch (self) {
+            .reader, .builder => true,
+            .unknown, .open, .other => false,
+        };
+    }
+};
 
 /// What one local of a procedure being classified holds.
 const Value = enum {
-    /// A parameter, a part of one, a literal, or an operation's result: any
-    /// number of statements may use it.
+    /// A parameter, a part of one, a literal, or an operation's or a reader's
+    /// result: any number of statements may use it.
     given,
     /// A record or tag the procedure built and has not used yet.
     built,
@@ -97,7 +117,8 @@ const Pass = struct {
     }
 
     /// Whether `root` is a builder. A builder calls only builders, whose
-    /// bodies then take the place of its calls, so it ends up calling nothing.
+    /// bodies then take the place of its calls, so it ends up calling nothing on
+    /// the way to its return.
     fn classify(self: *Pass, root: LirProcSpecId) Allocator.Error!bool {
         if (self.kinds[@backingInt(root)] == .unknown) try self.enter(root);
         while (self.open.getLastOrNull()) |proc_id| {
@@ -106,10 +127,11 @@ const Pass = struct {
                     try self.enter(callee);
                     continue;
                 },
+                .reader => .reader,
                 .builder => .builder,
                 .other => .other,
             };
-            if (kind == .builder and self.calls.items.len != 0) {
+            if (kind.substituted() and self.calls.items.len != 0) {
                 self.added.clearRetainingCapacity();
                 for (self.calls.items) |call| try self.substitute(proc_id, call);
                 try self.finishProc(proc_id);
@@ -117,7 +139,7 @@ const Pass = struct {
             self.kinds[@backingInt(proc_id)] = kind;
             _ = self.open.pop();
         }
-        return self.kinds[@backingInt(root)] == .builder;
+        return self.kinds[@backingInt(root)].substituted();
     }
 
     fn enter(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!void {
@@ -125,7 +147,7 @@ const Pass = struct {
         try self.open.append(self.allocator, proc_id);
     }
 
-    const Finding = union(enum) { builder, other, waits_for: LirProcSpecId };
+    const Finding = union(enum) { reader, builder, other, waits_for: LirProcSpecId };
 
     fn examine(self: *Pass, proc_id: LirProcSpecId) Allocator.Error!Finding {
         const store = self.store;
@@ -141,6 +163,7 @@ const Pass = struct {
             if (!try self.define(GuardedList.at(params, index), .given)) return .other;
         }
         var operations: u32 = 0;
+        var builds = false;
         var next = body;
         while (true) {
             const stmt_id = next;
@@ -178,29 +201,37 @@ const Pass = struct {
                 .assign_struct => |record| {
                     if (!try self.placeAll(record.fields)) return .other;
                     if (!try self.define(record.target, .built)) return .other;
+                    builds = true;
                     next = record.next;
                 },
                 .assign_tag => |tag| {
                     if (tag.payload) |payload| if (!try self.place(payload)) return .other;
                     if (!try self.define(tag.target, .built)) return .other;
+                    builds = true;
                     next = tag.next;
                 },
                 .assign_call => |call| {
                     if (!self.mayDependOn(proc_id, call.proc)) return .other;
-                    switch (self.kinds[@backingInt(call.proc)]) {
+                    const result: Value = switch (self.kinds[@backingInt(call.proc)]) {
                         .unknown => return .{ .waits_for = call.proc },
                         .open, .other => return .other,
-                        .builder => {},
-                    }
+                        .reader => .given,
+                        .builder => .built,
+                    };
+                    if (result == .built) builds = true;
                     if (!self.fits(call.proc, call.target, call.args)) return .other;
                     if (!self.areGiven(call.args)) return .other;
-                    if (!try self.define(call.target, .built)) return .other;
+                    if (!try self.define(call.target, result)) return .other;
                     try self.calls.append(self.allocator, stmt_id);
                     next = call.next;
                 },
                 .ret => |ret| {
                     if (!try self.place(ret.value)) return .other;
-                    return .builder;
+                    return if (builds or operations != 0 or self.calls.items.len > 1) .builder else .reader;
+                },
+                .switch_stmt => |branch| {
+                    if (self.values.get(branch.cond) != .given) return .other;
+                    next = self.onlyArm(branch) orelse return .other;
                 },
                 .init_uninitialized,
                 .assign_call_erased,
@@ -218,7 +249,6 @@ const Pass = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
-                .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
                 .str_match_set,
@@ -228,6 +258,53 @@ const Pass = struct {
                 => return .other,
             }
         }
+    }
+
+    /// The one arm of `branch` that goes on, where every other only crashes.
+    fn onlyArm(self: *const Pass, branch: @FieldType(LIR.CFStmt, "switch_stmt")) ?CFStmtId {
+        var going_on: ?CFStmtId = if (self.onlyCrashes(branch.default_branch)) null else branch.default_branch;
+        const branches = self.store.getCFSwitchBranches(branch.branches);
+        for (0..branches.len) |index| {
+            const arm = GuardedList.at(branches, index).body;
+            if (arm == going_on or self.onlyCrashes(arm)) continue;
+            if (going_on != null) return null;
+            going_on = arm;
+        }
+        return going_on;
+    }
+
+    /// Whether the code from `start` only makes a message and crashes with it.
+    fn onlyCrashes(self: *const Pass, start: CFStmtId) bool {
+        var next = start;
+        while (true) switch (self.store.getCFStmt(next)) {
+            inline .assign_ref, .assign_literal, .assign_call, .assign_low_level, .assign_list, .assign_struct, .assign_tag => |assign| {
+                if (!self.isPlain(assign.target)) return false;
+                next = assign.next;
+            },
+            .crash, .runtime_error, .comptime_exhaustiveness_failed => return true,
+            .init_uninitialized,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            => return false,
+        };
     }
 
     /// Note what `local` holds; false when a builder cannot hold it, because
@@ -303,15 +380,15 @@ const Pass = struct {
         if (proc.body.get() == null or proc.is_static_initializer) return;
         self.added.clearRetainingCapacity();
         var substituted = false;
-        // Substituting appends statements, which hold no call, after every
-        // recorded chunk.
+        // Substituting appends statements after every recorded chunk. The only
+        // calls among them make the message of a crash.
         for (store.procBodyChunks(proc_id)) |chunk| {
             for (chunk.cf_stmts.start..chunk.cf_stmts.start + chunk.cf_stmts.len) |row| {
                 const stmt_id: CFStmtId = @fromBackingInt(@intCast(row));
                 const stmt = store.getCFStmtImmediate(stmt_id);
                 if (stmt.* != .assign_call) continue;
                 const call = stmt.assign_call;
-                if (self.kinds[@backingInt(call.proc)] != .builder) continue;
+                if (!self.kinds[@backingInt(call.proc)].substituted()) continue;
                 if (!self.mayDependOn(proc_id, call.proc) or !self.fits(call.proc, call.target, call.args)) continue;
                 try self.substitute(proc_id, stmt_id);
                 substituted = true;

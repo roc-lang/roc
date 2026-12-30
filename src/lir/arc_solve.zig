@@ -349,6 +349,9 @@ pub const Solution = struct {
     /// program's, so code compiled with the same body may still call its
     /// outcome variant (`outcomeSpanForCall`).
     stability_pinned: std.bit_set.DynamicBitSetUnmanaged = .{},
+    /// Per proc, the borrowed parameters whose unit or a part of it the proc
+    /// takes wherever its caller hands it over.
+    takeable_params: []const arc_sig.ParamMask = &.{},
     /// Every statement reachable from each proc, in the structural
     /// depth-first order of `collectProcStatements`.
     proc_statements: FrozenProcRows(LIR.CFStmtId) = .{},
@@ -413,6 +416,7 @@ pub const Solution = struct {
         self.allocator.free(self.unique_conds);
         self.pinned.deinit(self.allocator);
         self.stability_pinned.deinit(self.allocator);
+        self.allocator.free(self.takeable_params);
         if (self.uniqueness_structure) |structure| structure.destroy();
     }
 
@@ -1505,6 +1509,18 @@ const Solver = struct {
     extra_enclosing_joins: std.AutoHashMapUnmanaged(u32, std.ArrayList(OptionalU32)) = .empty,
     /// The statement whose definitions `noteDefStmt` is recording.
     current_def_stmt: u32 = 0,
+
+    /// The parameters of a procedure that it borrows, but whose unit or a part
+    /// of it a consumer in it could take (`takeable`).
+    fn takeableParams(self: *const Solver, proc_index: usize) arc_sig.ParamMask {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(@fromBackingInt(@intCast(proc_index))).args);
+        var mask: arc_sig.ParamMask = 0;
+        for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+            const param = self.domain.indexOf(GuardedList.at(params, position)) orelse continue;
+            if (paramIsBorrowed(self, param) and self.takeable.isSet(param)) mask |= arc_sig.paramBit(position).?;
+        }
+        return mask;
+    }
 };
 
 fn inferenceRcEffect(solver: *const Solver, op: anytype, declared: anytype) @TypeOf(declared) {
@@ -1983,6 +1999,10 @@ pub fn solveWithOptions(
         const own_consumed_params = try allocator.dupe(arc_sig.ParamMask, solver.owned_parts);
         errdefer allocator.free(own_consumed_params);
 
+        const takeable_params = try allocator.alloc(arc_sig.ParamMask, proc_count);
+        errdefer allocator.free(takeable_params);
+        for (takeable_params, 0..) |*mask, proc_index| mask.* = solver.takeableParams(proc_index);
+
         const available_outcome_spans = try allocator.alloc(arc_sig.OutcomeSpan, proc_count);
         errdefer allocator.free(available_outcome_spans);
         const restitution_params_by_stmt = try allocator.alloc(arc_sig.ParamMask, store.cfStmtCount());
@@ -2036,6 +2056,7 @@ pub fn solveWithOptions(
             .ret_conditions = initial_ret_conditions,
             .pinned = solver.pinned,
             .stability_pinned = solver.stability_pinned,
+            .takeable_params = takeable_params,
             .capture_records = solver.capture_records,
         };
     };
@@ -2383,6 +2404,16 @@ const OutcomeFacts = union(enum) {
         };
     }
 
+    /// Whether `proc` borrows its parameter at `position`, but takes its unit
+    /// or a part of it wherever its caller hands it over.
+    fn takesBorrowed(self: OutcomeFacts, proc: LIR.LirProcSpecId, position: usize) bool {
+        const bit = arc_sig.paramBit(position) orelse return false;
+        return switch (self) {
+            .solver => |solver| solver.takeableParams(@backingInt(proc)) & bit != 0,
+            .solution => |solution| solution.takeable_params[@backingInt(proc)] & bit != 0,
+        };
+    }
+
     /// Whether the call replaces its caller's frame inside one recursive
     /// group. A solve still settling its demands does not know yet.
     fn replacesFrame(self: OutcomeFacts, proc: LIR.LirProcSpecId, call: LIR.CFStmtId) bool {
@@ -2446,12 +2477,14 @@ const OutcomeFacts = union(enum) {
 /// binding with more than one definition the entry parameters some
 /// definition may carry, since its origin differs by path. `component_source`
 /// is not a same-value relation: it names, for each refcounted field or tag
-/// payload read with one definition, the value it was read out of.
+/// payload read with one definition, the value it was read out of. Nor is
+/// `lent_params`, the entry parameters each call's owned result was lent out of.
 const OutcomeOrigins = struct {
     facts: OutcomeFacts,
     component_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
     view_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
     ambiguous: *const collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
+    lent_params: *const collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
 
     fn originOf(self: *const OutcomeOrigins, local: LIR.LocalId) LIR.LocalId {
         // Outcome solving asks which exact entry value a same-value binding
@@ -2482,6 +2515,26 @@ const OutcomeOrigins = struct {
         return false;
     }
 
+    /// The value `origin` was read out of, through any depth of fields and
+    /// payloads, that was itself read out of nothing.
+    fn outermostOf(self: *const OutcomeOrigins, origin: LIR.LocalId) LIR.LocalId {
+        var cursor = origin;
+        var steps: usize = 0;
+        while (self.component_source.get(cursor)) |source| {
+            cursor = self.originOf(source);
+            steps += 1;
+            if (steps > self.component_source.count()) solveInvariant("ARC outcome component chain contained a cycle");
+        }
+        return cursor;
+    }
+
+    /// The entry parameters, as a mask over `params`, that `local` is, was read
+    /// out of, or was lent out of.
+    fn lendingParams(self: *const OutcomeOrigins, params: anytype, local: LIR.LocalId) arc_sig.ParamMask {
+        const outermost = self.outermostOf(self.originOf(local));
+        return self.carriedParams(params, outermost) | (self.lent_params.get(outermost) orelse 0);
+    }
+
     /// The entry parameters, as a mask over `params`, whose unit an
     /// occurrence of `local` may move.
     fn carriedParams(self: *const OutcomeOrigins, params: anytype, local: LIR.LocalId) arc_sig.ParamMask {
@@ -2509,7 +2562,9 @@ const OutcomeParam = struct {
     fn consume(self: *const OutcomeParam, state: *OutcomeWalkState, local: LIR.LocalId) bool {
         const origin = self.origins.originOf(local);
         const is_param = origin == self.local;
-        const in_param = !is_param and (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin));
+        // A result the parameter lent holds a unit it retained, and the
+        // parameter then gives up the one it has.
+        const in_param = !is_param and (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin) or self.isLentOut(origin));
         switch (state.unit) {
             .present, .components_spent => if (is_param) {
                 state.unit = .spent;
@@ -2527,6 +2582,23 @@ const OutcomeParam = struct {
         if (is_param) return true;
         const carried = self.origins.ambiguous.get(origin) orelse 0;
         return (carried & self.bit) == 0;
+    }
+
+    /// Records a call that borrows `local` and takes it wherever it may. A part
+    /// of the parameter then does not come back, while the parameter itself is
+    /// still held.
+    fn lend(self: *const OutcomeParam, state: *OutcomeWalkState, local: LIR.LocalId) void {
+        if (state.unit != .present) return;
+        const origin = self.origins.originOf(local);
+        if (origin == self.local) return;
+        if (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin) or self.isLentOut(origin)) state.unit = .components_spent;
+    }
+
+    /// Whether `origin` was read out of a call's owned result that the parameter
+    /// lent, or is that result.
+    fn isLentOut(self: *const OutcomeParam, origin: LIR.LocalId) bool {
+        const lenders = self.origins.lent_params.get(self.origins.outermostOf(origin)) orelse return false;
+        return lenders & self.bit != 0;
     }
 
     /// Whether `origin` is a name for part of the parameter that a record's part
@@ -2667,6 +2739,9 @@ const OutcomeSolver = struct {
     joins: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
     view_source: collections.DenseMap(LIR.LocalId, LIR.LocalId),
     component_source: collections.DenseMap(LIR.LocalId, LIR.LocalId),
+    lent_params: collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
+    /// Each owned result of a direct call, with each argument that lent it.
+    lent_bindings: std.ArrayList(SameValueBinding) = .empty,
     ambiguous: collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
     ambiguous_bindings: std.ArrayList(SameValueBinding) = .empty,
     accum: std.AutoHashMap(u32, OutcomeAccum),
@@ -2704,6 +2779,7 @@ const OutcomeSolver = struct {
             .joins = .init(allocator),
             .view_source = .init(allocator),
             .component_source = .init(allocator),
+            .lent_params = .init(allocator),
             .ambiguous = .init(allocator),
             .accum = .init(allocator),
             .bit_accum = .init(allocator),
@@ -2723,6 +2799,8 @@ const OutcomeSolver = struct {
         self.joins.deinit();
         self.view_source.deinit();
         self.component_source.deinit();
+        self.lent_params.deinit();
+        self.lent_bindings.deinit(self.allocator);
         self.ambiguous.deinit();
         self.ambiguous_bindings.deinit(self.allocator);
         self.accum.deinit();
@@ -2899,6 +2977,20 @@ const OutcomeSolver = struct {
 
     fn rowsOf(self: *const OutcomeSolver, span: arc_sig.OutcomeSpan) []const arc_sig.Outcome {
         return self.outcomes.items[span.start..][0..span.len];
+    }
+
+    /// Note the arguments that lend `call` its result, where the caller keeps a
+    /// unit of it.
+    fn noteLentResult(self: *OutcomeSolver, facts: OutcomeFacts, call: *const @FieldType(LIR.CFStmt, "assign_call")) SolveError!void {
+        const sig = facts.sigOf(call.proc);
+        const target = @backingInt(call.target);
+        if (sig.ret_mode != .borrowed or target >= self.rc_local.len or !self.rc_local[target]) return;
+        if (facts.isLent(call.target) or facts.hasMultipleDefinitions(call.target)) return;
+        const args = self.store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if ((sig.ret_lenders & arc_sig.paramBit(position).?) == 0) continue;
+            try self.lent_bindings.append(self.allocator, .{ .target = call.target, .source = GuardedList.at(args, position) });
+        }
     }
 
     /// Note how the direct call `stmt_id` continues: at the switch that decides
@@ -3212,6 +3304,8 @@ const OutcomeSolver = struct {
         joins.clearRetainingCapacity();
         view_source.clearRetainingCapacity();
         component_source.clearRetainingCapacity();
+        self.lent_params.clearRetainingCapacity();
+        self.lent_bindings.clearRetainingCapacity();
         ambiguous.clearRetainingCapacity();
         ambiguous_bindings.clearRetainingCapacity();
         const collect: SameValueCollect = .{
@@ -3232,14 +3326,17 @@ const OutcomeSolver = struct {
                 },
                 .local, .discriminant, .list_reinterpret, .nominal => {},
             };
-            if (stmt.* == .assign_call) try self.noteContinuation(facts, proc_id, stmt_id);
+            if (stmt.* == .assign_call) {
+                try self.noteContinuation(facts, proc_id, stmt_id);
+                try self.noteLentResult(facts, &stmt.assign_call);
+            }
             if (stmt.* != .join) continue;
             const join_point = stmt.join;
             const entry = try joins.getOrPut(join_point.id);
             if (entry.found_existing) solveInvariant("ARC outcome solve saw duplicate join ids");
             entry.value_ptr.* = join_point.body;
         }
-        const origins: OutcomeOrigins = .{ .facts = facts, .component_source = component_source, .view_source = view_source, .ambiguous = ambiguous };
+        const origins: OutcomeOrigins = .{ .facts = facts, .component_source = component_source, .view_source = view_source, .ambiguous = ambiguous, .lent_params = &self.lent_params };
         // A binding with more than one definition carries every entry
         // parameter some definition's source may carry, through chains of
         // such bindings; each pass only adds bits.
@@ -3254,6 +3351,21 @@ const OutcomeSolver = struct {
                 if ((carried & ~previous) == 0) continue;
                 entry.value_ptr.* = previous | carried;
                 carried_changed = true;
+            }
+        }
+        // A result can be lent out of another call's result, so this is
+        // settled the same way.
+        var lent_changed = self.lent_bindings.items.len != 0;
+        while (lent_changed) {
+            lent_changed = false;
+            for (self.lent_bindings.items) |binding| {
+                const lenders = origins.lendingParams(params, binding.source) & initial;
+                if (lenders == 0) continue;
+                const entry = try self.lent_params.getOrPut(binding.target);
+                const previous = if (entry.found_existing) entry.value_ptr.* else 0;
+                if ((lenders & ~previous) == 0) continue;
+                entry.value_ptr.* = previous | lenders;
+                lent_changed = true;
             }
         }
 
@@ -3342,7 +3454,10 @@ const OutcomeSolver = struct {
                             const origin = origins.originOf(arg);
                             const from_param = active.reads(&walk, origin);
                             operands_from_param += @intFromBool(from_param);
-                            if (callee_sig.paramMode(position) != .owned) continue;
+                            if (callee_sig.paramMode(position) != .owned) {
+                                if (facts.takesBorrowed(assign.proc, position)) active.lend(&next_state, arg);
+                                continue;
+                            }
                             if (from_param) {
                                 // An untracked position hands nothing back.
                                 given |= arc_sig.paramBit(position) orelse 0;
@@ -5458,9 +5573,16 @@ fn demandConsumedMergedBorrows(
     }
     if (solver.own_consumed_params) try appendBranchResultSources(solver, &work, demanded);
     // What a callee's owned variant could take a unit from: the work above,
-    // and below everything whose unit a demanded binding can hold.
+    // what a procedure returns owned, and below everything whose unit a
+    // demanded binding can hold.
     var arguments = try work.clone(allocator);
     defer arguments.deinit(allocator);
+    for (0..solver.store.procSpecCount()) |proc_index| {
+        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
+        for (solver.proc_returns.of(proc_index)) |value_local| {
+            try arguments.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
+        }
+    }
     for (0..solver.demand.len) |index| {
         if (!consumesSource(solver, binding, index)) continue;
         try appendDefSources(solver, @intCast(index), &work);
@@ -6160,6 +6282,7 @@ const HandedBackParams = struct {
             // statements that definition dominates.
             for (proc_stmts) |stmt_id| {
                 const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .assign_call) try result.noteLentResult(solver, &places, &stmt.assign_call);
                 if (stmt.* != .assign_ref) continue;
                 const assign = stmt.assign_ref;
                 const source = places.get(assign.op.source) orelse continue;
@@ -6170,7 +6293,11 @@ const HandedBackParams = struct {
                         if (arc_read_slots.sameSlots(store, assign.target, assign.op.source)) try places.put(assign.target, source);
                     },
                     .field => {
-                        const first = source.product_first orelse continue;
+                        const first = source.product_first orelse {
+                            try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
+                            try places.put(assign.target, source);
+                            continue;
+                        };
                         const fields = arc_dismantle.ProductFields.of(store, layouts, assign.op.source).?;
                         const slots = arc_read_slots.fieldSlots(store, layouts, assign.op.source, assign.op.index, assign.target) << first;
                         if (slots == 0) continue;
@@ -6205,6 +6332,23 @@ const HandedBackParams = struct {
             }
         }
         return result;
+    }
+
+    /// The result of `call` holds a unit of what its lending arguments hold
+    /// wherever it is demanded, of which of their slots it does not say.
+    fn noteLentResult(self: *HandedBackParams, solver: *const Solver, places: *collections.DenseMap(LIR.LocalId, Place), call: *const @FieldType(LIR.CFStmt, "assign_call")) Allocator.Error!void {
+        const sig = solver.sigs[@backingInt(call.proc)];
+        if (sig.ret_mode != .borrowed) return;
+        const target = solver.domain.indexOf(call.target) orelse return;
+        if (solver.defs[target] == .multi or solver.join_param.isSet(target)) return;
+        const args = solver.store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if ((sig.ret_lenders & arc_sig.paramBit(position).?) == 0) continue;
+            const lender = places.get(GuardedList.at(args, position)) orelse continue;
+            try self.reads.append(solver.allocator, .{ .component = target, .container = lender.container, .slots = lender.slots });
+            // A result several arguments lend is read further under the last.
+            try places.put(call.target, .{ .container = lender.container, .slots = lender.slots, .product_first = null });
+        }
     }
 
     /// The container for the payload of `variant` in the union at `place`,
@@ -6366,7 +6510,7 @@ fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params:
     const containers = params.containers.items;
     for (containers) |*container| container.consumed = 0;
     for (params.reads.items) |read| {
-        if (solver.demand[read.component]) containers[read.container].consumed |= read.slots;
+        if (solver.demand[read.component] or solver.takeable.isSet(read.component)) containers[read.container].consumed |= read.slots;
     }
     // A payload's container follows the container of its union.
     var next = containers.len;

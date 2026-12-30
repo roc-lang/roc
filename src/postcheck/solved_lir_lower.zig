@@ -7165,12 +7165,13 @@ const Lowerer = struct {
 
     /// Where one branch of a value join whose parameter is `target` computes
     /// its value, and the statement that follows that computation; `jump` is
-    /// the branch's jump to the join. A struct result holding refcounted
-    /// fields is computed into a branch-local and written to the parameter by
-    /// an explicit `initialize_join_param`, the definition form that lets ARC
-    /// take the fields of the dying joined record instead of retaining each
-    /// one and releasing the record whole. Any other result is computed
-    /// straight into the parameter.
+    /// the branch's jump to the join. A result that can hold refcounted data is
+    /// computed into a branch-local and written to the parameter by an explicit
+    /// `initialize_join_param`, the definition form that tells ARC which value
+    /// each branch gives the parameter. That lets it take a list out of a dying
+    /// record in the branch that gives the list, and take the fields of a dying
+    /// joined record, instead of retaining each one and releasing the record
+    /// whole. Any other result is computed straight into the parameter.
     fn valueJoinBranchWrite(
         self: *Lowerer,
         where: LowerSite,
@@ -7179,7 +7180,7 @@ const Lowerer = struct {
         jump: LIR.CFStmtId,
     ) Common.LowerError!BranchWrite {
         const target_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
-        if (target_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(target_layout)) {
+        if (!self.result.layouts.layoutContainsRefcounted(target_layout)) {
             return .{ .target = target, .next = jump };
         }
         const branch_value = try self.addTemp(result_ty);
