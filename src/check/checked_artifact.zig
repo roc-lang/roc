@@ -33009,7 +33009,10 @@ pub const SealedSchemeVarWalk = if (builtin.is_test) struct {
                     const tail = tagRowTail(&self.types, tag_union.ext);
                     if (holds and !committedTagTail(&self.types, tail)) {
                         if (self.types.payload(tail) == .empty_tag_union) return true;
-                        if (std.mem.findScalar(CheckedTypeId, self.enclosing.items, tail) == null) try self.enclosing.append(allocator, tail);
+                        const known = for (self.enclosing.items) |other| {
+                            if (other == tail) break true;
+                        } else false;
+                        if (!known) try self.enclosing.append(allocator, tail);
                     }
                 },
                 .nominal => |nominal| {
