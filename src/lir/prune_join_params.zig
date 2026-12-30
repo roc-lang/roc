@@ -743,3 +743,26 @@ test "a loop carries only what a round can change" {
         try std.testing.expectEqual(if (swaps) @as(usize, 2) else 1, params.len);
     }
 }
+
+test "loop variables that only hand one value to each other become one" {
+    // The loop's `kept` goes to an inner join's `held`, and `held` back to
+    // `kept`. Where the inner join can also be given `b`, both can change.
+    for ([_]bool{ false, true }) |replaced| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const a = try program.local(program.list);
+        const b = try program.local(program.list);
+        const cond = try program.local(.u64);
+        const kept = try program.local(program.list);
+        const held = try program.local(program.list);
+        const length = try program.local(.u64);
+        const again = try program.set(kept, held, try program.jump(0));
+        const other = try program.set(held, if (replaced) b else kept, try program.jump(1));
+        const same = try program.set(held, kept, try program.jump(1));
+        const inner = try program.join(1, &.{held}, again, try program.branch(cond, same, other));
+        const body = try program.lowLevel(length, .list_len, &.{kept}, try program.branch(length, try program.ret(kept), inner));
+        const looping = try program.proc(&.{ a, b, cond }, try program.join(0, &.{kept}, body, try program.set(kept, a, try program.jump(0))), program.list);
+        try runProc(&program.store, looping, std.testing.allocator, null);
+        try std.testing.expectEqual(if (replaced) @as(usize, 4) else 0, try program.count(looping, .set_local));
+    }
+}

@@ -4515,3 +4515,84 @@ test "tag case fusion redirects a literal edge around a computed edge where the 
         try fuseBesideOpaqueEdge(.computed_counted),
     );
 }
+
+const TestProgram = @import("test_program.zig");
+
+/// What stands between a join of a tag and the match on it in `matchAfterWork`,
+/// and what its arms do.
+const WorkBeforeMatch = enum {
+    /// An operation, and one arm reads a list the other does not.
+    operation,
+    /// As `operation`, with another name for the tag that the match is on.
+    renamed,
+    /// As `operation`, inside the declaration of a join both arms jump to.
+    shared_end,
+    /// Both arms read the same list.
+    same_reads,
+    /// One arm jumps back to a join that holds the operation.
+    repeated,
+};
+
+/// `t = if cond Has(x) else None`, then an operation, then
+/// `match t { Has(h) => h, None => y }`. Returns how many matches and how many
+/// copies of the operation fusion leaves.
+fn matchAfterWork(work: WorkBeforeMatch) Allocator.Error!struct { matches: usize, operations: usize } {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const tag_layout = try program.result(program.list);
+    const x = try program.local(program.list);
+    const y = try program.local(program.list);
+    const cond = try program.local(.u64);
+    const t = try program.local(tag_layout);
+    const name = try program.local(tag_layout);
+    const held = try program.local(program.list);
+    const end = try program.local(program.list);
+    const length = try program.local(.u64);
+
+    const matched = if (work == .renamed) name else t;
+    const has = switch (work) {
+        .operation, .renamed, .repeated => try program.payload(held, matched, try program.ret(held)),
+        .shared_end => try program.payload(held, matched, try program.set(end, held, try program.jump(2))),
+        .same_reads => try program.ret(y),
+    };
+    const none = switch (work) {
+        .operation, .renamed, .same_reads => try program.ret(y),
+        .shared_end => try program.set(end, y, try program.jump(2)),
+        .repeated => try program.jump(1),
+    };
+    const match = try program.match(matched, has, none);
+    const operation = try program.lowLevel(length, .list_len, &.{y}, if (work == .renamed) try program.alias(name, t, match) else match);
+    const body = switch (work) {
+        .operation, .renamed, .same_reads => operation,
+        .shared_end => try program.join(2, &.{end}, try program.ret(end), operation),
+        .repeated => try program.join(1, &.{}, operation, try program.jump(1)),
+    };
+    const entered = try program.branch(cond, try program.tag(t, x, try program.jump(0)), try program.tag(t, null, try program.jump(0)));
+    const proc = try program.proc(&.{ x, y, cond }, try program.join(0, &.{t}, body, entered), program.list);
+    try run(&program.store, &program.layouts);
+
+    var matches: usize = 0;
+    var walk = try body_clone.ReachableStmts.initWithAllocator(&program.store, program.bodyOf(proc), std.testing.allocator);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        const stmt = program.store.getCFStmtImmediate(stmt_id);
+        matches += @intFromBool(stmt.* == .assign_ref and stmt.assign_ref.op.kind == .discriminant);
+    }
+    return .{ .matches = matches, .operations = try program.count(proc, .assign_low_level) };
+}
+
+test "tag case fusion takes a match ahead of the work in front of it where one arm frees a list" {
+    for ([_]WorkBeforeMatch{ .operation, .renamed, .shared_end }) |work| {
+        const left = try matchAfterWork(work);
+        try std.testing.expectEqual(0, left.matches);
+        try std.testing.expectEqual(2, left.operations);
+    }
+}
+
+test "tag case fusion leaves a match behind work that both arms need the same lists after, or that an arm repeats" {
+    for ([_]WorkBeforeMatch{ .same_reads, .repeated }) |work| {
+        const left = try matchAfterWork(work);
+        try std.testing.expectEqual(1, left.matches);
+        try std.testing.expectEqual(1, left.operations);
+    }
+}

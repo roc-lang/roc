@@ -86,3 +86,46 @@ pub const PlaceUses = struct {
         return false;
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+test "a later use touches a part unless it only reads another" {
+    // `items = s.inner.a`, then `uses`, where `s = { inner: { a, b }, log }`.
+    const Later = enum { other_field, other_inner_field, same_field, inner_whole, whole };
+    for (std.enums.values(Later)) |later| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const pair = try program.record(&.{ program.list, program.list });
+        const state = try program.record(&.{ pair, program.list });
+        const s = try program.local(state);
+        const inner = try program.local(pair);
+        const items = try program.local(program.list);
+        const inner_again = try program.local(pair);
+        const other = try program.local(program.list);
+        const nothing = try program.local(.u64);
+        const length = try program.lowLevel(nothing, .list_len, &.{other}, try program.ret(nothing));
+        const uses = switch (later) {
+            .other_field => try program.field(other, s, 1, length),
+            .other_inner_field => try program.field(inner_again, s, 0, try program.field(other, inner_again, 1, length)),
+            .same_field => try program.field(inner_again, s, 0, try program.field(other, inner_again, 0, length)),
+            .inner_whole => try program.field(inner_again, s, 0, try program.ret(inner_again)),
+            .whole => try program.ret(s),
+        };
+        const read = try program.field(items, inner, 0, uses);
+        const proc = try program.proc(&.{s}, try program.field(inner, s, 0, read), .u64);
+
+        var order = try UseOrder.initFromStore(std.testing.allocator, &program.store, proc);
+        defer order.deinit();
+        var place = PlaceUses{ .allocator = std.testing.allocator };
+        defer place.deinit();
+        try place.chain.append(std.testing.allocator, .{ .container = inner, .part = .field(inner, 0) });
+        try place.chain.append(std.testing.allocator, .{ .container = s, .part = .field(s, 0) });
+        const touched = switch (later) {
+            .other_field, .other_inner_field => false,
+            .same_field, .inner_whole, .whole => true,
+        };
+        try std.testing.expectEqual(touched, try place.usedAfter(&program.store, &order, @backingInt(read)));
+        // The read itself lies in front of all of them.
+        try std.testing.expectEqual(true, try place.usedFrom(&program.store, &order, @backingInt(read), inner, 0));
+    }
+}

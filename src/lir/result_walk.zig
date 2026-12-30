@@ -197,3 +197,67 @@ pub const ResultWalk = struct {
         }
     }
 };
+
+const TestProgram = @import("test_program.zig");
+
+/// What stands between a call and the match on its result in `callThenMatch`.
+const Between = enum {
+    nothing,
+    /// The result gets another name, and the match is on that.
+    alias,
+    /// Two arms that both go on to a join holding the match.
+    branch,
+    /// As `branch`, with one arm that crashes.
+    crash,
+    /// As `branch`, with one arm that returns.
+    ret,
+    /// Something else is done with the result first.
+    use,
+    /// Each arm has a match of its own.
+    two_matches,
+    /// A jump out of a join declared in front of the call.
+    outer_join,
+};
+
+/// `call(); between; match result { ... }`. Returns whether the walk from the
+/// call finds the switch, and that it is the one the match makes.
+fn callThenMatch(between: Between) Allocator.Error!bool {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const change = try program.fallible(program.list);
+    const list = try program.local(program.list);
+    const cond = try program.local(.u64);
+    const outcome = try program.local(change.result);
+    const name = try program.local(change.result);
+    const changed = try program.local(program.list);
+
+    const failed = try program.ret(list);
+    const matched = if (between == .alias) name else outcome;
+    const match = try program.match(matched, try program.payload(changed, matched, try program.ret(changed)), failed);
+    const next = switch (between) {
+        .nothing, .outer_join => match,
+        .alias => try program.alias(name, outcome, match),
+        .use => try program.payload(changed, outcome, match),
+        .branch => try program.join(0, &.{}, match, try program.branch(cond, try program.jump(0), try program.jump(0))),
+        .crash => try program.join(0, &.{}, match, try program.branch(cond, try program.jump(0), try program.add(.{ .crash = .{ .msg = .{ .literal = try program.store.insertString("no") } } }))),
+        .ret => try program.join(0, &.{}, match, try program.branch(cond, try program.jump(0), try program.ret(list))),
+        .two_matches => try program.branch(cond, match, try program.match(outcome, failed, failed)),
+    };
+    const start = if (between == .outer_join) try program.jump(0) else next;
+    const call = try program.call(outcome, change.proc, &.{ list, cond }, start);
+    _ = try program.proc(&.{ list, cond }, if (between == .outer_join) try program.join(0, &.{}, match, call) else call, program.list);
+
+    var walk = ResultWalk.init(std.testing.allocator, &program.store, null);
+    defer walk.deinit();
+    const found = try walk.find(outcome, start) orelse return false;
+    const read = program.store.getCFStmt(match).assign_ref;
+    return found.read == match and found.switch_stmt == read.next;
+}
+
+test "one match decides a call's result past other names, branches and crashes" {
+    for ([_]Between{ .nothing, .alias, .branch, .crash }) |between| try std.testing.expect(try callThenMatch(between));
+}
+
+test "no one match decides a result something else uses, or some path leaves behind" {
+    for ([_]Between{ .ret, .use, .two_matches, .outer_join }) |between| try std.testing.expect(!try callThenMatch(between));
+}

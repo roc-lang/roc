@@ -1323,3 +1323,48 @@ test "a loop's record keeps its reads behind the call that changes it" {
     const arms = try program.arms(joined);
     try program.expectField(arms[0], rest, cell, 1);
 }
+
+test "a local several statements write takes a part in front of the call only where it can hold it" {
+    const Writes = enum { same_part, failing_arm, other_part, on_the_way };
+    for (std.enums.values(Writes)) |writes| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const triple = try program.record(&.{ program.list, program.list, program.list });
+        const change = try program.fallible(triple);
+        const outer = try program.record(&.{ triple, .u64 });
+        const s = try program.local(outer);
+        const fails = try program.local(.u64);
+        const inner = try program.local(triple);
+        const outcome = try program.local(change.result);
+        const changed = try program.local(program.list);
+        const rest = try program.local(program.list);
+        // `match change(s.inner, fails) { Ok(a) => if fails { a, rest: s.inner.b } else ..., Err(_) => s.inner }`,
+        // where the second branch gives `rest` a value too, or the failing arm does.
+        var successes: [2]CFStmtId = undefined;
+        for (&successes, 0..) |*success, branch| {
+            const made = try program.local(triple);
+            const end = try program.build(made, &.{ changed, rest, rest }, try program.ret(made));
+            const part: u32 = if (writes == .other_part and branch == 1) 2 else 1;
+            success.* = try program.field(rest, inner, part, end);
+            if (writes == .on_the_way and branch == 1) {
+                const length = try program.local(.u64);
+                success.* = try program.alias(rest, changed, try program.lowLevel(length, .list_len, &.{rest}, success.*));
+            }
+        }
+        var failed = try program.ret(inner);
+        if (writes == .failing_arm) {
+            const length = try program.local(.u64);
+            const empty = try program.lowLevel(length, .list_len, &.{rest}, failed);
+            failed = try program.add(.{ .assign_list = .{ .target = rest, .elems = .empty(), .next = empty } });
+        }
+        const succeeded = try program.payload(changed, outcome, try program.branch(fails, successes[0], successes[1]));
+        const body = try program.field(inner, s, 0, try program.call(outcome, change.proc, &.{ inner, fails }, try program.match(outcome, succeeded, failed)));
+        const caller = try program.proc(&.{ s, fails }, body, triple);
+        try UnreadStores.runTest(&program, &.{caller});
+        const start = program.bodyOf(caller);
+        switch (writes) {
+            .same_part, .failing_arm => try program.expectField(start, rest, inner, 1),
+            .other_part, .on_the_way => try std.testing.expectError(error.TestUnexpectedResult, program.definitionFrom(start, rest)),
+        }
+    }
+}
