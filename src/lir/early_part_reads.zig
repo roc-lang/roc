@@ -109,6 +109,9 @@ const Region = struct {
     work: std.ArrayList(u32) = .empty,
     arms: std.ArrayList(Arm) = .empty,
     reads: std.ArrayList(PartRead) = .empty,
+    /// Reads that only name the record, what holds it, or a part of it the
+    /// callee can consume.
+    names: std.ArrayList(PartRead) = .empty,
 
     fn deinit(self: *Region, allocator: Allocator) void {
         self.members.deinit();
@@ -116,6 +119,7 @@ const Region = struct {
         self.work.deinit(allocator);
         self.arms.deinit(allocator);
         self.reads.deinit(allocator);
+        self.names.deinit(allocator);
     }
 };
 
@@ -278,7 +282,7 @@ const Pass = struct {
         return self.takesFrom(record, self.firstSlot(record, local), local);
     }
 
-    const Use = enum { nothing, part, record };
+    const Use = enum { nothing, name, part, record };
 
     /// What `stmt` needs of the record.
     fn useAt(self: *Pass, record: Record, stmt: *const LIR.CFStmt) Allocator.Error!Use {
@@ -300,12 +304,12 @@ const Pass = struct {
             const follows = (try self.placeOf(assign.target)).root == record.place.root;
             switch (self.relate(record, source, field)) {
                 .apart => return if (record.holds_root and !self.countsValue(assign.target) and self.readDefining(assign.target) != null) .part else .nothing,
-                .around => return if (follows) .nothing else .record,
+                .around => return if (follows) .name else .record,
                 .within => {
                     if (self.readDefining(assign.target) == null) return .record;
                     const base = if (field) |index| ProductFields.of(self.store, self.layouts, assign.op.source).?.slotBase(index) else 0;
                     if (!self.takesFrom(record, self.firstSlot(record, assign.op.source) + base, assign.target)) return .part;
-                    return if (follows and ProductFields.of(self.store, self.layouts, assign.target) != null) .nothing else .record;
+                    return if (follows and ProductFields.of(self.store, self.layouts, assign.target) != null) .name else .record;
                 },
             }
         }
@@ -362,7 +366,14 @@ const Pass = struct {
         for (region.reads.items) |read| {
             if (!region.arms.items[read.arm].needs_record) try moved.move(@fromBackingInt(read.stmt));
         }
-        if (moved.before.items.len == 0) return false;
+        // A name nothing reads from is still a read of the record.
+        var index = region.names.items.len;
+        while (index != 0) {
+            index -= 1;
+            const name = region.names.items[index];
+            if (!region.arms.items[name.arm].needs_record) try moved.dropUnread(store.getCFStmtImmediate(@fromBackingInt(name.stmt)).assign_ref.target);
+        }
+        if (moved.next.count() == 0) return false;
         try moved.commit(call.call);
         return true;
     }
@@ -413,6 +424,7 @@ const Pass = struct {
             if ((try region.arm.getOrPut(id)).found_existing) continue;
             switch (try self.useAt(record, self.store.getCFStmtImmediate(id))) {
                 .nothing => {},
+                .name => try region.names.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .part => try region.reads.append(self.allocator, .{ .arm = arm, .stmt = stmt_id }),
                 .record => region.arms.items[arm].needs_record = true,
             }
@@ -496,14 +508,22 @@ const Moved = struct {
         }
         try self.read(assign.target, source, assign.op.index);
         try self.next.put(stmt_id, assign.next);
-        // A read nothing else reads from goes with the last read of it.
-        var unread = assign.op.source;
+        try self.dropUnread(assign.op.source);
+    }
+
+    /// Delete the read defining `local`, and those it was read out of, where
+    /// nothing reads them any more.
+    fn dropUnread(self: *Moved, local: LocalId) Allocator.Error!void {
+        const pass = self.pass;
+        var unread = local;
         while (unread != self.record.local) {
-            const definition = pass.readDefining(unread) orelse break;
+            const definition = pass.readDefining(unread) orelse return;
+            const definition_stmt: CFStmtId = @fromBackingInt(pass.order.topology.defs_of.row(unread)[0]);
+            if (self.next.contains(definition_stmt)) return;
             for (pass.order.topology.reads_of.row(unread)) |reader| {
                 if (!self.next.contains(@fromBackingInt(reader))) return;
             }
-            try self.next.put(@fromBackingInt(pass.order.topology.defs_of.row(unread)[0]), definition.next);
+            try self.next.put(definition_stmt, definition.next);
             unread = definition.op.source;
         }
     }
