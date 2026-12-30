@@ -473,3 +473,98 @@ test "polymorphic constant instances read no instance that reads them back" {
         }
     }
 }
+
+test "a constant reads what the procedure aliases it calls through read" {
+    const allocator = std.testing.allocator;
+    var parsed = try Inspected.parseProgram(allocator, .module,
+        \\module [by_name, by_name_generic, by_name_literal, by_dispatch, by_dispatch_generic, by_dispatch_literal, by_dispatch_chain]
+        \\base : U64
+        \\base = List.len([1.U8, 2, 3]) * 2
+        \\Odd := [O(U64)].{
+        \\    from_numeral : Numeral -> Try(Odd, [InvalidNumeral(Str)])
+        \\    from_numeral = |_| Ok(O(base * 2))
+        \\}
+        \\add : U64 -> U64
+        \\add = |n| n + base
+        \\add_alias = add
+        \\second : a, U64 -> U64
+        \\second = |_, n| n + base
+        \\second_alias = second
+        \\literal : {} -> n where [n.from_numeral : Numeral -> Try(n, [InvalidNumeral(Str)])]
+        \\literal = |{}| 77
+        \\odd : {} -> Odd
+        \\odd = literal
+        \\Cell := [C(U64)].{
+        \\    get : Cell -> U64
+        \\    get = get_with
+        \\    get_with : Cell -> U64
+        \\    get_with = |C(n)| n + base
+        \\    pick : Cell, a -> U64
+        \\    pick = pick_with
+        \\    pick_with : Cell, a -> U64
+        \\    pick_with = |C(n), _| n + base
+        \\    odd : Cell -> Odd
+        \\    odd = odd_with
+        \\    odd_with : Cell -> n where [n.from_numeral : Numeral -> Try(n, [InvalidNumeral(Str)])]
+        \\    odd_with = |_| 77
+        \\    chain : Cell -> Odd
+        \\    chain = chain_middle
+        \\    chain_middle = odd_with
+        \\}
+        \\by_name : U64
+        \\by_name = add_alias(1)
+        \\by_name_generic : U64
+        \\by_name_generic = second_alias("a", 1)
+        \\by_name_literal : Odd
+        \\by_name_literal = odd({})
+        \\by_dispatch : U64
+        \\by_dispatch = Cell.C(1).get()
+        \\by_dispatch_generic : U64
+        \\by_dispatch_generic = Cell.C(1).pick("a")
+        \\by_dispatch_literal : Odd
+        \\by_dispatch_literal = Cell.C(1).odd()
+        \\by_dispatch_chain : Odd
+        \\by_dispatch_chain = Cell.C(1).chain()
+    , &.{}, .{ .io = std.testing.io, .roots = .published_only, .evaluation_phase = .post_frontend });
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.checker.problems.problems.items.len);
+    const module = &parsed.checked_artifact;
+    // The roots an evaluation completes, as finalization lists them.
+    var roots = std.ArrayList(Root).empty;
+    defer roots.deinit(allocator);
+    for (module.root_requests.compile_time_schedule.items()) |order| {
+        const request = module.root_requests.requests.items()[order];
+        const root = request.compile_time_root.get().?;
+        if (!module.compile_time_roots.root(root).needsEvaluation(.boxy)) continue;
+        try roots.append(allocator, .{ .module = 0, .root = root, .request = request });
+    }
+    const rootNamed = struct {
+        fn get(program: *const eval.Inspected.ParsedResources, listed: []const Root, name: []const u8) error{TestExpectedEqual}!u32 {
+            const def = program.can.explicitRootDefByName(name) orelse return error.TestExpectedEqual;
+            for (listed, 0..) |root, ordinal| if (root.request.source == .def and root.request.source.def == def) return @intCast(ordinal);
+            return error.TestExpectedEqual;
+        }
+    }.get;
+    const modules = [_]*const checked.CheckedModuleArtifact{ module, &parsed.import_artifacts[0] };
+    var graph = try graph_mod.build(allocator, &modules, roots.items);
+    defer graph.deinit(allocator);
+    const base_root = try rootNamed(&parsed, roots.items, "base");
+    // Each constant is ordered after `base`, which its evaluation reads.
+    for ([_][]const u8{ "by_name", "by_name_generic", "by_name_literal", "by_dispatch", "by_dispatch_generic", "by_dispatch_literal", "by_dispatch_chain" }) |name| {
+        const reached = try allocator.alloc(bool, roots.items.len);
+        defer allocator.free(reached);
+        @memset(reached, false);
+        var work = std.ArrayList(u32).empty;
+        defer work.deinit(allocator);
+        try work.append(allocator, try rootNamed(&parsed, roots.items, name));
+        while (work.pop()) |ordinal| for (graph.deps[ordinal]) |read| {
+            if (reached[read.producer]) continue;
+            reached[read.producer] = true;
+            try work.append(allocator, read.producer);
+        };
+        if (!reached[base_root]) {
+            std.log.err("constant '{s}' is not ordered after the constant it reads", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}

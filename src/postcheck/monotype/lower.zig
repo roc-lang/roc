@@ -60668,6 +60668,17 @@ const BodyContext = struct {
         return target_ctx;
     }
 
+    /// `substitutedMethodTargetContext` for a target whose scheme is `schema`,
+    /// at the substitution `alias_edge` composed for it when the target was
+    /// reached through an alias.
+    fn methodTargetContextAtEdge(self: *BodyContext, lookup: MethodLookup, schema: SchemeRequirements, alias_edge: ?EdgeEvidence) Allocator.Error!BodyContext {
+        const edge = alias_edge orelse return try self.substitutedMethodTargetContext(lookup);
+        var target_ctx = try self.methodTargetContext(lookup);
+        errdefer target_ctx.deinit();
+        try target_ctx.seedSubstitution(schema, edge.subst);
+        return target_ctx;
+    }
+
     /// A target substitution recorded by this body, as live cells of this
     /// context.
     fn targetSubstitutionNodes(self: *BodyContext, substitution: CheckedTargetSubstitution) Allocator.Error!SpecSubstitution {
@@ -61758,12 +61769,7 @@ const BodyContext = struct {
             .procedure => |procedure| blk: {
                 const template = lookup.view.templates.get(procedure.template.template);
                 const schema = templateSchemaIn(lookup.view, &template);
-                var target_ctx = if (alias_edge) |edge| ctx: {
-                    var ctx = try self.methodTargetContext(lookup);
-                    errdefer ctx.deinit();
-                    try ctx.seedSubstitution(schema, edge.subst);
-                    break :ctx ctx;
-                } else try self.substitutedMethodTargetContext(lookup);
+                var target_ctx = try self.methodTargetContextAtEdge(lookup, schema, alias_edge);
                 defer target_ctx.deinit();
                 const target_root_node = try target_ctx.instNode(template.checked_fn_root);
                 _ = try relateRootToRequest(self.graph, lookup.view, template.checked_fn_root, target_root_node, request_fn_node);
@@ -61779,13 +61785,12 @@ const BodyContext = struct {
                 );
             },
             .local_proc => |local| blk: {
-                if (alias_edge != null) Common.invariant("a method alias reached a local procedure target");
                 const schema = self.scopeSchema(lookup.view, local.dispatch_scope);
-                var target_ctx = try self.substitutedMethodTargetContext(lookup);
+                var target_ctx = try self.methodTargetContextAtEdge(lookup, schema, alias_edge);
                 defer target_ctx.deinit();
                 const target_root_node = try target_ctx.instNode(source_fn_ty);
                 _ = try relateRootToRequest(self.graph, lookup.view, source_fn_ty, target_root_node, request_fn_node);
-                const edge = try self.deriveTargetEdge(&target_ctx, schema, evidence_source);
+                const edge = alias_edge orelse try self.deriveTargetEdge(&target_ctx, schema, evidence_source);
                 break :blk .{ .local = try self.lowerDraftLocalProcAtNode(
                     .{
                         .binder = local.binder,
@@ -61952,12 +61957,11 @@ const BodyContext = struct {
                 );
             },
             .local_proc => |local| blk: {
-                if (alias_edge != null) Common.invariant("a method alias reached a local procedure target");
                 const schema = self.scopeSchema(lookup.view, local.dispatch_scope);
                 if (subst.len != schema.scheme_vars.len) {
                     Common.invariant("direct local method target substitution length differed from its scope scheme");
                 }
-                const edge: EdgeEvidence = .{
+                const edge: EdgeEvidence = alias_edge orelse .{
                     .subst = subst,
                     .vector = try self.deriveEvidenceVector(schema, subst, self.view, contract, .body_lowering),
                 };

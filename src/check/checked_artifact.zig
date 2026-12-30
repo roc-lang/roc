@@ -24827,7 +24827,7 @@ const ResolvedDispatchCallableSpecializer = struct {
     views: *const DependencyViewIndex,
     plans: *static_dispatch.StaticDispatchPlanTable,
     instantiated_pairs: std.AutoHashMapUnmanaged(ResolvedDispatchCallablePair, CheckedTypeId) = .empty,
-    evidence_closure: []DirectEvidenceClosure,
+    evidence_closure: *DirectEvidenceClosures,
     identity_index: EnclosingIdentityIndex,
     /// Projects imported targets' callables; reset for each projection.
     projector: ?CheckedTypeStoreImportProjector = null,
@@ -24939,6 +24939,7 @@ fn specializeResolvedStaticDispatchPlanCallables(
     available_artifacts: []const ImportedModuleView,
     plans: *static_dispatch.StaticDispatchPlanTable,
     templates: *const CheckedProcedureTemplateTable,
+    resolved_value_refs: *const ResolvedValueRefTable,
     template_refs: *const TemplateIteratorRefs,
 ) Allocator.Error!void {
     var chains = try EnclosingDispatchSiteChains.init(allocator, plans.plans.items().len, plans.iterator_for_plans.items().len);
@@ -24976,11 +24977,15 @@ fn specializeResolvedStaticDispatchPlanCallables(
         checkedArtifactInvariant("defaulted field roots did not cover their collected refs", .{});
     }
 
-    const evidence_closure = try allocator.alloc(DirectEvidenceClosure, plans.evidence_nodes.items().len);
-    defer allocator.free(evidence_closure);
-    @memset(evidence_closure, .unknown);
     var views = try DependencyViewIndex.init(allocator, direct_imports, available_artifacts, &.{});
     defer views.deinit(allocator);
+    var evidence_closure: DirectEvidenceClosures = .{
+        .nodes = try allocator.alloc(DirectEvidenceClosure, plans.evidence_nodes.items().len),
+        .own = .{ .module = artifact_key.digest(), .plans = plans, .refs = resolved_value_refs },
+        .views = &views,
+    };
+    defer evidence_closure.deinit(allocator);
+    @memset(evidence_closure.nodes, .unknown);
     var specializer = ResolvedDispatchCallableSpecializer{
         .allocator = allocator,
         .names = names,
@@ -24988,7 +24993,7 @@ fn specializeResolvedStaticDispatchPlanCallables(
         .artifact_key = artifact_key,
         .views = &views,
         .plans = plans,
-        .evidence_closure = evidence_closure,
+        .evidence_closure = &evidence_closure,
         .identity_index = EnclosingIdentityIndex.init(allocator, names, store),
     };
     defer specializer.deinit();
@@ -25041,6 +25046,110 @@ const DirectEvidenceClosure = enum(u8) {
     parametric,
 };
 
+/// The answers `directEvidenceIsClosed` has given.
+const DirectEvidenceClosures = struct {
+    /// Each evidence node's, by its index.
+    nodes: []DirectEvidenceClosure,
+    /// Each block-local alias's (`localAliasIsClosed`).
+    local_aliases: std.AutoHashMapUnmanaged(AliasLookup, bool) = .empty,
+    own: Owner,
+    views: *const DependencyViewIndex,
+
+    const Owner = struct {
+        module: CheckedModuleDigest,
+        plans: *const static_dispatch.StaticDispatchPlanTable,
+        refs: *const ResolvedValueRefTable,
+    };
+
+    fn deinit(self: *DirectEvidenceClosures, allocator: Allocator) void {
+        self.local_aliases.deinit(allocator);
+        allocator.free(self.nodes);
+    }
+
+    fn moduleOf(self: *const DirectEvidenceClosures, module: CheckedModuleDigest) Owner {
+        if (module.eql(self.own.module)) return self.own;
+        const view = self.views.lookup(module) orelse checkedArtifactInvariant("a method's alias is declared by a module whose view is not available", .{});
+        return .{ .module = module, .plans = view.static_dispatch_plans, .refs = view.resolved_value_refs };
+    }
+};
+
+/// The forwarded lookup of an exact procedure alias, and the module it is in.
+const AliasLookup = struct { module: [32]u8, lookup: CIR.Expr.Idx };
+
+/// Whether a dispatch through the exact procedure alias of `module` whose
+/// forwarded lookup is `lookup`, declared in a function body, is independent
+/// of that function's specialization once the dispatch's own evidence and
+/// callable are. The evidence each lookup of the alias chain recorded can name
+/// the alias's own requirements, which the dispatch supplies, and nothing the
+/// enclosing function's specialization decides: its requirements, and its
+/// local procedures.
+fn localAliasIsClosed(allocator: Allocator, closures: *DirectEvidenceClosures, module: CheckedModuleDigest, lookup: CIR.Expr.Idx) Allocator.Error!bool {
+    const key: AliasLookup = .{ .module = module.bytes, .lookup = lookup };
+    if (closures.local_aliases.get(key)) |closed| return closed;
+    const closed = try decideLocalAliasClosed(allocator, closures, module, lookup);
+    try closures.local_aliases.put(allocator, key, closed);
+    return closed;
+}
+
+/// `localAliasIsClosed`'s answer. The lookups a chain's evidence reaches can
+/// reach each other again (a recursive method's), so each is walked once.
+fn decideLocalAliasClosed(allocator: Allocator, closures: *const DirectEvidenceClosures, first_module: CheckedModuleDigest, first: CIR.Expr.Idx) Allocator.Error!bool {
+    const Pending = struct { module: DirectEvidenceClosures.Owner, refs: []const static_dispatch.CheckedEvidence };
+    var pending: std.ArrayListUnmanaged(Pending) = .empty;
+    defer pending.deinit(allocator);
+    var lookups: std.ArrayListUnmanaged(struct { module: DirectEvidenceClosures.Owner, lookup: CIR.Expr.Idx }) = .empty;
+    defer lookups.deinit(allocator);
+    var walked_lookups: std.AutoHashMapUnmanaged(AliasLookup, void) = .empty;
+    defer walked_lookups.deinit(allocator);
+    const NodeKey = struct { module: [32]u8, node: static_dispatch.EvidenceNodeId };
+    var walked_nodes: std.AutoHashMapUnmanaged(NodeKey, void) = .empty;
+    defer walked_nodes.deinit(allocator);
+
+    try lookups.append(allocator, .{ .module = closures.moduleOf(first_module), .lookup = first });
+    while (true) {
+        if (pending.pop()) |evidence| {
+            for (evidence.refs) |entry| {
+                const contracts = evidence.module.plans.evidence_refs.items()[entry.callable_contracts.start..][0..entry.callable_contracts.len];
+                if (contracts.len != 0) try pending.append(allocator, .{ .module = evidence.module, .refs = contracts });
+                switch (entry.resolution) {
+                    .constraint => |constraint| if (constraint.index.depth != 0) return false,
+                    .from_callable, .from_scheme => return false,
+                    .structural, .checked_error, .unreachable_value => {},
+                    .direct => |id| {
+                        if ((try walked_nodes.getOrPut(allocator, .{ .module = evidence.module.module.bytes, .node = id })).found_existing) continue;
+                        const node = evidence.module.plans.evidenceNode(id);
+                        if (node.target.kind == .local_proc) return false;
+                        switch (node.nested) {
+                            .resolved, .through_alias => |span| try pending.append(allocator, .{
+                                .module = evidence.module,
+                                .refs = evidence.module.plans.evidence_refs.items()[span.start..][0..span.len],
+                            }),
+                            .from_callable, .recursive => return false,
+                        }
+                        if (node.nested == .through_alias) if (node.target.alias) |alias| switch (alias.binding) {
+                            .local => |local| try lookups.append(allocator, .{ .module = closures.moduleOf(alias.module), .lookup = local.lookup }),
+                            .top_level => {},
+                        };
+                    },
+                }
+            }
+            continue;
+        }
+        const next = lookups.pop() orelse return true;
+        if ((try walked_lookups.getOrPut(allocator, .{ .module = next.module.module.bytes, .lookup = next.lookup })).found_existing) continue;
+        if (next.module.plans.siteEvidence(next.lookup)) |refs| try pending.append(allocator, .{ .module = next.module, .refs = refs });
+        const ref = next.module.refs.lookupIdByExpr(next.lookup) orelse checkedArtifactInvariant("an alias's forwarded lookup has no resolved reference", .{});
+        switch (next.module.refs.ref(ref)) {
+            .local_proc => |local| {
+                if (!local.is_alias) return false;
+                try lookups.append(allocator, .{ .module = next.module, .lookup = local.expr });
+            },
+            .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => {},
+            .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => checkedArtifactInvariant("a forwarded procedure alias lookup names no procedure", .{}),
+        }
+    }
+}
+
 /// Whether a concrete target's entire nested evidence tree is independent of
 /// the enclosing specialization. This is the evidence half of
 /// `direct_closed`: a structurally closed callable whose nested evidence still
@@ -25049,8 +25158,9 @@ fn directEvidenceIsClosed(
     allocator: Allocator,
     plans: *const static_dispatch.StaticDispatchPlanTable,
     root: static_dispatch.EvidenceNodeId,
-    states: []DirectEvidenceClosure,
+    closures: *DirectEvidenceClosures,
 ) Allocator.Error!bool {
+    const states = closures.nodes;
     // Each node being decided is a frame over its nested evidence, and each
     // entry's callable contracts are a frame of their own, so nested
     // requirement depth never becomes native call depth.
@@ -25064,7 +25174,7 @@ fn directEvidenceIsClosed(
     var frames: std.ArrayListUnmanaged(Frame) = .empty;
     defer frames.deinit(allocator);
 
-    var result = switch (directEvidenceEnter(plans, root, states)) {
+    var result = switch (try directEvidenceEnter(allocator, plans, root, closures)) {
         .decided => |closed| return closed,
         .nested => |nested| blk: {
             try frames.append(allocator, .{ .node = @backingInt(root), .refs = nested });
@@ -25088,7 +25198,7 @@ fn directEvidenceIsClosed(
         const contracts = plans.evidence_refs.items()[evidence.callable_contracts.start..][0..evidence.callable_contracts.len];
         if (contracts.len != 0) try frames.append(allocator, .{ .node = null, .refs = contracts });
         switch (evidence.resolution) {
-            .direct => |child| switch (directEvidenceEnter(plans, child, states)) {
+            .direct => |child| switch (try directEvidenceEnter(allocator, plans, child, closures)) {
                 .decided => |closed| result = closed,
                 .nested => |nested| try frames.append(allocator, .{ .node = @backingInt(child), .refs = nested }),
             },
@@ -25102,10 +25212,12 @@ fn directEvidenceIsClosed(
 /// A node's answer when it is already decided or decided by itself; otherwise
 /// mark it visiting and return the nested evidence that decides it.
 fn directEvidenceEnter(
+    allocator: Allocator,
     plans: *const static_dispatch.StaticDispatchPlanTable,
     node_id: static_dispatch.EvidenceNodeId,
-    states: []DirectEvidenceClosure,
-) union(enum) { decided: bool, nested: []const static_dispatch.CheckedEvidence } {
+    closures: *DirectEvidenceClosures,
+) Allocator.Error!union(enum) { decided: bool, nested: []const static_dispatch.CheckedEvidence } {
+    const states = closures.nodes;
     const raw_node = @backingInt(node_id);
     if (raw_node >= states.len) checkedArtifactInvariant("direct evidence closure referenced a missing node", .{});
     switch (states[raw_node]) {
@@ -25128,9 +25240,22 @@ fn directEvidenceEnter(
         .structural => checkedArtifactInvariant("direct evidence closure contained a structural target", .{}),
     }
     switch (node.nested) {
-        // A target reached through an alias takes its evidence from the
-        // alias's forwarded lookup, which belongs to the specialization.
-        .from_callable, .recursive, .through_alias => {
+        // The target's evidence is the alias's forwarded lookup's, in the
+        // alias's scope under the edge's own. A top-level alias's lookup
+        // names nothing but that scope.
+        .through_alias => |span| {
+            const alias = node.target.alias orelse checkedArtifactInvariant("alias-scope evidence named a target with no alias binding", .{});
+            const alias_closed = switch (alias.binding) {
+                .top_level => true,
+                .local => |local| try localAliasIsClosed(allocator, closures, alias.module, local.lookup),
+            };
+            if (!alias_closed) {
+                states[raw_node] = .parametric;
+                return .{ .decided = false };
+            }
+            return .{ .nested = plans.evidence_refs.items()[span.start .. span.start + span.len] };
+        },
+        .from_callable, .recursive => {
             states[raw_node] = .parametric;
             return .{ .decided = false };
         },
@@ -26562,8 +26687,8 @@ fn publishLiteralArgumentRoots(
         edge_template_pairs: std.AutoHashMapUnmanaged(struct { edge: u32, template: u32 }, void) = .empty,
         stack: std.ArrayListUnmanaged(static_dispatch.EvidenceNodeId) = .empty,
         visited_derivations: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty,
-        /// The substitutions composed through alias chains, which the edges
-        /// hold and the collection owns.
+        /// The substitutions checking did not record, which the edges hold and
+        /// the collection owns.
         composed_substs: std.ArrayListUnmanaged([]const CheckedTypeId) = .empty,
         callable_eval_templates: *const CallableEvalTemplateTable,
         entry_wrappers: *const EntryWrapperTable,
@@ -26600,21 +26725,19 @@ fn publishLiteralArgumentRoots(
             try self.stack.append(self.allocator, node_id);
             while (self.stack.pop()) |id| {
                 const node = self.plans.evidenceNode(id);
+                // A method bound to an exact procedure alias is a use of the
+                // alias, whose scheme the edge instantiates. The alias's
+                // forwarded lookup is its own edge.
+                if (node.instantiation == .alias) if (self.aliasScheme(node.target)) |callee| try self.add(.{
+                    .key = .{ .node = id },
+                    .callee = callee,
+                    .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                    .instance_ty = node.instantiation.callableType(),
+                    .scope = scope,
+                    .owner_expr = owner_expr,
+                });
                 switch (node.target.kind) {
-                    .procedure => |procedure| if (node.instantiation == .alias) {
-                        // The method is bound to an exact procedure alias:
-                        // the edge instantiates the alias's scheme, and the
-                        // target's instantiation composes through the
-                        // alias chain's forwarded lookups.
-                        if (try self.aliasChainSubstitution(node)) |subst| try self.add(.{
-                            .key = .{ .node = id },
-                            .callee = .{ .template = procedure.template },
-                            .subst = subst,
-                            .instance_ty = node.instantiation.callableType(),
-                            .scope = scope,
-                            .owner_expr = owner_expr,
-                        });
-                    } else try self.add(.{
+                    .procedure => |procedure| if (node.instantiation != .alias) try self.add(.{
                         .key = .{ .node = id },
                         .callee = .{ .template = procedure.template },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
@@ -26640,7 +26763,7 @@ fn publishLiteralArgumentRoots(
                     // A method declared in a function body is a use of its
                     // local procedure, as a lookup of one by name is, in this
                     // module or in the one that declares the type.
-                    .local_proc => |local| if (local.dispatch_scope) |scope_id| try self.add(.{
+                    .local_proc => |local| if (node.instantiation != .alias) if (local.dispatch_scope) |scope_id| try self.add(.{
                         .key = .{ .node = id },
                         .callee = .{ .scope = .{ .module = local.module, .id = scope_id } },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
@@ -26677,155 +26800,23 @@ fn publishLiteralArgumentRoots(
             }
         }
 
-        /// One scheme an alias chain passes through: the module its lookup is
-        /// in, the lookup, and the scheme's quantified variables, which the
-        /// lookup's site substitution is over.
-        const AliasStep = struct {
-            module: ?*const ImportedModuleView,
-            lookup: CIR.Expr.Idx,
-            vars: []const CheckedTypeId,
-        };
-
-        /// The substitution of the procedure template an alias chain ends at,
-        /// in this module's store: the node's instantiation of the first
-        /// alias's scheme, carried through each alias's forwarded lookup.
-        /// Null where the chain leaves this module, whose instantiation
-        /// the owning module publishes.
-        fn aliasChainSubstitution(self: *@This(), node: static_dispatch.EvidenceNode) Allocator.Error!?[]const CheckedTypeId {
-            const alias = node.target.alias orelse checkedArtifactInvariant("an alias-instantiated target has no alias binding", .{});
-            switch (node.target.kind) {
-                .procedure => {},
-                .local_proc, .structural, .callable_binding => checkedArtifactInvariant("an alias-instantiated target is not a procedure", .{}),
-            }
-            // The module that declares the alias binding composes the
-            // chain; the procedure it reaches may be another module's.
-            if (!alias.module.eql(self.owner)) return null;
-            var step: AliasStep = switch (alias.binding) {
-                .top_level => |pattern| try self.callableEvalAliasStep(null, pattern),
-                .local => |local| blk: {
-                    const scope_id = local.dispatch_scope orelse break :blk AliasStep{ .module = null, .lookup = local.lookup, .vars = &.{} };
-                    break :blk .{ .module = null, .lookup = local.lookup, .vars = self.localScopeVars(null, scope_id) };
+        /// The scheme of the exact procedure alias `target` is bound to: a
+        /// top-level alias's entry wrapper's, or a local alias's own. Null
+        /// where a local alias has none.
+        fn aliasScheme(self: *@This(), target: static_dispatch.MethodTarget) ?CalleeRef {
+            const alias = target.alias orelse checkedArtifactInvariant("an alias-instantiated target has no alias binding", .{});
+            switch (alias.binding) {
+                .local => |local| return .{ .scope = .{ .module = alias.module, .id = local.dispatch_scope orelse return null } },
+                .top_level => |pattern| {
+                    const view: ?*const ImportedModuleView = if (alias.module.eql(self.owner)) null else self.import_views.viewForKey(alias.module) orelse
+                        checkedArtifactInvariant("a method's alias is declared by a module whose view is not available", .{});
+                    const root_table: *const CompileTimeRootTable = if (view) |v| v.compile_time_roots else self.roots;
+                    const wrapper_table: *const EntryWrapperTable = if (view) |v| v.entry_wrappers else self.entry_wrappers;
+                    const root = root_table.lookupIdByPattern(pattern) orelse checkedArtifactInvariant("a method's alias binding has no compile-time root", .{});
+                    const wrapper = wrapper_table.lookupByRoot(root) orelse checkedArtifactInvariant("a method's alias binding has no entry wrapper", .{});
+                    return .{ .template = wrapper.template };
                 },
-            };
-            var actuals: []const CheckedTypeId = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-            if (actuals.len != step.vars.len) checkedArtifactInvariant("an alias edge's substitution differs from its alias's scheme", .{});
-            // The substitution composed so far, owned here until the
-            // collection takes the one the chain ends at.
-            var owned: ?[]CheckedTypeId = null;
-            defer if (owned) |slice| self.allocator.free(slice);
-            while (true) {
-                const step_plans: *const static_dispatch.StaticDispatchPlanTable = if (step.module) |view| view.static_dispatch_plans else self.plans;
-                const refs: *const ResolvedValueRefTable = if (step.module) |view| view.resolved_value_refs else self.resolved_value_refs;
-                const lookup_subst = step_plans.siteSubstitution(step.lookup) orelse &.{};
-                // The next scheme's variables, as the lookup instantiates
-                // them over this scheme's variables, at this edge's types.
-                const composed = try self.allocator.alloc(CheckedTypeId, lookup_subst.len);
-                errdefer self.allocator.free(composed);
-                for (lookup_subst, composed) |checked_ty, *out| {
-                    const projected = if (step.module) |view| blk: {
-                        var projector = CheckedTypeStoreImportProjector.init(self.allocator, self.store, self.names, view);
-                        defer projector.deinit();
-                        break :blk try projector.project(checked_ty);
-                    } else checked_ty;
-                    const formals = if (step.module) |view| try self.projectedVars(view, step.vars) else step.vars;
-                    var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
-                    defer substitution.deinit();
-                    out.* = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, projected, &substitution);
-                }
-                if (owned) |previous| self.allocator.free(previous);
-                owned = composed;
-                actuals = composed;
-                const ref_id = refs.lookupIdByExpr(step.lookup) orelse checkedArtifactInvariant("an alias's forwarded lookup has no resolved reference", .{});
-                switch (refs.ref(ref_id)) {
-                    .local_proc => |local| {
-                        if (!local.is_alias) return try self.takeComposed(&owned, actuals);
-                        const scope_id = local.dispatch_scope orelse {
-                            step = .{ .module = step.module, .lookup = local.expr, .vars = &.{} };
-                            continue;
-                        };
-                        step = .{ .module = step.module, .lookup = local.expr, .vars = self.localScopeVars(step.module, scope_id) };
-                    },
-                    inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
-                        const use = if (tag == .platform_required_proc) ref.procedure else ref;
-                        switch (use.binding) {
-                            .top_level => |top_level| {
-                                const owner_key = top_level.artifact;
-                                const local_owner = owner_key.eql(self.owner);
-                                const bindings: *const TopLevelProcedureBindingTable = if (local_owner) self.top_level_procedure_bindings else (self.import_views.viewForKey(owner_key) orelse return null).top_level_procedure_bindings;
-                                switch (bindings.get(top_level.binding).body) {
-                                    .callable_eval_template => |template_id| {
-                                        const view = if (local_owner) null else self.import_views.viewForKey(owner_key);
-                                        const eval_templates: CallableEvalTemplateTableView = if (view) |v| v.callable_eval_templates else self.callable_eval_templates.view();
-                                        if (eval_templates.templates[@backingInt(template_id)].forwarded_lookup == .none) return try self.takeComposed(&owned, actuals);
-                                        step = try self.callableEvalAliasStep(view, eval_templates.templates[@backingInt(template_id)].pattern);
-                                    },
-                                    .direct_template, .checked_error => return try self.takeComposed(&owned, actuals),
-                                }
-                            },
-                            .imported => |imported| {
-                                const view = self.import_views.viewForKey(imported.artifact) orelse return null;
-                                const binding = view.exported_procedure_bindings.lookup(imported.def, imported.pattern) orelse
-                                    checkedArtifactInvariant("an alias chain's imported procedure was not exported by its checked module", .{});
-                                switch (binding.body) {
-                                    .callable_eval_template => |template_id| {
-                                        const template = view.callable_eval_templates.templates[@backingInt(template_id)];
-                                        if (template.forwarded_lookup == .none) return try self.takeComposed(&owned, actuals);
-                                        step = try self.callableEvalAliasStep(view, template.pattern);
-                                    },
-                                    .direct_template, .checked_error => return try self.takeComposed(&owned, actuals),
-                                }
-                            },
-                            .hosted, .platform_required => return try self.takeComposed(&owned, actuals),
-                        }
-                    },
-                    .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => checkedArtifactInvariant("a forwarded procedure alias lookup names no procedure", .{}),
-                }
-                if (actuals.len != step.vars.len) checkedArtifactInvariant("an alias's forwarded lookup's substitution differs from the next alias's scheme", .{});
             }
-        }
-
-        /// `actuals`, which the collection owns from now on where the chain
-        /// composed it.
-        fn takeComposed(self: *@This(), owned: *?[]CheckedTypeId, actuals: []const CheckedTypeId) Allocator.Error![]const CheckedTypeId {
-            if (owned.*) |slice| {
-                try self.composed_substs.append(self.allocator, slice);
-                owned.* = null;
-            }
-            return actuals;
-        }
-
-        /// The scheme of a top-level alias: its callable-eval template's root
-        /// wrapper template, whose body is the alias's forwarded lookup.
-        fn callableEvalAliasStep(self: *@This(), alias_view: ?*const ImportedModuleView, pattern: CIR.Pattern.Idx) Allocator.Error!AliasStep {
-            const eval_templates: CallableEvalTemplateTableView = if (alias_view) |view| view.callable_eval_templates else self.callable_eval_templates.view();
-            const template = for (eval_templates.templates) |candidate| {
-                if (candidate.pattern == pattern) break candidate;
-            } else checkedArtifactInvariant("a method's alias binding has no callable-eval template", .{});
-            const wrapper_table: *const EntryWrapperTable = if (alias_view) |view| view.entry_wrappers else self.entry_wrappers;
-            const wrapper = wrapper_table.lookupByRoot(template.root) orelse checkedArtifactInvariant("a callable-eval template's root has no entry wrapper", .{});
-            const procedure_templates: *const CheckedProcedureTemplateTable = if (alias_view) |view| view.checked_procedure_templates else self.templates;
-            const wrapper_template = procedure_templates.get(wrapper.template.template);
-            return .{
-                .module = alias_view,
-                .lookup = template.forwarded_lookup.get() orelse checkedArtifactInvariant("a method's alias binding is not an exact procedure alias", .{}),
-                .vars = procedure_templates.scheme_vars_pool.items()[wrapper_template.scheme_vars.start .. wrapper_template.scheme_vars.start + wrapper_template.scheme_vars.len],
-            };
-        }
-
-        /// A generalized-local scope's quantified variables.
-        fn localScopeVars(self: *@This(), alias_view: ?*const ImportedModuleView, scope_id: DispatchScopeId) []const CheckedTypeId {
-            const procedure_templates: *const CheckedProcedureTemplateTable = if (alias_view) |view| view.checked_procedure_templates else self.templates;
-            const scope = procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
-            return procedure_templates.scheme_vars_pool.items()[scope.scheme_vars.start .. scope.scheme_vars.start + scope.scheme_vars.len];
-        }
-
-        /// Another module's scheme variables as roots of this store.
-        fn projectedVars(self: *@This(), view: *const ImportedModuleView, vars: []const CheckedTypeId) Allocator.Error![]const CheckedTypeId {
-            const projected = try self.allocator.alloc(CheckedTypeId, vars.len);
-            var projector = CheckedTypeStoreImportProjector.init(self.allocator, self.store, self.names, view);
-            defer projector.deinit();
-            for (vars, projected) |variable, *out| out.* = try projector.project(variable);
-            return projected;
         }
 
         /// The dispatch edges inside a generated codec: the method calls
@@ -42223,12 +42214,12 @@ const MethodBindingTargets = struct {
     callable_eval_templates: *const CallableEvalTemplateTable,
     templates: *const CheckedProcedureTemplateTable,
     views: *const DependencyViewIndex,
-    /// The declaring statement of each local declaration's pattern, built
-    /// on the first method that reaches an unpromoted local procedure.
-    decl_statements: ?collections.OptionalIndexColumn(CIR.Statement.Idx) = null,
+    /// The statement each local declaration's context is entered at, built
+    /// on the first method that names an unpromoted local procedure.
+    context_anchors: ?collections.OptionalIndexColumn(CIR.Statement.Idx) = null,
 
     fn deinit(self: *MethodBindingTargets) void {
-        if (self.decl_statements) |*statements| statements.deinit(self.allocator);
+        if (self.context_anchors) |*anchors| anchors.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -42377,37 +42368,46 @@ const MethodBindingTargets = struct {
     }
 
     /// The target of an unpromoted local procedure a method's chain of local
-    /// bindings reaches, declared at its own statement.
+    /// bindings reaches.
     fn localProcedureTarget(self: *MethodBindingTargets, local: LocalProcedureBinding) Allocator.Error!?static_dispatch.ReferencedMethodTarget {
-        const statement = (try self.declStatements()).get(@backingInt(local.binder)) orelse
+        const anchor = (try self.contextAnchors()).get(@backingInt(local.binder)) orelse
             checkedArtifactInvariant("a local procedure binding had no declaring statement", .{});
         if (!self.module_index.reachesPattern(local.binder)) return null;
-        if (!self.module_index.reachesStatement(statement)) return null;
+        if (!self.module_index.reachesStatement(anchor)) return null;
         return .{ .target = .{
             .kind = .{ .local_proc = .{
                 .module = self.artifact_key.digest(),
                 .binder = local.binder,
                 .expr = local.expr,
-                .context_anchor = statement,
+                .context_anchor = anchor,
             } },
             .callable = .{ .source = self.module.exprType(local.expr) },
         } };
     }
 
-    fn declStatements(self: *MethodBindingTargets) Allocator.Error!collections.OptionalIndexColumn(CIR.Statement.Idx).View {
-        if (self.decl_statements) |*statements| return statements.view();
+    /// The statement each local declaration's context is entered at, by the
+    /// declaration's pattern (`LocalProcedureMethodTarget.context_anchor`).
+    fn contextAnchors(self: *MethodBindingTargets) Allocator.Error!collections.OptionalIndexColumn(CIR.Statement.Idx).View {
+        if (self.context_anchors) |*anchors| return anchors.view();
         const node_count = self.module.nodeCount();
-        var statements = try collections.OptionalIndexColumn(CIR.Statement.Idx).initFilled(self.allocator, node_count);
+        var anchors = try collections.OptionalIndexColumn(CIR.Statement.Idx).initFilled(self.allocator, node_count);
         var raw_node: u32 = CIR.Node.first_idx;
         while (raw_node < node_count) : (raw_node += 1) {
             if (self.module.nodeTag(@fromBackingInt(@intCast(raw_node))) != .statement_decl) continue;
             const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(raw_node));
             const statement_data = self.module.getStatement(statement);
             if (std.meta.activeTag(statement_data) != .s_decl) continue;
-            statements.set(@backingInt(statement_data.s_decl.pattern), statement);
+            anchors.set(@backingInt(statement_data.s_decl.pattern), statement);
         }
-        self.decl_statements = statements;
-        return statements.view();
+        // An associated function's context is its type's declaration.
+        for (self.module.methodDefEntries()) |entry| {
+            if (self.module.nodeTag(entry.value.type_node_idx) != .statement_decl) continue;
+            const statement_data = self.module.getStatement(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx))));
+            if (std.meta.activeTag(statement_data) != .s_decl) continue;
+            anchors.set(@backingInt(statement_data.s_decl.pattern), entry.key.owner);
+        }
+        self.context_anchors = anchors;
+        return anchors.view();
     }
 };
 
@@ -42876,6 +42876,7 @@ pub fn publishFromTypedModule(
         inputs.available_artifacts,
         &static_dispatch_plans,
         &checked_procedure_templates,
+        &resolved_value_refs,
         &template_iterator_refs,
     );
     resolved_tables.roots = &compile_time_roots;

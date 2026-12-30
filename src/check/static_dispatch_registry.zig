@@ -265,7 +265,10 @@ pub const LocalProcedureMethodTarget = struct {
     module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
-    /// Exact checked statement whose lexical position declares this target.
+    /// The checked statement this target's declaration context is entered at:
+    /// the declaration of the type that has it as an associated function, or
+    /// its own declaration when no type does. Every method that reaches the
+    /// procedure names the same statement.
     context_anchor: CIR.Statement.Idx,
     /// Exact generalized-local evidence scope owned by this target.
     dispatch_scope: ?DispatchScopeId = null,
@@ -298,7 +301,8 @@ pub const MethodTarget = struct {
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
     /// The exact procedure alias the method is bound to (`method = f`), when
-    /// this target is the procedure the alias chain reaches. A dispatch edge
+    /// this target is the procedure, a template's or a local one, that the
+    /// alias chain reaches. A dispatch edge
     /// instantiates the alias's scheme and resolves the alias's obligations,
     /// so the target's substitution and evidence both compose through the
     /// alias's forwarded lookup.
@@ -644,8 +648,9 @@ pub const MethodRegistry = struct {
                             .source => |source| referenced_callable_var = source,
                             .binding => {},
                         }
-                        if (std.meta.activeTag(target.kind) == .procedure) {
-                            alias = methodAliasForBinding(module, owner_artifact, module_index, entry.value);
+                        switch (target.kind) {
+                            .procedure, .local_proc => alias = methodAliasForBinding(module, owner_artifact, module_index, entry.value),
+                            .callable_binding, .structural => {},
                         }
                         break :blk target.kind;
                     },
