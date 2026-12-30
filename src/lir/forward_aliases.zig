@@ -54,6 +54,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         .param_writes = .init(allocator),
         .sources = .init(allocator),
         .deleted = .init(allocator),
+        .parts = .init(allocator),
     };
     defer pass.deinit();
     for (0..store.procSpecCount()) |proc_index| {
@@ -96,6 +97,10 @@ const Pass = struct {
     sources: collections.DenseMap(LocalId, LocalId),
     /// Each forwarded alias's definition, and the statement after it.
     deleted: collections.DenseMap(CFStmtId, CFStmtId),
+    /// The definitions of the current procedure `holds` looks through, once
+    /// `has_parts` is set.
+    parts: collections.DenseMap(LocalId, CFStmtId),
+    has_parts: bool = false,
     /// The writes that store in a join parameter what it holds.
     handed_on: std.ArrayList(CFStmtId) = .empty,
     operands: std.ArrayList(LocalId) = .empty,
@@ -109,6 +114,7 @@ const Pass = struct {
         self.param_writes.deinit();
         self.sources.deinit();
         self.deleted.deinit();
+        self.parts.deinit();
         self.handed_on.deinit(self.allocator);
         self.operands.deinit(self.allocator);
     }
@@ -173,12 +179,13 @@ const Pass = struct {
             if (self.writes[@backingInt(alias.target)] == .once) try self.sources.put(alias.target, alias.op.source);
         }
         self.handed_on.clearRetainingCapacity();
+        self.has_parts = false;
         for (self.stmts.items) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .join) continue;
             if (stmt.* == .set_local) {
                 const write = stmt.set_local;
-                if (self.param_writes.contains(write.target) and self.named(write.value) == write.target) {
+                if (self.param_writes.contains(write.target) and try self.holds(write.value, write.target)) {
                     try self.handed_on.append(self.allocator, stmt_id);
                     continue;
                 }
@@ -215,6 +222,71 @@ const Pass = struct {
                 const point = GuardedList.atPtr(points, index);
                 if (point.id == stmt.join.id) point.params = stmt.join.params;
             }
+        }
+    }
+
+    /// Whether `value` names what `param` holds, as an alias of it or a field
+    /// it was stored in. Aliases are in `sources`.
+    fn holds(self: *Pass, value: LocalId, param: LocalId) Allocator.Error!bool {
+        var name = self.named(value);
+        if (name == param) return true;
+        if (!self.oneValue(name, param)) return false;
+        if (!self.has_parts) try self.collectParts();
+        // A value read out of a record it is stored in itself has no other
+        // origin to find.
+        for (0..self.parts.count()) |_| {
+            const read = self.store.getCFStmtImmediate(self.parts.get(name) orelse return false);
+            if (read.* != .assign_ref) return false;
+            const build = self.store.getCFStmtImmediate(self.parts.get(self.named(read.assign_ref.op.source)) orelse return false);
+            if (build.* != .assign_struct) return false;
+            name = self.named(GuardedList.at(self.store.getLocalSpan(build.assign_struct.fields), read.assign_ref.op.index));
+            if (name == param) return true;
+        }
+        return false;
+    }
+
+    /// Collect the one definition of each local that is read out of a field or
+    /// built of fields.
+    fn collectParts(self: *Pass) Allocator.Error!void {
+        self.has_parts = true;
+        self.parts.clearRetainingCapacity();
+        for (self.stmts.items) |stmt_id| {
+            const stmt = self.store.getCFStmtImmediate(stmt_id);
+            const target = switch (stmt.*) {
+                .assign_ref => |read| if (read.op.kind == .field) read.target else continue,
+                .assign_struct => |build| build.target,
+                .init_uninitialized,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_tag,
+                .set_local,
+                .store_struct,
+                .store_tag,
+                .debug,
+                .expect,
+                .expect_err,
+                .dyn,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .ret,
+                .crash,
+                => continue,
+            };
+            if (self.writes[@backingInt(target)] == .once) try self.parts.put(target, stmt_id);
         }
     }
 

@@ -2530,6 +2530,7 @@ const OutcomeOrigins = struct {
 /// One entry parameter's view of an outcome walk's consumptions.
 const OutcomeParam = struct {
     origins: *const OutcomeOrigins,
+    records: *const ParamRecords,
     local: LIR.LocalId,
     bit: arc_sig.ParamMask,
 
@@ -2564,7 +2565,17 @@ const OutcomeParam = struct {
     /// read out of it.
     fn reads(self: *const OutcomeParam, state: *const OutcomeWalkState, origin: LIR.LocalId) bool {
         const holder: LIR.LocalId = if (state.unit == .carried) @fromBackingInt(state.record.get().?) else self.local;
-        return origin == holder or self.origins.isComponentOf(origin, holder);
+        if (origin == holder) return true;
+        // What was read out of the record under another parameter's part of it
+        // is none of this one.
+        var part = origin;
+        while (self.origins.component_source.get(part)) |source| {
+            const stored = self.records.paramsIn(part);
+            if (stored != 0 and stored & self.bit == 0) return false;
+            part = self.origins.originOf(source);
+            if (part == holder) return true;
+        }
+        return false;
     }
 
     fn consumeSpan(self: *const OutcomeParam, store: *const LirStore, state: *OutcomeWalkState, span: LIR.LocalSpan) bool {
@@ -3128,7 +3139,7 @@ const OutcomeSolver = struct {
             const param_bit = arc_sig.paramBit(param_position) orelse break;
             if ((initial & param_bit) == 0) continue;
             const active_param = GuardedList.at(params, param_position);
-            const active: OutcomeParam = .{ .origins = &origins, .local = active_param, .bit = param_bit };
+            const active: OutcomeParam = .{ .origins = &origins, .records = &self.records, .local = active_param, .bit = param_bit };
             @memset(bit_escape_discriminants, .none);
             @memset(bit_escape_units, .spent);
             if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_units.len;
