@@ -3818,7 +3818,9 @@ const Pass = struct {
     fn closeUnreachedBodies(self: *Pass, original_fn_count: usize, usage: *const ProgramProcedureUsage) Allocator.Error!void {
         for (0..self.program.fnCount()) |index| {
             const added = index >= original_fn_count;
-            if (!added and !self.whole_body_cloned[index]) continue;
+            // A split clears a rewritten function's mark to have it rewritten
+            // again, and one nothing reaches any more never is.
+            if (!added and !self.whole_body_cloned[index] and self.prefix_splits[index] != .committed) continue;
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(index));
             if (usage.isReached(fn_id)) continue;
             var fn_ = self.program.getFn(fn_id);
@@ -21272,6 +21274,51 @@ test "moving a body into its caller keeps a recursive pair it references reached
     try std.testing.expect(usage.isReached(second));
     try std.testing.expectEqual(@as(usize, 2), usage.use(&program, first).external_calls);
     try std.testing.expectEqual(@as(?Ast.FnId, first), usage.use(&program, second).external_call_owner);
+}
+
+test "SpecConstr leaves no body it wrote in a function nothing reaches" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+    const ty = try program.types.add(.zst);
+    const arg = try program.addLocal(@fromBackingInt(1), ty);
+    const args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = ty }});
+
+    var fns: [5]Ast.FnId = undefined;
+    var bodies: [fns.len]Ast.ExprId = undefined;
+    for (&fns, &bodies, 0..) |*fn_id, *body, index| {
+        body.* = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg } });
+        fn_id.* = try program.addFn(.{
+            .symbol = @fromBackingInt(@intCast(2 + index)),
+            .args = args,
+            .captures = .empty(),
+            .body = .{ .roc = body.* },
+            .ret = ty,
+        });
+    }
+    const root, const untouched, const rewritten, const split, const added = fns;
+    try addRootForTest(&program, root);
+    program.next_symbol = 2 + fns.len;
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    pass.whole_body_cloned[@backingInt(root)] = true;
+    pass.whole_body_cloned[@backingInt(rewritten)] = true;
+    pass.prefix_splits[@backingInt(split)] = .committed;
+    var usage = try ProgramProcedureUsage.collect(allocator, &program);
+    defer usage.deinit();
+    try pass.closeUnreachedBodies(@backingInt(added), &usage);
+
+    for ([_]Ast.FnId{ root, untouched }) |fn_id| {
+        try std.testing.expectEqual(bodies[@backingInt(fn_id)], program.getFn(fn_id).body.roc);
+    }
+    for ([_]Ast.FnId{ rewritten, split, added }) |fn_id| {
+        try std.testing.expect(program.getExpr(program.getFn(fn_id).body.roc).data == .@"unreachable");
+    }
+    // A function the source holds can still be called by `untouched`.
+    try std.testing.expectEqual(args, program.getFn(rewritten).args);
+    try std.testing.expectEqual(args, program.getFn(split).args);
+    try std.testing.expectEqual(@as(usize, 0), program.getFn(added).args.len);
 }
 
 /// Declare `fn_id` a root, as a program's entry point is.
