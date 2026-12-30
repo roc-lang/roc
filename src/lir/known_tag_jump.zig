@@ -1027,8 +1027,8 @@ const ExitIndex = struct {
     readers: PositionGroups,
     /// Each entry's predecessors other than the join that declares it.
     predecessors: PositionGroups,
-    /// Per exit, whether it observes a change to a parameter.
-    verdicts: collections.DenseMap(CFStmtId, collections.DenseMap(LocalId, Verdict)),
+    /// Whether an exit observes a change to a parameter.
+    verdicts: std.AutoHashMapUnmanaged(struct { exit: CFStmtId, param: LocalId }, Verdict),
     /// How many edges the round has rewritten.
     rewrites: u32,
 
@@ -1098,10 +1098,14 @@ const ExitIndex = struct {
             .first_entry_below = first_entry_below,
             .readers = undefined,
             .predecessors = undefined,
-            .verdicts = collections.DenseMap(CFStmtId, collections.DenseMap(LocalId, Verdict)).init(allocator),
+            .verdicts = .empty,
             .rewrites = 0,
         };
         var recorder: Recorder = .{ .index = &self, .readers = Groups.Builder.init(0), .predecessors = Groups.Builder.init(0) };
+        // The arena keeps what a growing list leaves behind, so the largest ones
+        // start near their final size.
+        try self.locals.ensureTotalCapacity(analysis.defs.counts.count());
+        try recorder.readers.pairs.ensureTotalCapacity(allocator, tour.len);
         var successors = std.ArrayList(CFStmtId).empty;
         // The tour reaches a definition before what it dominates and a join
         // before the jumps to it, and visits positions in ascending order.
@@ -1314,11 +1318,9 @@ const ExitIndex = struct {
                 if (check.readIn(reached, readerGroup(facts, observes_reads))) return true;
             }
         }
-        const known = try self.verdicts.getOrPut(exit_body);
-        if (!known.found_existing) known.value_ptr.* = collections.DenseMap(LocalId, Verdict).init(self.allocator);
         var params = changed.constIterator();
         while (params.next()) |entry| {
-            const verdict = try known.value_ptr.getOrPut(entry.key_ptr.*);
+            const verdict = try self.verdicts.getOrPut(self.allocator, .{ .exit = exit_body, .param = entry.key_ptr.* });
             if (verdict.found_existing) switch (verdict.value_ptr.*) {
                 .harmless => continue,
                 .observed_after => |rewrites| if (rewrites == self.rewrites) return true,
