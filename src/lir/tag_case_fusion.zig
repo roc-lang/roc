@@ -1407,7 +1407,6 @@ const EarlierMatch = struct {
         var entered = collections.DenseMap(LIR.JoinPointId, u32).init(allocator);
         defer entered.deinit();
         for (between.items) |stmt_id| {
-            if (discovery.settled.contains(stmt_id)) return null;
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* != .jump) continue;
             const entry = try entered.getOrPut(stmt.jump.target);
@@ -1431,6 +1430,7 @@ const EarlierMatch = struct {
                 // A jump from an arm would enter a copy it is not part of.
                 if (jumps != discovery.entries.get(stmt.join.id)) return null;
             }
+            if (discovery.settled.contains(stmt_id)) return null;
             try self.moved.append(allocator, stmt_id);
         }
         if (!try freesAnArm(store, discovery.layouts, switch_stmt, allocator)) return null;

@@ -11720,6 +11720,10 @@ const Lowerer = struct {
         const target = try self.localFor(local);
         if (self.isZstLocal(target)) return try self.assignZst(where, target, next);
         const field_index = self.recordFieldIndex(ok_payload_ty, field_name);
+        if (try self.payloadView(input_try_local, ok_variant, field_index)) |view| {
+            const read = try self.addAssignRef(where.source(), target, LIR.RefOp.field(view, field_index), next);
+            return try self.addAssignRef(where.source(), view, LIR.RefOp.tagPayloadStruct(input_try_local, ok_variant, ok_variant), read);
+        }
         return try self.addAssignRef(where.source(), target, LIR.RefOp.tagPayload(input_try_local, field_index, ok_variant, ok_variant), next);
     }
 
@@ -12211,26 +12215,7 @@ const Lowerer = struct {
         }
 
         pub fn readTagPayload(self: *const MatchTreeCtx, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, variant: layout.VariantIndex, index: u32, single: bool, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
-            if (single) {
-                return try self.l.assignTypedRefRead(
-                    self.where,
-                    dest,
-                    ty,
-                    ty,
-                    self.l.localTagPayloadLayout(source, variant, null),
-                    LIR.RefOp.tagPayloadStruct(source, variant, variant),
-                    next,
-                );
-            }
-            return try self.l.assignTypedRefRead(
-                self.where,
-                dest,
-                ty,
-                ty,
-                self.l.localTagPayloadLayout(source, variant, index),
-                LIR.RefOp.tagPayload(source, index, variant, variant),
-                next,
-            );
+            return try self.l.readTagPayload(self.where, dest, ty, source, variant, if (single) null else index, next);
         }
 
         pub fn readCallablePayload(_: MatchTreeCtx, _: LIR.LocalId, _: Type.TypeId, _: LIR.LocalId, _: u32, _: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
@@ -12699,15 +12684,7 @@ const Lowerer = struct {
             task.current = lowered;
             if (!self.isZstLocal(task.part_local)) {
                 const payload_idx: ?u32 = if (payloads.len == 1) null else @as(u32, @intCast(task.index));
-                task.current = try self.assignTypedRefRead(
-                    where,
-                    task.part_local,
-                    task.part_ty,
-                    task.part_ty,
-                    self.localTagPayloadLayout(task.source, task.variant_index, payload_idx),
-                    tagPayloadRefOp(task.source, task.variant_index, payload_idx),
-                    task.current,
-                );
+                task.current = try self.readTagPayload(where, task.part_local, task.part_ty, task.source, task.variant_index, payload_idx, task.current);
             }
         } else {
             task.current = task.next;
@@ -16439,6 +16416,39 @@ const Lowerer = struct {
         }
         if (index != 0) Common.invariant("tag payload field read indexed a non-struct payload");
         return payload_layout_idx;
+    }
+
+    /// Read payload `payload_idx` of `source`'s variant, or its only one, into
+    /// `dest`.
+    fn readTagPayload(self: *Lowerer, where: LowerSite, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, variant_index: layout.VariantIndex, payload_idx: ?u32, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        const payload_layout = self.localTagPayloadLayout(source, variant_index, payload_idx);
+        if (payload_idx) |index| if (try self.payloadView(source, variant_index, index)) |view| {
+            const read = try self.assignTypedRefRead(where, dest, ty, ty, payload_layout, LIR.RefOp.field(view, index), next);
+            return try self.addAssignRef(where.source(), view, LIR.RefOp.tagPayloadStruct(source, variant_index, variant_index), read);
+        };
+        return try self.assignTypedRefRead(where, dest, ty, ty, payload_layout, tagPayloadRefOp(source, variant_index, payload_idx), next);
+    }
+
+    /// A local for all that a variant of `source` holds, to read payload
+    /// `index` out of, where the variant holds counted data beside that
+    /// payload's own. ARC takes a tag union apart through one view of
+    /// everything counted in it (design.md "Aggregate Dismantling"), so one
+    /// payload can then leave the union while another stays. Null where the
+    /// payload is read directly.
+    fn payloadView(self: *Lowerer, source: LIR.LocalId, variant_index: layout.VariantIndex, index: u32) Common.LowerError!?LIR.LocalId {
+        const layouts = &self.result.layouts;
+        const held = self.tagUnionPayloadLayout(self.result.store.getLocal(source).layout_idx, variant_index);
+        const held_layout = layouts.getLayout(held);
+        if (held_layout.tag != .struct_) return null;
+        const payloads = layouts.getStructInfo(held_layout).fields;
+        var read_is_counted = false;
+        var other_is_counted = false;
+        for (0..payloads.len) |position| {
+            const payload = payloads.get(@intCast(position));
+            if (payload.is_padding or !layouts.layoutContainsRefcounted(layouts.getLayout(payload.layout))) continue;
+            if (payload.index == index) read_is_counted = true else other_is_counted = true;
+        }
+        return if (read_is_counted and other_is_counted) try self.addLocalForLayout(held) else null;
     }
 
     fn currentLoop(self: *Lowerer) LoopContext {

@@ -687,8 +687,6 @@ pub const Solution = struct {
         for (held) |local| {
             const index = @backingInt(local);
             if (!self.borrowed.isSet(index) or self.leader[index] == index) continue;
-            // Take solving keeps every merge lender whole.
-            if (builtin.mode == .debug and self.isMergeLender(local)) solveInvariant("ARC held a binding a merged borrow reads through");
             try left_groups.append(allocator, self.leader[index]);
             self.leader[index] = index;
         }
@@ -739,8 +737,8 @@ pub const Solution = struct {
         self.sigs[index].read_only_params &= ~mask;
     }
 
-    /// Re-resolves the leader of every member of the groups in `left_groups`
-    /// through its lender chain; the groups' anchors keep their own leaders.
+    /// Re-resolves the anchors of every member of the groups in `left_groups`
+    /// through its lenders; the groups' anchors keep their own leaders.
     fn reresolveLeftGroups(self: *Solution, allocator: Allocator, left_groups: []const u32) Allocator.Error!void {
         if (left_groups.len == 0) return;
 
@@ -753,11 +751,27 @@ pub const Solution = struct {
         for (self.leader, 0..) |leader, index| {
             if (left.isSet(leader) and self.borrow_source[index] != .none) pending.set(index);
         }
-        if (builtin.mode == .debug) {
-            var pending_check = pending.iterator(.{});
-            while (pending_check.next()) |index| {
-                if (self.extra_anchors.contains(@intCast(index))) solveInvariant("ARC re-resolved the leader of a borrow with several anchors");
+        var several = std.ArrayList(u32).empty;
+        defer several.deinit(allocator);
+        var merges = self.merge_sources.keyIterator();
+        while (merges.next()) |merged| {
+            if (self.borrowed.isSet(merged.*) and left.isSet(self.leader[merged.*])) try several.append(allocator, merged.*);
+        }
+        var anchored = self.extra_anchors.keyIterator();
+        while (anchored.next()) |local| {
+            if (pending.isSet(local.*)) {
+                try several.append(allocator, local.*);
+                continue;
             }
+            for (self.extraAnchorsOf(@fromBackingInt(local.*))) |anchor| {
+                if (!left.isSet(@backingInt(anchor))) continue;
+                try several.append(allocator, local.*);
+                break;
+            }
+        }
+        if (several.items.len != 0) {
+            for (several.items) |local| pending.set(local);
+            return self.reresolveAnchors(allocator, &pending);
         }
         var chain: std.ArrayList(u32) = .empty;
         defer chain.deinit(allocator);
@@ -777,6 +791,78 @@ pub const Solution = struct {
                 pending.unset(link);
             }
         }
+    }
+
+    /// Re-resolves the anchors of the borrowed `pending` locals, some of which
+    /// borrow through several lenders: each is anchored by every anchor that
+    /// reaches it from a lender outside `pending`. Lenders can borrow through
+    /// each other in a cycle, as a loop's parameters do.
+    fn reresolveAnchors(self: *Solution, allocator: Allocator, pending: *const std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!void {
+        const Reach = struct { local: u32, anchor: u32 };
+        var members = std.ArrayList(u32).empty;
+        defer members.deinit(allocator);
+        var borrowers = collections.CsrGroups(u32).Builder.init(self.leader.len);
+        defer borrowers.deinit(allocator);
+        var reached: std.AutoArrayHashMapUnmanaged(Reach, void) = .empty;
+        defer reached.deinit(allocator);
+        var pending_iter = pending.iterator(.{});
+        while (pending_iter.next()) |index| {
+            const local: u32 = @intCast(index);
+            try members.append(allocator, local);
+            const only = if (self.borrow_source[local].get()) |source| [_]LIR.LocalId{@fromBackingInt(source)} else null;
+            const lenders = if (only) |*source| source else self.mergeSourcesOf(@fromBackingInt(local));
+            for (lenders) |lender| {
+                if (pending.isSet(@backingInt(lender))) {
+                    try borrowers.add(allocator, @backingInt(lender), local);
+                    continue;
+                }
+                try reached.put(allocator, .{ .local = local, .anchor = self.leader[@backingInt(lender)] }, {});
+                for (self.extraAnchorsOf(lender)) |anchor| try reached.put(allocator, .{ .local = local, .anchor = @backingInt(anchor) }, {});
+            }
+        }
+        var borrowers_of = try borrowers.buildReversed(allocator);
+        defer borrowers_of.deinit(allocator);
+        var next: usize = 0;
+        while (next < reached.count()) : (next += 1) {
+            const reach = reached.keys()[next];
+            for (borrowers_of.group(reach.local)) |borrower| try reached.put(allocator, .{ .local = borrower, .anchor = reach.anchor }, {});
+        }
+
+        const reaches = reached.keys();
+        std.mem.sort(Reach, reaches, self, struct {
+            /// By local, the anchor that leads it first: one bound here before
+            /// a borrowed parameter.
+            fn lessThan(solution: *const Solution, a: Reach, b: Reach) bool {
+                if (a.local != b.local) return a.local < b.local;
+                const a_arrives = solution.arrivesBorrowed(a.anchor);
+                if (a_arrives != solution.arrivesBorrowed(b.anchor)) return !a_arrives;
+                return a.anchor < b.anchor;
+            }
+        }.lessThan);
+        var extra_items = std.ArrayList(LIR.LocalId).fromOwnedSlice(self.extra_anchor_items);
+        self.extra_anchor_items = &.{};
+        defer extra_items.deinit(allocator);
+        var first: usize = 0;
+        for (members.items) |local| {
+            var end = first;
+            while (end < reaches.len and reaches[end].local == local) end += 1;
+            if (end == first) solveInvariant("ARC borrowed local lost every anchor");
+            self.leader[local] = reaches[first].anchor;
+            if (end - first == 1) {
+                _ = self.extra_anchors.remove(local);
+            } else {
+                const start: u32 = @intCast(extra_items.items.len);
+                for (reaches[first + 1 .. end]) |reach| try extra_items.append(allocator, @fromBackingInt(reach.anchor));
+                try self.extra_anchors.put(allocator, local, .{ .start = start, .len = @intCast(end - first - 1) });
+            }
+            first = end;
+        }
+        self.extra_anchor_items = try extra_items.toOwnedSlice(allocator);
+    }
+
+    /// Whether `local` is a parameter its procedure's solved signature borrows.
+    fn arrivesBorrowed(self: *const Solution, local: u32) bool {
+        return self.borrowed.isSet(local) and self.borrow_source[local] == .none and self.mergeSourcesOf(@fromBackingInt(local)).len == 0;
     }
 
     /// Whether an outcome variant of the calling procedure returns `call`'s
@@ -2870,7 +2956,8 @@ const OutcomeSolver = struct {
         for (self.between.items[between.first..between.end]) |stmt| {
             const content = self.store.getCFStmtImmediate(stmt).*;
             body_clone.forEachStmtRead(self.store, content, &mention, Mention.read);
-            body_clone.forEachStmtDef(self.store, content, &mention, Mention.define);
+            // A join only names the parameters its jumps write.
+            if (content != .join) body_clone.forEachStmtDef(self.store, content, &mention, Mention.define);
             if (mention.found) return null;
         }
         return continuation;

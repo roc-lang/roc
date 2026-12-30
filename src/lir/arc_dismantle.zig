@@ -3782,6 +3782,89 @@ const OperandUse = struct {
     next: LIR.CFStmtId,
 };
 
+/// The payloads that can hold the unit of the value they are all of while join
+/// parameters and several-lender call results borrow from them.
+///
+/// Where that value is owned, taking it apart moves its unit into such a
+/// payload, and what borrows from the payload then lives by the payload's unit
+/// instead (`Solution.adoptHeldBindings`). A join parameter borrows across the
+/// join's jumps, so the payload must be read before the join: a read inside it
+/// reads another value each time around.
+const LendingPayloads = struct {
+    facts: Facts,
+    /// The joins that declare each merged borrow, chained by parameter.
+    joins: std.ArrayList(DeclaringJoin) = .empty,
+    first_join: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    reached: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    work: std.ArrayList(u32) = .empty,
+
+    const DeclaringJoin = struct { stmt: LIR.CFStmtId, next: OptionalU32 };
+
+    const Facts = struct {
+        solution: *const arc_solve.Solution,
+        is_param: []const bool,
+        projected_root: []const OptionalU32,
+        projected_stmt: []const OptionalU32,
+        /// The solved borrows, each chained to the local it reads through.
+        child_heads: []const OptionalU32,
+        child_edges: []const BorrowChildEdge,
+    };
+
+    fn init(gpa: Allocator, store: *const LirStore, ranges: []const StatementFacts, facts: Facts) Allocator.Error!LendingPayloads {
+        var self = LendingPayloads{ .facts = facts };
+        errdefer self.deinit(gpa);
+        for (ranges) |range| for (range.merging_joins.items) |stmt| {
+            const params = store.getLocalSpan(store.getCFStmtImmediate(stmt).join.params);
+            for (0..GuardedList.borrowLen(params)) |position| {
+                const param = GuardedList.at(params, position);
+                if (facts.solution.mergeSourcesOf(param).len == 0) continue;
+                const first = try self.first_join.getOrPut(gpa, @backingInt(param));
+                const next: OptionalU32 = if (first.found_existing) .some(first.value_ptr.*) else .none;
+                first.value_ptr.* = @intCast(self.joins.items.len);
+                try self.joins.append(gpa, .{ .stmt = stmt, .next = next });
+            }
+        };
+        return self;
+    }
+
+    fn deinit(self: *LendingPayloads, gpa: Allocator) void {
+        self.joins.deinit(gpa);
+        self.first_join.deinit(gpa);
+        self.reached.deinit(gpa);
+        self.work.deinit(gpa);
+    }
+
+    /// Whether `payload` is such a payload.
+    fn lends(self: *LendingPayloads, gpa: Allocator, dominance: *ComponentDominance, payload: LIR.LocalId) Error!bool {
+        const facts = self.facts;
+        const root = facts.projected_root[@backingInt(payload)].get() orelse return false;
+        // A borrowed root has a unit to move only where it is a parameter that
+        // some emission owns.
+        const root_local: LIR.LocalId = @fromBackingInt(root);
+        if (facts.solution.isBorrowed(root_local) and (!facts.is_param[root] or facts.solution.isJoinParam(root_local))) return false;
+        const read: LIR.CFStmtId = @fromBackingInt(facts.projected_stmt[@backingInt(payload)].get() orelse return false);
+        self.reached.clearRetainingCapacity();
+        self.work.clearRetainingCapacity();
+        try self.work.append(gpa, @backingInt(payload));
+        while (self.work.pop()) |lender| {
+            var cursor = facts.child_heads[lender];
+            while (cursor.get()) |edge_index| {
+                const edge = facts.child_edges[edge_index];
+                cursor = edge.next;
+                if ((try self.reached.getOrPut(gpa, edge.local)).found_existing) continue;
+                var join = if (self.first_join.get(edge.local)) |first| OptionalU32.some(first) else .none;
+                while (join.get()) |join_index| {
+                    const declaring = self.joins.items[join_index];
+                    if (!try dominance.dominates(gpa, read, declaring.stmt)) return false;
+                    join = declaring.next;
+                }
+                try self.work.append(gpa, edge.local);
+            }
+        }
+        return true;
+    }
+};
+
 /// Whether a binding on the value path from the borrowed read binding `root`
 /// down to `local` (`root` and `local` included) holds a unit of its own: a
 /// take binding, or an owned-only one in the emissions its take applies to.
@@ -5101,6 +5184,8 @@ const StatementFacts = struct {
     projection_edges: std.ArrayList(ProjectionEdge) = .empty,
     place_reads: std.ArrayList(PlaceRead) = .empty,
     calls: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// Joins some of whose parameters borrow from what they are given.
+    merging_joins: std.ArrayList(LIR.CFStmtId) = .empty,
     failed: bool = false,
     completed: bool = false,
 
@@ -5110,6 +5195,7 @@ const StatementFacts = struct {
         self.projection_edges.deinit(self.allocator);
         self.place_reads.deinit(self.allocator);
         self.calls.deinit(self.allocator);
+        self.merging_joins.deinit(self.allocator);
     }
 
     const WriteSite = struct {
@@ -5146,6 +5232,14 @@ const StatementFacts = struct {
                     if (projection != null or link != null) try self.place_reads.append(allocator, .{ .stmt = index, .link = link });
                 },
                 .assign_call => try self.calls.append(allocator, stmt_id),
+                .join => |join| {
+                    const params = self.store.getLocalSpan(join.params);
+                    for (0..GuardedList.borrowLen(params)) |position| {
+                        if (self.solution.mergeSourcesOf(GuardedList.at(params, position)).len == 0) continue;
+                        try self.merging_joins.append(allocator, stmt_id);
+                        break;
+                    }
+                },
                 .init_uninitialized,
                 .assign_literal,
                 .assign_call_erased,
@@ -5169,7 +5263,6 @@ const StatementFacts = struct {
                 .switch_initialized_payload,
                 .str_match,
                 .str_match_set,
-                .join,
                 .jump,
                 .ret,
                 .crash,
@@ -5939,13 +6032,54 @@ fn computeInto(
         }
     }
 
+    // The solved borrow forest, edges reversed: every binding borrowed
+    // through a candidate's field read observes that field at each of its
+    // mentions, and so does every binding borrowed onward from it.
+    var borrow_child_edges = std.ArrayList(BorrowChildEdge).empty;
+    defer borrow_child_edges.deinit(gpa);
+    // Every borrowed local with a lender links into its lender's chain, so
+    // the heads are written across the local domain.
+    const borrow_child_heads = try denseIndexColumn(gpa, store.localCount());
+    defer gpa.free(borrow_child_heads);
+    for (0..store.localCount()) |index| {
+        const local: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        if (solution.borrowSourceOf(local)) |source| {
+            const source_index = @backingInt(source);
+            try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
+            borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
+        } else {
+            for (solution.mergeSourcesOf(local)) |source| {
+                const source_index = @backingInt(source);
+                try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
+                borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
+            }
+        }
+    }
+    var borrow_stack = std.ArrayList(u32).empty;
+    defer borrow_stack.deinit(gpa);
+    var forest = std.ArrayList(u32).empty;
+    defer forest.deinit(gpa);
+    const forest_mark = try gpa.alloc(bool, store.localCount());
+    defer gpa.free(forest_mark);
+    @memset(forest_mark, false);
+
     // A borrowed join parameter or several-lender call result anchors on
-    // the solved lenders it reads through; it cannot follow a held binding
-    // that splits into its own liveness group (`adoptHeldBindings`), and a
-    // borrowed projection reading through such a lender cannot materialize as
-    // an alias of a representative that holds a unit. Keep those borrowed
-    // bindings un-held while leaving owned containers free to dismantle and
-    // release dead fields.
+    // the solved lenders it reads through. It follows a payload that comes to
+    // hold the unit of the value it is all of (`LendingPayloads`), and no other
+    // held binding that splits into its own liveness group
+    // (`adoptHeldBindings`); nor can a borrowed projection reading through such
+    // a lender materialize as an alias of a representative that holds a unit.
+    // Keep those borrowed bindings un-held while leaving owned containers free
+    // to dismantle and release dead fields.
+    var lending_payloads = try LendingPayloads.init(gpa, store, fact_ranges, .{
+        .solution = solution,
+        .is_param = is_param,
+        .projected_root = projected_root,
+        .projected_stmt = projected_stmt,
+        .child_heads = borrow_child_heads,
+        .child_edges = borrow_child_edges.items,
+    });
+    defer lending_payloads.deinit(gpa);
     const no_hold = try gpa.alloc(bool, store.localCount());
     defer gpa.free(no_hold);
     @memset(no_hold, false);
@@ -5956,6 +6090,7 @@ fn computeInto(
         // A parameter gives up its fields only in the emissions that own it,
         // where it lends like any other owned container.
         if (is_param[local_index] and !solution.isJoinParam(local)) continue;
+        if (try lending_payloads.lends(gpa, &dominance, local)) continue;
         no_hold[local_index] = true;
         try analysis.touchUnion(local);
         if (analysis.isView(local)) {
@@ -6068,40 +6203,10 @@ fn computeInto(
     var field_restitutions = std.ArrayList(FieldRestitution).empty;
     defer field_restitutions.deinit(gpa);
 
-    // The solved borrow forest, edges reversed: every binding borrowed
-    // through a candidate's field read observes that field at each of its
-    // mentions, and so does every binding borrowed onward from it.
-    var borrow_child_edges = std.ArrayList(BorrowChildEdge).empty;
-    defer borrow_child_edges.deinit(gpa);
     // A candidate's settled projection aliases add temporary edges to the
     // solved borrow graph. Remove them again if the SCC retracts its plan.
     var added_alias_parents = std.ArrayList(u32).empty;
     defer added_alias_parents.deinit(gpa);
-    // Every borrowed local with a lender links into its lender's chain, so
-    // the heads are written across the local domain.
-    const borrow_child_heads = try denseIndexColumn(gpa, store.localCount());
-    defer gpa.free(borrow_child_heads);
-    for (0..store.localCount()) |index| {
-        const local: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        if (solution.borrowSourceOf(local)) |source| {
-            const source_index = @backingInt(source);
-            try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
-            borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
-        } else {
-            for (solution.mergeSourcesOf(local)) |source| {
-                const source_index = @backingInt(source);
-                try borrow_child_edges.append(gpa, .{ .local = @intCast(index), .next = borrow_child_heads[source_index] });
-                borrow_child_heads[source_index] = .some(@intCast(borrow_child_edges.items.len - 1));
-            }
-        }
-    }
-    var borrow_stack = std.ArrayList(u32).empty;
-    defer borrow_stack.deinit(gpa);
-    var forest = std.ArrayList(u32).empty;
-    defer forest.deinit(gpa);
-    const forest_mark = try gpa.alloc(bool, store.localCount());
-    defer gpa.free(forest_mark);
-    @memset(forest_mark, false);
     var forward_scratch = ForwardScratch{
         .forwards = .empty,
         .visited = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(gpa, store.cfStmtCount()),

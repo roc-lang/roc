@@ -266,7 +266,9 @@ const Pass = struct {
         while (params.next()) |entry| {
             if ((self.reads.get(entry.key_ptr.*) orelse 0) == 0) try self.qualify(entry.key_ptr.*);
         }
-        if (self.qualified.items.len == 0 and self.dead.items.len == 0) return self.bindSteady(body);
+        if (self.qualified.items.len == 0 and self.dead.items.len == 0) {
+            return try self.bindSteady(body) or try self.joinSteadyGroups();
+        }
 
         for (self.dead.items) |def_id| try self.deleted.put(def_id, pureNext(store.getCFStmt(def_id)).?);
         try self.pruneQualified();
@@ -355,6 +357,97 @@ const Pass = struct {
         try self.entries.append(self.allocator, .{ .last = moved.?, .join = join_stmt });
     }
 
+    /// Parameters that only hand one value on to each other, as a loop's
+    /// parameter and that of a match in its body do when every arm keeps the
+    /// value, hold what the one write from outside the group stores. Keep the
+    /// parameter that write stores into, and make each other one an alias of it
+    /// where its join's body begins. Report whether there was one.
+    ///
+    /// No other parameter of the group can be read before that write: its first
+    /// value comes from one of the group. Its body is in the scope of the kept
+    /// parameter, because it can jump back to that one's join.
+    fn joinSteadyGroups(self: *Pass) Allocator.Error!bool {
+        const store = self.store;
+        var members = std.ArrayList(LocalId).empty;
+        defer members.deinit(self.allocator);
+        var index_of = collections.DenseMap(LocalId, u32).init(self.allocator);
+        defer index_of.deinit();
+        var params = self.params.iterator();
+        while (params.next()) |entry| {
+            const param = entry.key_ptr.*;
+            if (!self.takesOnlyWrites(param)) continue;
+            try index_of.put(param, @intCast(members.items.len));
+            try members.append(self.allocator, param);
+        }
+        if (members.items.len < 2) return false;
+
+        var takers = collections.CsrGroups(u32).Builder.init(members.items.len);
+        defer takers.deinit(self.allocator);
+        var givers = collections.CsrGroups(u32).Builder.init(members.items.len);
+        defer givers.deinit(self.allocator);
+        for (self.writes.items) |write| {
+            const stored = store.getCFStmtImmediate(write.stmt).set_local;
+            const taker = index_of.get(stored.target) orelse continue;
+            const giver = index_of.get(self.named(stored.value)) orelse continue;
+            try takers.add(self.allocator, giver, taker);
+            try givers.add(self.allocator, taker, giver);
+        }
+        var takers_of = try takers.buildReversed(self.allocator);
+        defer takers_of.deinit(self.allocator);
+        var givers_of = try givers.buildReversed(self.allocator);
+        defer givers_of.deinit(self.allocator);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const groups = try collections.scc.compute(arena.allocator(), takers_of.starts, takers_of.items, givers_of.starts, givers_of.items);
+
+        // The one write into each group from outside it.
+        const Entering = union(enum) { none, one: LocalId, several };
+        const entering = try arena.allocator().alloc(Entering, groups.count());
+        @memset(entering, .none);
+        for (self.writes.items) |write| {
+            const stored = store.getCFStmtImmediate(write.stmt).set_local;
+            const group = groups.component_of[index_of.get(stored.target) orelse continue];
+            if (index_of.get(self.named(stored.value))) |giver| {
+                if (groups.component_of[giver] == group) continue;
+            }
+            entering[group] = if (entering[group] == .none) .{ .one = stored.target } else .several;
+        }
+        self.pruned.clearRetainingCapacity();
+        for (self.stmts.items) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt != .join) continue;
+            const before = self.pruned.count();
+            const declared = store.getLocalSpan(stmt.join.params);
+            for (0..declared.len) |position| {
+                const param = GuardedList.at(declared, position);
+                const kept = switch (entering[groups.component_of[index_of.get(param) orelse continue]]) {
+                    .one => |kept| kept,
+                    .none, .several => continue,
+                };
+                if (kept == param) continue;
+                try self.pruned.put(param, {});
+                const alias = try store.addCFStmt(.{ .assign_ref = .{
+                    .target = param,
+                    .op = LIR.RefOp.local(kept),
+                    .next = store.getCFStmtImmediate(stmt_id).join.body,
+                } }, store.stmtOrigin(stmt_id));
+                store.getCFStmtPtr(stmt_id).join.body = alias;
+            }
+            if (self.pruned.count() != before) try self.pruneJoinParams(stmt_id, stmt.join.params);
+        }
+        if (self.pruned.count() == 0) return false;
+        for (self.writes.items) |write| {
+            const stored = store.getCFStmtImmediate(write.stmt).set_local;
+            if (self.pruned.contains(stored.target)) try self.deleted.put(write.stmt, stored.next);
+        }
+        for (self.stmts.items) |stmt_id| {
+            if (!self.deleted.contains(stmt_id)) BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
+        }
+        const proc = store.getProcSpecPtr(self.proc_id);
+        proc.body = .some(resolve(self, proc.body.get().?));
+        return true;
+    }
+
     fn replaceWithAlias(self: *Pass, stmt_id: CFStmtId, target: LocalId, source: LocalId, next: CFStmtId) Allocator.Error!void {
         try self.store.replaceCFStmt(stmt_id, .{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(source), .next = next } }, self.store.stmtOrigin(stmt_id));
     }
@@ -362,7 +455,7 @@ const Pass = struct {
     /// The only write of `param` that can change it, where nothing else gives
     /// it a value.
     fn entryWrite(self: *Pass, param: LocalId) ?CFStmtId {
-        if (self.pinned.contains(param) or self.metadata.contains(param) or self.shared_params.contains(param)) return null;
+        if (!self.takesOnlyWrites(param)) return null;
         var found: ?CFStmtId = null;
         var cursor = self.first_write.get(param);
         while (cursor) |index| : (cursor = self.writes.items[index].next.get()) {
@@ -374,16 +467,27 @@ const Pass = struct {
         return found;
     }
 
+    /// Whether the writes of `param` are all that gives it a value, and
+    /// operands all that read it.
+    fn takesOnlyWrites(self: *const Pass, param: LocalId) bool {
+        return !self.pinned.contains(param) and !self.metadata.contains(param) and !self.shared_params.contains(param);
+    }
+
     /// Whether `local` names `param`'s value.
-    fn aliases(self: *Pass, local: LocalId, param: LocalId) bool {
+    fn aliases(self: *const Pass, local: LocalId, param: LocalId) bool {
+        return self.named(local) == param;
+    }
+
+    /// The local whose value `local` is another name of, through any number
+    /// of names.
+    fn named(self: *const Pass, local: LocalId) LocalId {
         var current = local;
-        while (current != param) {
-            const def = (self.defs.get(current) orelse return false).get() orelse return false;
-            const stmt = self.store.getCFStmtImmediate(def);
-            if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local or stmt.assign_ref.extra != .none) return false;
+        while (self.defs.get(current)) |entry| {
+            const stmt = self.store.getCFStmtImmediate(entry.get() orelse break);
+            if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local or stmt.assign_ref.extra != .none) break;
             current = stmt.assign_ref.op.source;
         }
-        return true;
+        return current;
     }
 
     /// Delete every write of `param` but `kept`.
