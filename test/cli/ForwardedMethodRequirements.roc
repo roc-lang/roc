@@ -28,16 +28,16 @@ Repeats := [Repeats].{
 Restarts := [Restarts].{
 	size : Restarts, List(Owner) -> U64
 	size = |_, list| list.len()
-	walk = |t, x| if x.len() < 2 t.size(x) else if x.len() == 2 t.restart(x.drop_first(1)) else t.walk(x.drop_first(1))
-	restart = |t, x| if x.is_empty() t.size(x) + 10 else t.walk([]) + 100
+	walk = |t, x| if (x.len() < 2) t.size(x) else if (x.len() == 2) t.restart(x.drop_first(1)) else t.walk(x.drop_first(1))
+	restart = |t, x| if (x.is_empty()) t.size(x) + 10 else t.walk([]) + 100
 }
 
 ## The same with the calls in the other order.
 RestartsLast := [RestartsLast].{
 	size : RestartsLast, List(Owner) -> U64
 	size = |_, list| list.len()
-	walk = |t, x| if x.len() < 2 t.size(x) else if x.len() > 2 t.walk(x.drop_first(1)) else t.restart(x)
-	restart = |t, x| if x.is_empty() t.size(x) + 10 else t.walk([]) + 100
+	walk = |t, x| if (x.len() < 2) t.size(x) else if (x.len() > 2) t.walk(x.drop_first(1)) else t.restart(x)
+	restart = |t, x| if (x.is_empty()) t.size(x) + 10 else t.walk([]) + 100
 }
 
 ## The result of a method that calls its caller again is what another call in
@@ -46,8 +46,22 @@ Alternates := [Alternates].{
 	size : Alternates, List(Owner) -> U64
 	size = |_, list| list.len()
 	grow = |_, n| n + 1
-	walk = |t, x| if x.is_empty() t.size(x) else t.grow(t.other(x))
+	walk = |t, x| if (x.is_empty()) t.size(x) else t.grow(t.other(x))
 	other = |t, x| t.walk(x.drop_first(1))
+}
+
+## A method that returns the same error itself as the one it passes on.
+SameError := [SameError].{
+	first = |_, x| if (x == 3) Err(Bad) else Ok(x)
+	second = |t, x| {
+		v = t.first(x)?
+		if (v == 9) Err(Bad) else Ok(v)
+	}
+	third = |t, x| {
+		v = t.second(x)?
+		Ok(v)
+	}
+	run = |t, x| t.third(x)
 }
 
 owners : List(Owner)
@@ -59,3 +73,5 @@ expect Repeats.Repeats.outer("a") == "a"
 expect Restarts.Restarts.walk(owners) == 100
 expect RestartsLast.RestartsLast.walk(owners) == 100
 expect Alternates.Alternates.walk(owners) == 3
+expect SameError.SameError.run(owners.len()) == Err(Bad)
+expect SameError.SameError.run(owners.len() + 1) == Ok(4)
