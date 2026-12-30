@@ -638,6 +638,8 @@ const CustomCase = enum {
     issue_12221_static_or_fresh_list_size,
     issue_12221_static_or_fresh_list_speed,
     cli_cache_roots_distinct,
+    issue_15087_relative_xdg_build_cache,
+    issue_15087_relative_xdg_package_cache,
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
@@ -1063,6 +1065,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_12221_static_or_fresh_list_size,
         .issue_12221_static_or_fresh_list_speed,
         .cli_cache_roots_distinct,
+        .issue_15087_relative_xdg_build_cache,
+        .issue_15087_relative_xdg_package_cache,
         .watch_inputs_reject_absolute_import,
         .absolute_platform_path_check_build_reject,
         .watch_completed_run_refresh_reruns,
@@ -7340,6 +7344,16 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump fails when the new package does not compile, even if the old one does not either", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0", "--expect", "0.2.0" }, .roc_file = "test/bump/old_rejected_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "The new package" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires --old", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "No value was supplied for the --old flag." }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires an old version for non-URL sources", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "--old-version" }} } } },
+    // repro for https://github.com/roc-lang/roc/issues/15087: a relative
+    // XDG_CACHE_HOME is an error, for the build cache and the package cache.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15087: relative XDG_CACHE_HOME is an error for the build cache", .body = .{ .custom = .issue_15087_relative_xdg_build_cache } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15087: relative XDG_CACHE_HOME is an error for the package cache", .body = .{ .custom = .issue_15087_relative_xdg_package_cache } },
+    // An empty ROC_INSTALL_DIR counts as unset, so XDG_DATA_HOME names the
+    // install directory. Running an installed tool uses no cache, so the
+    // relative XDG_CACHE_HOME is not reported.
+    .{ .id = 0, .suite = .subcommands, .name = "relative XDG_DATA_HOME is an error for an installed tool", .skip = .{ .windows = "Windows installs under APPDATA and never reads XDG_DATA_HOME" }, .body = .{ .command = .{ .args = &.{ "run", "sometool" }, .env = &.{ .{ .name = "ROC_INSTALL_DIR", .value = "" }, .{ .name = "XDG_DATA_HOME", .value = "reldata" }, .{ .name = "XDG_CACHE_HOME", .value = "relcache" } }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "XDG_DATA_HOME must be an absolute path, but it is set to reldata." }}, .not_contains = &.{.{ .stream = .stderr, .text = "XDG_CACHE_HOME" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "relative XDG_CACHE_HOME does not affect a command that uses no cache", .body = .{ .command = .{ .args = &.{"version"}, .env = &.{.{ .name = "XDG_CACHE_HOME", .value = "relcache" }}, .contains = &.{.{ .stream = .stdout, .text = "Roc compiler version" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc loc counts a file with the cache enabled", .body = .{ .command = .{ .args = &.{"loc"}, .roc_file = "test/bump/parser_v1/main.roc", .contains = &.{.{ .stream = .stdout, .text = "without comments or blank lines" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install with no arguments prints usage", .body = .{ .command = .{ .args = &.{"install"}, .contains = &.{.{ .stream = .stdout, .text = "Usage: roc install" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects an invalid shorthand", .body = .{ .command = .{ .args = &.{ "install", "Bad_Name", "https://example.com/x/1.0.0/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst" }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "not a valid shorthand name" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a URL without a content hash", .body = .{ .command = .{ .args = &.{ "install", "tool", "https://example.com/tool.tar.zst" }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "Invalid URL format or missing hash" }} } } },
@@ -8848,6 +8862,8 @@ fn runCustomCase(
         .issue_12787_restored_codecs_size => customIssue12787RestoredCodecs(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
         .issue_12221_static_or_fresh_list_size => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "size"),
         .issue_12221_static_or_fresh_list_speed => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "speed"),
+        .issue_15087_relative_xdg_build_cache => customRelativeXdgCacheHome(io, allocator, &env, &timer, timeout_ms, .build),
+        .issue_15087_relative_xdg_package_cache => customRelativeXdgCacheHome(io, allocator, &env, &timer, timeout_ms, .package),
         .cli_cache_roots_distinct => customCliCacheRootsDistinct(io, allocator, &timer),
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
@@ -9269,6 +9285,56 @@ fn customCliCacheRootsDistinct(io: std.Io, allocator: Allocator, timer: *harness
     var second_dir = std.Io.Dir.openDirAbsolute(io, second.roc_cache_dir, .{}) catch |err|
         return customInfraFailure(allocator, timer, "failed to open second cache dir: {}", .{err});
     second_dir.close(io);
+    return null;
+}
+
+/// repro for https://github.com/roc-lang/roc/issues/15087
+///
+/// XDG_CACHE_HOME must be an absolute path. A relative value is reported as an
+/// error naming the variable and its value, and no cache is created under the
+/// working directory.
+fn customRelativeXdgCacheHome(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    cache: enum { build, package },
+) ?TestResult {
+    const relative_cache = "issue-15087-relcache";
+    var isolated = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer isolated.env_map.deinit();
+    isolated.env_map.put("XDG_CACHE_HOME", relative_cache) catch |err|
+        return customInfraFailure(allocator, timer, "failed to set XDG_CACHE_HOME: {}", .{err});
+
+    const source = "main! = |_args| {\n    echo!(\"hello\")\n    Ok({})\n}\n";
+    if (writeCaseFile(io, allocator, timer, env.dirs.work_dir, "app.roc", source)) |failure| return failure;
+
+    // ROC_CACHE_DIR takes precedence over XDG_CACHE_HOME for the build cache
+    // only, so an absolute one leaves the package cache as the sole reader.
+    if (cache == .build) _ = isolated.env_map.swapRemove("ROC_CACHE_DIR");
+    const args: []const []const u8 = &.{ "check", "app.roc" };
+    const argv = buildRocArgv(allocator, args, null, .absolute, &.{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to build arguments: {}", .{err});
+    if (runRawAndCheck(io, allocator, &isolated, timer, timeout_ms, argv, env.dirs.work_dir, .{
+        .args = args,
+        .exit = .failure,
+        .contains = &.{
+            .{ .stream = .stderr, .text = "XDG_CACHE_HOME" },
+            .{ .stream = .stderr, .text = relative_cache },
+            .{ .stream = .stderr, .text = "absolute" },
+        },
+    })) |failure| return failure;
+
+    const created = std.fs.path.join(allocator, &.{ env.dirs.work_dir, relative_cache }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    if (std.Io.Dir.cwd().access(io, created, .{})) |_| {
+        return customFailure(allocator, timer, "a relative XDG_CACHE_HOME created {s}", .{created});
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return customInfraFailure(allocator, timer, "failed to inspect {s}: {}", .{ created, err }),
+    }
     return null;
 }
 
