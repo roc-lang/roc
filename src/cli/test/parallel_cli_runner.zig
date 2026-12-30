@@ -638,6 +638,8 @@ const CustomCase = enum {
     issue_12221_static_or_fresh_list_size,
     issue_12221_static_or_fresh_list_speed,
     cli_cache_roots_distinct,
+    issue_15087_relative_xdg_build_cache,
+    issue_15087_relative_xdg_package_cache,
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
@@ -785,6 +787,7 @@ const CustomCase = enum {
     issue_14421_backtrace_names_only_callers,
     issue_14421_backtrace_names_failing_function_once,
     issue_13338_coff_host_dwarf_sections_contiguous,
+    issue_14422_dev_debug_info_addresses,
     bidi_source_security,
     fmt_reformats_file,
     fmt_does_not_change_file,
@@ -899,6 +902,7 @@ const CustomCase = enum {
     glue_unit_image_cache,
     glue_non_glue_spec_errors,
     glue_spec_with_errors,
+    glue_spec_crash,
     glue_c_tests,
     glue_type_name_plan_tests,
     glue_rust_tests,
@@ -963,6 +967,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_stack_overflow_x64musl,
         .issue_14421_backtrace_names_only_callers,
         .issue_14421_backtrace_names_failing_function_once,
+        .issue_14422_dev_debug_info_addresses,
         => .{ .target = .x64musl },
         .default_platform_float_libcalls_x64v1musl => .{ .target = .x64v1musl },
         .default_platform_build_x64glibc,
@@ -1060,6 +1065,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_12221_static_or_fresh_list_size,
         .issue_12221_static_or_fresh_list_speed,
         .cli_cache_roots_distinct,
+        .issue_15087_relative_xdg_build_cache,
+        .issue_15087_relative_xdg_package_cache,
         .watch_inputs_reject_absolute_import,
         .absolute_platform_path_check_build_reject,
         .watch_completed_run_refresh_reruns,
@@ -1250,6 +1257,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_unit_image_cache,
         .glue_non_glue_spec_errors,
         .glue_spec_with_errors,
+        .glue_spec_crash,
         .glue_c_tests,
         .glue_type_name_plan_tests,
         .default_platform_large_copy,
@@ -1843,6 +1851,16 @@ const method_alias_to_inspect_stdout =
     \\Top(4) Local(8) top
     \\Top(4) Local(8) top
     \\Ann(7) { v: [Ann(7)] } Ann(7) Ann(7)/{ v: Ann(7) }/[Ann(7)] Ann(7) Ann(7)
+    \\
+;
+const methods_named_like_overrides_stdout =
+    \\{ item: 1 } True 7
+    \\{ item: (1, 2, 3) } True
+    \\{ x: [[{ item: (1, 2, 3) }, { item: (1, 2, 3) }]], y: [[{ item: (1, 2, 3) }, { item: (1, 2, 3) }]] }
+    \\{ item: <function> } 3
+    \\{} { item: 1 } { item: 1 }
+    \\{ item: { n: 1 } }
+    \\True False
     \\
 ;
 const to_inspect_override_forms_stdout =
@@ -3816,6 +3834,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue spec runs from cached unit images and rebuilds only what an edit changes", .body = .{ .custom = .glue_unit_image_cache } },
     .{ .id = 0, .suite = .glue, .name = "glue reports an app on another platform as not a glue spec", .body = .{ .custom = .glue_non_glue_spec_errors } },
     .{ .id = 0, .suite = .glue, .name = "glue refuses a spec with errors and writes nothing", .body = .{ .custom = .glue_spec_with_errors } },
+    .{ .id = 0, .suite = .glue, .name = "glue reports a crashing spec's dbg output and crash message and writes nothing", .body = .{ .custom = .glue_spec_crash } },
     .{ .id = 0, .suite = .glue, .name = "CGlue.roc expect tests pass", .body = .{ .custom = .glue_c_tests } },
     .{ .id = 0, .suite = .glue, .name = "TypeNamePlan.roc expect tests pass", .body = .{ .custom = .glue_type_name_plan_tests } },
     .{ .id = 0, .suite = .glue, .name = "RustGlue.roc expect tests pass", .body = .{ .custom = .glue_rust_tests } },
@@ -4583,6 +4602,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is shared with a field, argument or list (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenSharedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (7) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is shared with a field, argument or list (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenSharedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (7) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is shared with a field, argument or list (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/WidenSharedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (7) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is a matched argument's (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenMatchedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is a matched argument's (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/WidenMatchedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "widened functions whose result row is a matched argument's (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/WidenMatchedRowImpl.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "stored values read at rows that repeat a label (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/RepeatedLabelStoredValue.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "stored values read at rows that repeat a label (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/RepeatedLabelStoredValue.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "stored values read at rows that repeat a label (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/RepeatedLabelStoredValue.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "instantiation widened a closed tag union" }, .{ .stream = .stderr, .text = "compiler bug" }, .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "missing method" }, .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -5346,6 +5368,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 9499: crash is valid in a match branch", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/Issue9499CrashMatchBranch.roc", .exit = .success, .not_contains = &.{ .{ .stream = .stderr, .text = "crash statement in expression" }, .{ .stream = .stderr, .text = "unexpected expression syntax" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 9544: list function parameter destructure must be exhaustive", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/Issue9544NonExhaustiveParam.roc", .exit = .failure, .contains = &non_exhaustive_destructure_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check composes an override whose where clause the nominal's arguments do not satisfy", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/unsatisfied_override_requirement.roc", .exit = .success, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (specialized, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "methods named is_eq and to_hash may have any type (specialized, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/MethodsNamedLikeOverrides.roc", .stdout_exact = methods_named_like_overrides_stdout, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13281: roc check validates a closed generic destructure before an effect", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/issue_13281_hoist_generic_destructure.roc", .exit = .success } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12897: roc check reports a non-exhaustive destructure in a function called with a constant (specialize=yes)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/issue_12897_destructure_called_with_constant.roc", .exit = .failure, .contains = &never_constructed_destructure_needles, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12897: roc check reports a non-exhaustive destructure in a function called with a constant (specialize=no)", .body = .{ .command = .{ .args = &.{ "check", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/issue_12897_destructure_called_with_constant.roc", .exit = .failure, .contains = &never_constructed_destructure_needles, .not_contains = &no_panic_or_invariant_needles } } },
@@ -5445,6 +5471,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "default platform crash prints debug backtrace on x64win", .body = .{ .custom = .default_platform_crash_x64win } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform crash prints debug backtrace on arm64win", .body = .{ .custom = .default_platform_crash_arm64win } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13338: a fast dev link of a Windows host with DWARF keeps section addresses contiguous", .body = .{ .custom = .issue_13338_coff_host_dwarf_sections_contiguous } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14422: dev build debug info gives every source file the addresses of its code", .body = .{ .custom = .issue_14422_dev_debug_info_addresses } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64musl", .body = .{ .custom = .default_platform_stack_overflow_x64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on arm64musl", .body = .{ .custom = .default_platform_stack_overflow_arm64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64mac", .body = .{ .custom = .default_platform_stack_overflow_x64mac } },
@@ -5857,6 +5884,21 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints a function's uncommitted records and tag unions as each use has them (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/PrintingFollowsUse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (43) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints a function's uncommitted records and tag unions as each use has them (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/PrintingFollowsUse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (43) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints a function's uncommitted records and tag unions as each use has them (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/PrintingFollowsUse.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (43) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where one call gives them to equal tag unions (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInOneCall.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (26) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps a local function's nominal type apart from the enclosing function's (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInLocalFunction.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where two method requirements give them to equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsInRequirements.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps the nominal types two calls of one function give it apart when one worker compiles both (specialize=yes, one job)", .body = .{ .command = .{ .args = &.{ "test", "--jobs=1", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsAcrossCalls.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps the nominal types two calls of one function give it apart when one worker compiles both (specialize=no, one job)", .body = .{ .command = .{ .args = &.{ "test", "--jobs=1", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsAcrossCalls.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where an imported function or method takes equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsThroughImport.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where an imported function or method takes equal tag unions (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsThroughImport.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (4) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test keeps two nominal types apart where a function reads a constant at equal tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/TwoLiftsThroughConstants.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test runs methods bound to functions that call them on inferred tag unions (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/printing_follows_use/RecursiveBoundMethods.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints the value ? meets inside an expect as the expect's type has it (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache", "--no-color" }, .roc_file = "test/cli/printing_follows_use/QuestionInExpect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "The value was:\nErr(shown 3)" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints the value ? meets inside an expect as the expect's type has it (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache", "--no-color" }, .roc_file = "test/cli/printing_follows_use/QuestionInExpect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "The value was:\nErr(shown 3)" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test prints the value ? meets inside an expect as the expect's type has it (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache", "--no-color" }, .roc_file = "test/cli/printing_follows_use/QuestionInExpect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "The value was:\nErr(shown 3)" }, .{ .stream = .stderr, .text = "1 failed" } }, .not_contains = &no_panic_or_invariant_needles } } },
@@ -7233,8 +7275,16 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc bump reports patch when nothing changed", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/parser_v1/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "No API changes detected." }, .{ .stream = .stdout, .text = "This is a PATCH change." }, .{ .stream = .stdout, .text = "1.2.3 -> 1.2.4" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump extracts a platform root alias", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/platform_root_alias_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/platform_root_alias_v2/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "No API changes detected." }, .{ .stream = .stdout, .text = "This is a PATCH change." } }, .not_contains = &.{ .{ .stream = .stderr, .text = "No Exposed Modules" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump reports a tag added to a non-exhaustive nominal type as minor", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/non_exhaustive_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/non_exhaustive_v2_add_tag/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "+ Origin : := [IterMap, ListMap, ListSort, ..]" }, .{ .stream = .stdout, .text = "This is a MINOR change." }, .{ .stream = .stdout, .text = "1.2.3 -> 1.3.0" } } } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc bump reports a tag whose payload uses a parameter added to a non-exhaustive nominal type deriving methods as major", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/non_exhaustive_derived_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/non_exhaustive_derived_v2_add_tag/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "+ Crate : := [Empty, Full(a), ..]" }, .{ .stream = .stdout, .text = "This is a MAJOR change." }, .{ .stream = .stdout, .text = "1.2.3 -> 2.0.0" } } } } },
+    // A derived `is_eq` needs `is_eq` of every parameter, whether or not a payload uses it.
+    .{ .id = 0, .suite = .subcommands, .name = "roc bump reports a tag whose payload uses a parameter added to a non-exhaustive nominal type deriving is_eq as minor", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/non_exhaustive_derived_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/non_exhaustive_derived_v2_add_tag/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "+ Crate : := [Empty, Full(a), ..]" }, .{ .stream = .stdout, .text = "This is a MINOR change." }, .{ .stream = .stdout, .text = "1.2.3 -> 1.3.0" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump reports declaring an opaque type non-exhaustive as patch", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_exhaustive_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/opaque_non_exhaustive_v2/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "No API changes detected." }, .{ .stream = .stdout, .text = "This is a PATCH change." } } } } },
+    // repro for https://github.com/roc-lang/roc/issues/14401: a derived `encoder_for` or `parser_for` on an opaque type requires the same method of each type parameter its backing stores, so storing a parameter for the first time adds a requirement that consumers must meet, which is a MAJOR change.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14401: roc bump reports a derived encoder_for that starts to need a method on an opaque type's parameter as major", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_derived_encoder_v1", "--old-version", "1.0.0" }, .roc_file = "test/bump/opaque_derived_encoder_v2_store_param/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "This is a MAJOR change." }, .{ .stream = .stdout, .text = "1.0.0 -> 2.0.0" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14401: roc bump reports a derived parser_for that starts to need a method on an opaque type's parameter as major", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_derived_parser_v1", "--old-version", "1.0.0" }, .roc_file = "test/bump/opaque_derived_parser_v2_store_param/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "This is a MAJOR change." }, .{ .stream = .stdout, .text = "1.0.0 -> 2.0.0" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc bump reports what an opaque type's derived methods newly need of consumers as major", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_derived_needs_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/opaque_derived_needs_v2_more/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "- Lib.Event.is_eq : _" }, .{ .stream = .stdout, .text = "+ Lib.Event.is_eq : _ (cannot be derived)" }, .{ .stream = .stdout, .text = "a.show : a -> Str" }, .{ .stream = .stdout, .text = "encoding.parse_list_start" }, .{ .stream = .stdout, .text = "a.to_hash : a, Hasher -> Hasher" }, .{ .stream = .stdout, .text = "+ Lib.Slot.map : _ (from payloads Str, a)" }, .{ .stream = .stdout, .text = "This is a MAJOR change." }, .{ .stream = .stdout, .text = "1.2.3 -> 2.0.0" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc bump reports a derived codec that starts to store a row parameter or to work with only one format as major", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_derived_rows_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/opaque_derived_rows_v2_open/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "+ Lib.Tags.encoder_for : _ where others.encoder_for : " }, .{ .stream = .stdout, .text = "+ Lib.Fields.parser_for : _ where others.parser_for : " }, .{ .stream = .stdout, .text = "encoding is Lib.Shout" }, .{ .stream = .stdout, .text = "This is a MAJOR change." }, .{ .stream = .stdout, .text = "1.2.3 -> 2.0.0" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc bump reports restructuring an opaque type without changing what its derived methods need as patch", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_derived_unused_param_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/opaque_derived_unused_param_v2_restructured/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "No API changes detected." }, .{ .stream = .stdout, .text = "This is a PATCH change." }, .{ .stream = .stdout, .text = "1.2.3 -> 1.2.4" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc bump reports a derived encoder_for that stops needing a method of an opaque type's parameter as minor", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/opaque_derived_unused_param_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/opaque_derived_unused_param_v3_dropped/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "- Lib.Tagged.encoder_for : _ where a.encoder_for : " }, .{ .stream = .stdout, .text = "This is a MINOR change." }, .{ .stream = .stdout, .text = "1.2.3 -> 1.3.0" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump reports declaring a nominal type non-exhaustive as major", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/exhaustive_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/non_exhaustive_v1/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "+ Origin : := [IterMap, ListMap, ..]" }, .{ .stream = .stdout, .text = "This is a MAJOR change." } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump does not overflow on exposed empty tag unions", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/empty_union", "--old-version", "1.2.3" }, .roc_file = "test/bump/empty_union/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "No API changes detected." }, .{ .stream = .stdout, .text = "This is a PATCH change." } }, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump extracts Try over transitive public type", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/api_origin_try_v1", "--old-version", "1.2.3" }, .roc_file = "test/bump/api_origin_try_v2/main.roc", .contains = &.{ .{ .stream = .stdout, .text = "No API changes detected." }, .{ .stream = .stdout, .text = "This is a PATCH change." }, .{ .stream = .stdout, .text = "1.2.3 -> 1.2.4" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "CANNOT EXTRACT PUBLIC API" }, .{ .stream = .stderr, .text = "does not belong to any package" } } } } },
@@ -7294,6 +7344,16 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13216: roc bump fails when the new package does not compile, even if the old one does not either", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/old_rejected_v1", "--old-version", "0.1.0", "--expect", "0.2.0" }, .roc_file = "test/bump/old_rejected_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "The new package" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires --old", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "No value was supplied for the --old flag." }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bump requires an old version for non-URL sources", .body = .{ .command = .{ .args = &.{ "bump", "--no-cache", "--old", "test/bump/parser_v1" }, .roc_file = "test/bump/parser_v1/main.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "--old-version" }} } } },
+    // repro for https://github.com/roc-lang/roc/issues/15087: a relative
+    // XDG_CACHE_HOME is an error, for the build cache and the package cache.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15087: relative XDG_CACHE_HOME is an error for the build cache", .body = .{ .custom = .issue_15087_relative_xdg_build_cache } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15087: relative XDG_CACHE_HOME is an error for the package cache", .body = .{ .custom = .issue_15087_relative_xdg_package_cache } },
+    // An empty ROC_INSTALL_DIR counts as unset, so XDG_DATA_HOME names the
+    // install directory. Running an installed tool uses no cache, so the
+    // relative XDG_CACHE_HOME is not reported.
+    .{ .id = 0, .suite = .subcommands, .name = "relative XDG_DATA_HOME is an error for an installed tool", .skip = .{ .windows = "Windows installs under APPDATA and never reads XDG_DATA_HOME" }, .body = .{ .command = .{ .args = &.{ "run", "sometool" }, .env = &.{ .{ .name = "ROC_INSTALL_DIR", .value = "" }, .{ .name = "XDG_DATA_HOME", .value = "reldata" }, .{ .name = "XDG_CACHE_HOME", .value = "relcache" } }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "XDG_DATA_HOME must be an absolute path, but it is set to reldata." }}, .not_contains = &.{.{ .stream = .stderr, .text = "XDG_CACHE_HOME" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "relative XDG_CACHE_HOME does not affect a command that uses no cache", .body = .{ .command = .{ .args = &.{"version"}, .env = &.{.{ .name = "XDG_CACHE_HOME", .value = "relcache" }}, .contains = &.{.{ .stream = .stdout, .text = "Roc compiler version" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc loc counts a file with the cache enabled", .body = .{ .command = .{ .args = &.{"loc"}, .roc_file = "test/bump/parser_v1/main.roc", .contains = &.{.{ .stream = .stdout, .text = "without comments or blank lines" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install with no arguments prints usage", .body = .{ .command = .{ .args = &.{"install"}, .contains = &.{.{ .stream = .stdout, .text = "Usage: roc install" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects an invalid shorthand", .body = .{ .command = .{ .args = &.{ "install", "Bad_Name", "https://example.com/x/1.0.0/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst" }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "not a valid shorthand name" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a URL without a content hash", .body = .{ .command = .{ .args = &.{ "install", "tool", "https://example.com/tool.tar.zst" }, .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "Invalid URL format or missing hash" }} } } },
@@ -8802,6 +8862,8 @@ fn runCustomCase(
         .issue_12787_restored_codecs_size => customIssue12787RestoredCodecs(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
         .issue_12221_static_or_fresh_list_size => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "size"),
         .issue_12221_static_or_fresh_list_speed => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "speed"),
+        .issue_15087_relative_xdg_build_cache => customRelativeXdgCacheHome(io, allocator, &env, &timer, timeout_ms, .build),
+        .issue_15087_relative_xdg_package_cache => customRelativeXdgCacheHome(io, allocator, &env, &timer, timeout_ms, .package),
         .cli_cache_roots_distinct => customCliCacheRootsDistinct(io, allocator, &timer),
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
@@ -8945,6 +9007,7 @@ fn runCustomCase(
         .default_platform_crash_x64win => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64win, .crash),
         .default_platform_crash_arm64win => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64win, .crash),
         .issue_13338_coff_host_dwarf_sections_contiguous => customIssue13338CoffHostDwarfSectionsContiguous(io, allocator, &env, &timer, timeout_ms),
+        .issue_14422_dev_debug_info_addresses => customIssue14422DevDebugInfoAddresses(io, allocator, &env, &timer, timeout_ms),
         .default_platform_stack_overflow_x64musl => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64musl, .stack_overflow),
         .default_platform_stack_overflow_arm64musl => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64musl, .stack_overflow),
         .default_platform_stack_overflow_x64mac => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64mac, .stack_overflow),
@@ -9077,6 +9140,7 @@ fn runCustomCase(
         .glue_unit_image_cache => customGlueUnitImageCache(io, allocator, &env, &timer, timeout_ms),
         .glue_non_glue_spec_errors => customGlueNonGlueSpecErrors(io, allocator, &env, &timer, timeout_ms),
         .glue_spec_with_errors => customGlueSpecWithErrors(io, allocator, &env, &timer, timeout_ms),
+        .glue_spec_crash => customGlueSpecCrash(io, allocator, &env, &timer, timeout_ms),
         .glue_c_tests => customGlueCTests(io, allocator, &env, &timer, timeout_ms),
         .glue_type_name_plan_tests => customGlueTypeNamePlanTests(io, allocator, &env, &timer, timeout_ms),
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
@@ -9221,6 +9285,56 @@ fn customCliCacheRootsDistinct(io: std.Io, allocator: Allocator, timer: *harness
     var second_dir = std.Io.Dir.openDirAbsolute(io, second.roc_cache_dir, .{}) catch |err|
         return customInfraFailure(allocator, timer, "failed to open second cache dir: {}", .{err});
     second_dir.close(io);
+    return null;
+}
+
+/// repro for https://github.com/roc-lang/roc/issues/15087
+///
+/// XDG_CACHE_HOME must be an absolute path. A relative value is reported as an
+/// error naming the variable and its value, and no cache is created under the
+/// working directory.
+fn customRelativeXdgCacheHome(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    cache: enum { build, package },
+) ?TestResult {
+    const relative_cache = "issue-15087-relcache";
+    var isolated = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer isolated.env_map.deinit();
+    isolated.env_map.put("XDG_CACHE_HOME", relative_cache) catch |err|
+        return customInfraFailure(allocator, timer, "failed to set XDG_CACHE_HOME: {}", .{err});
+
+    const source = "main! = |_args| {\n    echo!(\"hello\")\n    Ok({})\n}\n";
+    if (writeCaseFile(io, allocator, timer, env.dirs.work_dir, "app.roc", source)) |failure| return failure;
+
+    // ROC_CACHE_DIR takes precedence over XDG_CACHE_HOME for the build cache
+    // only, so an absolute one leaves the package cache as the sole reader.
+    if (cache == .build) _ = isolated.env_map.swapRemove("ROC_CACHE_DIR");
+    const args: []const []const u8 = &.{ "check", "app.roc" };
+    const argv = buildRocArgv(allocator, args, null, .absolute, &.{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to build arguments: {}", .{err});
+    if (runRawAndCheck(io, allocator, &isolated, timer, timeout_ms, argv, env.dirs.work_dir, .{
+        .args = args,
+        .exit = .failure,
+        .contains = &.{
+            .{ .stream = .stderr, .text = "XDG_CACHE_HOME" },
+            .{ .stream = .stderr, .text = relative_cache },
+            .{ .stream = .stderr, .text = "absolute" },
+        },
+    })) |failure| return failure;
+
+    const created = std.fs.path.join(allocator, &.{ env.dirs.work_dir, relative_cache }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    if (std.Io.Dir.cwd().access(io, created, .{})) |_| {
+        return customFailure(allocator, timer, "a relative XDG_CACHE_HOME created {s}", .{created});
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return customInfraFailure(allocator, timer, "failed to inspect {s}: {}", .{ created, err }),
+    }
     return null;
 }
 
@@ -12395,6 +12509,237 @@ fn issue13338SectionGap(allocator: Allocator, exe: []const u8) ?[]const u8 {
         return std.fmt.allocPrint(allocator, "the sections end at 0x{x}, but SizeOfImage is 0x{x}", .{ expected, size_of_image }) catch "SizeOfImage does not match the sections";
     }
     return null;
+}
+
+const issue_14422_app_source =
+    \\main! = |args| {
+    \\    r = outer({ name: "abc", count: args.len() + 5 })
+    \\    echo!("${Str.inspect(r)}\n")
+    \\    Ok({})
+    \\}
+    \\
+    \\outer : { name : Str, count : U64 } -> [Found(U64), Missing]
+    \\outer = |rec| {
+    \\    if rec.count > 9 {
+    \\        crash rec.name
+    \\    }
+    \\    if rec.count > 3 { Found(rec.count) } else { Missing }
+    \\}
+    \\
+;
+
+/// Repro for https://github.com/roc-lang/roc/issues/14422
+///
+/// In a `--opt=dev --debug` executable, every compile unit and every line
+/// sequence has the address of the code it describes, and a line of the app
+/// has an address inside the function it is written in.
+fn customIssue14422DevDebugInfoAddresses(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "thing.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "thing_app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_14422_app_source }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app source: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--debug", "--opt=dev", "--target=x64musl", out_arg },
+        .roc_file = app_path,
+        .exit = .success,
+    })) |failure| return failure;
+
+    const exe = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .limited(64 * 1024 * 1024)) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read linked executable: {}", .{err});
+    const problems = issue14422AddressProblems(allocator, exe) catch |err|
+        return customFailure(allocator, timer, "failed to read the executable's debug info: {}", .{err});
+    if (problems.len != 0) return customFailure(allocator, timer, "{s}", .{problems});
+    return null;
+}
+
+const Issue14422Error = std.debug.Dwarf.OpenError || error{
+    MalformedExecutable,
+    MalformedLineTable,
+    UnsupportedLineTableVersion,
+};
+
+/// Describes each compile unit and each line sequence that lies outside the
+/// executable's code segments, and line 10 of the app if it has no address
+/// inside `outer`. Empty when the debug info is right.
+fn issue14422AddressProblems(allocator: Allocator, exe: []const u8) Issue14422Error![]const u8 {
+    const elf = std.elf;
+    if (exe.len < @sizeOf(elf.Elf64_Ehdr)) return error.MalformedExecutable;
+    const header = std.mem.bytesToValue(elf.Elf64_Ehdr, exe[0..@sizeOf(elf.Elf64_Ehdr)]);
+    if (!std.mem.eql(u8, header.e_ident[0..4], elf.MAGIC)) return error.MalformedExecutable;
+
+    const CodeSegments = struct {
+        items: []const elf.Elf64.Phdr,
+
+        fn contain(self: @This(), start: u64, end: u64) bool {
+            for (self.items) |segment| {
+                if (start >= segment.vaddr and end <= segment.vaddr + segment.memsz) return true;
+            }
+            return false;
+        }
+    };
+    var segments: std.ArrayListUnmanaged(elf.Elf64.Phdr) = .empty;
+    for (0..header.e_phnum) |index| {
+        const at: usize = @intCast(header.e_phoff + index * header.e_phentsize);
+        const segment = std.mem.bytesToValue(elf.Elf64.Phdr, exe[at..][0..@sizeOf(elf.Elf64.Phdr)]);
+        if (segment.type == .LOAD and segment.flags.X) try segments.append(allocator, segment);
+    }
+    const code: CodeSegments = .{ .items = segments.items };
+
+    const sections = try allocator.alloc(elf.Elf64_Shdr, header.e_shnum);
+    for (sections, 0..) |*section, index| {
+        const at: usize = @intCast(header.e_shoff + index * header.e_shentsize);
+        section.* = std.mem.bytesToValue(elf.Elf64_Shdr, exe[at..][0..@sizeOf(elf.Elf64_Shdr)]);
+    }
+    if (header.e_shstrndx >= sections.len) return error.MalformedExecutable;
+    const names = exe[@intCast(sections[header.e_shstrndx].sh_offset)..];
+    var dwarf: std.debug.Dwarf = .{};
+    for (sections) |section| {
+        const name = std.mem.sliceTo(names[section.sh_name..], 0);
+        inline for (@typeInfo(std.debug.Dwarf.Section.Id).@"enum".field_names, 0..) |id, index| {
+            if (std.mem.eql(u8, name, "." ++ id)) {
+                dwarf.sections[index] = .{
+                    .data = exe[@intCast(section.sh_offset)..][0..@intCast(section.sh_size)],
+                    .owned = false,
+                };
+            }
+        }
+    }
+    if (dwarf.section(.debug_info) == null or dwarf.section(.debug_line) == null) return error.MissingDebugInfo;
+    try dwarf.open(allocator, .little);
+
+    var problems: std.ArrayListUnmanaged(u8) = .empty;
+    for (dwarf.compile_unit_list.items, 0..) |unit, index| {
+        const range = unit.pc_range orelse continue;
+        if (range.start != range.end and !code.contain(range.start, range.end)) {
+            try problems.print(allocator, "compile unit {d} covers 0x{x}..0x{x}, which is not in a code segment\n", .{ index, range.start, range.end });
+        }
+    }
+
+    const lines = try issue14422ReadLines(allocator, dwarf.section(.debug_line).?);
+    for (lines.sequences) |sequence| {
+        if (!code.contain(sequence.start, sequence.end)) {
+            try problems.print(allocator, "a line sequence covers 0x{x}..0x{x}, which is not in a code segment\n", .{ sequence.start, sequence.end });
+        }
+    }
+    var line_10_in_outer = false;
+    var line_10_elsewhere: std.ArrayListUnmanaged(u8) = .empty;
+    for (lines.rows) |row| {
+        if (row.line != 10 or !std.mem.eql(u8, std.fs.path.stem(row.file), "thing")) continue;
+        const function = dwarf.getSymbolName(row.address) orelse "no function";
+        if (std.mem.eql(u8, function, "outer")) line_10_in_outer = true;
+        try line_10_elsewhere.print(allocator, "line 10 of the app is at 0x{x}, in {s}\n", .{ row.address, function });
+    }
+    if (!line_10_in_outer) {
+        try problems.appendSlice(allocator, "line 10 of the app has no address inside outer\n");
+        try problems.appendSlice(allocator, line_10_elsewhere.items);
+    }
+    return problems.items;
+}
+
+const Issue14422Lines = struct {
+    const Sequence = struct { start: u64, end: u64 };
+    const Row = struct { address: u64, file: []const u8, line: i64 };
+
+    sequences: []const Sequence,
+    rows: []const Row,
+};
+
+/// Runs every line program of a 32-bit DWARF 4 `.debug_line` section.
+fn issue14422ReadLines(allocator: Allocator, debug_line: []const u8) Issue14422Error!Issue14422Lines {
+    var sequences: std.ArrayListUnmanaged(Issue14422Lines.Sequence) = .empty;
+    var rows: std.ArrayListUnmanaged(Issue14422Lines.Row) = .empty;
+
+    var section: std.Io.Reader = .fixed(debug_line);
+    while (section.bufferedLen() != 0) {
+        const unit_length = try section.takeInt(u32, .little);
+        var unit: std.Io.Reader = .fixed(try section.take(unit_length));
+        if (try unit.takeInt(u16, .little) != 4) return error.UnsupportedLineTableVersion;
+        const header_length = try unit.takeInt(u32, .little);
+        const program_start = unit.seek + header_length;
+        const minimum_instruction_length: u64 = try unit.takeByte();
+        _ = try unit.takeByte(); // maximum_operations_per_instruction
+        _ = try unit.takeByte(); // default_is_stmt
+        const line_base: i64 = try unit.takeByteSigned();
+        const line_range = try unit.takeByte();
+        const opcode_base = try unit.takeByte();
+        const operand_counts = try unit.take(opcode_base - 1);
+        while ((try unit.takeSentinel(0)).len != 0) {} // include_directories
+        var files: std.ArrayListUnmanaged([]const u8) = .empty;
+        while (true) {
+            const file = try unit.takeSentinel(0);
+            if (file.len == 0) break;
+            try files.append(allocator, file);
+            for (0..3) |_| _ = try unit.takeLeb128(u64); // directory, time, size
+        }
+        unit.seek = program_start;
+
+        var address: u64 = 0;
+        var file: u64 = 1;
+        var line: i64 = 1;
+        var sequence_start: ?u64 = null;
+        while (unit.bufferedLen() != 0) {
+            const opcode = try unit.takeByte();
+            var emits_row = false;
+            if (opcode >= opcode_base) {
+                const adjusted = opcode - opcode_base;
+                address += minimum_instruction_length * (adjusted / line_range);
+                line += line_base + adjusted % line_range;
+                emits_row = true;
+            } else switch (opcode) {
+                // DW_LNS_extended_op
+                0 => {
+                    const operands = try unit.take(try unit.takeLeb128(usize));
+                    switch (operands[0]) {
+                        // DW_LNE_set_address
+                        2 => {
+                            address = std.mem.readInt(u64, operands[1..9], .little);
+                            if (sequence_start == null) sequence_start = address;
+                        },
+                        // DW_LNE_end_sequence
+                        1 => {
+                            try sequences.append(allocator, .{ .start = sequence_start orelse 0, .end = address });
+                            address = 0;
+                            file = 1;
+                            line = 1;
+                            sequence_start = null;
+                        },
+                        else => {},
+                    }
+                },
+                // DW_LNS_copy
+                1 => emits_row = true,
+                // DW_LNS_advance_pc
+                2 => address += minimum_instruction_length * try unit.takeLeb128(u64),
+                // DW_LNS_advance_line
+                3 => line += try unit.takeLeb128(i64),
+                // DW_LNS_set_file
+                4 => file = try unit.takeLeb128(u64),
+                // DW_LNS_const_add_pc
+                8 => address += minimum_instruction_length * ((255 - opcode_base) / line_range),
+                // DW_LNS_fixed_advance_pc
+                9 => address += try unit.takeInt(u16, .little),
+                else => for (0..operand_counts[opcode - 1]) |_| {
+                    _ = try unit.takeLeb128(u64);
+                },
+            }
+            if (emits_row) {
+                if (file == 0 or file > files.items.len) return error.MalformedLineTable;
+                try rows.append(allocator, .{ .address = address, .file = files.items[@intCast(file - 1)], .line = line });
+            }
+        }
+    }
+    return .{ .sequences = sequences.items, .rows = rows.items };
 }
 
 const undefined_provides_app_source =
@@ -23343,7 +23688,20 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     })) |failure| return failure;
     if (checkFrozenGlueOutput(io, allocator, timer, glue_out2)) |failure| return failure;
 
-    // 4. Kind mismatch is a specific error, not a fallback.
+    // 4. A plugin another compiler built is refused, and the error says how to
+    //    replace it.
+    if (stampPluginForAnotherCompiler(io, allocator, env.dirs.install_dir)) |message|
+        return customInfraFailure(allocator, timer, "failed to change the installed plugin's stamp: {s}", .{message});
+    const glue_out3 = createWorkSubdir(io, allocator, env, "glue-out3") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue out dir: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "glue", "glue_tool", glue_out3, "test/fx/platform/main.roc" },
+        .exit = .failure,
+        .contains = &.{.{ .stream = .stderr, .text = "Reinstall it with: roc install glue_tool <URL>" }},
+        .not_contains = &.{.{ .stream = .stdout, .text = "callable.txt" }},
+    })) |failure| return failure;
+
+    // 5. Kind mismatch is a specific error, not a fallback.
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
         .args = &.{ "run", "glue_tool" },
         .exit = .failure,
@@ -23351,6 +23709,31 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     })) |failure| return failure;
 
     return null;
+}
+
+/// Change one byte of the compiler hash in the stamp of the only plugin object
+/// installed under `install_dir`. Returns what went wrong, or null.
+fn stampPluginForAnotherCompiler(io: std.Io, allocator: Allocator, install_dir: []const u8) ?[]const u8 {
+    // `GluePluginStampV1`: an 8-byte magic, four u32 fields and the 32-byte
+    // target hash come before the compiler hash.
+    const magic = "ROCPLG1\x00";
+    const compiler_hash_offset = magic.len + 4 * @sizeOf(u32) + 32;
+
+    var dir = std.Io.Dir.cwd().openDir(io, install_dir, .{ .iterate = true }) catch |err| return @errorName(err);
+    defer dir.close(io);
+    var walker = dir.walk(allocator) catch |err| return @errorName(err);
+    defer walker.deinit();
+    while (walker.next(io) catch |err| return @errorName(err)) |entry| {
+        if (entry.kind != .file) continue;
+        const extension = std.fs.path.extension(entry.basename);
+        if (!std.mem.eql(u8, extension, ".o") and !std.mem.eql(u8, extension, ".obj")) continue;
+        const bytes = dir.readFileAlloc(io, entry.path, allocator, .unlimited) catch |err| return @errorName(err);
+        const stamp = std.mem.find(u8, bytes, magic) orelse return "the plugin has no stamp";
+        bytes[stamp + compiler_hash_offset] ^= 1;
+        dir.writeFile(io, .{ .sub_path = entry.path, .data = bytes }) catch |err| return @errorName(err);
+        return null;
+    }
+    return "no installed plugin object";
 }
 
 /// A small Zstandard frame expanding to a tar file just over the shared cap.
@@ -26205,6 +26588,25 @@ fn customGlueSpecWithErrors(io: std.Io, allocator: Allocator, env: *const CaseEn
             if (written) |entry|
                 return customFailure(allocator, timer, "glue wrote {s} for a spec with errors", .{entry.name});
         }
+    }
+    return null;
+}
+
+fn customGlueSpecCrash(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_dir = createWorkSubdir(io, allocator, env, "glue-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    // From cached unit images, from the dev backend's code in this process,
+    // and from a plugin object.
+    for ([_][]const u8{ "--opt=dev", "--no-cache", "--opt=speed" }) |flag| {
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "glue", flag, "test/glue-spec-errors/crash.roc", output_dir, "test/fx/platform/main.roc" },
+            .exit = .{ .code = 1 },
+            .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"before the crash\"\nError running glue spec: crashed with message: the spec crashed\n" }},
+        })) |failure| return failure;
+        std.Io.Dir.cwd().deleteDir(io, output_dir) catch |err|
+            return customFailure(allocator, timer, "glue output dir is not empty after a crash: {}", .{err});
+        std.Io.Dir.cwd().createDirPath(io, output_dir) catch |err|
+            return customInfraFailure(allocator, timer, "failed to recreate the glue output dir: {}", .{err});
     }
     return null;
 }

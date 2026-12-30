@@ -164,6 +164,7 @@ fn runSingleTest(io: std.Io, allocator: Allocator, spec: integration.Spec, _: u6
         error.NetworkNotFound,
         error.NoDevice,
         error.NoHomeDirectory,
+        error.RelativeXdgCacheHome,
         error.NoSpaceLeft,
         error.NotDir,
         error.NotOpenForReading,

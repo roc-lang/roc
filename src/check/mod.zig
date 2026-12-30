@@ -240,6 +240,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
     std.testing.refAllDecls(@import("test/generic_derived_codec_forwarding_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
+    std.testing.refAllDecls(@import("test/derived_method_needs_test.zig"));
     std.testing.refAllDecls(@import("test/where_clause_erroneous_type_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12999_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12587_test.zig"));
@@ -301,6 +302,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13959_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14009_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14027_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14091_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14024_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14080_test.zig"));
     std.testing.refAllDecls(@import("test/nested_type_names_test.zig"));
