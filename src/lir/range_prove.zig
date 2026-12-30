@@ -1789,20 +1789,21 @@ const StableBound = struct {
     c: i128,
 };
 
-/// A round-stable lower bound on the length of a list-valued loop parameter:
-/// `base + c <= len(param)`. Length facts are loop invariants—nothing on a
-/// back edge re-derives them from branch conditions—so they are proved by
-/// induction: a candidate discovered on the entry edges is seeded as an
-/// assumption, and promoted only once a round re-derives it on every edge
-/// (entry edges seed-free, back edges under the assumption). Rounds with
-/// unverified assumptions in play apply no rewrites.
-const LenInvariant = struct {
+/// A round-stable bound on a loop parameter that nothing on a back edge
+/// re-derives from branch conditions alone, so it is proved by induction: a
+/// candidate is seeded as an assumption, and promoted only once a round
+/// re-derives it on every edge (entry edges seed-free, back edges under the
+/// assumption). Rounds with unverified assumptions in play apply no rewrites.
+/// Lower bounds on a list parameter's length or an integer parameter's value
+/// are discovered on the entry edges. An integer parameter's ceiling is
+/// discovered where the loop tests it for inequality with its limit: `i != n`
+/// keeps `i + 1` at or below `n` only for an `i` already at or below `n`.
+const LoopInvariant = struct {
     base: StableBase,
-    /// `base - c <= len`, matching the fact form `base <= len + c`.
+    /// `base <= bounded + c` for a lower bound, `bounded <= base + c` for a
+    /// ceiling.
     c: i128,
-    /// Whether the bounded quantity is a list parameter's length or an
-    /// integer parameter's value.
-    kind: enum(u8) { length, value } = .length,
+    kind: Kind = .length,
     status: enum(u8) { pending, verified, dead },
     /// Re-derived on every captured edge this round.
     hit: bool,
@@ -1816,7 +1817,22 @@ const LenInvariant = struct {
     /// it is seeded again only after a later epoch rewrites a statement or
     /// persists a new bound and reaches its fixpoint.
     died_epoch: u32 = 0,
+
+    /// What is bounded, and from which side.
+    const Kind = enum(u8) {
+        /// A list parameter's length, from below.
+        length,
+        /// An integer parameter's value, from below.
+        value,
+        /// An integer parameter's value, from above.
+        ceiling,
+    };
 };
+
+/// The ceiling `param <= root + c` a loop parameter has if it is at or below
+/// the limit the loop tested it for inequality with, chained to the
+/// parameter's next one.
+const LimitTest = struct { root: NodeId, c: i128, next: OptionalU32 };
 
 /// Cross-round bounds of one loop parameter: the bounds every jump into its
 /// join proved in a round, and the invariants assumed and verified across
@@ -1828,7 +1844,7 @@ const LoopBounds = struct {
     /// Lower bounds `base <= value + c` of an integer parameter.
     lower_items: []StableBound = &.{},
     lower_len: usize = 0,
-    len_items: []LenInvariant = &.{},
+    len_items: []LoopInvariant = &.{},
     len_count: usize = 0,
 
     fn ensureCapacity(self: *LoopBounds, allocator: Allocator, bounds: usize, lower: usize, invariants: usize) ResourceError!void {
@@ -1845,7 +1861,7 @@ const LoopBounds = struct {
             self.lower_items = grown;
         }
         if (self.len_items.len < invariants) {
-            const grown = try allocator.alloc(LenInvariant, invariants);
+            const grown = try allocator.alloc(LoopInvariant, invariants);
             @memcpy(grown[0..self.len_count], self.len_items[0..self.len_count]);
             allocator.free(self.len_items);
             self.len_items = grown;
@@ -2234,6 +2250,10 @@ const Pass = struct {
     /// into that same join carrying that very value brings the parameter
     /// back unchanged, so the join's entry edges' bounds hold on it too.
     seeded_param_roots: PairMap(JoinPointId, NodeId),
+    /// The value each loop parameter began its body with, mapped to the first
+    /// of its ceilings in `limit_tests`.
+    limit_tests_of: collections.DenseMap(NodeId, OptionalU32),
+    limit_tests: std.ArrayList(LimitTest) = .empty,
     /// Roots of those nodes, so merges keep a parameter's identity even
     /// before any fact mentions it.
     seeded_param_root_set: collections.DenseMap(NodeId, void),
@@ -2523,6 +2543,7 @@ const Pass = struct {
             .field_values = PairMap(NodeId, FieldValue).init(allocator),
             .struct_roots = collections.DenseMap(NodeId, void).init(allocator),
             .seeded_param_roots = PairMap(JoinPointId, NodeId).init(allocator),
+            .limit_tests_of = collections.DenseMap(NodeId, OptionalU32).init(allocator),
             .seeded_param_root_set = collections.DenseMap(NodeId, void).init(allocator),
             .sum_roots = PairMap(NodeId, NodeId).init(allocator),
             .sum_heads = .{},
@@ -2721,6 +2742,8 @@ const Pass = struct {
         self.field_values.deinit();
         self.struct_roots.deinit();
         self.seeded_param_roots.deinit();
+        self.limit_tests_of.deinit();
+        self.limit_tests.deinit(self.allocator);
         self.seeded_param_root_set.deinit();
         self.sum_roots.deinit();
         self.sum_heads.deinit(self.allocator);
@@ -2919,6 +2942,8 @@ const Pass = struct {
         self.field_values.clearRetainingCapacity();
         self.struct_roots.clearRetainingCapacity();
         self.seeded_param_roots.clearRetainingCapacity();
+        self.limit_tests_of.clearRetainingCapacity();
+        self.limit_tests.clearRetainingCapacity();
         self.seeded_param_root_set.clearRetainingCapacity();
         self.sum_roots.clearRetainingCapacity();
         self.sums.clearRetainingCapacity();
@@ -6285,7 +6310,7 @@ const Pass = struct {
                         try self.seedLoopParam(join_id, param);
                         if (self.lookup(param) == null) try self.bindFresh(param);
                         if (self.lookup(param)) |b| {
-                            try self.seeded_param_roots.put(join_id, @backingInt(param), b.node);
+                            try self.noteLoopHeadValue(join_id, param, b.node);
                             try self.seeded_param_root_set.put(self.rootOf(b.node), {});
                         }
                     }
@@ -6930,7 +6955,14 @@ const Pass = struct {
                     const stored = self.loop_bounds.getPtr(join_id, key) orelse continue;
                     for (stored.len_items[0..stored.len_count]) |*item| {
                         if (item.status != .pending) continue;
-                        const bounds = if (item.kind == .length) self.pooledBoundsSlice(met.len_bounds) else met.lower.slice();
+                        const bounds = switch (item.kind) {
+                            .length => self.pooledBoundsSlice(met.len_bounds),
+                            .value => met.lower.slice(),
+                            .ceiling => {
+                                self.markDerivedCeiling(item, met);
+                                continue;
+                            },
+                        };
                         for (bounds) |bound| {
                             if (self.lenStable(bound)) |candidate| {
                                 if (sameLenBase(candidate.base, item.base) and candidate.c <= item.c) {
@@ -6948,7 +6980,7 @@ const Pass = struct {
                 const stored = self.loop_bounds.getPtr(join_id, key) orelse blk: {
                     // A parameter nothing bounds yet persists nothing.
                     const met = meet orelse continue;
-                    if (this_round.upper_len == 0 and this_round.lower_len == 0 and !self.hasLenCandidates(join_id, met)) continue;
+                    if (this_round.upper_len == 0 and this_round.lower_len == 0 and !self.hasLenCandidates(join_id, met) and !self.hasCeilingCandidates(join_id, param)) continue;
                     const slot = try self.loop_bounds.getOrPut(join_id, key);
                     slot.value_ptr.* = .{};
                     break :blk slot.value_ptr;
@@ -6960,6 +6992,7 @@ const Pass = struct {
                 // candidates as pending. A base that already failed
                 // verification stays listed as dead rather than re-admitted.
                 if (meet) |met| self.admitLenCandidates(join_id, met, stored);
+                self.admitCeilingCandidates(join_id, param, stored);
             }
         }
     }
@@ -6991,7 +7024,7 @@ const Pass = struct {
             const candidate = self.lenCandidate(join_id, bound) orelse continue;
             var known = false;
             for (stored.len_items[0..stored.len_count]) |item| {
-                if (sameLenBase(candidate.base, item.base)) {
+                if (item.kind != .ceiling and sameLenBase(candidate.base, item.base)) {
                     known = true;
                     break;
                 }
@@ -7027,6 +7060,103 @@ const Pass = struct {
         }
         if (candidate.c >= std.math.maxInt(i64)) return null;
         return .{ .base = candidate.base, .c = candidate.c };
+    }
+
+    /// Mark a pending ceiling this round re-derived on every edge. An edge
+    /// that brings a constant proves it by the base's own range.
+    fn markDerivedCeiling(self: *const Pass, item: *LoopInvariant, met: *const EnvMeet) void {
+        var completed = met.*;
+        _ = self.completeConstantEdges(&completed);
+        for (completed.bounds.slice()) |bound| {
+            const base = self.stableBase(bound.root) orelse continue;
+            if (!sameLenBase(base.base, item.base) or base.c + bound.c > item.c) continue;
+            item.hit = true;
+            item.hit_deps |= bound.assumed;
+            return;
+        }
+    }
+
+    fn noteLoopHeadValue(self: *Pass, join_id: JoinPointId, param: LocalId, node: NodeId) ResourceError!void {
+        try self.seeded_param_roots.put(join_id, @backingInt(param), node);
+        if (trackedIntMax(self.localLayout(param)) == null) return;
+        const head = self.nodes.items[node];
+        if (head.off_lo != 0 or head.off_hi != 0) return;
+        const entry = try self.limit_tests_of.getOrPut(head.root);
+        if (!entry.found_existing) entry.value_ptr.* = .none;
+    }
+
+    /// Record the ceilings `tested` has if it is at or below `limit`, on a
+    /// path where the two differ and neither is known to be the larger, when
+    /// `tested` is the value a loop parameter began this pass with, plus a
+    /// constant.
+    fn noteLimitTest(self: *Pass, tested: NodeId, limit: NodeId) ResourceError!void {
+        const node = self.nodes.items[tested];
+        if (node.off_lo != node.off_hi) return;
+        if (!self.limit_tests_of.contains(node.root)) return;
+        const bounds = try self.reachableBounds(limit, std.math.maxInt(u64));
+        const limit_value = self.constValueOf(limit);
+        for (bounds.slice()) |bound| {
+            const root = self.nodes.items[bound.root];
+            // The greatest value of a limit that is not a literal is no
+            // ceiling a step toward the limit keeps.
+            if (root.lo == root.hi and limit_value == null) continue;
+            const first = self.limit_tests_of.getPtr(node.root).?;
+            try self.limit_tests.append(self.allocator, .{ .root = bound.root, .c = bound.c - node.off_lo, .next = first.* });
+            first.* = .some(@intCast(self.limit_tests.items.len - 1));
+        }
+    }
+
+    /// One of a parameter's ceilings in round-stable form, or null when its
+    /// base has no value where a pass of loop `join_id` begins.
+    fn ceilingCandidate(self: *const Pass, join_id: JoinPointId, limit_test: LimitTest) ?StableBound {
+        const base = self.stableBase(limit_test.root) orelse return null;
+        switch (base.base) {
+            .constant => {},
+            .len_of, .value_of => |local| if (self.definedInBody(join_id, local)) return null,
+        }
+        return .{ .base = base.base, .c = base.c + limit_test.c };
+    }
+
+    fn firstLimitTest(self: *const Pass, join_id: JoinPointId, param: LocalId) ?u32 {
+        const node = self.seeded_param_roots.get(join_id, @backingInt(param)) orelse return null;
+        return (self.limit_tests_of.get(self.nodes.items[node].root) orelse return null).get();
+    }
+
+    fn hasCeilingCandidates(self: *const Pass, join_id: JoinPointId, param: LocalId) bool {
+        var cursor = self.firstLimitTest(join_id, param);
+        while (cursor) |index| {
+            const limit_test = self.limit_tests.items[index];
+            if (self.ceilingCandidate(join_id, limit_test) != null) return true;
+            cursor = limit_test.next.get();
+        }
+        return false;
+    }
+
+    /// Admit the ceilings loop `join_id` tested `param` against as pending
+    /// invariants of that loop, into `stored`, whose invariant list has room
+    /// for `meet_bound_cap`.
+    fn admitCeilingCandidates(self: *Pass, join_id: JoinPointId, param: LocalId, stored: *LoopBounds) void {
+        var cursor = self.firstLimitTest(join_id, param);
+        while (cursor) |index| {
+            const limit_test = self.limit_tests.items[index];
+            cursor = limit_test.next.get();
+            const candidate = self.ceilingCandidate(join_id, limit_test) orelse continue;
+            for (stored.len_items[0..stored.len_count]) |item| {
+                if (item.kind == .ceiling and sameLenBase(candidate.base, item.base)) break;
+            } else {
+                if (stored.len_count == meet_bound_cap) return;
+                stored.len_items[stored.len_count] = .{
+                    .base = candidate.base,
+                    .c = candidate.c,
+                    .kind = .ceiling,
+                    .status = .pending,
+                    .hit = false,
+                };
+                stored.len_count += 1;
+                self.work.invariant_candidates += 1;
+                self.seeds_grew = true;
+            }
+        }
     }
 
     /// Whether the statement that defines single-assignment `local` lies in
@@ -7172,13 +7302,13 @@ const Pass = struct {
     fn seedLoopParam(self: *Pass, join_id: JoinPointId, local: LocalId) ResourceError!void {
         const stored = self.loop_bounds.getPtr(join_id, @backingInt(local)) orelse return;
         if (stored.len_count > 0 and trackedIntMax(self.localLayout(local)) == null) {
-            try self.seedLenInvariants(stored, local);
+            try self.seedLoopInvariants(stored, local);
             return;
         }
         const node = try self.metValueNode(local, stored.items[0..stored.len], stored.lower_items[0..stored.lower_len]);
         var used = false;
-        // Lower-bound invariants of an integer parameter: verified ones hold
-        // outright, pending ones are this round's assumptions.
+        // Invariants of an integer parameter: verified ones hold outright,
+        // pending ones are this round's assumptions.
         for (stored.len_items[0..stored.len_count]) |*item| {
             item.hit = false;
             item.assume_bit = 0;
@@ -7188,7 +7318,7 @@ const Pass = struct {
                 .len_of => |list_local| .{ .root = try self.materializeTerm(.{ .len_of = list_local }), .c = item.c },
                 .value_of => |scalar_local| blk: {
                     const v = try self.valueOf(scalar_local);
-                    break :blk .{ .root = self.rootOf(v), .c = item.c - self.offLoOf(v) };
+                    break :blk .{ .root = self.rootOf(v), .c = if (item.kind == .ceiling) item.c + self.offHiOf(v) else item.c - self.offLoOf(v) };
                 },
                 .constant => .{ .root = try self.constantRoot(), .c = item.c },
             };
@@ -7201,7 +7331,10 @@ const Pass = struct {
                     item.assume_bit = unknown_assumption_bit;
                 }
             }
-            try self.addFact(.{ .a = resolved.root, .b = node, .c = resolved.c, .origin = .meet, .assumed = item.assume_bit });
+            try self.addFact(if (item.kind == .ceiling)
+                .{ .a = node, .b = resolved.root, .c = resolved.c, .origin = .meet, .assumed = item.assume_bit }
+            else
+                .{ .a = resolved.root, .b = node, .c = resolved.c, .origin = .meet, .assumed = item.assume_bit });
             used = true;
         }
         used = try self.seedLowerBounds(node, stored.lower_items[0..stored.lower_len]) or used;
@@ -7236,7 +7369,7 @@ const Pass = struct {
     /// node whose materialized length term carries each stored bound as a
     /// fact. Pending bounds are assumptions—seeding one makes this an
     /// assumption round, so no rewrite can rest on them before they verify.
-    fn seedLenInvariants(self: *Pass, stored: *LoopBounds, local: LocalId) ResourceError!void {
+    fn seedLoopInvariants(self: *Pass, stored: *LoopBounds, local: LocalId) ResourceError!void {
         // For a single-definition list, refine its existing length term only
         // on this path. A loop-carried list instead gets a new path binding.
         const single = self.isSingleAssign(local);
@@ -9464,16 +9597,22 @@ const Pass = struct {
             try self.addFact(self.orderingFact(edge.b, edge.a, 0, origin));
             return;
         }
+        var ordered = false;
         if (try self.proveLe(edge.a, edge.b, 0)) {
             var fact = self.orderingFact(edge.a, edge.b, -1, origin);
             fact.assumed = self.query_used;
             try self.addFact(fact);
+            ordered = true;
         }
         if (try self.proveLe(edge.b, edge.a, 0)) {
             var fact = self.orderingFact(edge.b, edge.a, -1, origin);
             fact.assumed = self.query_used;
             try self.addFact(fact);
+            ordered = true;
         }
+        if (ordered or self.live_pending) return;
+        try self.noteLimitTest(edge.a, edge.b);
+        try self.noteLimitTest(edge.b, edge.a);
     }
 
     /// Fold a switch whose condition is a known constant, splicing the

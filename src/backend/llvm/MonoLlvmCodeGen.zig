@@ -678,6 +678,9 @@ pub const MonoLlvmCodeGen = struct {
         phis: []LlvmBuilder.WipFunction.WipPhi = &.{},
         blocks: std.ArrayList(LlvmBuilder.Function.Block.Index) = .empty,
         values: std.ArrayList(LlvmBuilder.Value) = .empty,
+        /// How many edges a join's body was entered with. A jump recorded
+        /// after them is emitted inside the body, so it is a back edge.
+        join_entries: ?u32 = null,
     };
 
     const JoinInfo = struct {
@@ -4141,6 +4144,7 @@ pub const MonoLlvmCodeGen = struct {
                         wip.cursor = .{ .block = state.join_block };
                         self.rollbackValues(state.mark);
                         try self.enterMerge(state.body);
+                        if (self.merge_states.getPtr(@backingInt(state.body))) |merge| merge.join_entries = @intCast(merge.blocks.items.len);
                         self.entering_join_body = state.body;
                         try work.append(wa, .{ .join_after_body = state });
                         try work.append(wa, .{ .node = state.body });
@@ -14997,12 +15001,47 @@ pub const MonoLlvmCodeGen = struct {
         for (state.locals, phis) |local, phi| try self.defineSsa(local, phi.toValue());
     }
 
+    /// Route a loop's back edges through one block, the only one that branches
+    /// back to the header. LLVM's loop canonicalization splits a loop that has
+    /// several back edges into nested loops around whichever phi some of them
+    /// leave unchanged, and the split loop's induction variables are then
+    /// recomputed on each pass of the outer one. A source loop is one loop
+    /// however many of its paths continue it.
+    fn joinBackEdges(self: *MonoLlvmCodeGen, state: *MergeState, entries: u32) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+        const arena = self.merge_arena.allocator();
+        const width = state.locals.len;
+        const header = state.phis[0].block;
+        const latch = wip.block(0, "loop_latch") catch return error.OutOfMemory;
+        const back_edges = state.blocks.items[entries..];
+        for (back_edges) |block| wip.redirectBr(block, header, latch);
+
+        wip.cursor = .{ .block = latch };
+        const forwarded = try arena.alloc(LlvmBuilder.Value, width);
+        const values = try arena.alloc(LlvmBuilder.Value, back_edges.len);
+        for (state.locals, forwarded, 0..) |local, *value, i| {
+            const phi = wip.openPhi(self.local_values[@backingInt(local)].ty, "") catch return error.OutOfMemory;
+            for (values, 0..) |*incoming, edge| incoming.* = state.values.items[(entries + edge) * width + i];
+            phi.finishOpen(values, back_edges, wip) catch return error.OutOfMemory;
+            value.* = phi.toValue();
+        }
+        _ = wip.br(header) catch return error.OutOfMemory;
+
+        state.blocks.shrinkRetainingCapacity(entries);
+        state.values.shrinkRetainingCapacity(entries * width);
+        try state.blocks.append(arena, latch);
+        try state.values.appendSlice(arena, forwarded);
+    }
+
     /// Give every phi its incoming edges, once all of them are emitted.
     fn finishMerges(self: *MonoLlvmCodeGen) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
         var states = self.merge_states.valueIterator();
         while (states.next()) |state| {
             if (state.phis.len == 0) continue;
+            if (state.join_entries) |entries| {
+                if (state.blocks.items.len - entries > 1) try self.joinBackEdges(state, entries);
+            }
             const edges = state.blocks.items.len;
             const values = try self.merge_arena.allocator().alloc(LlvmBuilder.Value, edges);
             for (state.phis, 0..) |phi, i| {

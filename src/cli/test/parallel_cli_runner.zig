@@ -673,6 +673,9 @@ const CustomCase = enum {
     issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
+    issue_13871_order_totals,
+    issue_13871_escaping_filter,
+    issue_13871_user_defined_iterator,
     issue_13998_list_set_inlined,
     issue_14858_list_swap_inlined,
     default_platform_linux_disassembly,
@@ -1094,6 +1097,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_13443_type_checking_rss_window,
         .list_builtin_inlined,
         .issue_13209_try_exit_loop_state_in_registers,
+        .issue_13871_order_totals,
+        .issue_13871_escaping_filter,
+        .issue_13871_user_defined_iterator,
         .issue_13998_list_set_inlined,
         .issue_14858_list_swap_inlined,
         .native_build_thread_count_reproducible,
@@ -5364,6 +5370,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check generated module graph handles many imported files", .body = .{ .custom = .generated_graph_200_5 } },
     .{ .id = 0, .suite = .subcommands, .name = "list builtins inline in native --opt=speed build", .body = .{ .custom = .list_builtin_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13209: an Iter.custom loop left with ? keeps its state off the stack as one left with break does", .body = .{ .custom = .issue_13209_try_exit_loop_state_in_registers } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13871: a --opt=speed build runs a filtered and mapped fold over records in as few instructions per item as a while loop", .body = .{ .custom = .issue_13871_order_totals } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13871: a --opt=speed build runs a chain built in one function and folded in another in as few instructions per item as a while loop", .body = .{ .custom = .issue_13871_escaping_filter } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13871: a --opt=speed build runs a user-defined iterator behind a stateful adapter in as few instructions per item as a while loop", .body = .{ .custom = .issue_13871_user_defined_iterator } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13998: a --opt=speed build inlines List.set in a helper a loop calls", .body = .{ .custom = .issue_13998_list_set_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14858: a --opt=speed build inlines List.swap in a helper a loop calls", .body = .{ .custom = .issue_14858_list_swap_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl matches direct write assembly", .skip = .{ .always = "TODO: direct-write default-platform codegen" }, .body = .{ .custom = .default_platform_linux_disassembly } },
@@ -8860,6 +8869,9 @@ fn runCustomCase(
         .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
+        .issue_13871_order_totals => customIssue13871ChainMatchesLoop(io, allocator, &env, &timer, timeout_ms, "issue_13871_order_totals", "2064874238"),
+        .issue_13871_escaping_filter => customIssue13871ChainMatchesLoop(io, allocator, &env, &timer, timeout_ms, "issue_13871_escaping_filter", "1574949076"),
+        .issue_13871_user_defined_iterator => customIssue13871ChainMatchesLoop(io, allocator, &env, &timer, timeout_ms, "issue_13871_user_defined_iterator", "1011631330"),
         .issue_13998_list_set_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_13998_app, .list_set),
         .issue_14858_list_swap_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_14858_app, .list_swap),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
@@ -13459,6 +13471,126 @@ fn customIssue13209TryExitLoopState(
         );
     }
     return null;
+}
+
+/// Items in each input list and passes over it that the issue 13871 programs
+/// are measured with. Consecutive passes alternate the low bit of the kernel's
+/// key, so the escaping filter runs both of its adapters.
+const issue_13871_items = 1000;
+const issue_13871_passes = 4;
+
+/// Builds `test/cli/<name>.roc`, which runs one kernel either as an iterator
+/// chain or as the equivalent hand-written `while` loop, and counts the
+/// instructions each form executes. The chain compiles to the loop's code, so
+/// it executes less than one instruction per item more than the loop does.
+/// https://github.com/roc-lang/roc/issues/13871
+fn customIssue13871ChainMatchesLoop(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    name: []const u8,
+    expected_stdout: []const u8,
+) ?TestResult {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)) {
+        return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "x64musl instruction counts are taken only on x86-64 Linux hosts" };
+    }
+
+    const roc_file = std.fmt.allocPrint(allocator, "test/cli/{s}.roc", .{name}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    const output_path = std.fs.path.joinZ(allocator, &.{ env.dirs.work_dir, name }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=speed", "--no-cache", "--target=x64musl", out_arg },
+        .roc_file = roc_file,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return failure;
+
+    const items = std.fmt.comptimePrint("{d}", .{issue_13871_items});
+    const passes = std.fmt.comptimePrint("{d}", .{issue_13871_passes});
+    const seed = "1592594996";
+    const chain_mode = "1";
+    const loop_mode = "3";
+
+    var kernel_instructions: [2]u64 = undefined;
+    for ([_][:0]const u8{ chain_mode, loop_mode }, &kernel_instructions) |mode, *instructions| {
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ output_path, items, passes, mode, seed }, project_root_path, .{
+            .args = &.{},
+            .stdout_exact = expected_stdout,
+        })) |failure| return failure;
+
+        // A run of zero passes only builds the input.
+        const setup = countExecutedInstructions(&.{ output_path, items, "0", mode, seed }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to count instructions: {}", .{err});
+        const total = countExecutedInstructions(&.{ output_path, items, passes, mode, seed }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to count instructions: {}", .{err});
+        instructions.* = total - setup;
+    }
+
+    const chain, const loop = kernel_instructions;
+    const processed = issue_13871_items * issue_13871_passes;
+    if (chain >= loop + processed) {
+        const per_item = @as(f64, processed);
+        return customFailure(
+            allocator,
+            timer,
+            "the iterator chain executes {d:.1} instructions per item, the equivalent while loop {d:.1}",
+            .{ @as(f64, @floatFromInt(chain)) / per_item, @as(f64, @floatFromInt(loop)) / per_item },
+        );
+    }
+    return null;
+}
+
+/// The number of user-space instructions a program executes from its first to
+/// its exit, counted by single-stepping it. The count is exact and needs no
+/// hardware counters. The program runs with an empty environment and its
+/// output discarded, and must exit with status 0.
+fn countExecutedInstructions(argv: []const [:0]const u8) error{ ForkFailed, TraceFailed, ProgramFailed, TooManyInstructions }!u64 {
+    const linux = std.os.linux;
+    // Ends the run of a program that does not finish.
+    const max_instructions = 10_000_000;
+
+    var argv_buf: [8:null]?[*:0]const u8 = @splat(null);
+    for (argv, argv_buf[0..argv.len]) |arg, *slot| slot.* = arg.ptr;
+    const envp = [_:null]?[*:0]const u8{};
+
+    const fork_result = linux.fork();
+    if (linux.errno(fork_result) != .SUCCESS) return error.ForkFailed;
+    if (fork_result == 0) {
+        // Only system calls run between fork and exec.
+        const dev_null = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.errno(dev_null) != .SUCCESS) linux.exit_group(126);
+        if (linux.errno(linux.dup2(@intCast(dev_null), 1)) != .SUCCESS) linux.exit_group(126);
+        if (linux.errno(linux.ptrace(linux.PTRACE.TRACEME, 0, 0, 0, 0)) != .SUCCESS) linux.exit_group(126);
+        _ = linux.execve(argv_buf[0].?, &argv_buf, &envp);
+        linux.exit_group(127);
+    }
+
+    const pid: linux.pid_t = @intCast(fork_result);
+    var exited = false;
+    defer if (!exited) {
+        _ = linux.kill(pid, .KILL);
+        _ = harness.waitpid(pid, 0);
+    };
+
+    // The program first stops when exec has loaded it, then after each step.
+    var instructions: u64 = 0;
+    while (true) : (instructions += 1) {
+        const wait_result = harness.waitpid(pid, 0);
+        if (wait_result.pid != pid) return error.TraceFailed;
+        const status: u32 = @bitCast(wait_result.status);
+        if (!linux.W.IFSTOPPED(status)) {
+            exited = true;
+            if (!linux.W.IFEXITED(status) or linux.W.EXITSTATUS(status) != 0) return error.ProgramFailed;
+            return instructions;
+        }
+        if (linux.W.STOPSIG(status) != .TRAP) return error.ProgramFailed;
+        if (instructions == max_instructions) return error.TooManyInstructions;
+        if (linux.errno(linux.ptrace(linux.PTRACE.SINGLESTEP, pid, 0, 0, 0)) != .SUCCESS) return error.TraceFailed;
+    }
 }
 
 fn runLlvmObjdump(

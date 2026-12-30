@@ -6051,6 +6051,17 @@ pub const WipFunction = struct {
         return instruction;
     }
 
+    /// Point the unconditional branch that ends `source` at `to` instead of `from`.
+    pub fn redirectBr(self: *WipFunction, source: Block.Index, from: Block.Index, to: Block.Index) void {
+        const instructions = source.ptrConst(self).instructions.items;
+        const terminator = @backingInt(instructions[instructions.len - 1]);
+        const slice = self.instructions.slice();
+        assert(slice.items(.tag)[terminator] == .br and slice.items(.data)[terminator] == @backingInt(from));
+        slice.items(.data)[terminator] = @backingInt(to);
+        from.ptr(self).branches -= 1;
+        to.ptr(self).branches += 1;
+    }
+
     pub fn brCond(
         self: *WipFunction,
         cond: Value,
