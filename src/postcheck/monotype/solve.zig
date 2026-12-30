@@ -11151,6 +11151,38 @@ test "final sealing interns raw types without active snapshots" {
     try std.testing.expectEqual(types_len, type_store.view().types.len);
 }
 
+test "final sealing finds an already interned graph without a digest or a new row" {
+    const gpa = std.testing.allocator;
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const label = try name_store.internRecordFieldLabel("items");
+    var roots: [2]NodeId = undefined;
+    for (&roots) |*root| {
+        const elem = try graph.newNode(.{ .primitive = .str });
+        const list = try graph.newNode(.{ .list = elem });
+        root.* = try graph.newNode(.{ .record = .{
+            .fields = try graph.arena().dupe(InstField, &.{.{ .name = label, .ty = list, .default = .none }}),
+            .ext = try graph.newNode(.empty_record),
+        } });
+    }
+    try graph.freezeRelations();
+    var finals = GraphTypeFinals.init(graph);
+    defer finals.deinit();
+    const first = try finals.sealNode(roots[0]);
+
+    var stats: Type.Store.DigestStats = .{};
+    type_store.digest_stats = &stats;
+    const types_len = type_store.view().types.len;
+    try std.testing.expectEqual(first, try finals.sealNode(roots[1]));
+    try std.testing.expectEqual(types_len, type_store.view().types.len);
+    try std.testing.expectEqual(@as(u64, 0), stats.root_requests);
+}
+
 test "final graph function recursively replaces active snapshots" {
     const gpa = std.testing.allocator;
 

@@ -2409,6 +2409,8 @@ const Lowerer = struct {
     /// reason to stop preparation at an arbitrary depth.
     const WorkerPreparation = struct {
         lowerer: *Lowerer,
+        /// The lifted program's rows, which lowering never changes.
+        syntax: Lifted.ProgramView,
         return_reuse: ErasedReturnReuse,
         work: std.ArrayList(Entry) = .empty,
         /// The syntax items read in the global environment, by id.
@@ -2439,6 +2441,7 @@ const Lowerer = struct {
             const entry = lowerer.fn_entries.items[@backingInt(fn_id)];
             return .{
                 .lowerer = lowerer,
+                .syntax = lowerer.solved.lifted.view(),
                 .return_reuse = switch (entry.spec.abi) {
                     .finite => entry.spec.return_reuse,
                     .erased => if (try lowerer.erasedResultDemand(entry.ret) == .single_slot)
@@ -2577,7 +2580,7 @@ const Lowerer = struct {
             try self.add(.{ .ty = ty });
             try self.add(.{ .ty = try l.lowerExprContextTy(id) });
             const data = l.solved.lifted.getExpr(id).data;
-            const view = l.solved.lifted.view();
+            const view = &self.syntax;
             switch (data) {
                 .static_data_candidate => |candidate| {
                     if (l.staticDataCandidateIsImmediate(candidate, try l.layoutOfType(ty))) {
@@ -2821,15 +2824,15 @@ const Lowerer = struct {
         }
 
         fn addExprs(self: *WorkerPreparation, span: Lifted.Span(Lifted.ExprId)) Common.LowerError!void {
-            for (self.lowerer.solved.lifted.view().exprSpan(span)) |expr| try self.add(.{ .expr = expr });
+            for (self.syntax.exprSpan(span)) |expr| try self.add(.{ .expr = expr });
         }
 
         fn addLocals(self: *WorkerPreparation, span: Lifted.Span(Lifted.TypedLocal)) Common.LowerError!void {
-            for (self.lowerer.solved.lifted.view().typedLocalSpan(span)) |local| try self.add(.{ .local = local.local });
+            for (self.syntax.typedLocalSpan(span)) |local| try self.add(.{ .local = local.local });
         }
 
         fn preparePattern(self: *WorkerPreparation, id: Lifted.PatId) Common.LowerError!void {
-            const view = self.lowerer.solved.lifted.view();
+            const view = &self.syntax;
             switch (self.lowerer.solved.lifted.getPat(id).data) {
                 .bind => |local| try self.add(.{ .local = local }),
                 .as => |as_| {
