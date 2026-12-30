@@ -14604,7 +14604,9 @@ that body is final, and counting them reaches the functions the body names. A
 function whose every use was inlined or redirected to a worker is therefore
 never rewritten: it keeps its source body, the clones already read from it, and
 adds no expression, pattern, statement or local rows for Lambda Solved to size
-its columns by. Only a body replaced after it was counted, by a prefix split or
+its columns by. A requested call-pattern worker is likewise written only once
+the inventory reaches it, and one nothing reaches gets a one-expression body
+that never runs. Only a body replaced after it was counted, by a prefix split or
 a loop result projection, has its old uses removed and its new ones counted.
 Debug builds compare the inventory with a fresh count of the output. No routing
 scan guesses which bodies contain shape demand, recursive workers, or loops.

@@ -2163,8 +2163,6 @@ const Pass = struct {
             try self.collectValueAwareCallPatterns(original_fn_count);
         }
         try self.reserveSpecIds();
-        try self.createSpecializations(original_fn_count);
-        try self.rewriteExistingCalls();
         var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
         defer worker_calls.deinit(self.allocator);
         const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
@@ -2685,7 +2683,9 @@ const Pass = struct {
         return try self.program.addTypedLocalSpan(copies);
     }
 
-    fn createSpecializations(self: *Pass, original_fn_count: usize) Common.LowerError!void {
+    /// Write every requested call-pattern worker that `usage` reaches, and
+    /// every pending prefix function.
+    fn createSpecializations(self: *Pass, original_fn_count: usize, usage: *const ProgramProcedureUsage) Common.LowerError!void {
         var wrote_spec = true;
         while (wrote_spec) {
             wrote_spec = false;
@@ -2693,7 +2693,10 @@ const Pass = struct {
                 const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
                 var spec_index: usize = 0;
                 while (spec_index < self.plans[index].specs.items.len) : (spec_index += 1) {
-                    if (self.plans[index].specs.items[spec_index].written) continue;
+                    const spec = self.plans[index].specs.items[spec_index];
+                    if (spec.written) continue;
+                    const worker = spec.fn_id orelse Common.invariant("call-pattern worker id was not assigned before its body was written");
+                    if (!usage.isReached(worker)) continue;
 
                     self.plans[index].specs.items[spec_index].written = true;
                     try self.writeSpecialization(fn_id, spec_index);
@@ -3823,34 +3826,21 @@ const Pass = struct {
         if (self.options.metrics_out) |metrics| metrics.workers_written +|= 1;
     }
 
-    fn rewriteExistingCalls(self: *Pass) Allocator.Error!void {
-        const done = try self.allocator.alloc(bool, self.program.exprCount());
-        defer self.allocator.free(done);
-        @memset(done, false);
-
-        // Original bodies are immutable clone sources. Their output calls are
-        // rewritten when rewriteReachedBodies clones them below; only the
-        // already-emitted specialization bodies need this in-place update.
-        const fn_count = self.program.fnCount();
-        for (self.plans.len..fn_count) |index| {
-            const fn_id: Ast.FnId = @fromBackingInt(@as(u32, @intCast(index)));
-            var fn_ = self.program.getFn(fn_id);
-            const body = switch (fn_.body) {
-                .roc => |body| body,
-                .hosted => continue,
-            };
-            // A redirected call names the specialization it now targets, which
-            // may be this very body; its shapes are recorded against this owner.
-            const outer_shapes = self.program.beginFnShapes(fn_id);
-            try self.rewriteCallsInExpr(body, done);
-            fn_.shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
-            self.program.setFn(fn_id, fn_);
-        }
+    /// Give every requested worker nothing reaches a body that is never run, so
+    /// no later stage takes it for a function the host provides.
+    fn closeUnreachedWorkers(self: *Pass) Allocator.Error!void {
+        for (self.plans) |plan| for (plan.specs.items) |spec| {
+            const worker = spec.fn_id orelse Common.invariant("call-pattern worker id was not assigned before rewriting finished");
+            var fn_ = self.program.getFn(worker);
+            if (fn_.body == .roc) continue;
+            fn_.body = .{ .roc = try self.program.addExpr(.{ .ty = fn_.ret, .data = .@"unreachable" }) };
+            self.program.setFn(worker, fn_);
+        };
     }
 
     /// Normalize every original body the rewritten program reaches through the
-    /// demand-directed value cloner, and write every worker those bodies
-    /// request. Structural consumers decide locally which producer calls must
+    /// demand-directed value cloner, and write every worker it reaches.
+    /// Structural consumers decide locally which producer calls must
     /// be exposed, so pass routing never depends on whole-body shape scans.
     ///
     /// Counting a body's procedure uses reaches the functions it names, so
@@ -3873,7 +3863,7 @@ const Pass = struct {
                 try self.cloneFnBody(fn_id);
                 try usage.countFn(self.program, fn_id);
             }
-            try self.createSpecializations(original_fn_count);
+            try self.createSpecializations(original_fn_count, usage);
             for (workers.items) |fn_id| try usage.countFn(self.program, fn_id);
             workers.clearRetainingCapacity();
             if (usage.pending.items.len != 0) continue;
@@ -3896,6 +3886,7 @@ const Pass = struct {
                 if (usage.isReached(fn_id)) try self.cloneFnBody(fn_id);
             }
         }
+        try self.closeUnreachedWorkers();
     }
 
     fn aggregateLoopBindingIsPartiallyUsedInBlockTail(
@@ -4056,40 +4047,6 @@ const Pass = struct {
         return true;
     }
 
-    /// Redirect every direct call in `expr_id` to its selected
-    /// specialization, children before the call that uses them. `done`
-    /// marks expressions already visited, so a shared subtree is rewritten
-    /// once.
-    fn rewriteCallsInExpr(self: *Pass, expr_id: Ast.ExprId, done: []bool) Allocator.Error!void {
-        const Visitor = struct {
-            pass: *Pass,
-            done: []bool,
-
-            pub fn enterExpr(visitor: @This(), id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
-                const index = @backingInt(id);
-                if (visitor.done[index]) return .skip;
-                visitor.done[index] = true;
-                return switch (visitor.pass.program.getExprAt(index).data) {
-                    // Its closed source initializer is shared and immutable.
-                    .static_data_candidate => .skip,
-                    // Its producer witness is closed and immutable.
-                    .comptime_value => .skip,
-                    .lambda,
-                    .def_ref,
-                    .fn_def,
-                    => Common.invariant("pre-lift function expression reached call-pattern specialization"),
-                    .call_proc => .descend_then_exit,
-                    .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .fn_ref, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => .descend,
-                };
-            }
-
-            pub fn exitExpr(visitor: @This(), id: Ast.ExprId) Allocator.Error!void {
-                try visitor.pass.rewriteCallProc(id, visitor.pass.program.getExpr(id).data.call_proc);
-            }
-        };
-        try Ast.walkExprs(self.allocator, self.program, .{ .expr = expr_id }, Visitor{ .pass = self, .done = done });
-    }
-
     /// The function a worker copies and the pattern it was copied for.
     const WorkerSource = struct {
         fn_id: Ast.FnId,
@@ -4184,72 +4141,6 @@ const Pass = struct {
             .captures = call.captures,
             .is_cold = call.is_cold,
         } });
-    }
-
-    fn rewriteCallProc(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc) Allocator.Error!void {
-        if (call.demand_shaped) return;
-        const callee = Ast.localDirectCallee(call) orelse return;
-        const raw = @backingInt(callee);
-        if (raw >= self.plans.len) return;
-        if (self.plans[raw].specs.items.len == 0) return;
-
-        const args_rows = try ownedWalkRows(self.program, self.allocator, Ast.ExprId, call.args);
-        defer args_rows.deinit(self.allocator);
-        const args = args_rows.items;
-        var order_buffer: [spec_constr_specialization_count]u8 = undefined;
-        for (try self.specSelectionOrder(raw, &order_buffer)) |spec_index| {
-            const spec = self.plans[raw].specs.items[spec_index];
-            var rewritten_args = std.ArrayList(Ast.ExprId).empty;
-            defer rewritten_args.deinit(self.allocator);
-
-            var cloner = Cloner.initForRewrite(self);
-            defer cloner.deinit();
-            var bindings: BindingChain = .{};
-
-            if (try self.appendExistingCallArgs(&cloner, spec.pattern, args, &bindings, &rewritten_args)) {
-                const new_call: Ast.ExprData = .{ .call_proc = .{
-                    .callee = .{ .lifted = spec.fn_id orelse Common.invariant("call-pattern specialization id was not assigned before rewriting") },
-                    .args = try self.program.addExprSpan(rewritten_args.items),
-                    .captures = call.captures,
-                    .is_cold = call.is_cold,
-                } };
-                if (bindings.isEmpty()) {
-                    try self.program.setExprData(expr_id, new_call);
-                } else {
-                    // Decomposing the argument created bindings its leaves
-                    // reference; the rewritten call site becomes a let chain
-                    // ending in the specialized call.
-                    const call_ty = self.program.getExpr(expr_id).ty;
-                    const call_expr = try cloner.addExpr(.{ .ty = call_ty, .data = new_call });
-                    const wrapped = try cloner.wrapBindings(bindings, call_expr);
-                    try self.program.setExprData(expr_id, self.program.getExpr(wrapped).data);
-                }
-                return;
-            }
-        }
-    }
-
-    fn appendExistingCallArgs(
-        self: *Pass,
-        cloner: *Cloner,
-        pattern: CallPattern,
-        args: []const Ast.ExprId,
-        bindings: *BindingChain,
-        out: *std.ArrayList(Ast.ExprId),
-    ) Allocator.Error!bool {
-        const binding_mark = bindings.mark();
-        var matched = false;
-        defer if (!matched) bindings.rewind(binding_mark);
-
-        if (pattern.args.len != args.len) Common.invariant("call-pattern arity differed from direct call arity");
-        for (pattern.args, args) |shape, arg| {
-            const cloned = try cloner.cloneExprValue(arg);
-            bindings.appendChain(cloned.bindings);
-            if (!try shapeMatchesValue(self.program, shape, cloned.value)) return false;
-            try cloner.appendExprsFromValue(shape, cloned.value, out);
-        }
-        matched = true;
-        return true;
     }
 
     /// The constructor shape of an expression, or null when it is not an
@@ -18493,7 +18384,7 @@ test "issue 10313 value-aware call-pattern collection does not append lifted IR"
     try std.testing.expectEqual(@as(usize, 0), pass.arena.queryCapacity());
 }
 
-test "a specialization call redirected to its own body records the self call in its shapes" {
+test "a worker body's call redirected to that worker records the self call in its shapes" {
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
@@ -18513,17 +18404,28 @@ test "a specialization call redirected to its own body records the self call in 
     var pass = try Pass.init(allocator, &program);
     defer pass.deinit();
 
-    // The specialization body still calls the source function; redirecting
-    // that call to the specialization makes it a self call.
     const spec_fn_id = try program.reserveFnSlot();
+    const pattern_args = try pass.arena.allocator().dupe(Shape, &.{.{ .any = unit_ty }});
+    try pass.plans[@backingInt(source_fn_id)].specs.append(allocator, .{
+        .pattern = .{ .args = pattern_args },
+        .fn_id = spec_fn_id,
+        .written = true,
+    });
+
+    // The body the worker copies calls the source function; cloning redirects
+    // that call to the worker, which makes it a self call.
     const spec_arg = try program.addLocal(@fromBackingInt(3), unit_ty);
-    const outer_shapes = program.beginFnShapes(spec_fn_id);
     const spec_arg_ref = try program.addExpr(.{ .ty = unit_ty, .data = .{ .local = spec_arg } });
-    const spec_body = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+    const source_call = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
         .callee = .{ .lifted = source_fn_id },
         .args = try program.addExprSpan(&.{spec_arg_ref}),
         .captures = Ast.Span(Ast.CaptureOperand).empty(),
     } } });
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
+    cloner.inline_calls = .none;
+    const outer_shapes = program.beginFnShapes(spec_fn_id);
+    const spec_body = try cloner.cloneExpr(source_call);
     program.setFn(spec_fn_id, .{
         .shapes = program.finishFnShapes(outer_shapes),
         .symbol = @fromBackingInt(4),
@@ -18532,15 +18434,6 @@ test "a specialization call redirected to its own body records the self call in 
         .body = .{ .roc = spec_body },
         .ret = unit_ty,
     });
-    try std.testing.expect(!program.getFn(spec_fn_id).shapes.self_call);
-
-    const pattern_args = try pass.arena.allocator().dupe(Shape, &.{.{ .any = unit_ty }});
-    try pass.plans[@backingInt(source_fn_id)].specs.append(allocator, .{
-        .pattern = .{ .args = pattern_args },
-        .fn_id = spec_fn_id,
-        .written = true,
-    });
-    try pass.rewriteExistingCalls();
 
     const redirected = program.getExpr(spec_body).data.call_proc;
     try std.testing.expectEqual(@as(?Ast.FnId, spec_fn_id), Ast.localDirectCallee(redirected));
@@ -18784,33 +18677,24 @@ test "SpecConstr redirects a call to its most specific accepting worker" {
         .written = true,
     });
 
-    // A generated body calling the source function with `Wrap(Leaf)`.
-    const caller_fn_id = try program.reserveFnSlot();
-    const outer_shapes = program.beginFnShapes(caller_fn_id);
+    // A call of the source function with `Wrap(Leaf)`.
     const leaf_expr = try program.addExpr(.{ .ty = tag_ty, .data = .{ .tag = .{ .name = leaf, .payloads = .empty() } } });
     const wrap_expr = try program.addExpr(.{ .ty = tag_ty, .data = .{ .tag = .{
         .name = wrap,
         .payloads = try program.addExprSpan(&.{leaf_expr}),
     } } });
-    const caller_body = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+    const source_call = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
         .callee = .{ .lifted = source_fn_id },
         .args = try program.addExprSpan(&.{wrap_expr}),
         .captures = .empty(),
     } } });
-    program.setFn(caller_fn_id, .{
-        .shapes = program.finishFnShapes(outer_shapes),
-        .symbol = @fromBackingInt(5),
-        .args = .empty(),
-        .captures = .empty(),
-        .body = .{ .roc = caller_body },
-        .ret = unit_ty,
-    });
-
     var order_buffer: [spec_constr_specialization_count]u8 = undefined;
     try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, try pass.specSelectionOrder(@backingInt(source_fn_id), &order_buffer));
 
-    try pass.rewriteExistingCalls();
-    const redirected = program.getExpr(caller_body).data.call_proc;
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
+    cloner.inline_calls = .none;
+    const redirected = program.getExpr(try cloner.cloneExpr(source_call)).data.call_proc;
     try std.testing.expectEqual(@as(?Ast.FnId, worker_ids[1]), Ast.localDirectCallee(redirected));
     // The specific worker takes no runtime arguments: the call supplies none.
     try std.testing.expectEqual(@as(usize, 0), program.exprSpan(redirected.args).len);
@@ -21515,8 +21399,8 @@ test "replacing counted bodies reaches a recursive pair again through a new func
 const CallableSpecializationForTest = struct {
     /// Expression rows SpecConstr added.
     added_exprs: usize,
-    /// Of those, the rows no function's body reaches.
-    dead_added_exprs: usize,
+    /// Of those, the rows only a function nothing reaches holds.
+    unreached_added_exprs: usize,
     /// Typed-local rows SpecConstr added, which hold functions' capture slots.
     added_typed_locals: usize,
 };
@@ -21632,42 +21516,50 @@ fn specializeCallableForTest(untouched_count: usize, untouched: enum { roots, un
     // `go` has a worker for the stream holding `step`.
     try std.testing.expectEqual(@as(u64, 1), metrics.workers_written);
 
-    var reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, program.exprCount());
-    defer reached.deinit(allocator);
-    const Reach = struct {
-        reached: *std.DynamicBitSetUnmanaged,
+    var program_usage = try ProgramProcedureUsage.collect(allocator, &program);
+    defer program_usage.deinit();
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, program.exprCount());
+    defer seen.deinit(allocator);
+    const Walk = struct {
+        seen: *std.DynamicBitSetUnmanaged,
+        first_added: usize,
+        added: *usize,
 
         pub fn enterExpr(self: @This(), id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
-            if (self.reached.isSet(@backingInt(id))) return .skip;
-            self.reached.set(@backingInt(id));
+            if (self.seen.isSet(@backingInt(id))) return .skip;
+            self.seen.set(@backingInt(id));
+            if (@backingInt(id) >= self.first_added) self.added.* += 1;
             return .descend;
         }
 
         pub fn exitExpr(_: @This(), _: Ast.ExprId) Allocator.Error!void {}
     };
-    for (0..program.fnCount()) |index| switch (program.getFnAt(index).body) {
-        .roc => |body| try Ast.walkExprs(allocator, &program, .{ .expr = body }, Reach{ .reached = &reached }),
-        .hosted => {},
-    };
-    var dead: usize = 0;
-    for (source_exprs..@max(source_exprs, program.exprCount())) |index| {
-        if (!reached.isSet(index)) dead += 1;
+    // The rows of reached functions, then those only the others hold.
+    var added: [2]usize = .{ 0, 0 };
+    for ([_]bool{ true, false }, &added) |reached, *count| {
+        for (0..program.fnCount()) |index| {
+            if (program_usage.reached.isSet(index) != reached) continue;
+            switch (program.getFnAt(index).body) {
+                .roc => |body| try Ast.walkExprs(allocator, &program, .{ .expr = body }, Walk{ .seen = &seen, .first_added = source_exprs, .added = count }),
+                .hosted => {},
+            }
+        }
     }
 
     return .{
         .added_exprs = program.exprCount() -| source_exprs,
-        .dead_added_exprs = dead,
+        .unreached_added_exprs = added[1],
         .added_typed_locals = program.view().typed_locals.len -| source_typed_locals,
     };
 }
 
 // repro for https://github.com/roc-lang/roc/issues/13974
 // Every later stage allocates a column entry for each row SpecConstr leaves in
-// the program, so each expression SpecConstr adds belongs to some function's
-// final body.
-test "issue 13974: callable specialization adds no expression that no function body reaches" {
+// the program. Once a call goes to a worker, the function the worker replaced
+// is reached by nothing, so SpecConstr adds no rows for that function's body.
+test "issue 13974: callable specialization adds no expressions to functions nothing reaches" {
     const result = try specializeCallableForTest(0, .roots);
-    try std.testing.expectEqual(@as(usize, 0), result.dead_added_exprs);
+    try std.testing.expectEqual(@as(usize, 0), result.unreached_added_exprs);
 }
 
 // repro for https://github.com/roc-lang/roc/issues/13974
