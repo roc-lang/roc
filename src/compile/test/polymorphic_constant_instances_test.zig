@@ -178,13 +178,10 @@ test "a record literal's uncommitted tail keeps a constant weak: its uses share 
 
 const light_and_fns =
     \\fns = { f: |c| match c {
-    \\    Red => Str.inspect(c)
-    \\    Blue => Str.inspect(c)
+    \\    Red => {}
+    \\    Blue => {}
     \\} }
-    \\Light := [Red, Blue].{
-    \\    to_inspect : Light -> Str
-    \\    to_inspect = |_| "a light"
-    \\}
+    \\Light := [Red, Blue]
     \\light : Light
     \\light = Light.Blue
     \\
@@ -194,7 +191,7 @@ test "a constant whose tag union each use may lift has an instance for each type
     // `fns` quantifies no variable: only the tag union its match closed is
     // copied by each use.
     const source = "module [fns, Light, shown]\n" ++ light_and_fns ++
-        \\shown : (Str, Str, Str)
+        \\shown : ({}, {}, {})
         \\shown = ((fns.f)(light), (fns.f)(Red), (fns.f)(light))
     ;
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
@@ -211,7 +208,7 @@ test "a constant whose tag union each use may lift has an instance for each type
 test "a constant whose tag union no use lifts has its canonical instance alone" {
     const source = "module [fns, Light, shown]\n" ++ light_and_fns ++
         \\through = |c| (fns.f)(c)
-        \\shown : (Str, Str)
+        \\shown : ({}, {})
         \\shown = ((fns.f)(Blue), through(Red))
     ;
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
@@ -226,7 +223,7 @@ test "a use inside a function forwards the instance to the call that lifts the t
     const source = "module [fns, Light, shown]\n" ++ light_and_fns ++
         \\through = |c| (fns.f)(c)
         \\twice = |a, b| (through(a), through(b))
-        \\shown : ((Str, Str), (Str, Str))
+        \\shown : (({}, {}), ({}, {}))
         \\shown = (twice(light, Red), twice(Blue, light))
     ;
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
