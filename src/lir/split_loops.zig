@@ -665,6 +665,8 @@ const Region = struct {
             try self.entry_targets.put(edge.jump, to);
             try self.links.append(self.arena, .{ .declaration = 0, .from = null, .to = to });
         }
+        // Nothing enters the loop, so it has no states to split it by.
+        if (self.copies.items.len == 0) return .rejected;
         var visits = collections.DenseMap(CFStmtId, void).init(self.arena);
         while (self.unexplored.pop()) |start| {
             try self.exploreFrom(start, &visits);
@@ -1661,7 +1663,7 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
         const proc = try TestLoop.build(&store, &joins, prng.random(), arena.allocator());
         const before = try TestRun.of(&store, proc);
         errdefer std.debug.print("seed {d}\n", .{seed});
-        if (seed % 2 == 0) try PruneJoinParams.runProc(&store, proc, testing.allocator, null);
+        const tests_named_tag = if (seed % 2 == 0) try PruneJoinParams.runProc(&store, proc, testing.allocator, null) else true;
         const pruned = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, pruned.value);
         try testing.expect(pruned.tests <= before.tests);
@@ -1669,11 +1671,12 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
         const after = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, after.value);
         try testing.expect(after.tests <= pruned.tests);
-        try PruneJoinParams.runProc(&store, proc, testing.allocator, null);
+        _ = try PruneJoinParams.runProc(&store, proc, testing.allocator, null);
         const finished = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, finished.value);
         try testing.expect(finished.tests <= after.tests);
         if (!split) continue;
+        try testing.expect(tests_named_tag);
         split_count += 1;
         tests_before += pruned.tests;
         tests_after += after.tests;

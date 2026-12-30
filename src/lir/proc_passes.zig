@@ -206,6 +206,9 @@ const TaskContext = struct {
     /// The first phase that changed the procedure.
     first_changed: ?Phase = null,
     trmc_report: ?Trmc.Report = null,
+    /// Whether some switch may decide on a tag the procedure names, which
+    /// pruning join parameters finds out. Splitting loops needs one.
+    tests_named_tag: bool = true,
     range_work: RangeProve.WorkStats = .{},
     first_fresh_join: u32 = 0,
     fresh_join_count: u32 = 0,
@@ -283,15 +286,15 @@ const TaskContext = struct {
                 try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins);
                 next_join.* = joins.next_join_point;
             },
-            .prune_join_params => try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),
-            .split_loops => {
+            .prune_join_params => self.tests_named_tag = try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),
+            .split_loops => if (self.tests_named_tag) {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
                 joins.next_join_point = next_join.*;
                 // A copy whose state is decided no longer reads the
                 // parameters that carried it.
                 if (try KnownTagJump.runProcSplittingLoops(shard, self.proc, scratch_allocator, &joins, analysis.?)) {
-                    try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads);
+                    _ = try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads);
                 }
                 next_join.* = joins.next_join_point;
             },
