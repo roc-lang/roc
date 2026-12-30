@@ -32,6 +32,7 @@
 //! drops.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const base = @import("base");
 const collections = @import("collections");
 const core = @import("lir_core");
@@ -818,7 +819,7 @@ const Solver = struct {
             .assign_list => |s| if (try self.localNode(s.target)) |node| try self.holdList(node, self.store.getLocalSpan(s.elems)),
             .assign_struct => |s| if (try self.localNode(s.target)) |node| {
                 const fields = self.store.getLocalSpan(s.fields);
-                if (self.store.getLocal(s.target).dyn == null) {
+                if (builtin.mode == .debug and self.store.getLocal(s.target).dyn == null) {
                     if (self.structFieldCount(self.store.localLayout(s.target))) |count| {
                         if (count != fields.len) uncalledInvariant("a struct is built from another number of fields than its layout has");
                     }
