@@ -7183,6 +7183,14 @@ const Certifier = struct {
             }
             return;
         }
+        // A tag union shell whose slot was given away is not live either; the
+        // taken slot is the finding to report.
+        if (self.isRc(source) and take_kind != .take) {
+            const shell_value = state.valueOf(source);
+            if (shell_value != no_value and self.values.items[shell_value].discriminant_only) {
+                try self.requireFieldUntaken(state, shell_value, source, target, projection, shell);
+            }
+        }
         const source_value = try self.requireLive(state, source);
         if (tag_discriminant) |discriminant| {
             if (source_value != no_value and self.isRc(source)) {
