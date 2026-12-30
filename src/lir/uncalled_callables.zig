@@ -88,7 +88,9 @@ const Shape = union(enum) {
     /// The address of a type table, descriptor or plan: byte `offset` of a
     /// frozen constant.
     constant: Address,
-    /// Any part of any value in a whole-value node (`Use.whole`).
+    /// Any part of any value in this node, the values themselves included. A
+    /// callable's captures are read by its worker alone and a constant's words
+    /// by type table reads alone, so neither has parts.
     part: NodeId,
 };
 
@@ -116,22 +118,37 @@ const Use = union(enum) {
     word: struct { index: u32, to: NodeId },
     /// The value is called with the argument block `args`.
     call: struct { args: OptionalNode, result: OptionalNode },
-    /// This node holds every part of its values too, so a `part` shape naming
-    /// it can stand for any of them.
-    whole,
-    /// Every part of the frozen value at this address is in the whole-value
-    /// node `image`.
+    /// Every value the frozen value at this address names is at `image`.
     image: NodeId,
-    /// The runtime runs an operation this descriptor guides on the values of
-    /// the whole-value node `operands`, calling the overrides it reaches.
+    /// The runtime runs an operation this descriptor guides on the parts of
+    /// the values at `describes`, calling the overrides it reaches.
     describes: NodeId,
+    /// Every part of the value is called (`Node.part_call`).
+    call_parts,
+    /// Word `index` of the type table at every part of the value is at `to`
+    /// (`Solver.part_words`).
+    word_parts: struct { index: u32, to: NodeId },
+    /// Every part of the value describes the values at `Node.part_described`.
+    describe_parts,
 };
 
 const Node = struct {
     shapes: std.ArrayList(ShapeId) = .empty,
     uses: std.ArrayList(Use) = .empty,
-    /// How many of `shapes` every use has been applied to.
+    /// How many of `shapes` every use has been applied to, or is about to be
+    /// (`Solver.to_apply`).
     applied: u32 = 0,
+    /// The one `part` shape naming this node.
+    part: ?ShapeId = null,
+    /// Where the calls of an unknown part of this node's values meet the
+    /// parts: every call's arguments are at `args`, and every part's result is
+    /// at `result`. Each call can call each part, so meeting here loses
+    /// nothing, and costs each call and each part one edge rather than one for
+    /// each pair of them.
+    part_call: ?struct { args: NodeId, result: NodeId } = null,
+    /// Where the values an unknown part of this node's values describes meet
+    /// the parts.
+    part_described: OptionalNode = .none,
 };
 
 const Edge = struct { from: NodeId, to: NodeId };
@@ -159,10 +176,13 @@ const Solver = struct {
     shapes: std.ArrayList(Shape) = .empty,
     held: std.AutoHashMapUnmanaged(struct { node: NodeId, shape: ShapeId }, void) = .empty,
     copies: std.AutoHashMapUnmanaged(Edge, void) = .empty,
-    /// The uses each whole-value node has from `part` shapes naming it.
-    /// Whole values can hold parts of each other.
-    whole_uses: std.AutoHashMapUnmanaged(struct { whole: NodeId, use: Use }, void) = .empty,
+    /// The node of word `index` of an unknown part of each node's values.
+    part_words: std.AutoHashMapUnmanaged(struct { node: NodeId, index: u32 }, NodeId) = .empty,
+    /// Nodes holding shapes no use has been applied to.
     pending: std.ArrayList(NodeId) = .empty,
+    /// Uses to apply to the first `shapes` shapes of their nodes, which were
+    /// applied before the use was added.
+    to_apply: std.ArrayList(struct { node: NodeId, use: u32, shapes: u32 }) = .empty,
 
     local_nodes: collections.OptionalIndexColumn(NodeId),
     result_nodes: collections.OptionalIndexColumn(NodeId),
@@ -174,17 +194,17 @@ const Solver = struct {
     /// The relocation at each address of the constants in `indexed`.
     relocation_at: std.AutoHashMapUnmanaged(Address, u32) = .empty,
     indexed: std.DynamicBitSetUnmanaged,
-    /// The whole-value node of the operands of each constant descriptor.
+    /// The node of the values each constant descriptor describes.
     described: collections.OptionalIndexColumn(NodeId),
-    /// Which frozen constants each whole-value node holds the parts of.
-    imaged: std.AutoHashMapUnmanaged(struct { constant: ConstantId, whole: NodeId }, void) = .empty,
+    /// Which frozen constants' values each node holds (`Use.image`).
+    imaged: std.AutoHashMapUnmanaged(struct { constant: ConstantId, image: NodeId }, void) = .empty,
     /// The export of each static data slot frozen data defines.
     slot_exports: collections.OptionalIndexColumn(ConstantId),
 
     /// Captures of constant callables whose values are yet to be read, and
     /// static data slots whose nodes are yet to be filled: constants nest as
     /// deeply as the program writes them.
-    to_image: std.ArrayList(struct { whole: NodeId, relocation: LirProgram.StaticDataRelocation }) = .empty,
+    to_image: std.ArrayList(struct { image: NodeId, relocation: LirProgram.StaticDataRelocation }) = .empty,
     to_fill: std.ArrayList(StaticId) = .empty,
 
     entered: std.DynamicBitSetUnmanaged,
@@ -219,9 +239,10 @@ const Solver = struct {
         for (frozen.exports, 0..) |item, index| {
             if (item.value_id) |id| self.slot_exports.set(@backingInt(id), @fromBackingInt(@intCast(index)));
         }
-        self.host = try self.addWholeNode();
-        self.host_part = try self.addShape(.{ .part = self.host });
-        try self.addUse(self.host, .{ .call = .{ .args = .some(try self.nodeOf(self.host_part)), .result = .some(self.host) } });
+        self.host = try self.addNode();
+        self.host_part = try self.partShape(self.host);
+        const held_by_host = try self.nodeOf(self.host_part);
+        try self.addUse(held_by_host, .{ .call = .{ .args = .some(held_by_host), .result = .some(self.host) } });
         return self;
     }
 
@@ -236,10 +257,16 @@ const Solver = struct {
             try self.addCopy(try self.nodeOf(try self.addressShape(.{ .constant = @fromBackingInt(@intCast(index)), .offset = item.symbol_offset })), self.host);
         }
         while (true) {
-            if (self.pending.pop()) |node| {
+            if (self.to_apply.pop()) |added| {
+                const node = &self.nodes.items[@backingInt(added.node)];
+                const use = node.uses.items[added.use];
+                for (0..added.shapes) |index| {
+                    try self.apply(added.node, use, self.nodes.items[@backingInt(added.node)].shapes.items[index]);
+                }
+            } else if (self.pending.pop()) |node| {
                 try self.settle(node);
             } else if (self.to_image.pop()) |captured| {
-                try self.holdImage(captured.whole, captured.relocation);
+                try self.holdImage(captured.image, captured.relocation);
             } else if (self.to_fill.pop()) |slot| {
                 try self.fillSlot(slot);
             } else if (self.to_walk.pop()) |proc| {
@@ -254,12 +281,6 @@ const Solver = struct {
         const id: NodeId = @fromBackingInt(@intCast(self.nodes.items.len));
         try self.nodes.append(self.arena, .{});
         return id;
-    }
-
-    fn addWholeNode(self: *Solver) Allocator.Error!NodeId {
-        const node = try self.addNode();
-        try self.addUse(node, .whole);
-        return node;
     }
 
     fn nodeOf(self: *Solver, shape: ShapeId) Allocator.Error!NodeId {
@@ -288,21 +309,59 @@ const Solver = struct {
     }
 
     fn addUse(self: *Solver, node: NodeId, use: Use) Allocator.Error!void {
-        try self.nodes.items[@backingInt(node)].uses.append(self.arena, use);
-        var index: usize = 0;
-        while (index < self.nodes.items[@backingInt(node)].applied) : (index += 1) {
-            try self.apply(node, use, self.nodes.items[@backingInt(node)].shapes.items[index]);
-        }
+        const entry = &self.nodes.items[@backingInt(node)];
+        const index: u32 = @intCast(entry.uses.items.len);
+        try entry.uses.append(self.arena, use);
+        if (entry.applied > 0) try self.to_apply.append(self.arena, .{ .node = node, .use = index, .shapes = entry.applied });
     }
 
-    /// Use whichever parts of the values in `whole` a `part` shape stands for.
-    fn useWhole(self: *Solver, whole: NodeId, use: Use) Allocator.Error!void {
-        if ((try self.whole_uses.getOrPut(self.arena, .{ .whole = whole, .use = use })).found_existing) return;
-        try self.addUse(whole, use);
+    /// The shape standing for any part of the values at `node`.
+    fn partShape(self: *Solver, node: NodeId) Allocator.Error!ShapeId {
+        if (self.nodes.items[@backingInt(node)].part) |existing| return existing;
+        const shape = try self.addShape(.{ .part = node });
+        self.nodes.items[@backingInt(node)].part = shape;
+        return shape;
+    }
+
+    /// Call every part of the values at `node` with what is at `args`.
+    fn callParts(self: *Solver, node: NodeId, args: OptionalNode, result: OptionalNode) Allocator.Error!void {
+        const index = @backingInt(node);
+        if (self.nodes.items[index].part_call == null) {
+            const args_node = try self.addNode();
+            const result_node = try self.addNode();
+            self.nodes.items[index].part_call = .{ .args = args_node, .result = result_node };
+            try self.addUse(node, .call_parts);
+        }
+        const call = self.nodes.items[index].part_call.?;
+        if (args.get()) |from| try self.addCopy(from, call.args);
+        if (result.get()) |to| try self.addCopy(call.result, to);
+    }
+
+    /// Word `index` of the type table at any part of the values at `node` is
+    /// at `to`.
+    fn readPartWords(self: *Solver, node: NodeId, index: u32, to: NodeId) Allocator.Error!void {
+        const entry = try self.part_words.getOrPut(self.arena, .{ .node = node, .index = index });
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try self.addNode();
+            try self.addUse(node, .{ .word_parts = .{ .index = index, .to = entry.value_ptr.* } });
+        }
+        try self.addCopy(entry.value_ptr.*, to);
+    }
+
+    /// Every part of the values at `node` describes the values at `operands`.
+    fn describeParts(self: *Solver, node: NodeId, operands: NodeId) Allocator.Error!void {
+        const described = self.nodes.items[@backingInt(node)].part_described.get() orelse described: {
+            const added = try self.addNode();
+            self.nodes.items[@backingInt(node)].part_described = .some(added);
+            try self.addUse(node, .describe_parts);
+            break :described added;
+        };
+        try self.addCopy(operands, described);
     }
 
     /// Apply every use of `node` to the shapes that reached it since it last
-    /// settled. A use added while a shape is applied applies itself to it.
+    /// settled. A use added while a shape is applied is applied to it later
+    /// (`to_apply`).
     fn settle(self: *Solver, node: NodeId) Allocator.Error!void {
         while (true) {
             const entry = &self.nodes.items[@backingInt(node)];
@@ -344,35 +403,61 @@ const Solver = struct {
                     const offset = address.offset + LIR.tableEntryOffset(read.index, self.pointerSize());
                     if (try self.relocationAt(.{ .constant = address.constant, .offset = offset })) |relocation| try self.holdTarget(read.to, relocation);
                 },
-                .part => |whole| try self.useWhole(whole, use),
+                .part => |held| try self.readPartWords(held, read.index, read.to),
                 .product, .tag, .list, .callable => {},
             },
             .call => |call| switch (shape) {
                 .callable => |callable| try self.enterCallable(callable.proc, callable.capture, call.args, call.result),
-                .part => |whole| try self.useWhole(whole, use),
+                .part => |held| try self.callParts(held, call.args, call.result),
                 .product, .tag, .list, .constant => {},
             },
-            // A callable's captures are read by its worker alone, and a
-            // constant's words by type table reads alone.
-            .whole => switch (shape) {
-                .product => |fields| for (fields) |field| {
-                    if (field.get()) |part| try self.addCopy(part, node);
-                },
-                .tag => |tag| if (tag.payload.get()) |payload| try self.addCopy(payload, node),
-                .list => |items| try self.addCopy(items, node),
-                .callable, .constant, .part => {},
-            },
-            .image => |whole| switch (shape) {
+            .image => |image| switch (shape) {
                 .constant => |address| {
-                    if ((try self.imaged.getOrPut(self.arena, .{ .constant = address.constant, .whole = whole })).found_existing) return;
-                    for (self.constantExport(address.constant).relocations) |relocation| try self.holdImage(whole, relocation);
+                    if ((try self.imaged.getOrPut(self.arena, .{ .constant = address.constant, .image = image })).found_existing) return;
+                    for (self.constantExport(address.constant).relocations) |relocation| try self.holdImage(image, relocation);
                 },
                 .product, .tag, .list, .callable, .part => {},
             },
             .describes => |operands| switch (shape) {
                 .constant => |address| try self.describe(address.constant, operands),
-                .part => |whole| try self.useWhole(whole, use),
+                .part => |held| try self.describeParts(held, operands),
                 .product, .tag, .list, .callable => {},
+            },
+            .call_parts => {
+                const call = self.nodes.items[@backingInt(node)].part_call.?;
+                switch (shape) {
+                    .callable => |callable| try self.enterCallable(callable.proc, callable.capture, .some(call.args), .some(call.result)),
+                    .product => |fields| for (fields) |field| {
+                        if (field.get()) |part| try self.callParts(part, .some(call.args), .some(call.result));
+                    },
+                    .tag => |tag| if (tag.payload.get()) |payload| try self.callParts(payload, .some(call.args), .some(call.result)),
+                    .list => |items| try self.callParts(items, .some(call.args), .some(call.result)),
+                    .part => |held| try self.callParts(held, .some(call.args), .some(call.result)),
+                    .constant => {},
+                }
+            },
+            .word_parts => |read| switch (shape) {
+                .constant => try self.apply(node, .{ .word = .{ .index = read.index, .to = read.to } }, shape_id),
+                .product => |fields| for (fields) |field| {
+                    if (field.get()) |part| try self.readPartWords(part, read.index, read.to);
+                },
+                .tag => |tag| if (tag.payload.get()) |payload| try self.readPartWords(payload, read.index, read.to),
+                .list => |items| try self.readPartWords(items, read.index, read.to),
+                .part => |held| try self.readPartWords(held, read.index, read.to),
+                .callable => {},
+            },
+            .describe_parts => {
+                const operands = self.nodes.items[@backingInt(node)].part_described.get().?;
+                switch (shape) {
+                    .constant => |address| try self.describe(address.constant, operands),
+                    .product => |fields| for (fields) |field| {
+                        if (field.get()) |part| try self.describeParts(part, operands);
+                    },
+                    .tag => |tag| if (tag.payload.get()) |payload| try self.describeParts(payload, operands),
+                    .list => |items| try self.describeParts(items, operands),
+                    .part => |held| try self.describeParts(held, operands),
+                    .callable => {},
+                }
             },
         }
     }
@@ -439,38 +524,38 @@ const Solver = struct {
         // The bytes do not say which capture each word is of. A callable can
         // capture itself, so its shape is recorded before its captures are
         // read.
-        const captures = try self.addWholeNode();
-        const capture = try self.nodeOf(try self.addShape(.{ .part = captures }));
+        const captures = try self.addNode();
+        const capture = try self.nodeOf(try self.partShape(captures));
         const shape = try self.addShape(.{ .callable = .{ .proc = proc, .capture = .some(capture) } });
         try self.address_shapes.put(self.arena, address, shape);
         for (self.constantExport(address.constant).relocations) |captured| {
-            if (captured.offset >= address.offset + capture_offset) try self.to_image.append(self.arena, .{ .whole = captures, .relocation = captured });
+            if (captured.offset >= address.offset + capture_offset) try self.to_image.append(self.arena, .{ .image = captures, .relocation = captured });
         }
         return shape;
     }
 
-    /// `whole` holds every part of the value whose bytes hold `relocation`,
-    /// as far as the relocation leads.
-    fn holdImage(self: *Solver, whole: NodeId, relocation: LirProgram.StaticDataRelocation) Allocator.Error!void {
+    /// `image` holds the value whose bytes hold `relocation`, and every value
+    /// it names, as far as the relocation leads.
+    fn holdImage(self: *Solver, image: NodeId, relocation: LirProgram.StaticDataRelocation) Allocator.Error!void {
         const target = try self.addNode();
         try self.holdTarget(target, relocation);
-        try self.addCopy(target, whole);
-        try self.addUse(target, .{ .image = whole });
+        try self.addCopy(target, image);
+        try self.addUse(target, .{ .image = image });
     }
 
-    /// The runtime walks `constant`, a descriptor, over the values of
+    /// The runtime walks `constant`, a descriptor, over the values at
     /// `operands`, and the descriptors it names over their parts.
     fn describe(self: *Solver, constant: ConstantId, operands: NodeId) Allocator.Error!void {
         if (self.described.get(@backingInt(constant))) |existing| return self.addCopy(operands, existing);
-        const whole = try self.addWholeNode();
-        self.described.set(@backingInt(constant), whole);
-        try self.addCopy(operands, whole);
-        const args = try self.nodeOf(try self.addShape(.{ .part = whole }));
+        const described = try self.addNode();
+        self.described.set(@backingInt(constant), described);
+        try self.addCopy(operands, described);
+        const args = try self.nodeOf(try self.partShape(described));
         for (self.constantExport(constant).relocations) |relocation| {
             const target = try self.addNode();
             try self.holdTarget(target, relocation);
             try self.addUse(target, .{ .call = .{ .args = .some(args), .result = .none } });
-            try self.addUse(target, .{ .describes = whole });
+            try self.addUse(target, .{ .describes = described });
         }
     }
 
@@ -495,9 +580,9 @@ const Solver = struct {
                 // The slot's bytes are one pointer, the value itself.
                 if (try self.relocationAt(.{ .constant = constant, .offset = item.symbol_offset })) |relocation| try self.holdTarget(node, relocation);
             } else {
-                const whole = try self.addWholeNode();
-                for (item.relocations) |relocation| try self.holdImage(whole, relocation);
-                try self.hold(node, try self.addShape(.{ .part = whole }));
+                const image = try self.addNode();
+                for (item.relocations) |relocation| try self.holdImage(image, relocation);
+                try self.hold(node, try self.partShape(image));
             }
         } else if (value.initializer.get()) |initializer| {
             try self.enter(initializer);
@@ -671,19 +756,30 @@ const Solver = struct {
         try self.hold(node, try self.addShape(.{ .list = items }));
     }
 
-    /// The values of `parts`, which are locals, are in the whole-value node
-    /// `whole`, made when the first of them can hold a function value.
-    fn addToWhole(self: *Solver, whole: *?NodeId, parts: anytype) Allocator.Error!void {
-        for (0..parts.len) |index| {
-            const node = try self.localNode(partAt(parts, index)) orelse continue;
-            if (whole.* == null) whole.* = try self.addWholeNode();
-            try self.addCopy(node, whole.*.?);
+    /// The node holding the values of `parts`, or null when none of them can
+    /// hold a function value.
+    fn joinLocals(self: *Solver, parts: []const LocalId) Allocator.Error!?NodeId {
+        var joined: ?NodeId = null;
+        var made = false;
+        for (parts) |part| {
+            const node = try self.localNode(part) orelse continue;
+            const first = joined orelse {
+                joined = node;
+                continue;
+            };
+            if (!made) {
+                made = true;
+                joined = try self.addNode();
+                try self.addCopy(first, joined.?);
+            }
+            try self.addCopy(node, joined.?);
         }
+        return joined;
     }
 
-    /// `node` holds some part of the values in `whole`.
-    fn holdPart(self: *Solver, node: NodeId, whole: ?NodeId) Allocator.Error!void {
-        try self.hold(node, try self.addShape(.{ .part = whole orelse return }));
+    /// `node` holds some part of the values of `parts`.
+    fn holdPart(self: *Solver, node: NodeId, parts: []const LocalId) Allocator.Error!void {
+        try self.hold(node, try self.partShape(try self.joinLocals(parts) orelse return));
     }
 
     /// How many fields hold values in the struct layout `idx`, or null when it
@@ -936,12 +1032,14 @@ const Solver = struct {
             return self.copyLocal(GuardedList.at(args, 1), s.target);
         }
         // The result holds some part of those operands.
-        var whole: ?NodeId = null;
+        const operands = try self.arena.alloc(LocalId, @popCount(held));
+        var count: usize = 0;
         for (0..args.len) |index| {
             if (held & (@as(u64, 1) << @intCast(index)) == 0) continue;
-            try self.addToWhole(&whole, @as([]const LocalId, &.{GuardedList.at(args, index)}));
+            operands[count] = GuardedList.at(args, index);
+            count += 1;
         }
-        try self.holdPart(to, whole);
+        try self.holdPart(to, operands[0..count]);
     }
 
     const LowLevelSet = std.EnumSet(LIR.LowLevel);
@@ -1026,10 +1124,11 @@ const Solver = struct {
             },
             .record => |record| try self.holdProduct(to, self.store.getLocalSpan(record.fields)),
             .record_update => |update| {
-                var whole: ?NodeId = null;
-                try self.addToWhole(&whole, @as([]const LocalId, &.{update.base}));
-                try self.addToWhole(&whole, self.store.getLocalSpan(update.values));
-                try self.holdPart(to, whole);
+                const values = self.store.getLocalSpan(update.values);
+                const operands = try self.arena.alloc(LocalId, values.len + 1);
+                operands[0] = update.base;
+                for (operands[1..], 0..) |*operand, index| operand.* = GuardedList.at(values, index);
+                try self.holdPart(to, operands);
             },
             .tag => |tag| {
                 const payload = try self.addNode();
@@ -1039,11 +1138,7 @@ const Solver = struct {
             .list => |list| try self.holdList(to, self.store.getLocalSpan(list.elems)),
             .box => |box| try self.copyLocal(box.payload, to_local),
             .view => |view| try self.copyLocal(view.address, to_local),
-            .adapt => |adapt| {
-                var whole: ?NodeId = null;
-                try self.addToWhole(&whole, @as([]const LocalId, &.{adapt.src}));
-                try self.holdPart(to, whole);
-            },
+            .adapt => |adapt| try self.holdPart(to, &.{adapt.src}),
             .tag_discriminant => {},
             .eq, .hash, .inspect, .call_erased, .closure, .frame_alloc, .erased_slot => unreachable, // handled above
         }
@@ -1051,9 +1146,7 @@ const Solver = struct {
 
     fn readDescribed(self: *Solver, desc: LocalId, operands: []const LocalId) Allocator.Error!void {
         const descriptor = try self.localNode(desc) orelse uncalledInvariant("a descriptor is not an address");
-        var whole: ?NodeId = null;
-        try self.addToWhole(&whole, operands);
-        try self.addUse(descriptor, .{ .describes = whole orelse try self.addWholeNode() });
+        try self.addUse(descriptor, .{ .describes = try self.joinLocals(operands) orelse try self.addNode() });
     }
 };
 
