@@ -3405,3 +3405,4 @@ test "if_initialized_payload reads its payload as a free local" {
 test "monotype lifted lower declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
+
