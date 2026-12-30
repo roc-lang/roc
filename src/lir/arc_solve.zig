@@ -1161,6 +1161,34 @@ fn ProcRows(comptime T: type) type {
     };
 }
 
+/// The ordered uses of the procedure the solver last asked about. Orders are
+/// built one at a time in shared store-indexed tables, so each costs only its
+/// own procedure's statements.
+const ProcOrder = struct {
+    tables: ?UseOrder.Scratch = null,
+    order: ?UseOrder = null,
+    proc: u32 = 0,
+
+    /// The order of `proc`, valid until another procedure's is asked for.
+    fn of(self: *ProcOrder, solver: *const Solver, proc: u32) SolveError!*UseOrder {
+        if (self.order) |*order| {
+            if (self.proc == proc) return order;
+            order.deinit();
+            self.order = null;
+        }
+        if (self.tables == null) self.tables = try UseOrder.Scratch.init(solver.allocator, solver.store);
+        self.order = try UseOrder.initInScratch(solver.allocator, solver.store, &.{solver.proc_stmts.of(proc)}, &self.tables.?);
+        self.proc = proc;
+        return &self.order.?;
+    }
+
+    fn release(self: *ProcOrder, allocator: Allocator) void {
+        if (self.order) |*order| order.deinit();
+        if (self.tables) |*tables| tables.deinit(allocator);
+        self.* = .{};
+    }
+};
+
 /// Frozen per-procedure rows: procedure `p` owns `items[starts[p]..starts[p + 1]]`.
 fn FrozenProcRows(comptime T: type) type {
     return struct {
@@ -1253,6 +1281,8 @@ const Solver = struct {
     /// This is the sole structural walk of the ownership-neutral CFG. Every
     /// analysis below projects its exact facts from this shared inventory.
     proc_stmts: ProcRows(LIR.CFStmtId),
+    /// The ordered uses of one procedure at a time, built from `proc_stmts`.
+    proc_order: ProcOrder,
     proc_returns: ProcRows(u32),
     proc_join_bodies: ProcRows(JoinBody),
     join_index_by_stmt: []OptionalU32,
@@ -1359,6 +1389,7 @@ pub fn solveWithOptions(
         .unique_facts = .empty,
         .address_taken = .{},
         .proc_stmts = .{},
+        .proc_order = .{},
         .proc_returns = .{},
         .proc_join_bodies = .{},
         .join_index_by_stmt = &.{},
@@ -1394,6 +1425,7 @@ pub fn solveWithOptions(
         solver.visibility_facts.deinit(allocator);
         solver.unique_facts.deinit(allocator);
         solver.address_taken.deinit(allocator);
+        solver.proc_order.release(allocator);
         solver.proc_stmts.deinit(allocator);
         solver.proc_returns.deinit(allocator);
         solver.proc_join_bodies.deinit(allocator);
@@ -1587,6 +1619,7 @@ pub fn solveWithOptions(
         // can add checked parameters.
         try solveCheckedParams(&solver);
     }
+    solver.proc_order.release(allocator);
     try collectMergeLenders(&solver, &binding);
 
     // Allocation-level cleanup ends at this ownership-transfer boundary.
@@ -4629,12 +4662,12 @@ fn demandConsumedMergedBorrows(
 /// owning would only add a retain. Reads of the container's other parts need
 /// neither.
 const OperandPlaces = struct {
-    solver: *const Solver,
+    solver: *Solver,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
     /// The indices of `Solver.merged_defs` by target.
     merged_defs: *const EdgeRows,
     /// The ordered uses of the procedure a query last asked about.
-    order: ?UseOrder = null,
+    order: ?*UseOrder = null,
     order_proc: u32 = 0,
     /// The parts that lead from the current query's root to its operand.
     path: std.ArrayList(LIR.RefOp) = .empty,
@@ -4677,7 +4710,6 @@ const OperandPlaces = struct {
 
     fn deinit(self: *OperandPlaces) void {
         const allocator = self.solver.allocator;
-        if (self.order) |*order| order.deinit();
         self.path.deinit(allocator);
         self.read_path.deinit(allocator);
         self.reads.deinit(allocator);
@@ -4775,10 +4807,9 @@ const OperandPlaces = struct {
     /// Orders the uses of `proc` for the queries that follow.
     fn orderProcedure(self: *OperandPlaces, proc: u32) SolveError!void {
         if (self.order != null and self.order_proc == proc) return;
-        if (self.order) |*order| order.deinit();
-        self.order = null;
         self.read_root = .none;
-        self.order = try UseOrder.initFromStore(self.solver.allocator, self.solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(proc)));
+        self.order = null;
+        self.order = try self.solver.proc_order.of(self.solver, proc);
         self.order_proc = proc;
     }
 
@@ -5182,19 +5213,18 @@ fn unitIsLenders(solver: *const Solver, source: LIR.LocalId, lender: u32) bool {
 /// The places of one binding solution, each lender's borrows as a tree that
 /// a query walks only as far as it needs.
 const BorrowPlaces = struct {
-    solver: *const Solver,
+    solver: *Solver,
     binding: *const BindingResult,
     /// The bindings that borrow through each local alone.
     borrowers: EdgeRows,
     /// The borrows of each lender's place that merge several lenders.
     merges: EdgeRows,
     /// The ordered uses of the procedure a query last asked about.
-    order: ?UseOrder = null,
-    order_proc: u32 = 0,
+    order: ?*UseOrder = null,
     rest: std.ArrayList(u32) = .empty,
     through: std.ArrayList(u32) = .empty,
 
-    fn init(solver: *const Solver, binding: *const BindingResult) SolveError!BorrowPlaces {
+    fn init(solver: *Solver, binding: *const BindingResult) SolveError!BorrowPlaces {
         const allocator = solver.allocator;
         const local_count = binding.leader.len;
         // A local in neither table takes the row past the last local.
@@ -5232,7 +5262,6 @@ const BorrowPlaces = struct {
     }
 
     fn deinit(self: *BorrowPlaces, allocator: Allocator) void {
-        if (self.order) |*order| order.deinit();
         self.borrowers.deinit(allocator);
         self.merges.deinit(allocator);
         self.rest.deinit(allocator);
@@ -5245,12 +5274,8 @@ const BorrowPlaces = struct {
     /// borrow would keep the lender live past its own last use.
     fn borrowOutlivesLender(self: *BorrowPlaces, slice: LenderBorrow, lender: u32, target: u32) SolveError!bool {
         const allocator = self.solver.allocator;
-        if (self.order == null or self.order_proc != slice.proc) {
-            if (self.order) |*order| order.deinit();
-            self.order = null;
-            self.order = try UseOrder.initFromStore(allocator, self.solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
-            self.order_proc = slice.proc;
-        }
+        self.order = null;
+        self.order = try self.solver.proc_order.of(self.solver, slice.proc);
         if (!try self.restReadAfter(lender, target, @backingInt(slice.stmt), false)) return true;
         self.through.clearRetainingCapacity();
         try self.through.append(allocator, target);
@@ -5447,9 +5472,6 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         defer places.deinit(allocator);
         var further = try FurtherAnchorRows.build(allocator, binding);
         defer further.deinit(allocator);
-        var order: ?UseOrder = null;
-        defer if (order) |*active| active.deinit();
-        var order_proc: u32 = 0;
         demanded.clearRetainingCapacity();
         for (sites.items) |site| {
             if (!site.consumes(solver)) continue;
@@ -5476,17 +5498,12 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
                 if (binding.borrowed.isSet(lender)) break;
             }
             if (detachable.items.len == 0) continue;
-            if (order == null or order_proc != site.proc) {
-                if (order) |*active| active.deinit();
-                order = null;
-                order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(site.proc)));
-                order_proc = site.proc;
-            }
-            if (try anyReadAfter(solver, &order.?, pinned_members.items, @backingInt(site.stmt))) continue;
+            const order = try solver.proc_order.of(solver, site.proc);
+            if (try anyReadAfter(solver, order, pinned_members.items, @backingInt(site.stmt))) continue;
             for (detachable.items) |entry| {
                 if (solver.demand[entry.root]) continue;
                 const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(entry.member)));
-                if (!try order.?.usesAfter(@backingInt(site.stmt), local)) continue;
+                if (!try order.usesAfter(@backingInt(site.stmt), local)) continue;
                 solver.demand[entry.root] = true;
                 try demanded.append(allocator, entry.root);
             }
