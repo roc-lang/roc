@@ -35210,13 +35210,24 @@ against the borrow typing rules:
   alive. A join summary therefore records no lender or payload source for it,
   so a field taken on one path and a default built on the other reach the join
   in one state, and consecutive defaulted fields do not double the entry states
-- no join discards a lifetime proof; a group-count threshold must never
+- where one path proves strictly less about a value's life beyond the units it
+  holds, the join keeps that weaker entry: a value retained out of a live
+  container on one path and freshly made on the other lives by its own unit
+  alone after the join, as it does on the second path, and a borrowed name bound
+  only to support the discarded proof is dropped. The weaker entry is a real
+  path's, so the join rejects nothing every path accepts. That holds for a
+  name depending on a weakened one only while a single path is the weaker for
+  all it depends on, so paths whose surviving proofs name a weakened entry stay
+  separate abstractions. A local outside a join's region that one entry had to
+  summarize, because a summarized value depended on it, is summarized by every
+  later entry too, so a frame local on one path never keeps two entries apart
+- no join discards the lifetime proof of a value that lives by it; a group-count threshold must never
   discard provenance and manufacture a borrowed entry with no owner. Valid
   incoming paths with different lenders join to a value that needs every one
   of those lenders live, so a read after any of them dies is still rejected.
   A union is taken only when it is exact: the paths share a partition and
   balances, and each lender has one proof on both. Every other disagreement,
-  including different holders and a proof with no lenders, stays a separate
+  including different holders and payload sources, stays a separate
   abstraction certified with its own owners
 - a summary names only what the join body can observe. A borrow the body
   never reads, holding no ownership and with no container above it, has

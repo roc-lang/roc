@@ -48,16 +48,22 @@
 //!   and each fine class's balance is attributed from the members' class
 //!   balances by constraint propagation (`meetGroupSummary`). A name's
 //!   lender conjunction in the group is the union of the members'.
-//! - Summaries whose modes disagree go to separate groups. This is the
+//! - Where one summary proves strictly less about a value's life beyond the
+//!   units it holds, the group takes that weaker entry, and drops the borrowed
+//!   names the other summary binds only to support its proof
+//!   (`weakenToCommonProofs`). A field retained on one path and a default built
+//!   on the other are such a pair, and one group per path would double the
+//!   groups at each defaulted field. The weaker entry is a real in-edge's, so
+//!   a check it fails is a check that in-edge fails.
+//! - Summaries whose modes disagree otherwise go to separate groups. This is the
 //!   refinement rule: the abstraction splits exactly on entry-state modes
 //!   real in-edges disagree about, so every group is witnessed by at least one real jump
 //!   and a group-walk finding always corresponds to a real entry state. In
 //!   the worst case this degenerates to one group per distinct summary—
 //!   the pre-fixpoint exact behavior. No join discards a lender: discarding
 //!   a borrowed value's lender would manufacture an invalid state no edge
-//!   supplied. A proof with lenders stays separate from one without them, as
-//!   do proofs with different holders or payload sources, regardless of the
-//!   number of groups.
+//!   supplied. Two proofs with different holders or payload sources stay
+//!   separate, regardless of the number of groups.
 //!
 //! A name with a lender union is live only while it is live under every
 //! member. That is the shape of a selection between borrowed elements: the
@@ -86,7 +92,8 @@
 //! Termination and re-walk bound: a group's partition strictly refines at
 //! most (relevant locals - 1) times, each conditional cell's
 //! may-already-released fact changes from false to true at most once, each
-//! name's known variant is dropped at most once, each active discriminant
+//! name's known variant is dropped at most once, each name's proof weakens at
+//! most twice and each borrowed name is dropped at most once, each active discriminant
 //! association is dropped at most once, each name's lender
 //! conjunction grows at most (relevant locals - 1) times, and an immortal
 //! value's balance only falls until a mortal value takes its place. A group is
@@ -1738,6 +1745,11 @@ const JoinRecord = struct {
     /// Dense proc-local positions declared maybe-uninitialized by this join,
     /// ascending.
     maybe_uninitialized: []const u32,
+    /// Relevant positions the region never mentions that some entry jump had
+    /// to summarize, because a summarized value depended on them. Every later
+    /// entry jump summarizes them too, rather than leaving them in its frame,
+    /// so its summary can join the ones that name them.
+    summarized_unmentioned: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Joined entry-state abstractions. Every jump summary is absorbed into
     /// exactly one group (see `absorbJoinSummary`); the body is certified
     /// once per group state, re-walked only when absorbing a summary strictly
@@ -2077,6 +2089,8 @@ const Certifier = struct {
     variant_discriminant_summary_scratch: std.ArrayList(VariantDiscriminantSummary) = .empty,
     variant_discriminant_meet_scratch: std.ArrayList(VariantDiscriminantSummary) = .empty,
     align_left_scratch: std.ArrayList(LocalSummary) = .empty,
+    /// Dense positions of the entries a meet weakened, ascending.
+    weakened_scratch: std.ArrayList(u32) = .empty,
     align_right_scratch: std.ArrayList(LocalSummary) = .empty,
     solve_left_scratch: std.ArrayList(LocalSummary) = .empty,
     solve_right_scratch: std.ArrayList(LocalSummary) = .empty,
@@ -2264,6 +2278,7 @@ const Certifier = struct {
         self.variant_discriminant_summary_scratch.deinit(self.allocator);
         self.variant_discriminant_meet_scratch.deinit(self.allocator);
         self.align_left_scratch.deinit(self.allocator);
+        self.weakened_scratch.deinit(self.allocator);
         self.align_right_scratch.deinit(self.allocator);
         self.solve_left_scratch.deinit(self.allocator);
         self.solve_right_scratch.deinit(self.allocator);
@@ -2328,6 +2343,7 @@ const Certifier = struct {
                 group.arrival_lookup.deinit(self.allocator);
             }
             record.groups.deinit(self.allocator);
+            record.summarized_unmentioned.deinit(self.allocator);
         }
         self.records.clearRetainingCapacity();
     }
@@ -4123,7 +4139,7 @@ const Certifier = struct {
     ) CertifyError!AbsorbOutcome {
         var growth_witnesses: usize = 0;
         for (record.groups.items, 0..) |*group, group_index| {
-            if (!modesCompatible(group.summary, summary.locals)) continue;
+            if (!self.modesCompatible(record, group.summary, summary.locals)) continue;
             switch (try self.meetGroupSummary(group, summary)) {
                 .unchanged => return .{ .covered = group_index },
                 .refined => {
@@ -4154,15 +4170,20 @@ const Certifier = struct {
 
     /// True when the two summaries assign every name the same ownership
     /// mode: same class, same presence condition for conditional ownership,
-    /// and joinable sparse provenance. Partition (`repr`), balances, and lender
-    /// sets are the joinable components and are deliberately not compared here.
-    fn modesCompatible(a: []const LocalSummary, b: []const LocalSummary) bool {
+    /// and sparse provenance that joins or weakens (`weakerProof`). A name one
+    /// summary leaves unbound may also be dropped (`isDroppable`). Partition
+    /// (`repr`), balances, and lender sets are the joinable components and are
+    /// deliberately not compared here.
+    fn modesCompatible(self: *const Certifier, record: *const JoinRecord, a: []const LocalSummary, b: []const LocalSummary) bool {
         var pairs = SummaryPairs{ .a = a, .b = b };
         while (pairs.next()) |pair| {
             const ga = pair.a;
             const sb = pair.b;
-            if (ga.class != sb.class) return false;
             if (ga.maybe_uninitialized_unresolved != sb.maybe_uninitialized_unresolved) return false;
+            if (ga.class != sb.class) {
+                if (self.isDroppable(record, pair) or weakerProof(ga, sb) != null) continue;
+                return false;
+            }
             if (immortalMeetsMortal(ga, sb)) {
                 // The meet keeps the mortal entry (`meetImmortal`), so only
                 // the components that entry cannot absorb must agree.
@@ -4170,22 +4191,124 @@ const Certifier = struct {
                     !RepeatClaims.eql(ga.repeat_claims, sb.repeat_claims))) return false;
                 continue;
             }
-            if (ga.abi_live != sb.abi_live) return false;
             if (ga.immortal != sb.immortal) return false;
+            const weakens = weakerProof(ga, sb) != null;
+            if (ga.abi_live != sb.abi_live and !weakens) return false;
             switch (ga.class) {
                 .unbound, .representation => {},
                 // Claims are per-field spend records, not attributable
                 // balances; states disagreeing on them walk separately.
                 .owned => if (!ga.claims.eql(sb.claims) or
                     !RepeatClaims.eql(ga.repeat_claims, sb.repeat_claims) or
-                    !summaryProofsJoinable(ga.provenance, sb.provenance)) return false,
+                    !(weakens or summaryProofsJoinable(ga.provenance, sb.provenance))) return false,
                 .conditional_owned => if (ga.condition != sb.condition or
                     ga.condition_mask != sb.condition_mask or
                     !summaryProvenanceEql(ga.provenance, sb.provenance)) return false,
-                .borrowed => if (!summaryProofsJoinable(ga.provenance, sb.provenance)) return false,
+                .borrowed => if (!weakens and !summaryProofsJoinable(ga.provenance, sb.provenance)) return false,
             }
         }
         return true;
+    }
+
+    const Side = enum { group, incoming };
+
+    /// Which of two entries proves strictly less about its value's life beyond
+    /// the units it holds: an ABI-live value outlives every proof, a value with
+    /// a proof may outlive its units where one without cannot, and a borrow
+    /// whose life has ended leaves only its representation. The pair meets to
+    /// the weaker entry. Null when the entries prove the same, or neither
+    /// proof covers the other.
+    fn weakerProof(a: LocalSummary, b: LocalSummary) ?Side {
+        if (a.class == .representation and b.class == .borrowed) return .group;
+        if (a.class == .borrowed and b.class == .representation) return .incoming;
+        switch (a.class) {
+            .owned, .borrowed => {},
+            .unbound, .representation, .conditional_owned => return null,
+        }
+        if (a.class != b.class or a.immortal != b.immortal) return null;
+        if (a.abi_live != b.abi_live) return if (a.abi_live) .incoming else .group;
+        if ((a.provenance == null) == (b.provenance == null)) return null;
+        return if (a.provenance == null) .group else .incoming;
+    }
+
+    /// Whether a name bound on one side only can be dropped from the meet: it
+    /// holds no ownership, so nothing is leaked, and the body cannot read it,
+    /// because it is unbound in the other entry state. A relevant name the
+    /// join's region never mentions is no such name: the other arrival carries
+    /// it in its frame for the enclosing region.
+    fn isDroppable(self: *const Certifier, record: *const JoinRecord, pair: SummaryPairs.Pair) bool {
+        const bound = if (pair.a.class == .unbound) pair.b.class else if (pair.b.class == .unbound) pair.a.class else return false;
+        switch (bound) {
+            .borrowed, .representation => {},
+            .unbound, .owned, .conditional_owned => return false,
+        }
+        return !record.relevant.isSet(pair.dense) or self.regionMentions(record.region, pair.dense);
+    }
+
+    const Weakening = struct {
+        /// Some group entry changed.
+        changed: bool = false,
+        /// Some entry took over a proof of the other side.
+        adopted_proof: bool = false,
+    };
+
+    /// Gives every name the weaker of its two entries' proofs, and drops the
+    /// names only one side binds, in both aligned summaries. Null when the
+    /// result would not be exact.
+    ///
+    /// Each weakened name then fails a liveness check exactly when it fails in
+    /// the entry state that had the weaker entry, so the meet rejects nothing
+    /// every entry state accepts. That argument covers a name that depends on
+    /// a weakened one only while a single entry state is the weaker for all
+    /// that it depends on, so no surviving proof may name a weakened entry.
+    fn weakenToCommonProofs(self: *Certifier, group: []LocalSummary, incoming: []LocalSummary) Allocator.Error!?Weakening {
+        self.weakened_scratch.clearRetainingCapacity();
+        var result = Weakening{};
+        for (group, incoming) |*a, *b| {
+            if (a.class != b.class and (a.class == .unbound or b.class == .unbound)) {
+                if (a.class != .unbound) result.changed = true;
+                for ([_]*LocalSummary{ a, b }) |entry| {
+                    var dropped = unbound_summary;
+                    dropped.dense = entry.dense;
+                    dropped.maybe_uninitialized_unresolved = entry.maybe_uninitialized_unresolved;
+                    dropped.maybe_uninitialized_released = entry.maybe_uninitialized_released;
+                    entry.* = dropped;
+                }
+            } else if (weakerProof(a.*, b.*)) |weaker| {
+                const from, const to = switch (weaker) {
+                    .group => .{ a, b },
+                    .incoming => .{ b, a },
+                };
+                to.class = from.class;
+                to.abi_live = from.abi_live;
+                to.immortal = from.immortal;
+                to.provenance = from.provenance;
+                if (weaker == .incoming) result.changed = true;
+                if (from.provenance != null) result.adopted_proof = true;
+            } else continue;
+            try self.weakened_scratch.append(self.allocator, a.dense);
+        }
+        if (self.weakened_scratch.items.len == 0) return result;
+        for ([_][]const LocalSummary{ group, incoming }) |entries| {
+            for (entries) |entry| {
+                if (entry.class == .unbound) continue;
+                const representative = std.sort.binarySearch(LocalSummary, entries, entry.repr, compareSummaryDense).?;
+                if (entries[representative].class == .unbound) return null;
+                const proof = entry.provenance orelse continue;
+                if (proof.payload_source.get()) |source| if (self.isWeakened(source)) return null;
+                for (proof.lender_reprs) |lender| if (self.isWeakened(lender)) return null;
+                for (proof.holder_reprs) |holder| if (self.isWeakened(holder)) return null;
+            }
+        }
+        return result;
+    }
+
+    fn isWeakened(self: *const Certifier, dense: u32) bool {
+        return std.sort.binarySearch(u32, self.weakened_scratch.items, dense, compareDense) != null;
+    }
+
+    fn compareDense(dense: u32, item: u32) std.math.Order {
+        return std.math.order(dense, item);
     }
 
     /// Whether an aligned pair of entries holds different lender conjunctions.
@@ -4364,7 +4487,8 @@ const Certifier = struct {
         }
         const g = self.align_left_scratch.items;
         const incoming = self.align_right_scratch.items;
-        const immortal_balance_changed = reconcileImmortalBalances(g, incoming);
+        const weakening = try self.weakenToCommonProofs(g, incoming) orelse return .conflict;
+        const entries_changed = reconcileImmortalBalances(g, incoming) or weakening.changed;
         // Identical partitions already state every constraint's solution.
         // Validate balances directly and avoid allocating or hashing a meet
         // graph for unchanged arrivals (the usual case for field parsers).
@@ -4377,7 +4501,7 @@ const Certifier = struct {
         }
         if (same_partition) {
             if (!same_balances or !lenderUnionsAreExact(g, incoming)) return .conflict;
-            var changed = immortal_balance_changed;
+            var changed = entries_changed;
             for (g, incoming) |*entry, arriving| {
                 if (!entry.maybe_uninitialized_released and arriving.maybe_uninitialized_released) {
                     entry.maybe_uninitialized_released = true;
@@ -4398,6 +4522,8 @@ const Certifier = struct {
             return .refined;
         }
 
+        // An adopted proof's positions name one side's partition, as below.
+        if (weakening.adopted_proof) return .conflict;
         for (g, incoming) |a, b| {
             if (lendersDisagree(a, b)) return .conflict;
             // The mortal entry's lender positions name the group's
@@ -4427,7 +4553,7 @@ const Certifier = struct {
         const solved = scratch.units.items;
 
         // Commit: rewrite the group's partition and balances.
-        var changed = immortal_balance_changed;
+        var changed = entries_changed;
         for (g, incoming, 0..) |*entry, arriving, position| {
             if (!entry.maybe_uninitialized_released and arriving.maybe_uninitialized_released) {
                 entry.maybe_uninitialized_released = true;
@@ -5318,12 +5444,13 @@ const Certifier = struct {
     /// conditional-cell fact for, plus the join's relevant declared cells. At
     /// an entry jump (`entry`), a relevant local the join's region never names
     /// is part of the frame instead (see `Arrival`) unless its value is
-    /// summarized or reaches a summarized value: such a local joins the
-    /// domain, so frame values and summarized values never meet.
+    /// summarized or reaches a summarized value, or an earlier entry had to
+    /// summarize it (`JoinRecord.summarized_unmentioned`): such a local joins
+    /// the domain, so frame values and summarized values never meet.
     fn summarizeForJoin(
         self: *Certifier,
         state: *State,
-        record: *const JoinRecord,
+        record: *JoinRecord,
         join_id: LIR.JoinPointId,
         entry: bool,
     ) CertifyError!Summary {
@@ -5432,6 +5559,12 @@ const Certifier = struct {
                 grew = true;
             }
             if (!grew) break;
+        }
+
+        if (entry) {
+            for (self.domain_list_scratch.items) |dense| {
+                if (!self.regionMentions(record.region, dense)) try record.summarized_unmentioned.put(self.allocator, dense, {});
+            }
         }
 
         // Build the restricted summary in ascending position order.
@@ -5689,10 +5822,11 @@ const Certifier = struct {
     }
 
     /// Adds a relevant position to the summary domain. At an entry, a local
-    /// the join's region never names stays in the frame.
+    /// the join's region never names stays in the frame, unless an earlier
+    /// entry summarized it.
     fn addSummaryDomainCandidate(self: *Certifier, state: *const State, record: *const JoinRecord, dense: u32, entry: bool) Allocator.Error!void {
         if (!record.relevant.isSet(dense) and !self.provenance_carrier_scratch.contains(dense)) return;
-        if (entry and !self.regionMentions(record.region, dense)) return;
+        if (entry and !self.regionMentions(record.region, dense) and !record.summarized_unmentioned.contains(dense)) return;
         try self.addSummaryDomain(state, dense);
     }
 
@@ -13456,6 +13590,134 @@ test "certifier keeps consecutive selection work linear" {
     // multiplies the work by 16 here. A 3x bound leaves ample headroom for
     // the structural doubling.
     try testing.expect(wide.work_items <= narrow.work_items * 3);
+}
+
+/// Selects a string that is either retained out of a list or freshly made, the
+/// shape a field with a default takes.
+fn selectOrDefault(f: *CertifyTest, s: SelectionFixture, make_default: LIR.LirProcSpecId, param: LIR.LocalId, body: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    const join_id = f.freshJoinPointId();
+    const present = try s.arm(f, s.list_a, param, join_id, .retained);
+    const made = try f.local(.str);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const set = try f.store.addCFStmt(.{ .set_local = .{
+        .target = param,
+        .value = made,
+        .next = jump,
+        .mode = .initialize_join_param,
+    } }, .test_fixture);
+    const missing = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = made,
+        .proc = make_default,
+        .args = LIR.LocalSpan.empty(),
+        .next = set,
+    } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = s.index,
+        .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = present }}),
+        .default_branch = missing,
+    } }, .test_fixture);
+    return f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{param}),
+        .body = body,
+        .remainder = choose,
+    } }, .test_fixture);
+}
+
+/// A procedure returning a string, whose callers own a fresh one.
+fn addMakeStr(f: *CertifyTest) Allocator.Error!LIR.LirProcSpecId {
+    const made = try f.local(.str);
+    return f.addProc(&.{}, try f.assignStr(made, try f.ret(made)), .str);
+}
+
+/// Selects `count` strings, each retained or made, then releases them all.
+fn defaultChainWork(count: usize) CertifyError!CertifierWorkStats {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const make_default = try addMakeStr(&f);
+    const s = try SelectionFixture.init(&f);
+    const result = try f.local(.i64);
+    var flow = try f.assignI64(result, try f.ret(result));
+    flow = try f.decrefStmt(s.list_b, s.list_layout, try f.decrefStmt(s.list_a, s.list_layout, flow));
+    var params = std.ArrayList(LIR.LocalId).empty;
+    defer params.deinit(testing.allocator);
+    for (0..count) |_| {
+        const param = try f.local(.str);
+        try params.append(testing.allocator, param);
+        flow = try f.decrefStmt(param, .str, flow);
+    }
+    for (params.items) |param| flow = try selectOrDefault(&f, s, make_default, param, flow);
+    _ = try f.addProc(&.{ s.list_a, s.list_b, s.index }, flow, .i64);
+    return f.certifyAndMeasureWork();
+}
+
+test "certifier keeps consecutive defaulted selection work linear" {
+    const narrow = try defaultChainWork(4);
+    const wide = try defaultChainWork(8);
+
+    // One group per combination of arms multiplies the work by 16 here. A 3x
+    // bound leaves ample headroom for the structural doubling.
+    try testing.expect(wide.work_items <= narrow.work_items * 3);
+}
+
+test "certify rejects reading a defaulted selection after its release" {
+    for ([_]bool{ false, true }) |read_after_release| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const make_default = try addMakeStr(&f);
+        const s = try SelectionFixture.init(&f);
+        const selected = try f.local(.str);
+        const result = try f.local(.i64);
+        var body = try f.assignI64(result, try f.ret(result));
+        body = try f.decrefStmt(s.list_b, s.list_layout, try f.decrefStmt(s.list_a, s.list_layout, body));
+        // The list that may store the selection is still live here, but the
+        // default is stored nowhere.
+        if (read_after_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = selected, .next = body } }, .test_fixture);
+        body = try f.decrefStmt(selected, .str, body);
+        if (!read_after_release) body = try f.store.addCFStmt(.{ .expect = .{ .condition = selected, .next = body } }, .test_fixture);
+        _ = try f.addProc(&.{ s.list_a, s.list_b, s.index }, try selectOrDefault(&f, s, make_default, selected, body), .i64);
+        if (read_after_release) {
+            try testing.expectError(error.Certification, f.certify());
+        } else {
+            try f.certify();
+        }
+    }
+}
+
+test "a meet weakens proofs only where one entry state is the weaker for all a proof names" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    var maybe_uninitialized = try MaybeUninitializedConditions.init(testing.allocator, &f.store, &f.diag);
+    defer maybe_uninitialized.deinit();
+    var certifier = Certifier.initStore(testing.allocator, &f.store, &f.layouts, arc_sig.SigTable.all_owned, &.{}, &maybe_uninitialized, &f.diag, null);
+    defer certifier.deinit();
+
+    const from_0 = SummaryProvenance{ .lender_reprs = &.{0} };
+    const from_1 = SummaryProvenance{ .lender_reprs = &.{1} };
+    const entry = struct {
+        fn at(dense: u32, class: LocalClass, provenance: ?*const SummaryProvenance) LocalSummary {
+            return .{ .dense = dense, .class = class, .repr = if (class == .unbound) 0 else dense, .balance = if (class == .owned) 1 else 0, .condition = .none, .condition_mask = 0, .provenance = provenance };
+        }
+    }.at;
+
+    // The retained entry gives up its proof, and the lender only it named goes.
+    var group = [_]LocalSummary{ entry(0, .borrowed, null), entry(1, .owned, &from_0) };
+    var incoming = [_]LocalSummary{ entry(0, .unbound, null), entry(1, .owned, null) };
+    const weakening = (try certifier.weakenToCommonProofs(&group, &incoming)).?;
+    try testing.expect(weakening.changed);
+    try testing.expectEqual(LocalClass.unbound, group[0].class);
+    try testing.expectEqual(@as(?*const SummaryProvenance, null), group[1].provenance);
+
+    // The same meet from the other side leaves the group as it was.
+    var weaker_group = [_]LocalSummary{ entry(0, .unbound, null), entry(1, .owned, null) };
+    var stronger = [_]LocalSummary{ entry(0, .borrowed, null), entry(1, .owned, &from_0) };
+    try testing.expect(!(try certifier.weakenToCommonProofs(&weaker_group, &stronger)).?.changed);
+
+    // Position 2 keeps its proof on both sides, so what it names must not
+    // weaken.
+    var named_group = [_]LocalSummary{ entry(0, .owned, null), entry(1, .owned, &from_0), entry(2, .borrowed, &from_1) };
+    var named_incoming = [_]LocalSummary{ entry(0, .owned, null), entry(1, .owned, null), entry(2, .borrowed, &from_1) };
+    try testing.expectEqual(@as(?Certifier.Weakening, null), try certifier.weakenToCommonProofs(&named_group, &named_incoming));
 }
 
 /// Certifies a chain of `depth` one-field aggregates, each borrowing the one
