@@ -133,10 +133,10 @@ pub const Renderer = struct {
         writeBytes(&hasher, domain);
         hasher.update(&self.sourceDigest(source));
         writeBytes(&hasher, capture_abi);
-        writeBytes(&hasher, @tagName(return_reuse));
         switch (return_reuse) {
-            .none => {},
+            .none => writeBytes(&hasher, "no-return-reuse"),
             .erased_callable => |shape| {
+                writeBytes(&hasher, "erased-return-reuse");
                 writeU32(&hasher, shape.size);
                 writeU32(&hasher, shape.alignment);
             },
