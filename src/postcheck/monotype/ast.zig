@@ -418,15 +418,15 @@ pub const CallableIdentity = union(enum(u8)) {
     generated: GeneratedId,
 };
 
-/// Full specialization identity: the checked callable, the scope and context
-/// its body resolves dispatch in, and the closed monomorphic function type
+/// Full specialization identity: the checked callable, the evidence its body
+/// resolves dispatch with, and the closed monomorphic function type
 /// the reserving call site REQUESTED.
 ///
 /// The checked source function type a call site instantiated the callable
 /// from is deliberately absent. The callable says which checked body to
 /// lower; that type is the requesting graph's instantiation context, which
 /// the graph may memoize by. Two call sites reaching the same callable at the
-/// same closed Monotype type, evidence, and codec context name
+/// same closed Monotype type and evidence name
 /// ONE specialization even when their checked source types differ—as they do
 /// when one is annotated with a transparent alias of the other's type
 /// (`design.md`). No identity derived from the record may reintroduce that

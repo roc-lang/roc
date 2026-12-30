@@ -11053,7 +11053,7 @@ const Builder = struct {
     /// Request `spec_index` of `shard`'s body, prepared exactly as
     /// `resolveDeferredTemplateSpecValueAtType` will prepare it when the body
     /// is accepted, or null when it cannot be lowered early or need not be:
-    /// it depends on its requester's lexical context or a codec contract, its
+    /// it depends on its requester's lexical context, its
     /// evidence carries state of its requester's draft, it completes on the
     /// coordinator, a specialization may already exist for it, or another
     /// early body already lowers it.
@@ -11953,8 +11953,8 @@ const Builder = struct {
 
         const stored_evidence = try self.constFnEvidence(rootEvidence(template_ref, evidence));
         const evidence_digest = stored_evidence.digest;
-        // Structural derivation, and a generated codec contract, select
-        // methods by type inside the body, so the body depends on the caller's
+        // Structural derivation selects methods by type inside the body, so
+        // the body depends on the caller's
         // context exactly when a method of a body-declared type is visible:
         // a registered one, or one a restored function's scope resolves on
         // first use (`localProcContextId`).
@@ -15932,7 +15932,7 @@ const Builder = struct {
     /// may still be open, so components that only settle to the same type
     /// later request separate drafts. Specializations are keyed by their
     /// sealed request interface, so drafts of one template with equal
-    /// evidence and codec contract whose requests seal to one type are one
+    /// evidence whose requests seal to one type are one
     /// specialization, and emission may call either.
     fn preparedCalleesSpecializeTogether(
         self: *Builder,
@@ -43079,7 +43079,7 @@ const BodyContext = struct {
     /// place, over the specialization's parameters. The specialization's
     /// request is the callable request, so the body defers as a call's does;
     /// `ParseTagUnionSpec.parse` reads its payload parsers from the spec
-    /// value, so it lowers the same with or without a codec contract.
+    /// value, so it lowers the same in any specialization.
     fn lowerCallsiteIntrinsicWrapperAtNode(
         self: *BodyContext,
         intrinsic: checked.IntrinsicId,
