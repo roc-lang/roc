@@ -170,6 +170,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13009_hash_order_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13780_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14358_test.zig"));
     std.testing.refAllDecls(@import("test/spec_constr_call_pattern_copies_test.zig"));
     std.testing.refAllDecls(@import("test/recursive_lambda_capture_test.zig"));
     std.testing.refAllDecls(@import("test/size_build_recursive_group_test.zig"));
@@ -481,6 +482,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14363_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14172_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13425_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14366_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14374_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13775_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14888_test.zig"));

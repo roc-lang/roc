@@ -4660,6 +4660,13 @@ pub const RowTail = enum(u8) {
     /// a nominal type stored the same way, so `.boxy` seals it to the empty
     /// record (design.md "Sealed Result Rows").
     uncommitted_record,
+    /// The tail of a record that holds method requirements, which leave it no
+    /// row default (`checkedTypeVariableRowDefault`): each use instantiates
+    /// the row and its requirements together (design.md "Methods On Open
+    /// Rows"). `.boxy` reads it as the empty record where no use binds it.
+    held_record,
+    /// The same of a tag union: the empty tag union where no use binds it.
+    held_tag_union,
 };
 
 /// POD form of `CheckedAliasType`: `args` is a range into `type_id_pool`.
@@ -7342,6 +7349,7 @@ pub const CheckedTypeStore = struct {
         // semantic result and the DAG-preserving representation; hashing and
         // cloning it would manufacture an equal tree for no substitution.
         if (!try self.rootContainsIdentityVariables(source)) return .{ .done = source };
+        if (substitution.reached) |reached| if (!try reached.reachesFormal(self, substitution, source)) return .{ .done = source };
 
         const target = try self.reserveSyntheticTypeRoot(allocator);
         try substitution.images.put(source, target);
@@ -9708,11 +9716,15 @@ pub const CheckedTypeSubstitution = struct {
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
     actuals: []const CheckedTypeId,
-    /// The identity origin of each formal, filled by the first `boundActual`.
-    formal_origins: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
+    /// The actual of each formal by the formal's identity origin, once a
+    /// lookup has asked for one.
+    bound: ?collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = null,
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
+    /// When set, a root it finds to reach no formal is its own image, so a
+    /// type of the scope holding the instantiation stays the type it is.
+    reached: ?*SubstitutionReach = null,
 
     /// Every formal is a flex or rigid variable, or an alias a platform
     /// requirement names one by, so every formal reaches a variable. `formals`
@@ -9734,34 +9746,33 @@ pub const CheckedTypeSubstitution = struct {
 
     pub fn deinit(self: *CheckedTypeSubstitution) void {
         const allocator = self.images.allocator;
-        self.formal_origins.deinit(allocator);
         self.payload_pairs.deinit(allocator);
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
         self.suffix_indexes.deinit(allocator);
         self.added_suffixes.deinit(allocator);
+        if (self.bound) |*bound| bound.deinit(allocator);
         self.images.deinit();
     }
 
     /// The actual of the formal that stands for the same identity as
-    /// `source`, if any. `store` is the one store the substitution clones
-    /// into.
+    /// `source`, if any: of the first such formal. `store` is the one store
+    /// the substitution clones into.
     fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
-        if (self.formal_origins.items.len != self.formals.len) {
-            try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
-            for (self.formals) |formal| {
+        if (self.bound == null) {
+            var bound: collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty;
+            errdefer bound.deinit(self.images.allocator);
+            for (self.formals, self.actuals) |formal, actual| {
                 std.debug.assert(switch (store.rootIdentity(formal)) {
                     .unsettled, .reaches => true,
                     .free, .tag_tail => false,
                 });
-                self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
+                const entry = try bound.getOrPut(self.images.allocator, store.identityOrigin(formal));
+                if (!entry.found_existing) entry.value_ptr.* = actual;
             }
+            self.bound = bound;
         }
-        const origin = store.identityOrigin(source);
-        for (self.formal_origins.items, self.actuals) |formal_origin, actual| {
-            if (formal_origin == origin) return actual;
-        }
-        return null;
+        return self.bound.?.get(store.identityOrigin(source));
     }
 
     fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
@@ -9784,6 +9795,65 @@ pub const CheckedTypeSubstitution = struct {
 
     fn checkPayloadPair(self: *CheckedTypeSubstitution, allocator: Allocator, left: CheckedTypeId, right: CheckedTypeId) Allocator.Error!void {
         if (std.debug.runtime_safety) try self.payload_pairs.append(allocator, .{ left, right });
+    }
+};
+
+/// Which checked types reach a formal of one substitution, found for the types
+/// a clone asks about and those they reach.
+const SubstitutionReach = struct {
+    allocator: Allocator,
+    known: collections.DenseMapUnmanaged(CheckedTypeId, bool) = .empty,
+    pending: std.ArrayList(CheckedTypeId) = .empty,
+    children: std.ArrayList(CheckedTypeId) = .empty,
+    edges: std.ArrayListUnmanaged(Edge) = .empty,
+
+    const Edge = struct { parent: CheckedTypeId, child: CheckedTypeId };
+
+    fn deinit(self: *SubstitutionReach) void {
+        self.known.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.children.deinit(self.allocator);
+        self.edges.deinit(self.allocator);
+    }
+
+    /// Whether `root` reaches a formal of `substitution`, over the child
+    /// positions a substituting clone rewrites. Every type `root` reaches is
+    /// decided with it, so an answer never changes.
+    fn reachesFormal(self: *SubstitutionReach, store: *const CheckedTypeStore, substitution: *CheckedTypeSubstitution, root: CheckedTypeId) Allocator.Error!bool {
+        if (self.known.get(root)) |answer| return answer;
+        self.edges.clearRetainingCapacity();
+        try self.pending.append(self.allocator, root);
+        while (self.pending.pop()) |ty| {
+            const entry = try self.known.getOrPut(self.allocator, ty);
+            if (entry.found_existing) continue;
+            if (try substitution.boundActual(store, ty)) |actual| {
+                entry.value_ptr.* = actual != ty;
+                continue;
+            }
+            entry.value_ptr.* = false;
+            if (!try store.rootContainsIdentityVariables(ty)) continue;
+            self.children.clearRetainingCapacity();
+            try store.appendSubstitutionChildren(self.allocator, ty, &self.children);
+            for (self.children.items) |child| {
+                try self.edges.append(self.allocator, .{ .parent = ty, .child = child });
+                try self.pending.append(self.allocator, child);
+            }
+        }
+        // A parent's edges are listed before its children's, so one pass from
+        // the last edge decides every type outside a cycle.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var index = self.edges.items.len;
+            while (index > 0) {
+                index -= 1;
+                const edge = self.edges.items[index];
+                if (!self.known.get(edge.child).? or self.known.get(edge.parent).?) continue;
+                self.known.getPtr(edge.parent).?.* = true;
+                changed = true;
+            }
+        }
+        return self.known.get(root).?;
     }
 };
 
@@ -14747,10 +14817,20 @@ pub const DispatchRefScope = struct {
     /// use copies and may lift (design.md "Uncommitted Tag Tails"), as the
     /// scheme's publication walk found.
     holds_uncommitted_tag_tail: bool = false,
+    /// Whether two rows of the scope's scheme end in one variable, as a
+    /// template's (`CheckedProcedureTemplate.repeats_row_tail`).
+    repeats_row_tail: bool = false,
+    /// The named row nodes of the scope's signature, as a template's
+    /// (`CheckedProcedureTemplate.named_row_nodes`): each tag union with a
+    /// tag whose row ends in an uncommitted tag tail, and each open row node
+    /// whose labels and row variable are another's. An uncommitted record
+    /// tail of the scope's scheme is one of its quantified variables, so a
+    /// record ending in one is an open row.
+    named_row_nodes: artifact_serialize.Span = .{},
 };
 
 comptime {
-    std.debug.assert(@sizeOf(DispatchRefScope) == 44);
+    std.debug.assert(@sizeOf(DispatchRefScope) == 52);
 }
 
 /// Stable identity of a generalized-local dispatch scope within a checked
@@ -15485,6 +15565,9 @@ const EvidencePass = struct {
         /// Whether the scheme's walk reached an uncommitted tag tail
         /// (`TypeWriter.lastSchemeHeldUncommittedTagTail`).
         holds_uncommitted_tag_tail: bool,
+        /// Whether the scheme's walk reached two rows ending in one variable
+        /// (`TypeWriter.lastSchemeRepeatedRowTail`).
+        repeats_row_tail: bool,
         published: ?PublishedScheme = null,
     };
 
@@ -15852,7 +15935,9 @@ const EvidencePass = struct {
         for (self.templates.templates.items()) |*template| {
             if (self.templateEvidenceSchemeVar(template.*, &template_defs)) |scheme_var| {
                 const schema = try self.publishScheme(scheme_var);
-                template.uncommitted_tag_tail = if ((try self.schemeSchema(scheme_var)).holds_uncommitted_tag_tail) .held else .none;
+                const walked = try self.schemeSchema(scheme_var);
+                template.uncommitted_tag_tail = if (walked.holds_uncommitted_tag_tail) .held else .none;
+                template.repeats_row_tail = walked.repeats_row_tail;
                 template.scheme_vars = schema.vars;
                 template.evidence_params = if (self.wrapperReturnsBindingValue(template.*))
                     try self.appendReturnedValueEvidenceParams(schema.params)
@@ -15875,16 +15960,21 @@ const EvidencePass = struct {
                 // instantiation, so it has no dispatch parameters.
                 const scheme_var = self.templateSchemeVar(template.*, &template_defs);
                 template.scheme_vars = try self.appendSchemeVars(scheme_var);
-                template.uncommitted_tag_tail = if (scheme_var) |root|
-                    (if ((try self.schemeSchema(root)).holds_uncommitted_tag_tail) .held else .none)
-                else
-                    .no_scheme;
+                if (scheme_var) |root| {
+                    const walked = try self.schemeSchema(root);
+                    template.uncommitted_tag_tail = if (walked.holds_uncommitted_tag_tail) .held else .none;
+                    template.repeats_row_tail = walked.repeats_row_tail;
+                } else {
+                    template.uncommitted_tag_tail = .no_scheme;
+                }
                 template.evidence_params = .{};
             }
         }
         for (self.templates.dispatch_scopes.items()) |*scope| {
             const schema = try self.publishScheme(scope.scheme_var);
-            scope.holds_uncommitted_tag_tail = (try self.schemeSchema(scope.scheme_var)).holds_uncommitted_tag_tail;
+            const walked = try self.schemeSchema(scope.scheme_var);
+            scope.holds_uncommitted_tag_tail = walked.holds_uncommitted_tag_tail;
+            scope.repeats_row_tail = walked.repeats_row_tail;
             scope.scheme_vars = schema.vars;
             scope.evidence_params = schema.params;
         }
@@ -17536,6 +17626,8 @@ const EvidencePass = struct {
                     .path_nodes = &.{},
                     .identity_vars = &.{},
                     .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
+                    // Without a variable, no two rows end in one.
+                    .repeats_row_tail = false,
                 };
                 try self.schemas_by_root.put(owner, schema);
                 return schema;
@@ -17580,6 +17672,7 @@ const EvidencePass = struct {
         const identity_vars = try self.identity_writer.identityVarsFromScheme(root, relation_roots.items);
         errdefer self.allocator.free(identity_vars);
         const holds_uncommitted_tag_tail = self.identity_writer.lastSchemeHeldUncommittedTagTail();
+        const repeats_row_tail = self.identity_writer.lastSchemeRepeatedRowTail();
         var dispatcher_row_count: usize = 0;
         for (params.items) |param| {
             if (param.source != .scheme_requirement) dispatcher_row_count += 1;
@@ -17601,6 +17694,7 @@ const EvidencePass = struct {
             .path_nodes = try arena.dupe(static_dispatch.EvidencePathNode, self.enum_scratch.paramPathNodes()),
             .identity_vars = identity_vars,
             .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
+            .repeats_row_tail = repeats_row_tail,
         };
         try self.schemas_by_root.put(owner, schema);
         return schema;
@@ -21102,17 +21196,17 @@ pub const TemplateTagTail = enum(u8) {
     /// The template has no scheme of its own (an entry wrapper of an
     /// expression, statement, hoisted or literal root, or a body no
     /// definition owns), so no scheme walk says; publication walks its
-    /// signature for closed row nodes.
+    /// signature for named row nodes.
     no_scheme,
     /// The template is a `literal_argument` root's entry wrapper, whose type
     /// is the finished type of one instance (design.md "Literal Arguments").
     /// No use lifts a union in it, even one ending in a tail an enclosing
-    /// scheme quantifies, so the wrapper has no closed row nodes and every
+    /// scheme quantifies, so the wrapper has no named row nodes and every
     /// thunk calls it with no hidden inputs.
     instance,
 
-    /// Whether publication walks the template's signature for closed row
-    /// nodes ending in an uncommitted tag tail.
+    /// Whether publication walks the template's signature for tag unions
+    /// ending in an uncommitted tag tail.
     pub fn mayHoldRowNode(self: TemplateTagTail) bool {
         return switch (self) {
             .held, .no_scheme => true,
@@ -21185,14 +21279,32 @@ pub const CheckedProcedureTemplate = struct {
     /// What the template's scheme says about uncommitted tag tails (design.md
     /// "Uncommitted Tag Tails").
     uncommitted_tag_tail: TemplateTagTail = .no_scheme,
-    /// The closed row nodes of the template's signature (design.md "Methods
+    /// Whether two records or tag unions of the template's scheme end in one
+    /// row variable, so two of its open row nodes may have the same labels
+    /// too (`named_row_nodes`).
+    repeats_row_tail: bool = false,
+    /// The named row nodes of the template's signature (design.md "Methods
     /// On Open Rows"), in the order Boxy gives them scheme positions: each
     /// record whose row ends in a sealed uncommitted record tail and each
-    /// tag union with a tag whose row ends in an uncommitted tag tail, as a
-    /// walk of the signature and then of its evidence parameters' types
-    /// first reaches them (a range into
-    /// `CheckedProcedureTemplateTable.closed_row_nodes_pool`).
-    closed_row_nodes: artifact_serialize.Span = .{},
+    /// tag union with a tag whose row ends in an uncommitted tag tail, then
+    /// each open row node whose fields or tags and row variable are another
+    /// one's, as a walk of the signature and then of its evidence parameters'
+    /// types first reaches them (a range into
+    /// `CheckedProcedureTemplateTable.named_row_nodes_pool`).
+    named_row_nodes: artifact_serialize.Span = .{},
+
+    /// The type of the template's scheme: a procedure's function type, or, for
+    /// a root's entry wrapper, the type of the value the wrapper returns.
+    /// `type_store` is that of the template's module.
+    fn schemeType(self: *const CheckedProcedureTemplate, type_store: anytype) CheckedTypeId {
+        return switch (self.body) {
+            .entry_wrapper => switch (type_store.payload(self.checked_fn_root)) {
+                .function => |function| function.ret,
+                .pending, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .empty_record, .tag_union, .empty_tag_union, .field_kind => checkedArtifactInvariant("an entry wrapper's type is not a function", .{}),
+            },
+            .checked_body, .intrinsic_wrapper, .unimplemented => self.checked_fn_root,
+        };
+    }
 };
 
 fn checkedTypeIsClosedTagRow(
@@ -21340,8 +21452,9 @@ pub const CheckedProcedureTemplateTable = struct {
     demand_pool: collections.SafeList(SchemeVarDemand) = .{},
     /// Flat pool backing each template's `sealed_slots` span.
     sealed_slots_pool: collections.SafeList(u32) = .{},
-    /// Flat pool backing each template's `closed_row_nodes` span.
-    closed_row_nodes_pool: collections.SafeList(CheckedTypeId) = .{},
+    /// Flat pool backing each template's and each generalized local scope's
+    /// `named_row_nodes` span.
+    named_row_nodes_pool: collections.SafeList(CheckedTypeId) = .{},
 
     pub const Serialized = extern struct {
         templates: SerializedSlice(CheckedProcedureTemplate) = .{},
@@ -21367,7 +21480,7 @@ pub const CheckedProcedureTemplateTable = struct {
         specialization_interface_types: SerializedSlice(CheckedTypeId) = .{},
         demand_pool: SerializedSlice(SchemeVarDemand) = .{},
         sealed_slots_pool: SerializedSlice(u32) = .{},
-        closed_row_nodes_pool: SerializedSlice(CheckedTypeId) = .{},
+        named_row_nodes_pool: SerializedSlice(CheckedTypeId) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(CheckedProcedureTemplateTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -21689,10 +21802,17 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.sealed_slots_pool.items()[template.sealed_slots.start .. template.sealed_slots.start + template.sealed_slots.len];
     }
 
-    /// The closed row nodes of a template's signature, in the order Boxy
-    /// gives them scheme positions (`CheckedProcedureTemplate.closed_row_nodes`).
-    pub fn templateClosedRowNodes(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate) []const CheckedTypeId {
-        return self.closed_row_nodes_pool.items()[template.closed_row_nodes.start .. template.closed_row_nodes.start + template.closed_row_nodes.len];
+    /// The named row nodes of a template's signature, in the order Boxy
+    /// gives them scheme positions (`CheckedProcedureTemplate.named_row_nodes`).
+    pub fn templateNamedRowNodes(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate) []const CheckedTypeId {
+        return self.named_row_nodes_pool.items()[template.named_row_nodes.start .. template.named_row_nodes.start + template.named_row_nodes.len];
+    }
+
+    /// The named row nodes of a generalized local scope's signature, in the
+    /// order Boxy gives them scheme positions
+    /// (`DispatchRefScope.named_row_nodes`).
+    pub fn scopeNamedRowNodes(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const CheckedTypeId {
+        return self.named_row_nodes_pool.items()[scope.named_row_nodes.start .. scope.named_row_nodes.start + scope.named_row_nodes.len];
     }
 
     /// A template's evidence parameters, in canonical order.
@@ -21704,6 +21824,12 @@ pub const CheckedProcedureTemplateTable = struct {
     /// slot order.
     pub fn scopeSchemeVars(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const CheckedTypeId {
         return self.scheme_vars_pool.items()[scope.scheme_vars.start .. scope.scheme_vars.start + scope.scheme_vars.len];
+    }
+
+    /// The evidence parameters of a generalized-local scope, in canonical
+    /// order.
+    pub fn scopeEvidenceParams(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const static_dispatch.EvidenceParamRecord {
+        return self.evidence_params_pool.items()[scope.evidence_params.start .. scope.evidence_params.start + scope.evidence_params.len];
     }
 
     /// The template's literal requirements (design.md "Literal Arguments").
@@ -25190,6 +25316,71 @@ fn literalRequirementTypeIdentity(
     return hasher.finalResult();
 }
 
+/// The part of an open literal requirement type's identity its fields and row
+/// variables do not say: which of the module's own records and tag unions it
+/// holds. A requirement forwarded out of a scope keeps each of them that the
+/// instantiation does not change (`SubstitutionReach`). Two row nodes of one
+/// scope can have the same labels and the same row variable, and a use of the
+/// scope gives each a type of its own (design.md "Methods On Open Rows").
+const RequirementRows = struct {
+    allocator: Allocator,
+    store: *const CheckedTypeStore,
+    /// How many types were synthesized before any requirement was
+    /// instantiated: a later one is an instantiation's, which no scope's
+    /// signature holds.
+    synthesized_before: usize,
+    pending: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
+    /// The types a walk reached, by the order it reached them in.
+    seen: collections.DenseMapUnmanaged(CheckedTypeId, u32) = .empty,
+
+    fn deinit(self: *RequirementRows) void {
+        self.pending.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+    }
+
+    pub fn add(self: *RequirementRows, child: CheckedTypeId) Allocator.Error!void {
+        try self.pending.append(self.allocator, child);
+    }
+
+    pub fn addSlice(self: *RequirementRows, children: []const CheckedTypeId) Allocator.Error!void {
+        try self.pending.appendSlice(self.allocator, children);
+    }
+
+    /// Whether `ty` is a record or tag union of the module's own types.
+    fn isOwnRow(self: *const RequirementRows, ty: CheckedTypeId) bool {
+        if (type_ids.isSynthesized(ty) and type_ids.synthesizedIndex(ty) >= self.synthesized_before) return false;
+        return switch (self.store.payloadTag(ty)) {
+            .record, .tag_union => true,
+            .pending, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union, .field_kind => false,
+        };
+    }
+
+    /// `identity`, the identity of the open type `ty` instantiated at a use,
+    /// with the module's own records and tag unions in it, each by where a walk
+    /// of `ty` reaches it.
+    fn typeIdentity(self: *RequirementRows, identity: [32]u8, ty: CheckedTypeId) Allocator.Error![32]u8 {
+        self.seen.clearRetainingCapacity();
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(&identity);
+        var reached: u32 = 0;
+        try self.add(ty);
+        while (self.pending.pop()) |root| {
+            const visit = try self.seen.getOrPut(self.allocator, root);
+            if (visit.found_existing) {
+                const again = [2]u32{ 1, visit.value_ptr.* };
+                hasher.update(std.mem.asBytes(&again));
+                continue;
+            }
+            visit.value_ptr.* = reached;
+            reached += 1;
+            const first = [2]u32{ 0, if (self.isOwnRow(root)) @as(u32, @backingInt(root)) + 1 else 0 };
+            hasher.update(std.mem.asBytes(&first));
+            _ = try checkedTypeIdentityChildren(self, self.store.payload(root));
+        }
+        return hasher.finalResult();
+    }
+};
+
 /// The root recorded for the literal requirement type identity `identity`,
 /// recording `ty` the first time the identity is seen. Two roots with one
 /// identity hold one type (`literalRequirementTypeIdentity`).
@@ -25401,6 +25592,9 @@ const Omissions = struct {
             .key = .{ .omission = omission },
             .callee = .{ .default = .{ .artifact = default.artifact, .expr_node = default.expr_node } },
             .subst = self.substs[omission],
+            // A default is evaluated at its own expression's records and tag
+            // unions, and its value is converted to the field's type.
+            .instance_ty = null,
             .scope = scope,
             .owner_expr = omitted.expr,
         });
@@ -25832,19 +26026,205 @@ fn sealDecidedVariables(
 /// Literal requirements are computed to a fixpoint over this module's schemes;
 /// imported schemes' literal requirements come published with their artifacts.
 /// The substitution each destructured use instantiates its declaration's
-/// lookup at, once per use, in the order the uses were collected.
+/// lookup at, and the lookup's type there, once per use, in the order the uses
+/// were collected.
 const DestructuredSubsts = struct {
-    entries: std.ArrayListUnmanaged(struct { use: CIR.Expr.Idx, subst: []const CheckedTypeId }) = .empty,
+    entries: std.ArrayListUnmanaged(struct { use: CIR.Expr.Idx, subst: []const CheckedTypeId, instance_ty: CheckedTypeId }) = .empty,
     seen: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 
-    fn record(self: *DestructuredSubsts, allocator: Allocator, use: CIR.Expr.Idx, subst: []const CheckedTypeId) Allocator.Error!void {
+    fn record(self: *DestructuredSubsts, allocator: Allocator, use: CIR.Expr.Idx, subst: []const CheckedTypeId, instance_ty: CheckedTypeId) Allocator.Error!void {
         if ((try self.seen.getOrPut(allocator, use)).found_existing) return;
-        try self.entries.append(allocator, .{ .use = use, .subst = subst });
+        try self.entries.append(allocator, .{ .use = use, .subst = subst, .instance_ty = instance_ty });
     }
 
     fn deinit(self: *DestructuredSubsts, allocator: Allocator) void {
         self.entries.deinit(allocator);
         self.seen.deinit(allocator);
+    }
+};
+
+/// The whole type an instantiation of a scheme gives each record or tag union
+/// of the scheme's type. The scheme's substitution gives its variables alone,
+/// which spell a plain record or tag union even where the use has a nominal
+/// type, so a type of the scheme instantiated at that use substitutes these
+/// too. In a scope that has the use's own record or tag union as one of its
+/// row nodes, the instantiated type then names that node, which a use of the
+/// scope gives its own whole type (design.md "Polymorphic Constants").
+const RowInstanceRelation = struct {
+    allocator: Allocator,
+    store: *CheckedTypeStore,
+    /// Each such record or tag union of the scheme, and the type the use has
+    /// at it, after the scheme's variables and their types.
+    formals: *std.ArrayListUnmanaged(CheckedTypeId),
+    actuals: *std.ArrayListUnmanaged(CheckedTypeId),
+    pending: std.ArrayListUnmanaged(Pair) = .empty,
+    seen: std.AutoHashMapUnmanaged(Pair, void) = .empty,
+    /// The scheme's records and tag unions already related.
+    related: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+
+    const Pair = struct { formal: CheckedTypeId, actual: CheckedTypeId };
+
+    fn deinit(self: *RowInstanceRelation) void {
+        self.pending.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+        self.related.deinit(self.allocator);
+    }
+
+    fn relate(self: *RowInstanceRelation, scheme_ty: CheckedTypeId, use_ty: CheckedTypeId) Allocator.Error!void {
+        try self.push(scheme_ty, use_ty);
+        while (self.pending.pop()) |pair| {
+            if ((try self.seen.getOrPut(self.allocator, pair)).found_existing) continue;
+            const formal = self.throughAliases(pair.formal);
+            const actual = self.throughAliases(pair.actual);
+            // An erroneous type at the use spells no instance.
+            if (self.store.payload(actual) == .err) continue;
+            switch (self.store.payload(formal)) {
+                .record, .tag_union => if (!(try self.related.getOrPut(self.allocator, formal)).found_existing) {
+                    try self.formals.append(self.allocator, formal);
+                    try self.actuals.append(self.allocator, actual);
+                },
+                .pending, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union, .field_kind => {},
+            }
+            switch (self.store.payload(actual)) {
+                .nominal => |nominal| switch (self.store.payload(formal)) {
+                    .nominal => |formal_nominal| {
+                        if (formal_nominal.args.len != nominal.args.len) checkedArtifactInvariant("a scheme's nominal type is another at its use", .{});
+                        for (formal_nominal.args, nominal.args) |formal_arg, actual_arg| try self.push(formal_arg, actual_arg);
+                    },
+                    .record, .tag_union => {
+                        // A record or tag union inside this one stands for the
+                        // backing's component.
+                        if (try self.holdsStructure(formal)) {
+                            if (try self.store.ensureInstantiatedNominalBackingRootForPayload(self.allocator, nominal)) |backing| try self.push(formal, backing);
+                        }
+                    },
+                    .pending, .err, .flex, .rigid, .alias, .tuple, .function, .empty_record, .empty_tag_union, .field_kind => {},
+                },
+                .record => {
+                    var rows = self.formalRows(formal);
+                    while (rows.next()) |row| switch (row) {
+                        .record => |record| for (0..record.fields.len()) |index| {
+                            const field = record.fields.get(index);
+                            try self.push(field.ty, self.recordFieldType(actual, field.name) orelse continue);
+                        },
+                        .tag_union => {},
+                    };
+                },
+                .tag_union => {
+                    var rows = self.formalRows(formal);
+                    while (rows.next()) |row| switch (row) {
+                        .tag_union => |tag_union| for (0..tag_union.tags.len()) |index| {
+                            const tag = tag_union.tags.get(index);
+                            const args = self.tagArgs(actual, tag.name) orelse continue;
+                            for (tag.args, args) |formal_arg, actual_arg| try self.push(formal_arg, actual_arg);
+                        },
+                        .record => {},
+                    };
+                },
+                .tuple => |items| switch (self.store.payload(formal)) {
+                    .tuple => |formal_items| for (formal_items, items) |formal_item, item| try self.push(formal_item, item),
+                    .pending, .err, .flex, .rigid, .alias, .record, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
+                },
+                .function => |function| switch (self.store.payload(formal)) {
+                    .function => |formal_function| {
+                        for (formal_function.args, function.args) |formal_arg, arg| try self.push(formal_arg, arg);
+                        try self.push(formal_function.ret, function.ret);
+                    },
+                    .pending, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
+                },
+                .pending, .err, .flex, .rigid, .alias, .empty_record, .empty_tag_union, .field_kind => {},
+            }
+        }
+    }
+
+    /// A type that names no variable is the same type at every use.
+    fn push(self: *RowInstanceRelation, formal: CheckedTypeId, actual: CheckedTypeId) Allocator.Error!void {
+        if (!try self.store.rootContainsIdentityVariables(formal)) return;
+        try self.pending.append(self.allocator, .{ .formal = formal, .actual = actual });
+    }
+
+    fn throughAliases(self: *const RowInstanceRelation, ty: CheckedTypeId) CheckedTypeId {
+        var current = ty;
+        while (true) switch (self.store.payload(current)) {
+            .alias => |alias| current = alias.backing,
+            .pending, .err, .flex, .rigid, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return current,
+        };
+    }
+
+    const Row = union(enum) { record: CheckedRecordType, tag_union: CheckedTagUnionType };
+
+    /// The rows of a record or tag union, from its own through its extensions'.
+    const RowIterator = struct {
+        relation: *const RowInstanceRelation,
+        next_row: ?CheckedTypeId,
+
+        fn next(self: *RowIterator) ?Row {
+            const row = self.relation.throughAliases(self.next_row orelse return null);
+            switch (self.relation.store.payload(row)) {
+                .record => |record| {
+                    self.next_row = record.ext;
+                    return .{ .record = record };
+                },
+                .tag_union => |tag_union| {
+                    self.next_row = tag_union.ext;
+                    return .{ .tag_union = tag_union };
+                },
+                .pending, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union, .field_kind => {
+                    self.next_row = null;
+                    return null;
+                },
+            }
+        }
+    };
+
+    fn formalRows(self: *const RowInstanceRelation, ty: CheckedTypeId) RowIterator {
+        return .{ .relation = self, .next_row = ty };
+    }
+
+    fn recordFieldType(self: *const RowInstanceRelation, record_ty: CheckedTypeId, name: canonical.RecordFieldLabelId) ?CheckedTypeId {
+        var rows = self.formalRows(record_ty);
+        while (rows.next()) |row| switch (row) {
+            .record => |record| for (0..record.fields.len()) |index| {
+                const field = record.fields.get(index);
+                if (field.name == name) return field.ty;
+            },
+            .tag_union => return null,
+        };
+        return null;
+    }
+
+    fn tagArgs(self: *const RowInstanceRelation, union_ty: CheckedTypeId, name: canonical.TagLabelId) ?[]const CheckedTypeId {
+        var rows = self.formalRows(union_ty);
+        while (rows.next()) |row| switch (row) {
+            .tag_union => |tag_union| for (0..tag_union.tags.len()) |index| {
+                const tag = tag_union.tags.get(index);
+                if (tag.name == name) return tag.args;
+            },
+            .record => return null,
+        };
+        return null;
+    }
+
+    /// Whether a field or payload of the record or tag union `ty` is more than
+    /// a variable and names one.
+    fn holdsStructure(self: *const RowInstanceRelation, ty: CheckedTypeId) Allocator.Error!bool {
+        var rows = self.formalRows(ty);
+        while (rows.next()) |row| switch (row) {
+            .record => |record| for (0..record.fields.len()) |index| {
+                if (try self.isStructure(record.fields.get(index).ty)) return true;
+            },
+            .tag_union => |tag_union| for (0..tag_union.tags.len()) |index| {
+                for (tag_union.tags.get(index).args) |arg| if (try self.isStructure(arg)) return true;
+            },
+        };
+        return false;
+    }
+
+    fn isStructure(self: *const RowInstanceRelation, ty: CheckedTypeId) Allocator.Error!bool {
+        return switch (self.store.payload(self.throughAliases(ty))) {
+            .flex, .rigid => false,
+            .pending, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => try self.store.rootContainsIdentityVariables(ty),
+        };
     }
 };
 
@@ -26140,6 +26520,10 @@ fn publishLiteralArgumentRoots(
         key: LiteralEdge,
         callee: CalleeRef,
         subst: []const CheckedTypeId,
+        /// The type of the callee's scheme at the edge, which holds the
+        /// nominal types that stand for its records and tag unions there;
+        /// null where checking recorded none.
+        instance_ty: ?CheckedTypeId,
         /// The scheme the edge is in; null for an edge no scheme encloses.
         scope: ?ScopeKey,
         owner_expr: CIR.Expr.Idx,
@@ -26226,6 +26610,7 @@ fn publishLiteralArgumentRoots(
                             .key = .{ .node = id },
                             .callee = .{ .template = procedure.template },
                             .subst = subst,
+                            .instance_ty = node.instantiation.callableType(),
                             .scope = scope,
                             .owner_expr = owner_expr,
                         });
@@ -26233,6 +26618,7 @@ fn publishLiteralArgumentRoots(
                         .key = .{ .node = id },
                         .callee = .{ .template = procedure.template },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .instance_ty = node.instantiation.callableType(),
                         .scope = scope,
                         .owner_expr = owner_expr,
                     }),
@@ -26245,6 +26631,7 @@ fn publishLiteralArgumentRoots(
                             .key = .{ .node = id },
                             .callee = .{ .template = wrapper },
                             .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                            .instance_ty = node.instantiation.callableType(),
                             .scope = scope,
                             .owner_expr = owner_expr,
                         }),
@@ -26257,6 +26644,7 @@ fn publishLiteralArgumentRoots(
                         .key = .{ .node = id },
                         .callee = .{ .scope = .{ .module = local.module, .id = scope_id } },
                         .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .instance_ty = node.instantiation.callableType(),
                         .scope = scope,
                         .owner_expr = owner_expr,
                     }),
@@ -26555,6 +26943,7 @@ fn publishLiteralArgumentRoots(
                 .key = edge,
                 .callee = instantiation.callee,
                 .subst = instantiation.subst,
+                .instance_ty = instantiation.instance_ty,
                 .scope = scope,
                 .owner_expr = record.expr,
             });
@@ -26568,7 +26957,7 @@ fn publishLiteralArgumentRoots(
             return LiteralEdge.forUse(self.roots, self.entry_wrappers.get(body.entry_wrapper).root, expr);
         }
 
-        const UseInstantiation = struct { callee: CalleeRef, subst: []const CheckedTypeId };
+        const UseInstantiation = struct { callee: CalleeRef, subst: []const CheckedTypeId, instance_ty: CheckedTypeId };
 
         /// The scheme a value reference instantiates and its substitution.
         /// A use of a name a destructuring scheme alias binds instantiates
@@ -26579,8 +26968,8 @@ fn publishLiteralArgumentRoots(
         fn useInstantiation(self: *@This(), record: ResolvedValueRefRecord) Allocator.Error!?UseInstantiation {
             const binder: CIR.Pattern.Idx = switch (record.ref) {
                 .pattern_binder, .local_value => |binding| binding.binder,
-                .local_proc => |local| return .{ .callee = .{ .scope = .{ .module = self.owner, .id = local.dispatch_scope orelse return null } }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
-                .top_level_proc, .imported_proc, .promoted_top_level_proc, .platform_required_proc, .hosted_proc, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_const, .local_param, .local_mutable_version, .platform_required_declaration, .platform_required_checked_error => return .{ .callee = .{ .template = self.templateOfValueRef(record.ref) orelse return null }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{} },
+                .local_proc => |local| return .{ .callee = .{ .scope = .{ .module = self.owner, .id = local.dispatch_scope orelse return null } }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{}, .instance_ty = self.bodies.exprType(record.expr) },
+                .top_level_proc, .imported_proc, .promoted_top_level_proc, .platform_required_proc, .hosted_proc, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_const, .local_param, .local_mutable_version, .platform_required_declaration, .platform_required_checked_error => return .{ .callee = .{ .template = self.templateOfValueRef(record.ref) orelse return null }, .subst = self.plans.siteSubstitution(record.expr) orelse &.{}, .instance_ty = self.bodies.exprType(record.expr) },
             };
             const formals = self.plans.destructuredUseFormals(record.expr) orelse return null;
             const statement = self.bodies.index().destructuredAliasDecl(binder) orelse checkedArtifactInvariant("a destructured use's name is bound by no destructuring scheme alias", .{});
@@ -26592,14 +26981,27 @@ fn publishLiteralArgumentRoots(
             const inner = try self.useInstantiation(self.resolved_value_refs.get(lookup_ref)) orelse return null;
             const actuals = self.plans.siteSubstitution(record.expr) orelse &.{};
             if (actuals.len != formals.len) checkedArtifactInvariant("a destructured use's substitution differs from its name's scheme", .{});
-            var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
+            var name_formals: std.ArrayListUnmanaged(CheckedTypeId) = .empty;
+            defer name_formals.deinit(self.allocator);
+            try name_formals.appendSlice(self.allocator, formals);
+            var name_actuals: std.ArrayListUnmanaged(CheckedTypeId) = .empty;
+            defer name_actuals.deinit(self.allocator);
+            try name_actuals.appendSlice(self.allocator, actuals);
+            var relation: RowInstanceRelation = .{ .allocator = self.allocator, .store = self.store, .formals = &name_formals, .actuals = &name_actuals };
+            defer relation.deinit();
+            try relation.relate(self.bodies.patternType(binder), self.bodies.exprType(record.expr));
+            var substitution = CheckedTypeSubstitution.init(self.allocator, name_formals.items, name_actuals.items);
             defer substitution.deinit();
+            var reached: SubstitutionReach = .{ .allocator = self.allocator };
+            defer reached.deinit();
+            substitution.reached = &reached;
             const composed = try self.allocator.alloc(CheckedTypeId, inner.subst.len);
             errdefer self.allocator.free(composed);
             for (inner.subst, composed) |ty, *out| out.* = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, ty, &substitution);
             try self.composed_substs.append(self.allocator, composed);
-            try self.destructured_substs.record(self.allocator, record.expr, composed);
-            return .{ .callee = inner.callee, .subst = composed };
+            const instance_ty = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, inner.instance_ty, &substitution);
+            try self.destructured_substs.record(self.allocator, record.expr, composed, instance_ty);
+            return .{ .callee = inner.callee, .subst = composed, .instance_ty = instance_ty };
         }
 
         fn scopeSite(self: *@This(), site: CollectedScopeConstructionSite, scope: ?ScopeKey) Allocator.Error!void {
@@ -26608,6 +27010,7 @@ fn publishLiteralArgumentRoots(
                 .key = .{ .use = site.checked_expr },
                 .callee = .{ .scope = .{ .module = self.owner, .id = site.scope } },
                 .subst = self.plans.siteSubstitution(site.checked_expr) orelse &.{},
+                .instance_ty = self.plans.siteInstanceType(site.checked_expr),
                 .scope = scope,
                 .owner_expr = site.checked_expr,
             });
@@ -26662,6 +27065,7 @@ fn publishLiteralArgumentRoots(
             .key = .{ .canonical = @fromBackingInt(constant.template) },
             .callee = .{ .template = templates.templateRef(owner_artifact, @fromBackingInt(constant.template)) },
             .subst = actuals,
+            .instance_ty = null,
             .scope = null,
             .owner_expr = constant.owner_expr,
         });
@@ -26865,6 +27269,7 @@ fn publishLiteralArgumentRoots(
             } },
             .callee = .{ .template = template },
             .subst = plans.site_substitutions.items()[subst.start..][0..subst.len],
+            .instance_ty = checked_types.rootForSourceVar(module, solution.solved_var),
             .scope = null,
             .owner_expr = module.def(solution.def).expr.idx,
         });
@@ -26892,10 +27297,13 @@ fn publishLiteralArgumentRoots(
         key: ?SchemeKey,
         obligations: []const LiteralRequirement,
         vars: []const CheckedTypeId,
+        /// The scheme's type: a procedure's function type, or the value's
+        /// type of a constant's entry wrapper.
+        root: CheckedTypeId,
         artifact: ?CheckedModuleDigest,
     };
     const resolveCallee = struct {
-        fn get(ref: CalleeRef, owner: canonical.ArtifactRef, templates_: *const CheckedProcedureTemplateTable, states: *std.AutoHashMapUnmanaged(SchemeKey, ScopeState), views: CheckedImportViews) ?Callee {
+        fn get(ref: CalleeRef, owner: canonical.ArtifactRef, templates_: *const CheckedProcedureTemplateTable, states: *std.AutoHashMapUnmanaged(SchemeKey, ScopeState), views: CheckedImportViews, store_: *const CheckedTypeStore) ?Callee {
             switch (ref) {
                 .template => |tref| {
                     if (tref.artifact.eql(owner)) {
@@ -26905,6 +27313,7 @@ fn publishLiteralArgumentRoots(
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
                             .vars = templates_.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len],
+                            .root = template.schemeType(store_),
                             .artifact = null,
                         };
                     }
@@ -26915,6 +27324,7 @@ fn publishLiteralArgumentRoots(
                         .key = null,
                         .obligations = table.literal_requirements_pool.items()[template.literal_requirements.start..][0..template.literal_requirements.len],
                         .vars = table.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len],
+                        .root = template.schemeType(view.checked_types),
                         .artifact = tref.artifact,
                     };
                 },
@@ -26927,6 +27337,7 @@ fn publishLiteralArgumentRoots(
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
                             .vars = templates_.defaultSchemeVars(scheme),
+                            .root = scheme.ty,
                             .artifact = null,
                         };
                     }
@@ -26937,16 +27348,19 @@ fn publishLiteralArgumentRoots(
                         .key = null,
                         .obligations = table.defaultLiteralRequirements(scheme),
                         .vars = table.defaultSchemeVars(scheme),
+                        .root = scheme.ty,
                         .artifact = default.artifact,
                     };
                 },
                 .scope => |sref| {
                     if (sref.module.eql(owner)) {
+                        const scope = &templates_.dispatch_scopes.items()[@backingInt(sref.id)];
                         const key: SchemeKey = .{ .scope = @backingInt(sref.id) };
                         return .{
                             .key = key,
                             .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
-                            .vars = templates_.scopeSchemeVars(&templates_.dispatch_scopes.items()[@backingInt(sref.id)]),
+                            .vars = templates_.scopeSchemeVars(scope),
+                            .root = scope.scheme_root,
                             .artifact = null,
                         };
                     }
@@ -26957,6 +27371,7 @@ fn publishLiteralArgumentRoots(
                         .key = null,
                         .obligations = table.scopeLiteralRequirements(scope),
                         .vars = table.scopeSchemeVars(scope),
+                        .root = scope.scheme_root,
                         .artifact = sref.module,
                     };
                 },
@@ -26973,6 +27388,15 @@ fn publishLiteralArgumentRoots(
     defer formals.deinit(allocator);
     var actuals = std.ArrayListUnmanaged(CheckedTypeId).empty;
     defer actuals.deinit(allocator);
+    var requirement_rows: RequirementRows = .{ .allocator = allocator, .store = store, .synthesized_before = store.payloads.items().len };
+    defer requirement_rows.deinit();
+    // Only two rows ending in one variable can be told apart by nothing but
+    // the row nodes they are.
+    const repeats_row_tail = for (templates.templates.items()) |template| {
+        if (template.repeats_row_tail) break true;
+    } else for (templates.dispatch_scopes.items()) |scope| {
+        if (scope.repeats_row_tail) break true;
+    } else false;
     const EdgeType = struct {
         instance: ?LiteralRequirementInstance,
         instantiated_is_flex: bool,
@@ -27035,7 +27459,7 @@ fn publishLiteralArgumentRoots(
         {
             const edge = &edges.items[edge_index];
             const args = &edge_args.items[edge_index];
-            const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_states, import_views) orelse continue;
+            const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_states, import_views, store) orelse continue;
             if (args.items.len >= callee.obligations.len) continue;
             if (edge.subst.len != 0 and edge.subst.len != callee.vars.len) checkedArtifactInvariant("an edge's substitution differs from its callee's scheme", .{});
             // A use with no recorded instantiation of a scheme with
@@ -27050,6 +27474,21 @@ fn publishLiteralArgumentRoots(
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
             actuals.clearRetainingCapacity();
             try actuals.appendSlice(allocator, edge.subst);
+            // A requirement at a bare variable holds no record or tag union
+            // of the scheme.
+            if (edge.subst.len != 0) if (edge.instance_ty) |instance_ty| {
+                const holds_structure = for (callee.obligations[args.items.len..]) |obligation| {
+                    switch (store.payloadTag(if (projector) |p| try p.project(obligation.ty) else obligation.ty)) {
+                        .flex, .rigid => {},
+                        .pending, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => break true,
+                    }
+                } else false;
+                if (holds_structure) {
+                    var relation: RowInstanceRelation = .{ .allocator = allocator, .store = store, .formals = &formals, .actuals = &actuals };
+                    defer relation.deinit();
+                    try relation.relate(if (projector) |p| try p.project(callee.root) else callee.root, instance_ty);
+                }
+            };
             // A generalized local's requirement can also name a variable a
             // scheme around the edge quantifies. The edge leaves it as it is,
             // so the requirement that scheme publishes names the scheme's own
@@ -27080,6 +27519,9 @@ fn publishLiteralArgumentRoots(
             };
             var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, actuals.items) else null;
             defer if (substitution) |*s| s.deinit();
+            var reached: SubstitutionReach = .{ .allocator = allocator };
+            defer reached.deinit();
+            if (substitution) |*s| s.reached = &reached;
             // The callee's requirements name few distinct types: each is
             // instantiated and classified once for this edge.
             edge_types.clearRetainingCapacity();
@@ -27100,7 +27542,11 @@ fn publishLiteralArgumentRoots(
                         null;
                     const closed = instance == null or instance.? == .decided;
                     const sealed_ty = if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated;
-                    const identity = try literalRequirementTypeIdentity(store, &identity_orderer, sealed_ty);
+                    const type_identity = try literalRequirementTypeIdentity(store, &identity_orderer, sealed_ty);
+                    const identity = if (closed or instance.? == .unbound or !repeats_row_tail)
+                        type_identity
+                    else
+                        try requirement_rows.typeIdentity(type_identity, sealed_ty);
                     edge_type.value_ptr.* = .{
                         .instance = instance,
                         .instantiated_is_flex = store.payloadTag(instantiated) == .flex,
@@ -27418,6 +27864,7 @@ fn publishLiteralArgumentRoots(
         }.order) orelse checkedArtifactInvariant("a destructured use's substitution has no destructured use entry", .{});
         uses[index].subst_start = @intCast(@backingInt(range.start));
         uses[index].subst_len = @intCast(subst.len);
+        uses[index].instance_ty = .some(entry.instance_ty);
     }
 }
 
@@ -28379,6 +28826,7 @@ pub const PlatformPairing = struct {
         scheme_vars: SerializedSlice(CheckedTypeId),
         scope_roots: SerializedSlice(DispatchRefScope),
         scheme_evidence: SerializedSlice(static_dispatch.EvidenceParamRecord),
+        named_row_nodes: SerializedSlice(CheckedTypeId),
         site_types: SerializedSlice(CheckedTypeId),
         pairing_types: PairingTypeColumn.Serialized,
         canonical_names: canonical.CanonicalNameStore.Serialized,
@@ -28452,6 +28900,7 @@ pub const PlatformPairing = struct {
                 "scheme_vars",
                 "scope_roots",
                 "scheme_evidence",
+                "named_row_nodes",
                 "site_types",
             },
         };
@@ -28474,6 +28923,7 @@ pub const PlatformPairing = struct {
             try self.scheme_vars.serialize(if (paired) artifact.checked_procedure_templates.scheme_vars_pool.items() else &.{}, gpa, writer);
             try self.scope_roots.serialize(if (paired) artifact.checked_procedure_templates.dispatch_scopes.items() else &.{}, gpa, writer);
             try self.scheme_evidence.serialize(if (paired) artifact.checked_procedure_templates.evidence_params_pool.items() else &.{}, gpa, writer);
+            try self.named_row_nodes.serialize(if (paired) artifact.checked_procedure_templates.named_row_nodes_pool.items() else &.{}, gpa, writer);
             try self.site_types.serialize(if (paired) artifact.static_dispatch_plans.site_substitutions.items() else &.{}, gpa, writer);
             try self.pairing_types.serialize(&artifact.pairing_types, gpa, writer);
             try self.canonical_names.serialize(&artifact.canonical_names, gpa, writer);
@@ -28539,6 +28989,7 @@ pub const PlatformPairing = struct {
                 result.checked_procedure_templates.scheme_vars_pool = .fromBorrowedSlice(self.scheme_vars.deserialize(address));
                 result.checked_procedure_templates.dispatch_scopes = .fromBorrowedSlice(self.scope_roots.deserialize(address));
                 result.checked_procedure_templates.evidence_params_pool = .fromBorrowedSlice(self.scheme_evidence.deserialize(address));
+                result.checked_procedure_templates.named_row_nodes_pool = .fromBorrowedSlice(self.named_row_nodes.deserialize(address));
                 result.static_dispatch_plans.site_substitutions = .fromBorrowedSlice(self.site_types.deserialize(address));
             }
             result.body_analyses = analyses;
@@ -28639,7 +29090,7 @@ pub fn pairCheckedPlatform(
     // same root in the worker scheme, its obligations, and its uses.
     if (result.pairing_types.images.items().len != 0) {
         const templates = &result.checked_procedure_templates;
-        inline for (.{ "scheme_vars_pool", "dispatch_scopes", "evidence_params_pool" }) |column| {
+        inline for (.{ "scheme_vars_pool", "dispatch_scopes", "evidence_params_pool", "named_row_nodes_pool" }) |column| {
             @field(templates, column) = try copyPairingColumns(@TypeOf(@field(templates, column)), @field(platform.checked_procedure_templates, column), session);
         }
         for (templates.scheme_vars_pool.items()) |*variable| {
@@ -28649,6 +29100,7 @@ pub fn pairCheckedPlatform(
             if (checkedTypePayloadIsIdentity(result.checked_types.payload(image))) variable.* = image;
         }
         for (templates.dispatch_scopes.items()) |*scope| scope.scheme_root = result.pairing_types.image(scope.scheme_root);
+        for (templates.named_row_nodes_pool.items()) |*node| node.* = result.pairing_types.image(node.*);
         for (templates.evidence_params_pool.items()) |*param| {
             param.dispatcher_ty = result.pairing_types.image(param.dispatcher_ty);
             param.callable_ty = result.pairing_types.image(param.callable_ty);
@@ -31216,7 +31668,11 @@ const TypeVarMentionFlags = packed struct(u8) {
     /// the field-name tables of `FieldNames`, `FieldName`, and
     /// `ParseTagUnionSpec`.
     decides_representation: bool = false,
-    _padding: u4 = 0,
+    /// A path passes through a nominal's unnamed field, whose type decides the
+    /// nominal's layout and which holds no value, not even a `List` or `Box`
+    /// header.
+    unnamed_field: bool = false,
+    _padding: u3 = 0,
 
     fn merge(left: TypeVarMentionFlags, right: TypeVarMentionFlags) TypeVarMentionFlags {
         return @bitCast(@as(u8, @bitCast(left)) | @as(u8, @bitCast(right)));
@@ -31230,6 +31686,7 @@ const TypeVarMentionFlags = packed struct(u8) {
             .under_function = self.under_function or formal.under_function,
             .outside_container = self.outside_container and formal.outside_container,
             .decides_representation = self.decides_representation or formal.decides_representation,
+            .unnamed_field = self.unnamed_field or formal.unnamed_field,
         };
     }
 };
@@ -31326,7 +31783,9 @@ const TypeVarMentions = struct {
                     };
                     for (nominal.args) |arg| try sink.push(arg, arg_flags);
                 }
-                for (nominal.padding_field_types) |padding| try sink.push(padding, step.flags);
+                var padding_flags = step.flags;
+                padding_flags.unnamed_field = true;
+                for (nominal.padding_field_types) |padding| try sink.push(padding, padding_flags);
             },
             .function => |function| {
                 var inner = step.flags;
@@ -31521,7 +31980,7 @@ const NominalFormalReach = struct {
             const declaration = self.checked_types.nominal_declarations.items()[self.group.items[collected]];
             self.pending.clearRetainingCapacity();
             self.visited.clearRetainingCapacity();
-            try self.walk(declaration.backing, .{ .outside_container = true });
+            try self.walkStored(declaration);
             const sink: CollectSink = .{ .reach = self };
             if (self.stored_slots) {
                 try (SlotWalk{ .reach = self, .sink = null }).drain();
@@ -31534,7 +31993,7 @@ const NominalFormalReach = struct {
                 const declaration = self.checked_types.nominal_declarations.items()[index];
                 self.pending.clearRetainingCapacity();
                 self.visited.clearRetainingCapacity();
-                try self.walk(declaration.backing, .{ .outside_container = true });
+                try self.walkStored(declaration);
                 var sink: FormalSink = .{ .reach = self, .formals = declaration.formalArgs(self.checked_types), .index = index };
                 if (self.stored_slots) {
                     try (SlotWalk{ .reach = self, .sink = &sink }).drain();
@@ -31543,6 +32002,15 @@ const NominalFormalReach = struct {
             }
         }
         for (self.group.items) |index| self.entries.items[index].state = .done;
+    }
+
+    /// Start a walk of what a value of `declaration` stores: its backing,
+    /// and its unnamed fields, whose types decide its layout as a named
+    /// field's do. An unnamed field holds no value, so it stores no callable.
+    fn walkStored(self: *NominalFormalReach, declaration: CheckedNominalDeclaration) Allocator.Error!void {
+        try self.walk(declaration.backing, .{ .outside_container = true });
+        if (self.stored_slots) return;
+        for (declaration.paddingFieldTypes(self.checked_types)) |padding| try self.walk(padding, .{ .outside_container = true, .unnamed_field = true });
     }
 
     fn join(self: *NominalFormalReach, index: u32) Allocator.Error!void {
@@ -31632,14 +32100,15 @@ fn publishSealedSlots(allocator: Allocator, checked_types: *const CheckedTypeSto
     templates.sealed_slots_pool = .fromOwnedSlice(try slots.toOwnedSlice(allocator));
 }
 
-/// Give every procedure template the closed row nodes of its signature
-/// (`CheckedProcedureTemplate.closed_row_nodes`). Only a template whose
-/// scheme holds an uncommitted tag tail, or has a sealed uncommitted record
-/// tail (`sealed_slots`), or that has no scheme of its own
-/// (`TemplateTagTail.no_scheme`) can have one, so only those signatures are
-/// walked.
-fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedTypeStoreView, templates: *CheckedProcedureTemplateTable) Allocator.Error!void {
-    var walk = ClosedRowNodeWalk{ .allocator = allocator, .types = checked_types.* };
+/// Give every procedure template and every generalized local scope the named
+/// row nodes of its signature (`CheckedProcedureTemplate.named_row_nodes`,
+/// `DispatchRefScope.named_row_nodes`). Only a scheme that holds an
+/// uncommitted tag tail or two rows ending in one variable, a template that
+/// has a sealed uncommitted record tail (`sealed_slots`), or a template that
+/// has no scheme of its own (`TemplateTagTail.no_scheme`) can have one, so
+/// only those signatures are walked.
+fn publishNamedRowNodes(allocator: Allocator, checked_types: *const CheckedTypeStoreView, templates: *CheckedProcedureTemplateTable) Allocator.Error!void {
+    var walk = NamedRowNodeWalk{ .allocator = allocator, .types = checked_types.* };
     defer walk.deinit();
     var nodes: std.ArrayList(CheckedTypeId) = .empty;
     errdefer nodes.deinit(allocator);
@@ -31650,38 +32119,58 @@ fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedType
         const seals_record_tail = for (sealed_slots) |slot| {
             if (recordTailCandidate(checked_types.payload(scheme_vars[slot]))) break true;
         } else false;
-        if (template.uncommitted_tag_tail.mayHoldRowNode() or seals_record_tail) {
+        if (template.uncommitted_tag_tail.mayHoldRowNode() or template.repeats_row_tail or seals_record_tail) {
             try walk.append(template.checked_fn_root, templates.templateEvidenceParams(template), scheme_vars, sealed_slots, &nodes);
         }
-        template.closed_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
+        template.named_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
     }
-    templates.closed_row_nodes_pool.deinit(allocator);
-    templates.closed_row_nodes_pool = .fromOwnedSlice(try nodes.toOwnedSlice(allocator));
+    for (templates.dispatch_scopes.items()) |*scope| {
+        const start: u32 = @intCast(nodes.items.len);
+        if (scope.holds_uncommitted_tag_tail or scope.repeats_row_tail) {
+            try walk.append(scope.scheme_root, templates.scopeEvidenceParams(scope), templates.scopeSchemeVars(scope), &.{}, &nodes);
+        }
+        scope.named_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
+    }
+    templates.named_row_nodes_pool.deinit(allocator);
+    templates.named_row_nodes_pool = .fromOwnedSlice(try nodes.toOwnedSlice(allocator));
 }
 
-/// The walk that finds a signature's closed row nodes, in the order Boxy
-/// gives them scheme positions (`CheckedProcedureTemplate.closed_row_nodes`).
-pub const ClosedRowNodeWalk = struct {
+/// The walk that finds a signature's named row nodes, in the order Boxy
+/// gives them scheme positions (`CheckedProcedureTemplate.named_row_nodes`).
+pub const NamedRowNodeWalk = struct {
     allocator: Allocator,
     types: CheckedTypeStoreView,
     sealed_tails: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// The scheme's variables that are not sealed, and how many of `open` end
+    /// in each.
+    own_tails: collections.DenseMapUnmanaged(CheckedTypeId, u32) = .empty,
     pending: std.ArrayList(CheckedTypeId) = .empty,
     seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// The signature's records and tag unions whose rows end in one of the
+    /// scheme's variables that is not sealed, in the order the walk reaches
+    /// them, and that variable.
+    open: std.ArrayList(OpenRow) = .empty,
 
-    pub fn deinit(self: *ClosedRowNodeWalk) void {
+    const OpenRow = struct { ty: CheckedTypeId, tail: CheckedTypeId };
+
+    pub fn deinit(self: *NamedRowNodeWalk) void {
+        self.open.deinit(self.allocator);
         self.sealed_tails.deinit(self.allocator);
+        self.own_tails.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.seen.deinit(self.allocator);
     }
 
-    /// Append to `out` each closed row node of the signature `fn_root` with
+    /// Append to `out` each named row node of the signature `fn_root` with
     /// `evidence_params`, whose scheme is `scheme_vars` with `sealed_slots`
     /// sealed: each record whose row ends in a sealed uncommitted record
     /// tail, and each tag union with a tag whose row ends in an uncommitted
     /// tag tail, in the order a walk first reaches them, the root before the
-    /// evidence parameters' callable and dispatcher types.
+    /// evidence parameters' callable and dispatcher types; then, in the same
+    /// order, each open row node whose fields or tags and row variable are
+    /// those of another one.
     pub fn append(
-        self: *ClosedRowNodeWalk,
+        self: *NamedRowNodeWalk,
         fn_root: CheckedTypeId,
         evidence_params: []const static_dispatch.EvidenceParamRecord,
         scheme_vars: []const CheckedTypeId,
@@ -31689,10 +32178,14 @@ pub const ClosedRowNodeWalk = struct {
         out: *std.ArrayList(CheckedTypeId),
     ) Allocator.Error!void {
         self.sealed_tails.clearRetainingCapacity();
+        self.own_tails.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
+        self.open.clearRetainingCapacity();
+        for (scheme_vars) |variable| try self.own_tails.put(self.allocator, variable, 0);
         for (sealed_slots) |slot| {
             const variable = scheme_vars[slot];
+            _ = self.own_tails.remove(variable);
             switch (self.types.payload(variable)) {
                 .flex => |flex| if (flex.row_tail == .uncommitted_record) try self.sealed_tails.put(self.allocator, variable, {}),
                 .pending, .err, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
@@ -31705,7 +32198,7 @@ pub const ClosedRowNodeWalk = struct {
             try self.pending.append(self.allocator, evidence_params[index].callable_ty);
         }
         try self.pending.append(self.allocator, fn_root);
-        // `seen` visits each type once, so each closed row node is appended
+        // `seen` visits each type once, so each named row node is appended
         // once.
         while (self.pending.pop()) |ty| {
             if ((try self.seen.getOrPut(self.allocator, ty)).found_existing) continue;
@@ -31727,7 +32220,12 @@ pub const ClosedRowNodeWalk = struct {
                             .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => break,
                         }
                     }
-                    if (self.sealed_tails.contains(current)) try out.append(self.allocator, ty);
+                    if (self.sealed_tails.contains(current)) {
+                        try out.append(self.allocator, ty);
+                    } else if (self.own_tails.getPtr(current)) |count| {
+                        count.* += 1;
+                        try self.open.append(self.allocator, .{ .ty = ty, .tail = current });
+                    }
                 },
                 .tag_union => |tag_union| {
                     var tags = tag_union.tags;
@@ -31746,7 +32244,14 @@ pub const ClosedRowNodeWalk = struct {
                             .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .record, .empty_tag_union, .field_kind => break,
                         }
                     }
-                    if (tag_count != 0 and self.types.uncommittedTagTail(current)) try out.append(self.allocator, ty);
+                    if (tag_count != 0) {
+                        if (self.types.uncommittedTagTail(current)) {
+                            try out.append(self.allocator, ty);
+                        } else if (self.own_tails.getPtr(current)) |count| {
+                            count.* += 1;
+                            try self.open.append(self.allocator, .{ .ty = ty, .tail = current });
+                        }
+                    }
                 },
                 .tuple => |items| try self.pending.appendSlice(self.allocator, items),
                 .function => |function| {
@@ -31759,7 +32264,65 @@ pub const ClosedRowNodeWalk = struct {
             // Children are visited in the order they were listed.
             std.mem.reverse(CheckedTypeId, self.pending.items[start..]);
         }
+        for (self.open.items, 0..) |row, position| {
+            if (self.own_tails.get(row.tail).? == 1) continue;
+            const repeated = for (self.open.items, 0..) |other, other_position| {
+                if (position != other_position and row.tail == other.tail and self.sameLabels(row.ty, other.ty)) break true;
+            } else false;
+            if (repeated) try out.append(self.allocator, row.ty);
+        }
     }
+
+    /// Whether two records, or two tag unions, name the same fields or tags.
+    fn sameLabels(self: *const NamedRowNodeWalk, left: CheckedTypeId, right: CheckedTypeId) bool {
+        var left_labels: RowLabels = .{ .types = &self.types, .row = left };
+        var count: usize = 0;
+        while (left_labels.next()) |label| : (count += 1) {
+            var right_labels: RowLabels = .{ .types = &self.types, .row = right };
+            while (right_labels.next()) |other| {
+                if (std.meta.eql(label, other)) break;
+            } else return false;
+        }
+        var right_labels: RowLabels = .{ .types = &self.types, .row = right };
+        while (right_labels.next()) |_| {
+            if (count == 0) return false;
+            count -= 1;
+        }
+        return count == 0;
+    }
+
+    /// The labels of a record or tag union, its own row's and then those of
+    /// the rows it extends.
+    const RowLabels = struct {
+        types: *const CheckedTypeStoreView,
+        row: CheckedTypeId,
+        index: usize = 0,
+
+        const Label = union(enum) { field: canonical.RecordFieldLabelId, tag: canonical.TagLabelId };
+
+        fn next(self: *RowLabels) ?Label {
+            while (true) switch (self.types.payload(self.row)) {
+                .alias => |alias| self.row = alias.backing,
+                .record => |record| {
+                    if (self.index < record.fields.len()) {
+                        defer self.index += 1;
+                        return .{ .field = record.fields.get(self.index).name };
+                    }
+                    self.row = record.ext;
+                    self.index = 0;
+                },
+                .tag_union => |tag_union| {
+                    if (self.index < tag_union.tags.len()) {
+                        defer self.index += 1;
+                        return .{ .tag = tag_union.tags.get(self.index).name };
+                    }
+                    self.row = tag_union.ext;
+                    self.index = 0;
+                },
+                .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .empty_tag_union, .field_kind => return null,
+            };
+        }
+    };
 };
 
 /// Whether a scheme variable is an uncommitted record tail that may seal.
@@ -32658,7 +33221,8 @@ const TemplateDemandPass = struct {
         // extension's substitution is a row rather than a type of its own.
         // Function types carry program-specific lambda sets. A variable that
         // a parameter holds by value, rather than as a list or box element,
-        // sizes the parameter itself.
+        // sizes the parameter itself, and one an unnamed field's type mentions
+        // has no list or box header there for a hole to stand behind.
         const root_fn = self.rootFunction(template.checked_fn_root) orelse return self.raiseEverything();
         const root_flags = try self.allocator.alloc(?TypeVarMentionFlags, self.current_vars.len);
         defer self.allocator.free(root_flags);
@@ -32672,7 +33236,7 @@ const TemplateDemandPass = struct {
             };
             if (flags.row_extension or flags.under_function or flags.decides_representation) {
                 demand.* = .full;
-            } else if (flags.outside_container) {
+            } else if (flags.outside_container or flags.unnamed_field) {
                 demand.* = maxSchemeVarDemand(demand.*, .layout);
             }
         }
@@ -38302,7 +38866,7 @@ pub const CheckedModuleArtifact = struct {
     /// Version 120 stores whether a synthesized type that reaches no variable
     /// reaches a quantified tag tail (`CheckedRootIdentity.tag_tail`), and
     /// evidence nodes that tell apart equal types ending in one, and gives a
-    /// literal argument root's entry wrapper no closed row nodes
+    /// literal argument root's entry wrapper no named row nodes
     /// (`TemplateTagTail.instance`).
     const serialized_layout_version: u32 = 120;
 
@@ -42381,7 +42945,7 @@ pub fn publishFromTypedModule(
     }
     clock.lap(.template_demand);
     try publishSealedSlots(allocator, &checked_types.view(), &checked_procedure_templates);
-    try publishClosedRowNodes(allocator, &checked_types.view(), &checked_procedure_templates);
+    try publishNamedRowNodes(allocator, &checked_types.view(), &checked_procedure_templates);
     template_iterator_refs.deinit(allocator);
     plan_build_data.deinit(allocator);
     clock.lap(.sealed_slots);
@@ -44572,8 +45136,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x68, 0xDC, 0x75, 0xD4, 0xB9, 0xC3, 0x15, 0x4A, 0xD6, 0x92, 0x41, 0xBB, 0x41, 0xD0, 0xF8, 0x70,
-        0x74, 0xA1, 0x3C, 0x22, 0x23, 0xA4, 0xC0, 0xC4, 0x77, 0x98, 0xBE, 0x60, 0xC1, 0x08, 0x17, 0x05,
+        0x61, 0xC7, 0xE9, 0x94, 0x29, 0x79, 0xDE, 0x6E, 0xCA, 0x49, 0xC3, 0xF2, 0x2C, 0xEE, 0xCE, 0xA1,
+        0x8B, 0xA6, 0x82, 0x13, 0x14, 0xB3, 0x60, 0xCA, 0x37, 0x9F, 0xD2, 0x36, 0x53, 0xFA, 0xE0, 0xEC,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
