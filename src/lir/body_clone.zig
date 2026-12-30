@@ -747,6 +747,195 @@ const LocalProbe = struct {
     }
 };
 
+/// Rename the locals `stmt_id` reads through `names`, and return how many
+/// reads changed. Reads held in out-of-line rows (`ErasedCallData`,
+/// `PackedErasedFnData`, `DynOp`), the presence-guarded reads of a
+/// `switch_initialized_payload` and reference count operands keep their names;
+/// `forEachStmtRead` still reports them. `scratch` holds a span being renamed.
+pub fn renameStmtReads(
+    store: *LirStore,
+    stmt_id: CFStmtId,
+    names: *const collections.DenseMap(LocalId, LocalId),
+    scratch: *std.ArrayList(LocalId),
+    allocator: Allocator,
+) Allocator.Error!usize {
+    if (names.count() == 0) return 0;
+    const stmt = store.getCFStmt(stmt_id);
+    switch (stmt) {
+        .assign_ref => |a| {
+            const mapped = renamed(names, a.op.source);
+            if (mapped != a.op.source) {
+                store.getCFStmtPtr(stmt_id).assign_ref.op.source = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .assign_call => |a| {
+            const res = try renameSpan(store, a.args, names, scratch, allocator);
+            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_call.args = res.span;
+            return res.changed;
+        },
+        .assign_low_level => |a| {
+            const res = try renameSpan(store, a.args, names, scratch, allocator);
+            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_low_level.args = res.span;
+            return res.changed;
+        },
+        .assign_list => |a| {
+            const res = try renameSpan(store, a.elems, names, scratch, allocator);
+            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_list.elems = res.span;
+            return res.changed;
+        },
+        .assign_struct => |a| {
+            const res = try renameSpan(store, a.fields, names, scratch, allocator);
+            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_struct.fields = res.span;
+            return res.changed;
+        },
+        .assign_tag => |a| {
+            if (a.payload) |p| {
+                const mapped = renamed(names, p);
+                if (mapped != p) {
+                    store.getCFStmtPtr(stmt_id).assign_tag.payload = mapped;
+                    return 1;
+                }
+            }
+            return 0;
+        },
+        .store_struct => |a| {
+            const res = try renameSpan(store, a.fields, names, scratch, allocator);
+            if (res.changed > 0) store.getCFStmtPtr(stmt_id).store_struct.fields = res.span;
+            return res.changed;
+        },
+        .store_tag => |a| {
+            if (a.payload) |p| {
+                const mapped = renamed(names, p);
+                if (mapped != p) {
+                    store.getCFStmtPtr(stmt_id).store_tag.payload = mapped;
+                    return 1;
+                }
+            }
+            return 0;
+        },
+        .set_local => |a| {
+            const mapped = renamed(names, a.value);
+            if (mapped != a.value) {
+                store.getCFStmtPtr(stmt_id).set_local.value = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .debug => |a| {
+            const mapped = renamed(names, a.message);
+            if (mapped != a.message) {
+                store.getCFStmtPtr(stmt_id).debug.message = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .expect => |a| {
+            const mapped = renamed(names, a.condition);
+            if (mapped != a.condition) {
+                store.getCFStmtPtr(stmt_id).expect.condition = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .expect_err => |a| {
+            const mapped = renamed(names, a.message);
+            if (mapped != a.message) {
+                store.getCFStmtPtr(stmt_id).expect_err.message = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .switch_stmt => |a| {
+            const mapped = renamed(names, a.cond);
+            if (mapped != a.cond) {
+                store.getCFStmtPtr(stmt_id).switch_stmt.cond = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .str_match => |a| {
+            const mapped = renamed(names, a.source);
+            if (mapped != a.source) {
+                store.getCFStmtPtr(stmt_id).str_match.source = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .str_match_set => |a| {
+            const mapped = renamed(names, a.source);
+            if (mapped != a.source) {
+                store.getCFStmtPtr(stmt_id).str_match_set.source = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .ret => |a| {
+            const mapped = renamed(names, a.value);
+            if (mapped != a.value) {
+                store.getCFStmtPtr(stmt_id).ret.value = mapped;
+                return 1;
+            }
+            return 0;
+        },
+        .crash => |a| {
+            if (a.msg == .local) {
+                const mapped = renamed(names, a.msg.local);
+                if (mapped != a.msg.local) {
+                    store.getCFStmtPtr(stmt_id).crash.msg = .{ .local = mapped };
+                    return 1;
+                }
+            }
+            return 0;
+        },
+        .init_uninitialized,
+        .assign_literal,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_initialized_payload,
+        .join,
+        .jump,
+        => return 0,
+    }
+}
+
+fn renameSpan(
+    store: *LirStore,
+    span: LIR.LocalSpan,
+    names: *const collections.DenseMap(LocalId, LocalId),
+    scratch: *std.ArrayList(LocalId),
+    allocator: Allocator,
+) Allocator.Error!struct { span: LIR.LocalSpan, changed: usize } {
+    const locals = store.getLocalSpan(span);
+    const len = GuardedList.borrowLen(locals);
+    var changed: usize = 0;
+    for (0..len) |i| {
+        const old = GuardedList.at(locals, i);
+        if (renamed(names, old) != old) changed += 1;
+    }
+    if (changed == 0) return .{ .span = span, .changed = 0 };
+
+    scratch.clearRetainingCapacity();
+    try scratch.ensureTotalCapacity(allocator, len);
+    for (0..len) |i| {
+        scratch.appendAssumeCapacity(renamed(names, GuardedList.at(locals, i)));
+    }
+    const new_span = try store.addLocalSpan(scratch.items);
+    return .{ .span = new_span, .changed = changed };
+}
+
+fn renamed(names: *const collections.DenseMap(LocalId, LocalId), local: LocalId) LocalId {
+    return names.get(local) orelse local;
+}
+
 /// `forEachStmtRead` with a fallible `note`; stops noting after the first
 /// failure and returns it.
 pub fn tryForEachStmtRead(

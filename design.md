@@ -14497,7 +14497,9 @@ continuation. Where the call repeats, that keeps the state it advances split
 into loop variables. Anywhere else it saves building and testing one tag, and
 every `?` on a call of a function that itself uses `?` would copy that
 function's body. A call that would keep an operand alive past the paths that
-read it inlines either way.
+read it inlines either way. Size builds (`CallPatternCopies.replacing_original`)
+keep every such callee out of line, because the joins and copied arms buy only
+speed.
 
 A known record or tuple entering a loop is not such a use by itself. Join
 scalarization (`scalarize_joins.zig`) splits a record- or tuple-typed join
@@ -31195,8 +31197,12 @@ that only feeds its own next value around a loop is removed, and so is one that
 also decides, through a switch, what that value is. The length an iterator
 chain tracks when the loop never asks for it is both.
 
-A join parameter that only ever holds one value leaves its join too, and
-becomes an alias of that value at the head of the join's body. The skip edges
+A join parameter that only ever holds one value leaves its join too, and what
+read it reads that value itself. The value gets no second name, because ARC
+retains a value whose one name is read on one branch and whose other name is
+read on another. Only an operand held in an out-of-line row (an erased call's
+arguments, for one) keeps naming the parameter, which is then defined as an
+alias of the value at the head of the join's body. The skip edges
 of an iterator chain meet at a join that carries the chain's list to the loop
 head, so the loop and that join each hand the list back to the other unchanged;
 read as one value, it is plainly the same list on every pass, and the range
@@ -31208,8 +31214,8 @@ parameters whose value just changed, so the work is linear in the writes. The
 value must have exactly one definition, which then dominates every write and so
 the join's body. A parameter that has another definition besides its writes,
 may be uninitialized, belongs to two joins, or is dynamic is not a candidate.
-This is solved before marking, since an alias needs the value and not what was
-written.
+This is solved before marking, since a read of the parameter needs the value
+and not what was written.
 
 Pruning ends by giving a loop and the loop its body starts with one head
 (`src/lir/merge_loop_heads.zig`). An iterator step that skips items with a loop

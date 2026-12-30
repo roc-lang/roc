@@ -785,7 +785,7 @@ fn runScopedDomPass(
         }
 
         const stmt_id = s.idx_to_id.items[frame.node];
-        stats.rewritten_reads += try rewriteStmtReads(s, store, stmt_id, &s.alias_map);
+        stats.rewritten_reads += try BodyClone.renameStmtReads(store, stmt_id, &s.alias_map, &s.tmp_locals, s.allocator);
         const stmt = store.getCFStmt(stmt_id);
 
         switch (stmt) {
@@ -1402,188 +1402,6 @@ fn resolveAlias(alias_map: *const collections.DenseMap(LocalId, LocalId), local:
     return alias_map.get(local) orelse local;
 }
 
-/// Rewrite all directly-mutable read operand slots of `stmt_id` through
-/// `alias_map`. Out-of-line rows (`ErasedCallData`, `PackedErasedFnData`,
-/// `DynOp`) and presence-guarded `switch_initialized_payload` are left
-/// untouched; Phase 4 DCE counts all their reads via `BodyClone.forEachStmtRead`.
-fn rewriteStmtReads(
-    s: *Scratch,
-    store: *LirStore,
-    stmt_id: CFStmtId,
-    alias_map: *const collections.DenseMap(LocalId, LocalId),
-) Allocator.Error!usize {
-    if (alias_map.count() == 0) return 0;
-    const stmt = store.getCFStmt(stmt_id);
-    switch (stmt) {
-        .assign_ref => |a| {
-            const mapped = resolveAlias(alias_map, a.op.source);
-            if (mapped != a.op.source) {
-                store.getCFStmtPtr(stmt_id).assign_ref.op.source = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .assign_call => |a| {
-            const res = try remapSpanIfChanged(s, store, a.args, alias_map);
-            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_call.args = res.span;
-            return res.changed;
-        },
-        .assign_low_level => |a| {
-            const res = try remapSpanIfChanged(s, store, a.args, alias_map);
-            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_low_level.args = res.span;
-            return res.changed;
-        },
-        .assign_list => |a| {
-            const res = try remapSpanIfChanged(s, store, a.elems, alias_map);
-            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_list.elems = res.span;
-            return res.changed;
-        },
-        .assign_struct => |a| {
-            const res = try remapSpanIfChanged(s, store, a.fields, alias_map);
-            if (res.changed > 0) store.getCFStmtPtr(stmt_id).assign_struct.fields = res.span;
-            return res.changed;
-        },
-        .assign_tag => |a| {
-            if (a.payload) |p| {
-                const mapped = resolveAlias(alias_map, p);
-                if (mapped != p) {
-                    store.getCFStmtPtr(stmt_id).assign_tag.payload = mapped;
-                    return 1;
-                }
-            }
-            return 0;
-        },
-        .store_struct => |a| {
-            const res = try remapSpanIfChanged(s, store, a.fields, alias_map);
-            if (res.changed > 0) store.getCFStmtPtr(stmt_id).store_struct.fields = res.span;
-            return res.changed;
-        },
-        .store_tag => |a| {
-            if (a.payload) |p| {
-                const mapped = resolveAlias(alias_map, p);
-                if (mapped != p) {
-                    store.getCFStmtPtr(stmt_id).store_tag.payload = mapped;
-                    return 1;
-                }
-            }
-            return 0;
-        },
-        .set_local => |a| {
-            const mapped = resolveAlias(alias_map, a.value);
-            if (mapped != a.value) {
-                store.getCFStmtPtr(stmt_id).set_local.value = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .debug => |a| {
-            const mapped = resolveAlias(alias_map, a.message);
-            if (mapped != a.message) {
-                store.getCFStmtPtr(stmt_id).debug.message = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .expect => |a| {
-            const mapped = resolveAlias(alias_map, a.condition);
-            if (mapped != a.condition) {
-                store.getCFStmtPtr(stmt_id).expect.condition = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .expect_err => |a| {
-            const mapped = resolveAlias(alias_map, a.message);
-            if (mapped != a.message) {
-                store.getCFStmtPtr(stmt_id).expect_err.message = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .switch_stmt => |a| {
-            const mapped = resolveAlias(alias_map, a.cond);
-            if (mapped != a.cond) {
-                store.getCFStmtPtr(stmt_id).switch_stmt.cond = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .str_match => |a| {
-            const mapped = resolveAlias(alias_map, a.source);
-            if (mapped != a.source) {
-                store.getCFStmtPtr(stmt_id).str_match.source = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .str_match_set => |a| {
-            const mapped = resolveAlias(alias_map, a.source);
-            if (mapped != a.source) {
-                store.getCFStmtPtr(stmt_id).str_match_set.source = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .ret => |a| {
-            const mapped = resolveAlias(alias_map, a.value);
-            if (mapped != a.value) {
-                store.getCFStmtPtr(stmt_id).ret.value = mapped;
-                return 1;
-            }
-            return 0;
-        },
-        .crash => |a| {
-            if (a.msg == .local) {
-                const mapped = resolveAlias(alias_map, a.msg.local);
-                if (mapped != a.msg.local) {
-                    store.getCFStmtPtr(stmt_id).crash.msg = .{ .local = mapped };
-                    return 1;
-                }
-            }
-            return 0;
-        },
-        .init_uninitialized,
-        .assign_literal,
-        .assign_call_erased,
-        .assign_packed_erased_fn,
-        .dyn,
-        .runtime_error,
-        .comptime_exhaustiveness_failed,
-        .incref,
-        .decref,
-        .decref_if_initialized,
-        .free,
-        .switch_initialized_payload,
-        .join,
-        .jump,
-        => return 0,
-    }
-}
-
-fn remapSpanIfChanged(
-    s: *Scratch,
-    store: *LirStore,
-    span: LIR.LocalSpan,
-    alias_map: *const collections.DenseMap(LocalId, LocalId),
-) Allocator.Error!struct { span: LIR.LocalSpan, changed: usize } {
-    const locals = store.getLocalSpan(span);
-    const len = GuardedList.borrowLen(locals);
-    var changed: usize = 0;
-    for (0..len) |i| {
-        const old = GuardedList.at(locals, i);
-        if (resolveAlias(alias_map, old) != old) changed += 1;
-    }
-    if (changed == 0) return .{ .span = span, .changed = 0 };
-
-    s.tmp_locals.clearRetainingCapacity();
-    try s.tmp_locals.ensureTotalCapacity(s.allocator, len);
-    for (0..len) |i| {
-        s.tmp_locals.appendAssumeCapacity(resolveAlias(alias_map, GuardedList.at(locals, i)));
-    }
-    const new_span = try store.addLocalSpan(s.tmp_locals.items);
-    return .{ .span = new_span, .changed = changed };
-}
-
 /// Inline any `JoinExtra`-free non-loop `join J` that has exactly one reachable
 /// `jump J` (`sole_jmp`) strictly dominated by `J.remainder` (`pred_count == 1`),
 /// provided `J.body` also has `pred_count == 1` and every parameter of `J` is
@@ -1839,7 +1657,7 @@ fn collapseUniformJoinParams(s: *Scratch, store: *LirStore, stats: *Stats) Alloc
     if (collapsed == 0) return 0;
 
     for (s.idx_to_id.items) |stmt_id| {
-        stats.rewritten_reads += try rewriteStmtReads(s, store, stmt_id, &s.collapse_map);
+        stats.rewritten_reads += try BodyClone.renameStmtReads(store, stmt_id, &s.collapse_map, &s.tmp_locals, s.allocator);
     }
     stats.collapsed_join_params += collapsed;
     return collapsed;

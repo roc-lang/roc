@@ -264,19 +264,23 @@ test "Solved-LIR runtime nested nominal record and interpolation patterns commit
 
 test "Solved-LIR runtime recursive local closure commits deterministically on workers" {
     // The recursive closure captures a runtime offset and escapes through a
-    // finite choice, retaining both its recursive binding and an indirect call.
+    // list beside another closure, so which one `run` reads out of it is known
+    // only at runtime. That retains both its recursive binding and an indirect
+    // call.
     // Two calls keep `run`, which makes the indirect call, a procedure the
     // workers own rather than a single-use body lowered into `main!`.
     try harness.expectRuntimeWorkerParallelismDeterministicLir(.{ .app_body =
-        \\make_counter = |offset, flag| {
+        \\make_counters = |offset| {
         \\    count : U64 -> U64
         \\    count = |remaining| if remaining == 0 offset else count(remaining - 1) + 1
-        \\    if flag count else |remaining| remaining + offset
+        \\    [count, |remaining| remaining + offset]
         \\}
         \\
         \\run = |size| {
-        \\    counter = make_counter(size, size > 1)
-        \\    counter(size)
+        \\    match make_counters(size).get(size % 2) {
+        \\        Ok(counter) => counter(size)
+        \\        Err(_) => size
+        \\    }
         \\}
         \\
         \\main! : List(Str) => Try({}, [Exit(I8), ..])

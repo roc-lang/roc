@@ -364,7 +364,8 @@ pub const CloneInlining = enum {
 /// each function gets at most one worker, and once every rewrite is done, a
 /// worker whose function the program's roots still reach has each call to it
 /// turned back into a call to the function, so the program holds one copy of
-/// every body. Size builds select this.
+/// every body. A function that returns early also stays out of line, since each
+/// of its returns would be copied with it. Size builds select this.
 pub const CallPatternCopies = enum {
     beside_original,
     replacing_original,
@@ -13421,13 +13422,15 @@ const Cloner = struct {
         // local the context does not have, so the call cannot stay residual
         // and must inline.
         if (self.callCapturesAreForeign(call.captures)) return .required;
+        // Inlining a body that returns early gives each `return` a join and an
+        // arm of the caller's continuation, which buys speed with code.
+        if (self.pass.call_pattern_copies == .replacing_original and self.returnsEarly(callee)) return .residual;
         return switch (try self.crossingProductivity(expr_id, callee, call)) {
             .none => .residual,
             .lifetime_required => .productive,
-            // Inlining a body that returns early gives each `return` a join
-            // and an arm of the caller's continuation. In a loop that lets
-            // the loop's state stay split; anywhere else it saves building
-            // and testing one tag, which does not pay for the code.
+            // In a loop, an inlined early return lets the loop's state stay
+            // split; anywhere else it saves building and testing one tag,
+            // which does not pay for the code.
             .inline_required => if (self.clonesRepeatedCode() or !self.returnsEarly(callee)) .productive else .residual,
             // Where the call does not repeat, an argument-only crossing
             // consumed inside the callee is specialized by an out-of-line

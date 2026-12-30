@@ -952,7 +952,7 @@ test "LIR proc pass prunes a loop's length that only feeds itself and the switch
     try testing.expectEqual(write_count, store.getCFStmtImmediate(merge_body).assign_low_level.next);
 }
 
-test "LIR proc pass aliases a join parameter that two joins only pass to each other" {
+test "LIR proc pass reads the one value of a join parameter that two joins only pass to each other" {
     const LIR = core.LIR;
     var store = core.LirStore.init(testing.allocator);
     defer store.deinit();
@@ -1011,20 +1011,17 @@ test "LIR proc pass aliases a join parameter that two joins only pass to each ot
     const params = store.getLocalSpan(pruned.params);
     try testing.expectEqual(@as(usize, 1), params.len);
     try testing.expectEqual(count, core.LirStore.GuardedList.at(params, 0));
-    // The loop's body starts by naming `start` as the limit.
-    const alias = store.getCFStmtImmediate(pruned.body).assign_ref;
-    try testing.expectEqual(limit, alias.target);
-    try testing.expectEqual(start, alias.op.source);
-    try testing.expectEqual(skip, alias.next);
+    // Everything that read the limit reads `start`.
+    try testing.expectEqual(skip, pruned.body);
+    try testing.expectEqual(start, store.getCFStmtImmediate(done).ret.value);
+    try testing.expectEqual(start, store.getCFStmtImmediate(read_limit).assign_ref.op.source);
     // Nothing reads the skip join's limit any more, and its count is always
     // `next`.
     const pruned_skip = store.getCFStmtImmediate(skip).join;
     try testing.expectEqual(@as(usize, 0), store.getLocalSpan(pruned_skip.params).len);
     try testing.expectEqual(to_skip, store.getCFStmtImmediate(add).assign_low_level.next);
-    const skip_alias = store.getCFStmtImmediate(pruned_skip.body).assign_ref;
-    try testing.expectEqual(skip_count, skip_alias.target);
-    try testing.expectEqual(next, skip_alias.op.source);
-    try testing.expectEqual(back_count, skip_alias.next);
+    try testing.expectEqual(back_count, pruned_skip.body);
+    try testing.expectEqual(next, store.getCFStmtImmediate(back_count).set_local.value);
     // The writes of both limits are gone.
     try testing.expectEqual(enter, store.getCFStmtImmediate(enter_count).set_local.next);
     try testing.expectEqual(back, store.getCFStmtImmediate(back_count).set_local.next);

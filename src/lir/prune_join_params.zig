@@ -33,9 +33,12 @@
 //! join's body runs. A loop's list is the common case: the skip edges of an
 //! iterator chain meet at a join that carries the list to the loop head, so
 //! the loop and that join each hand it back to the other unchanged. Such a
-//! parameter leaves its join and becomes an alias of the value, defined where
-//! the join's body starts, so later passes and the backends see a value the
-//! loop does not change. The values are solved over all parameters together,
+//! parameter leaves its join, and what read it reads the value itself, so later
+//! passes and the backends see a value the loop does not change. The value has
+//! no second name: with two, one read on one branch and the other on another,
+//! ARC would have to retain it for both. An operand held in an out-of-line row
+//! keeps naming the parameter, which is then an alias of the value, defined
+//! where the join's body starts. The values are solved over all parameters together,
 //! each starting out unknown, which is what lets parameters that only pass a
 //! value to one another agree on it. What a parameter holds is lowered at most
 //! twice (to the one value, then to none), so the solution takes work linear
@@ -184,8 +187,10 @@ const Pass = struct {
     forwards: std.ArrayList(Forward) = .empty,
     /// Parameters whose held value changed and whose forwards are unvisited.
     lowered: std.ArrayList(LocalId) = .empty,
-    /// Parameters that become aliases of the one value they hold.
+    /// Parameters replaced by the one value they hold.
     aliased: collections.DenseMap(LocalId, LocalId),
+    /// The ones of `aliased` a statement that stays still names.
+    still_named: LocalSet,
     /// Statements to delete, mapped to what replaces them.
     deleted: collections.DenseMap(CFStmtId, CFStmtId),
 
@@ -204,6 +209,7 @@ const Pass = struct {
             .held = collections.DenseMap(LocalId, Held).init(allocator),
             .first_forward = collections.DenseMap(LocalId, u32).init(allocator),
             .aliased = collections.DenseMap(LocalId, LocalId).init(allocator),
+            .still_named = LocalSet.init(allocator),
             .deleted = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
         };
     }
@@ -226,6 +232,7 @@ const Pass = struct {
         self.forwards.deinit(self.allocator);
         self.lowered.deinit(self.allocator);
         self.aliased.deinit();
+        self.still_named.deinit();
         self.deleted.deinit();
     }
 
@@ -274,6 +281,7 @@ const Pass = struct {
         for (self.decisions.items) |decision| {
             if (!decision.needed) try self.deleted.put(decision.stmt, decision.outcome.?.stmt);
         }
+        try self.readHeldValues();
         for (self.joins.items) |join| try self.pruneJoinParams(join);
         if (self.deleted.count() == 0) return;
 
@@ -283,6 +291,24 @@ const Pass = struct {
         }
         const proc = store.getProcSpecPtr(self.proc_id);
         proc.body = .some(resolve(self, proc.body.get().?));
+    }
+
+    /// Make every statement that stays and reads a parameter in `aliased` read
+    /// the value it holds instead. The value is defined before the parameter's
+    /// join is entered, so it is in scope wherever the parameter is.
+    fn readHeldValues(self: *Pass) Allocator.Error!void {
+        if (self.aliased.count() == 0) return;
+        var span = std.ArrayList(LocalId).empty;
+        defer span.deinit(self.allocator);
+        for (self.stmts.items) |stmt_id| {
+            if (self.deleted.contains(stmt_id)) continue;
+            _ = try BodyClone.renameStmtReads(self.store, stmt_id, &self.aliased, &span, self.allocator);
+            try BodyClone.tryForEachStmtRead(self.store, self.store.getCFStmt(stmt_id), self, Pass.noteStillNamed);
+        }
+    }
+
+    fn noteStillNamed(self: *Pass, local: LocalId) Allocator.Error!void {
+        if (self.aliased.contains(local)) try self.still_named.put(local, {});
     }
 
     /// Whether a needed switch's condition can hold a tag some statement
@@ -690,8 +716,8 @@ const Pass = struct {
     }
 
     /// Take the parameters nothing needs, and the ones that hold one value,
-    /// out of a join. Each of the latter that something needs is defined as an
-    /// alias of its value at the head of the join's body.
+    /// out of a join. Each of the latter that a statement still names is
+    /// defined as an alias of its value at the head of the join's body.
     fn pruneJoinParams(self: *Pass, join_stmt: CFStmtId) Allocator.Error!void {
         const store = self.store;
         var kept = std.ArrayList(LocalId).empty;
@@ -702,8 +728,9 @@ const Pass = struct {
         for (0..params.len) |index| {
             const param = GuardedList.at(params, index);
             if (!self.needed.contains(param)) continue;
-            const list = if (self.aliased.contains(param)) &aliases else &kept;
-            try list.append(self.allocator, param);
+            if (!self.aliased.contains(param)) {
+                try kept.append(self.allocator, param);
+            } else if (self.still_named.contains(param)) try aliases.append(self.allocator, param);
         }
         if (kept.items.len == params.len) return;
         const kept_span = try store.addLocalSpan(kept.items);
