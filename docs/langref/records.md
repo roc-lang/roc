@@ -221,6 +221,16 @@ set_name = |record, name| { ..record, name }
 This says that whatever other fields came in also go out. (A plain `..` is the same
 thing, except there's no name to refer to.)
 
+The other fields never include `name`, because a record has each of its fields once.
+So this gives an error at compile time:
+
+```roc
+drop_name : { name : Str, ..others } -> others
+drop_name = |{ name: _, ..rest }| rest
+
+shout = |person| { ..drop_name(person), name: "SAM" } # ERROR! drop_name's answer has no name field
+```
+
 Note that open record types describe what a function _accepts_. They don't make records
 themselves flexible at runtime. Every record that actually gets created still has a
 specific set of fields known at compile time, and the compiler makes a separate copy of
@@ -665,6 +675,7 @@ Pad(rest) := {
 The fields you wrote come first, in the order you wrote them. The fields that `rest`
 adds come after them, sorted by name. So `Pad({ b : U64, a : U64 })` has `z` at
 offset 0, the reserved byte at offset 8, `a` at offset 16, and `b` at offset 24.
+`Pad({ z : U64 })` is an error at compile time, because `Pad` already has a `z` field.
 
 The declaration can't say where fields go when it doesn't know their names. Sorting
 them by name means every use of `Pad({ b : U64, a : U64 })` agrees on one layout,

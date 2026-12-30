@@ -805,39 +805,49 @@ test "unify - a tag repeated along one row's chain is pattern-only only when eve
     }
 }
 
-test "unify - a field repeated along one row's chain relates its value and kind" {
-    for ([_]enum { related, conflicting, kind }{ .related, .conflicting, .kind }) |case| {
+test "unify - a field repeated along one row's chain is a conflict whatever its value and kind" {
+    for ([_]enum { same_value, different_values, unknown_kind }{ .same_value, .different_values, .unknown_kind }) |case| {
         var env = try TestEnv.init(std.testing.allocator);
         defer env.deinit();
         const store = &env.module_env.types;
         const outer_value = try store.freshFromContent(switch (case) {
-            .related, .kind => .{ .flex = Flex.init() },
-            .conflicting => .{ .structure = .empty_record },
+            .same_value, .unknown_kind => .{ .flex = Flex.init() },
+            .different_values => .{ .structure = .empty_record },
         });
-        const inner_value = try store.freshFromContent(switch (case) {
-            .related, .kind => .{ .flex = Flex.init() },
-            .conflicting => .{ .structure = .empty_tag_union },
-        });
-        const outer_kind = try store.fresh();
-        const outer_field = if (case == .kind)
-            try env.mkUnknownRecordField("name", outer_kind, outer_value)
+        const inner_value = switch (case) {
+            .same_value => outer_value,
+            .unknown_kind => try store.fresh(),
+            .different_values => try store.freshFromContent(.{ .structure = .empty_tag_union }),
+        };
+        const outer_field = if (case == .unknown_kind)
+            try env.mkUnknownRecordField("name", try store.fresh(), outer_value)
         else
             try env.mkRecordField("name", outer_value);
         const inner = try store.freshFromContent((try env.mkRecordOpen(&.{try env.mkRecordField("name", inner_value)})).content);
         const row = try store.freshFromContent((try env.mkRecord(&.{outer_field}, inner)).content);
         const other = try store.freshFromContent((try env.mkRecordOpen(&.{try env.mkRecordField("other", try store.fresh())})).content);
         const result = try env.unify(row, other);
-        switch (case) {
-            .related, .kind => {
-                try std.testing.expectEqual(.unified, result);
-                try std.testing.expectEqual(store.resolveVar(outer_value).var_, store.resolveVar(inner_value).var_);
-                // The repeat is required, so the one field it names is too.
-                if (case == .kind) try std.testing.expectEqual(
-                    types_mod.FieldPresence.required,
-                    store.resolveVar(outer_kind).desc.content.field_presence,
-                );
-            },
-            .conflicting => try std.testing.expect(result.isProblem()),
+        try std.testing.expect(result.isProblem());
+        if (case == .unknown_kind) try std.testing.expect(store.resolveVar(outer_value).var_ != store.resolveVar(inner_value).var_);
+    }
+}
+
+test "unify - a record row naming a field never ends in itself" {
+    for ([_]enum { fields, no_fields, tags }{ .fields, .no_fields, .tags }) |case| {
+        for ([_]bool{ false, true }) |row_is_actual| {
+            var env = try TestEnv.init(std.testing.allocator);
+            defer env.deinit();
+            const store = &env.module_env.types;
+            const tail = try store.fresh();
+            const middle = try store.freshFromContent((try env.mkRecord(&.{}, tail)).content);
+            const row = try store.freshFromContent(switch (case) {
+                .fields => (try env.mkRecord(&.{try env.mkRecordField("name", try store.fresh())}, middle)).content,
+                .no_fields => (try env.mkRecord(&.{}, middle)).content,
+                .tags => (try env.mkTagUnion(&.{try env.mkTag("Name", &.{})}, tail)).content,
+            });
+            const a, const b = if (row_is_actual) .{ tail, row } else .{ row, tail };
+            const result = try env.unify(a, b);
+            try std.testing.expectEqual(case == .fields, result.isProblem());
         }
     }
 }
