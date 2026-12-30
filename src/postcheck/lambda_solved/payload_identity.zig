@@ -14,6 +14,7 @@
 //! variant by identity and nothing compares solved types to find one.
 const std = @import("std");
 const base = @import("base");
+const collections = @import("collections");
 const names = @import("check").CheckedNames;
 
 const Common = @import("../common.zig");
@@ -45,21 +46,24 @@ pub fn staticTagPayloads(types: MonoType.Store.View, mono_ty: MonoType.TypeId, n
 /// Payload identities of one Monotype store, each computed once.
 pub const Identities = struct {
     /// Null while a type waits on its children's identities.
-    known: std.AutoHashMapUnmanaged(MonoType.TypeId, ?Identity) = .empty,
+    known: collections.DenseMap(MonoType.TypeId, ?Identity),
     /// Types whose identities are being computed, each below the types it
     /// waits on, so type nesting never becomes native call depth.
     pending: std.ArrayList(MonoType.TypeId) = .empty,
 
-    pub fn deinit(self: *Identities, allocator: Allocator) void {
-        self.known.deinit(allocator);
-        self.pending.deinit(allocator);
+    pub fn init(allocator: Allocator) Identities {
+        return .{ .known = .init(allocator) };
+    }
+
+    pub fn deinit(self: *Identities) void {
+        self.pending.deinit(self.known.allocator);
+        self.known.deinit();
         self.* = undefined;
     }
 
     /// Whether two tags of one label with these payloads are one variant.
     pub fn samePayloads(
         self: *Identities,
-        allocator: Allocator,
         types: MonoType.Store.View,
         name_store: *const names.NameStore,
         left: MonoType.Span,
@@ -68,8 +72,8 @@ pub const Identities = struct {
         if (left.len != right.len) return false;
         for (types.span(left), types.span(right)) |left_ty, right_ty| {
             if (left_ty == right_ty) continue;
-            const left_identity = try self.ofType(allocator, types, name_store, left_ty);
-            const right_identity = try self.ofType(allocator, types, name_store, right_ty);
+            const left_identity = try self.ofType(types, name_store, left_ty);
+            const right_identity = try self.ofType(types, name_store, right_ty);
             if (!std.mem.eql(u8, &left_identity.bytes, &right_identity.bytes)) return false;
         }
         return true;
@@ -78,7 +82,6 @@ pub const Identities = struct {
     /// The identity of a tag's payload list.
     pub fn ofPayloads(
         self: *Identities,
-        allocator: Allocator,
         types: MonoType.Store.View,
         name_store: *const names.NameStore,
         payloads: MonoType.Span,
@@ -86,7 +89,7 @@ pub const Identities = struct {
         var hasher = base.TypeDigestHasher.init();
         writeU32(&hasher, payloads.len);
         for (types.span(payloads)) |payload| {
-            const identity = try self.ofType(allocator, types, name_store, payload);
+            const identity = try self.ofType(types, name_store, payload);
             hasher.update(&identity.bytes);
         }
         return .{ .bytes = hasher.finalResult() };
@@ -94,7 +97,6 @@ pub const Identities = struct {
 
     fn ofType(
         self: *Identities,
-        allocator: Allocator,
         types: MonoType.Store.View,
         name_store: *const names.NameStore,
         ty: MonoType.TypeId,
@@ -103,10 +105,10 @@ pub const Identities = struct {
         // An allocation failure part way leaves no type waiting.
         errdefer self.known.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
-        try self.pending.append(allocator, ty);
+        try self.pending.append(self.known.allocator, ty);
         while (self.pending.items.len != 0) {
             const top = self.pending.items[self.pending.items.len - 1];
-            const entry = try self.known.getOrPut(allocator, top);
+            const entry = try self.known.getOrPut(top);
             if (!entry.found_existing) {
                 entry.value_ptr.* = null;
             } else if (entry.value_ptr.* != null) {
@@ -114,7 +116,7 @@ pub const Identities = struct {
                 continue;
             }
             const waiting = self.pending.items.len;
-            var walk: Walk = .{ .identities = self, .allocator = allocator, .hasher = base.TypeDigestHasher.init() };
+            var walk: Walk = .{ .identities = self, .hasher = base.TypeDigestHasher.init() };
             try walk.node(types, name_store, types.get(top));
             if (self.pending.items.len != waiting) continue;
             _ = self.pending.pop();
@@ -128,7 +130,6 @@ pub const Identities = struct {
     /// is encoded again once every child has one.
     const Walk = struct {
         identities: *Identities,
-        allocator: Allocator,
         hasher: base.TypeDigestHasher,
 
         fn child(self: *Walk, ty: MonoType.TypeId) Allocator.Error!void {
@@ -138,7 +139,7 @@ pub const Identities = struct {
                 const settled = identity orelse Common.invariant("a payload type's identity reached itself");
                 self.hasher.update(&settled.bytes);
             } else {
-                try self.identities.pending.append(self.allocator, ty);
+                try self.identities.pending.append(self.identities.known.allocator, ty);
             }
         }
 
@@ -262,15 +263,15 @@ test "a payload identity ignores tag rows and aliases, and nothing else" {
         .{ .left = try fixture.inRecord(str), .right = try fixture.inRecord(u64_ty), .same = false },
         .{ .left = str_fn, .right = u64_fn, .same = false },
     };
-    var identities: Identities = .{};
-    defer identities.deinit(allocator);
+    var identities = Identities.init(allocator);
+    defer identities.deinit();
     for (cases) |case| {
         const left = try types.addSpan(&.{case.left});
         const right = try types.addSpan(&.{case.right});
         const view = types.view();
-        try std.testing.expectEqual(case.same, try identities.samePayloads(allocator, view, &name_store, left, right));
-        const left_identity = try identities.ofPayloads(allocator, view, &name_store, left);
-        const right_identity = try identities.ofPayloads(allocator, view, &name_store, right);
+        try std.testing.expectEqual(case.same, try identities.samePayloads(view, &name_store, left, right));
+        const left_identity = try identities.ofPayloads(view, &name_store, left);
+        const right_identity = try identities.ofPayloads(view, &name_store, right);
         try std.testing.expectEqual(case.same, std.mem.eql(u8, &left_identity.bytes, &right_identity.bytes));
     }
 }

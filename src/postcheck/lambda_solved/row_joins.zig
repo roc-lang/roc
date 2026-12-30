@@ -66,8 +66,8 @@ fn verifyRecordedEdges(allocator: Allocator, program: *Lifted.Program) Allocator
 /// so an edge that does not would send a value to a reader of another variant.
 fn verifyEdgeVariants(allocator: Allocator, program: *Lifted.Program) Allocator.Error!void {
     const types = program.types.view();
-    var identities: PayloadIdentity.Identities = .{};
-    defer identities.deinit(allocator);
+    var identities = PayloadIdentity.Identities.init(allocator);
+    defer identities.deinit();
     var visited: std.AutoHashMapUnmanaged(Pair, void) = .empty;
     defer visited.deinit(allocator);
     var work: std.ArrayList(Pair) = .empty;
@@ -122,7 +122,7 @@ fn verifyEdgeVariants(allocator: Allocator, program: *Lifted.Program) Allocator.
                 .tag_union => |tags| for (types.tagSpan(tags)) |left_tag| {
                     for (types.tagSpan(right.tag_union)) |right_tag| {
                         if (left_tag.name != right_tag.name) continue;
-                        if (!try identities.samePayloads(allocator, types, &program.names, left_tag.payloads, right_tag.payloads)) {
+                        if (!try identities.samePayloads(types, &program.names, left_tag.payloads, right_tag.payloads)) {
                             Common.invariantFmt("a join edge names the tag {s} at two payload types", .{program.names.tagLabelText(left_tag.name)});
                         }
                         try Push.spans(&work, allocator, types, left_tag.payloads, right_tag.payloads);
@@ -180,7 +180,7 @@ const Joins = struct {
     rows: std.ArrayList(std.ArrayList(RowTag)) = .empty,
     joined: std.DynamicBitSetUnmanaged,
     work: std.ArrayList(Pair) = .empty,
-    payload_identities: PayloadIdentity.Identities = .{},
+    payload_identities: PayloadIdentity.Identities,
 
     fn init(allocator: Allocator, types: *MonoType.Store, name_store: *const names.NameStore) Allocator.Error!Joins {
         const count = types.view().types.len;
@@ -198,6 +198,7 @@ const Joins = struct {
             .name_store = name_store,
             .parents = parents,
             .next = next,
+            .payload_identities = .init(allocator),
             .joined = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count),
         };
     }
@@ -210,7 +211,7 @@ const Joins = struct {
         self.rows.deinit(self.allocator);
         self.joined.deinit(self.allocator);
         self.work.deinit(self.allocator);
-        self.payload_identities.deinit(self.allocator);
+        self.payload_identities.deinit();
     }
 
     fn find(self: *Joins, ty: u32) u32 {
@@ -373,7 +374,7 @@ const Joins = struct {
     fn mergeTag(self: *Joins, row: u32, tag: RowTag) Allocator.Error!void {
         for (self.rows.items[row].items) |existing| {
             if (existing.name != tag.name) continue;
-            if (!try self.payload_identities.samePayloads(self.allocator, self.types.view(), self.name_store, existing.payloads, tag.payloads)) continue;
+            if (!try self.payload_identities.samePayloads(self.types.view(), self.name_store, existing.payloads, tag.payloads)) continue;
             return self.pushSpans(existing.payloads, tag.payloads);
         }
         try self.rows.items[row].append(self.allocator, tag);

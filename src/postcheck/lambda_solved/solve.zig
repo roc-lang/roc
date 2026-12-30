@@ -456,7 +456,7 @@ const Solver = struct {
     exact_clone_nodes: collections.DenseMapUnmanaged(MonoType.TypeId, Type.TypeVarId) = .empty,
     exact_clone_dependencies: std.ArrayList(ExactCloneProofs.Dependency) = .empty,
     /// Which variant of a repeated label each tag's static payloads name.
-    payload_identities: PayloadIdentity.Identities = .{},
+    payload_identities: PayloadIdentity.Identities,
 
     allocator: Allocator,
     program: *Ast.Program,
@@ -712,6 +712,7 @@ const Solver = struct {
             .contains_callable = masks.contains_callable,
             .contains_tag_row = masks.contains_tag_row,
             .row_joined = row_joined,
+            .payload_identities = .init(allocator),
             .shared_clones = collections.DenseMap(MonoType.TypeId, Type.TypeVarId).init(allocator),
             .leaf_origins = collections.DenseMap(Type.TypeVarId, MonoType.TypeId).init(allocator),
             .leaf_contexts = .empty,
@@ -751,7 +752,7 @@ const Solver = struct {
         self.exact_clone_pairs.deinit(self.allocator);
         self.exact_clone_nodes.deinit(self.allocator);
         self.exact_clone_dependencies.deinit(self.allocator);
-        self.payload_identities.deinit(self.allocator);
+        self.payload_identities.deinit();
         self.contains_lift.deinit(self.allocator);
         self.tag_row_indexes.deinit(self.allocator);
         self.tag_row_index_entries.deinit(self.allocator);
@@ -3534,7 +3535,7 @@ const Solver = struct {
     /// Whether two tags of one label with these static payloads are one
     /// variant.
     fn sameVariant(self: *Solver, left: MonoType.Span, right: MonoType.Span) Allocator.Error!bool {
-        return try self.payload_identities.samePayloads(self.allocator, self.lifted.types, self.lifted.names, left, right);
+        return try self.payload_identities.samePayloads(self.lifted.types, self.lifted.names, left, right);
     }
 
     fn namedBacking(self: *Solver, ty: Type.TypeVarId) Allocator.Error!?Type.TypeVarId {
@@ -5955,7 +5956,7 @@ const Solver = struct {
         defer self.allocator.free(keyed);
         for (variants, keyed) |tag, *entry| entry.* = .{
             .tag = tag,
-            .identity = try self.payload_identities.ofPayloads(self.allocator, self.lifted.types, self.lifted.names, tag.static_payloads),
+            .identity = try self.payload_identities.ofPayloads(self.lifted.types, self.lifted.names, tag.static_payloads),
         };
         std.mem.sort(Keyed, keyed, {}, struct {
             fn lessThan(_: void, a: Keyed, b: Keyed) bool {
@@ -8406,7 +8407,7 @@ test "issue 15270: a repeated label's variants do not depend on the order their 
         for (&identities, 0..) |*identity, index| {
             const tag = program.types.tagItem(joined, index);
             try std.testing.expectEqual(stop, tag.name);
-            identity.* = try solver.payload_identities.ofPayloads(allocator, solver.lifted.types, solver.lifted.names, tag.static_payloads);
+            identity.* = try solver.payload_identities.ofPayloads(solver.lifted.types, solver.lifted.names, tag.static_payloads);
         }
         if (first_order) |expected| {
             for (expected, identities) |left, right| try std.testing.expectEqualSlices(u8, &left.bytes, &right.bytes);

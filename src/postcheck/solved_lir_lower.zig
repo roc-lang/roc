@@ -923,7 +923,7 @@ const Lowerer = struct {
     identity_memo: proc_identity.Memo,
     /// Which variant of a repeated label each static payload list names. A
     /// body worker keeps its own.
-    payload_identities: PayloadIdentity.Identities = .{},
+    payload_identities: PayloadIdentity.Identities,
     /// Lowered capture record of every capture span seen so far. A capture
     /// record depends only on its captures, so one record serves every
     /// function type that carries the same span.
@@ -1409,6 +1409,7 @@ const Lowerer = struct {
             .folded_map_matches = .empty,
             .source_symbols = std.AutoHashMap(Common.Symbol, Lifted.FnId).init(allocator),
             .identity_memo = proc_identity.Memo.init(allocator),
+            .payload_identities = .init(allocator),
             .capture_types = std.AutoHashMap(CaptureSpanKey, Type.TypeId).init(allocator),
             .captures = collections.DenseMap(Lifted.LocalId, CaptureBinding).init(allocator),
             .recursive_value_locals = recursive_value_locals,
@@ -1604,7 +1605,7 @@ const Lowerer = struct {
         self.capture_types.deinit();
         self.source_symbols.deinit();
         self.identity_memo.deinit();
-        self.payload_identities.deinit(self.allocator);
+        self.payload_identities.deinit();
         self.fn_reach_queue.deinit(self.allocator);
         self.fn_reachable.deinit(self.allocator);
         self.fn_written.deinit(self.allocator);
@@ -2080,7 +2081,7 @@ const Lowerer = struct {
         // which ordered commit relocates. A worker therefore derives its own
         // and never reads or grows the coordinator's cache.
         worker.packed_plans = collections.DenseMap(layout.Idx, lir_core.PackedData.Plan).init(allocator);
-        worker.payload_identities = .{};
+        worker.payload_identities = .init(allocator);
         worker.expr_context_tys = ExprContextTys.init(allocator);
         worker.packed_literals = std.AutoHashMap(PackedLiteralKey, LIR.ListLiteral).init(allocator);
         worker.erased_owner_state_prefix = coordinator.erased_owner_states.items;
@@ -2094,7 +2095,7 @@ const Lowerer = struct {
 
     fn deinitFnBodyWorker(self: *Lowerer, workspace: *FnBodyWorkspace, deinit_store: bool) void {
         self.deinitPackedPlans();
-        self.payload_identities.deinit(self.allocator);
+        self.payload_identities.deinit();
         self.expr_context_tys.deinit();
         self.worker_discovered_fns.deinit(self.allocator);
         self.folded_map_matches.deinit(self.allocator);
@@ -4044,7 +4045,7 @@ const Lowerer = struct {
     }
 
     fn payloadIdentity(self: *Lowerer, payloads: MonoType.Span) Common.LowerError!PayloadIdentity.Identity {
-        return try self.payload_identities.ofPayloads(self.allocator, self.solved.lifted.types.view(), &self.solved.lifted.names, payloads);
+        return try self.payload_identities.ofPayloads(self.solved.lifted.types.view(), &self.solved.lifted.names, payloads);
     }
 
     /// The variant of `name` in `row` whose static payload types are
