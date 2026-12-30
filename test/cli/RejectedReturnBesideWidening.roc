@@ -15,12 +15,8 @@ rejected = |c| {
 accepted : [Red, Blue] -> Try({}, [Wrapped([Red, Blue, Green]), Other])
 accepted = |c| err_wrap(c)
 
-either = |c| match c {
-	Red => accepted(c)
-	Blue => rejected(c)
-}
-
-expect Str.inspect(either(Red)) == "Err(Wrapped(Red))"
+# This expect reaches the rejected call, so it has no result to check.
+expect Str.inspect(rejected(Red)) == "Err(Wrapped(Red))"
 
 expect Str.inspect(accepted(Red)) == "Err(Wrapped(Red))"
 
