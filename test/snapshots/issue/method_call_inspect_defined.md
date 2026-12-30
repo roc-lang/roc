@@ -24,17 +24,15 @@ UNEXPECTED EXPRESSION SYNTAX - method_call_inspect_defined.md:1:14:1:15
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "add(1, 2)")
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(text "I found ")
 			(annotated code ";")
-			(text " here.")
-			(line-break)
-			(reflow "This token is malformed, so it cannot be used as ordinary Roc syntax.")
+			(reflow " is malformed, so it cannot be used as ordinary Roc syntax.")
 			(line-break)
 			(line-break)
 			(source-region (file "method_call_inspect_defined.md") (start 1 14) (end 1 15) (annotation error) (line-text "{ x = \"hello\"; x.inspect() }")))))
@@ -74,7 +72,7 @@ EndOfFile,
 			(e-literal (string "hello"))))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
-	(e-dispatch-call (method "inspect") (constraint-fn-var 218)
+	(e-dispatch-call (method "inspect") (constraint-fn-var 219)
 		(receiver
 			(e-lookup-local
 				(p-assign (ident "x"))))

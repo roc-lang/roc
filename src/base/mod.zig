@@ -35,9 +35,15 @@ pub const ConcurrentU64 = @import("ConcurrentU64.zig").ConcurrentU64;
 pub const SmallStringInterner = @import("SmallStringInterner.zig");
 
 pub const invariant = @import("invariant.zig").invariant;
+/// Whether this build checks what a cache entry it reads contains, beyond
+/// the length its file records at both ends: Debug builds only (design.md
+/// "Cache storage"). Every other property of an entry is a compiler
+/// invariant, so a content check that fails calls `invariant`.
+pub const checks_cache_contents = builtin.mode == .debug;
 /// Tests that pin a compiler invariant firing, by running the violation in a
 /// child copy of the test binary.
 pub const death_test = @import("death_test.zig");
+pub const expect_err_message = @import("expect_err_message.zig");
 /// Per-thread record of in-flight compiler work, printed when the compiler
 /// crashes.
 pub const ice_context = @import("ice_context.zig");
@@ -110,7 +116,10 @@ pub const StaleBorrowAllocator = @import("stale_borrow_allocator");
 var default_stale_borrow: if (StaleBorrowAllocator.available) StaleBorrowAllocator else void =
     if (StaleBorrowAllocator.available) StaleBorrowAllocator.init(default_large_blocks.allocator(), .{}) else {};
 
-const uses_small_block_pool = builtin.target.os.tag != .freestanding and (!builtin.link_libc or builtin.target.abi.isMusl());
+/// Whether small requests go to `SmallBlockAllocator`: on targets without libc,
+/// and where it measures faster than libc's malloc (musl and macOS).
+const uses_small_block_pool = builtin.target.os.tag != .freestanding and
+    (!builtin.link_libc or builtin.target.abi.isMusl() or builtin.target.os.tag.isDarwin());
 
 fn defaultBackingGpa() std.mem.Allocator {
     if (uses_small_block_pool) return default_small_blocks.allocator();
@@ -128,11 +137,10 @@ pub fn runtimeBytesAllocator() std.mem.Allocator {
 
 /// The default general-purpose allocator for the current target (fast, not leak-checking).
 /// Large blocks are recycled by `LargeBlockAllocator`. Smaller requests go to
-/// `SmallBlockAllocator` on targets without libc and on musl, whose malloc is
-/// slow; with any other libc they go to libc's malloc, so ASan, Valgrind and
-/// LD_PRELOAD tooling see them, and on LLVM paths the compiler shares the
-/// allocator LLVM already uses. Freestanding targets use wasm_allocator. Debug
-/// builds off freestanding wrap it in `StaleBorrowAllocator`.
+/// `SmallBlockAllocator` on macOS, on musl and on targets without libc; with
+/// any other libc they go to libc's malloc. Freestanding targets use
+/// wasm_allocator. Debug builds off freestanding wrap it in
+/// `StaleBorrowAllocator`.
 pub fn defaultGpa() std.mem.Allocator {
     if (builtin.target.os.tag == .freestanding) return std.heap.wasm_allocator;
     if (StaleBorrowAllocator.available) return default_stale_borrow.allocator();
@@ -254,6 +262,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("signal_handler.zig"));
     std.testing.refAllDecls(@import("Scratch.zig"));
     std.testing.refAllDecls(@import("state_discipline.zig"));
+    std.testing.refAllDecls(@import("expect_err_message.zig"));
     std.testing.refAllDecls(@import("SExprTree.zig"));
     std.testing.refAllDecls(@import("SerialStringInterner.zig"));
     std.testing.refAllDecls(@import("SmallStringInterner.zig"));
@@ -263,6 +272,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("StringLiteral.zig"));
     std.testing.refAllDecls(@import("table_storage_death_test.zig"));
     std.testing.refAllDecls(@import("target.zig"));
+    std.testing.refAllDecls(@import("annotation_positions.zig"));
     std.testing.refAllDecls(@import("url.zig"));
     std.testing.refAllDecls(@import("doc_comment.zig"));
 }

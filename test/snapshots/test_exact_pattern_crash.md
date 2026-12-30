@@ -47,9 +47,9 @@ TOO MANY ARGS - test_exact_pattern_crash.md:23:10:23:50
 			(annotated symbol-unqualified "p1")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_p1")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "test_exact_pattern_crash.md") (start 19 5) (end 19 7) (annotation error) (line-text "    p1 = swap_pair((1, 2))"))))
 	(report
@@ -275,12 +275,12 @@ main = {
 				(p-assign (ident "g")))
 			(e-tuple
 				(elems
-					(e-call (constraint-fn-var 319)
+					(e-call (constraint-fn-var 298)
 						(e-lookup-local
 							(p-assign (ident "f")))
 						(e-lookup-local
 							(p-assign (ident "x"))))
-					(e-call (constraint-fn-var 320)
+					(e-call (constraint-fn-var 299)
 						(e-lookup-local
 							(p-assign (ident "g")))
 						(e-lookup-local
@@ -306,7 +306,7 @@ main = {
 		(e-block
 			(s-let
 				(p-assign (ident "p1"))
-				(e-call (constraint-fn-var 329)
+				(e-call (constraint-fn-var 306)
 					(e-lookup-local
 						(p-assign (ident "swap_pair")))
 					(e-tuple

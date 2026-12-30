@@ -82,6 +82,7 @@ test "postcheck declarations are referenced" {
     std.testing.refAllDecls(@import("proc_identity.zig"));
     std.testing.refAllDecls(@import("structural_test.zig"));
     std.testing.refAllDecls(@import("comptime_root_graph.zig"));
+    std.testing.refAllDecls(@import("fn_table_layout_test.zig"));
 }
 
 test "lambda solved unification loop is iterative" {

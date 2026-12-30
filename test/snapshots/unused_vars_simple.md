@@ -42,9 +42,9 @@ UNDERSCORE VARIABLE USED - unused_vars_simple.md:7:28:7:34
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "unused_vars_simple.md") (start 4 19) (end 4 20) (annotation error) (line-text "unused_regular = |x| 42"))))
 	(report
@@ -208,7 +208,7 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "number")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 270)
+			(e-dispatch-call (method "plus") (constraint-fn-var 267)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "number"))))
@@ -222,33 +222,33 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-assign (ident "a"))
-					(e-call (constraint-fn-var 278)
+					(e-call (constraint-fn-var 275)
 						(e-lookup-local
 							(p-assign (ident "unused_regular")))
 						(e-num (value "5"))))
 				(s-let
 					(p-assign (ident "b"))
-					(e-call (constraint-fn-var 281)
+					(e-call (constraint-fn-var 278)
 						(e-lookup-local
 							(p-assign (ident "used_underscore")))
 						(e-num (value "10"))))
 				(s-let
 					(p-assign (ident "c"))
-					(e-call (constraint-fn-var 286)
+					(e-call (constraint-fn-var 283)
 						(e-lookup-local
 							(p-assign (ident "unused_underscore")))
 						(e-num (value "15"))))
 				(s-let
 					(p-assign (ident "d"))
-					(e-call (constraint-fn-var 291)
+					(e-call (constraint-fn-var 288)
 						(e-lookup-local
 							(p-assign (ident "used_regular")))
 						(e-num (value "20"))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 294)
+				(e-dispatch-call (method "plus") (constraint-fn-var 291)
 					(receiver
-						(e-dispatch-call (method "plus") (constraint-fn-var 293)
+						(e-dispatch-call (method "plus") (constraint-fn-var 290)
 							(receiver
-								(e-dispatch-call (method "plus") (constraint-fn-var 292)
+								(e-dispatch-call (method "plus") (constraint-fn-var 289)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "a"))))

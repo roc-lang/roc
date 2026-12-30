@@ -33,8 +33,7 @@ def snapshot(root):
     (root / ".git/HEAD").write_text("a" * 40 + "\n")
 
 
-def graph(root, work, zig, label, options, expected_cached, baseline=None,
-          changed_stages=frozenset(), refreshed_stages=frozenset()):
+def graph(root, work, zig, label, options, expected_cached, baseline=None):
     zig_lib = [option for option in options if option.startswith("--zig-lib=")]
     remaining_options = [option for option in options if option not in zig_lib]
     # Zig 0.17 requires its special library override before steps/other options.
@@ -49,7 +48,6 @@ def graph(root, work, zig, label, options, expected_cached, baseline=None,
 
     compile_args = None
     bakes = {}
-    stages = {}
     for line in result.stderr.splitlines():
         args = shlex.split(line.removeprefix("info(verbose): "))
         if "--name" in args and args[args.index("--name") + 1] == "builtin_compiler":
@@ -62,13 +60,11 @@ def graph(root, work, zig, label, options, expected_cached, baseline=None,
                 assert tuple(path.name for path in outputs) == tuple(
                     f"bake-{index}-{name}" for name in OUTPUT_NAMES)
                 bakes[index] = (Path(args[0]), outputs)
-        if args and Path(args[0]).name == "compiler_identity":
-            for index, arg in enumerate(args):
-                if arg == "--file" and args[index + 1] in ("toolchain-contents", "dependency-contents"):
-                    stages[args[index + 1]] = str(Path(args[index + 2]))
     assert compile_args, "builtin compiler command missing from verbose graph"
     assert not any(arg.startswith("-Mcompiler_version=") for arg in compile_args), \
         "human version metadata leaked into the host compiler"
+    assert not any(arg.startswith("-Mcompiler_identity=") for arg in compile_args), \
+        "compiler_identity leaked into the host builtin compiler"
     if not bakes and expected_cached:
         # Zig prints cached compile commands, but omits cached Run commands.
         # An identical compiler command and three explicitly cached named Run
@@ -81,39 +77,9 @@ def graph(root, work, zig, label, options, expected_cached, baseline=None,
         "bake processes share a cache result"
     assert len({exe for exe, _ in bakes.values()}) == 1
 
-    identity_path = Path(next(arg.split("=", 1)[1] for arg in compile_args
-                              if arg.startswith("-Mcompiler_identity=")))
-    identity = re.search(r'compiler_compatibility_id = "([0-9a-f]{64})"',
-                         identity_path.read_text()).group(1)
     hashes = tuple(tuple(hashlib.sha256(path.read_bytes()).hexdigest()
                          for path in bakes[index][1]) for index in range(3))
     assert hashes[0] == hashes[1] == hashes[2], "independent builtin bakes differ"
-    if not stages and expected_cached:
-        stages = {name: data["path"] for name, data in baseline["stages"].items()}
-    assert "toolchain-contents" in stages, "independent toolchain digest input missing"
-    stage_state = {name: {"path": path, "hash": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
-                   for name, path in stages.items()}
-    if baseline:
-        assert stage_state.keys() == baseline["stages"].keys(), "large input stage set changed"
-        producers = {"toolchain-contents": "lib", "dependency-contents": "include"}
-        for name, data in stage_state.items():
-            expected_result = "success" if name in changed_stages else "cached"
-            if name in changed_stages:
-                assert data != baseline["stages"][name], f"{name} content change was ignored"
-            else:
-                assert data == baseline["stages"][name], f"unchanged {name} stage was replaced"
-            summaries = {
-                f"run exe compiler_identity ({Path(data['path']).name})": {expected_result},
-                f"WriteFile {producers[name]}": {expected_result},
-            }
-            if name in refreshed_stages:
-                # Restoring an edited file may refresh WriteFiles' manifest and
-                # copy, while its original digest/compiler/bakes remain cached.
-                summaries[f"WriteFile {producers[name]}"] = {"cached", "success"}
-            for summary, expected_results in summaries.items():
-                assert any(any(f"{summary} {expected}" in line for expected in expected_results)
-                           for line in result.stderr.splitlines()), \
-                    f"{name}: expected {summary} {expected_results}"
 
     summaries = [line for line in result.stderr.splitlines()
                  if "compile exe builtin_compiler " in line or "run exe builtin_compiler " in line]
@@ -130,9 +96,8 @@ def graph(root, work, zig, label, options, expected_cached, baseline=None,
                    for line in summaries) == 3, \
             "expected three independently executed bake processes"
 
-    state = {"identity": identity, "compiler": str(bakes[0][0]),
+    state = {"compiler": str(bakes[0][0]),
              "compiler_args": tuple(compile_args),
-             "stages": stage_state,
              "outputs": tuple(tuple(str(path) for path in bakes[index][1]) for index in range(3)),
              "hashes": hashes}
     print(f"{label}: Debug builtin compiler and three bakes {'cached' if expected_cached else 'executed'}",
@@ -184,13 +149,20 @@ def check(work, zig, options):
         states["outer-native-abi"] = graph(root, work, zig, "outer-native-abi",
                                            [*options, "-Dtarget=x86_64-linux-gnu"], True, baseline)
         assert states["outer-native-abi"] == baseline
+    cli_source = root / "src/cli/main.zig"
+    original_cli = cli_source.read_bytes()
+    try:
+        cli_source.write_bytes(original_cli + b"\n// unrelated CLI edit\n")
+        states["unrelated-cli-edit"] = graph(root, work, zig, "unrelated-cli-edit", options, True, baseline)
+        assert states["unrelated-cli-edit"] == baseline
+    finally:
+        cli_source.write_bytes(original_cli)
     production = root / "src/build/builtin_compiler/main.zig"
     original = production.read_bytes()
     try:
         production.write_bytes(original + b"\n// declared production input cache probe\n")
         states["production-edit"] = graph(root, work, zig, "production-edit", options, False, baseline)
         edited = states["production-edit"]
-        assert edited["identity"] != baseline["identity"]
         assert edited["compiler"] != baseline["compiler"]
         assert edited["outputs"] != baseline["outputs"]
     finally:
@@ -202,21 +174,10 @@ def check(work, zig, options):
         try:
             dependency_header.write_bytes(original_header + b"// changed declared header\n")
             states["dependency-edit"] = graph(
-                root, work, zig, "dependency-edit", options, False, baseline,
-                changed_stages=frozenset({"dependency-contents"}))
-            edited = states["dependency-edit"]
-            assert edited["identity"] != baseline["identity"]
-            assert edited["compiler"] != baseline["compiler"]
-            assert edited["outputs"] != baseline["outputs"]
+                root, work, zig, "dependency-edit", options, True, baseline)
+            assert states["dependency-edit"] == baseline
         finally:
             dependency_header.write_bytes(original_header)
-        states["dependency-restored"] = graph(
-            root, work, zig, "dependency-restored", options, True, baseline,
-            refreshed_stages=frozenset({"dependency-contents"}))
-        assert states["dependency-restored"] == baseline
-        states["dependency-restored-unchanged"] = graph(
-            root, work, zig, "dependency-restored-unchanged", options, True, baseline)
-        assert states["dependency-restored-unchanged"] == baseline
     (work / "results.json").write_text(json.dumps(states, indent=2) + "\n")
     print("Actual build graph cache checks passed.")
 

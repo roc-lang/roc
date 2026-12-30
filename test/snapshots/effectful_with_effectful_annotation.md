@@ -35,12 +35,15 @@ EFFECTFUL TOP LEVEL VALUE - effectful_with_effectful_annotation.md:9:9:9:36
 		(title "Effectful Top Level Value")
 		(region (start 9 9) (end 9 36))
 		(headline
-			(reflow "This top-level definition performs an effect while initializing."))
+			(reflow "This top-level definition")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow " while initializing."))
 		(document
 			(source-region (file "effectful_with_effectful_annotation.md") (start 9 9) (end 9 36) (annotation error) (line-text "main! = print_msg!(\"Hello, world!\")"))
 			(line-break)
 			(line-break)
-			(reflow "Move the effect into a function body so it runs when the function is called."))))
+			(reflow "Move the call into a function body so it runs when the function is called."))))
 ~~~
 # TOKENS
 ~~~zig

@@ -59,7 +59,7 @@ has_repeating_pattern = |x| {
     while $d <= n // 2 {
         if n % $d == 0 {
             slice = s.sublist({ start: 0, len: $d })
-            repeated = slice->repeat(n // $d)
+            repeated = slice |> repeat(n // $d)
             if repeated == s { return True }
         }
         $d = $d + 1

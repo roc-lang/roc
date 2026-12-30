@@ -89,9 +89,9 @@ DOES NOT EXIST - can_import_type_annotations.md:15:24:15:36
 			(annotated symbol-unqualified "req")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_req")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "can_import_type_annotations.md") (start 6 19) (end 6 22) (annotation error) (line-text "processRequest = |req| Http.defaultResponse"))))
 	(report

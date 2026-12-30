@@ -87,9 +87,9 @@ UNUSED VARIABLE - type_var_name_avoids_collision.md:61:5:61:12
 			(annotated symbol-unqualified "result3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_name_avoids_collision.md") (start 59 5) (end 59 12) (annotation error) (line-text "    result3 = combine(result1, result2)"))))
 	(report
@@ -101,9 +101,9 @@ UNUSED VARIABLE - type_var_name_avoids_collision.md:61:5:61:12
 			(annotated symbol-unqualified "result4")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result4")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_name_avoids_collision.md") (start 60 5) (end 60 12) (annotation error) (line-text "    result4 = yetAnotherIdentity(True)"))))
 	(report
@@ -115,9 +115,9 @@ UNUSED VARIABLE - type_var_name_avoids_collision.md:61:5:61:12
 			(annotated symbol-unqualified "result5")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result5")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_name_avoids_collision.md") (start 61 5) (end 61 12) (annotation error) (line-text "    result5 = finalIdentity(3.14)")))))
 ~~~
@@ -566,20 +566,20 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-assign (ident "result1"))
-					(e-call (constraint-fn-var 363)
+					(e-call (constraint-fn-var 360)
 						(e-lookup-local
 							(p-assign (ident "identity")))
 						(e-num (value "123"))))
 				(s-let
 					(p-assign (ident "result2"))
-					(e-call (constraint-fn-var 366)
+					(e-call (constraint-fn-var 363)
 						(e-lookup-local
 							(p-assign (ident "anotherIdentity")))
 						(e-string
 							(e-literal (string "test")))))
 				(s-let
 					(p-assign (ident "result3"))
-					(e-call (constraint-fn-var 371)
+					(e-call (constraint-fn-var 368)
 						(e-lookup-local
 							(p-assign (ident "combine")))
 						(e-lookup-local
@@ -588,17 +588,17 @@ main! = |_| {
 							(p-assign (ident "result2")))))
 				(s-let
 					(p-assign (ident "result4"))
-					(e-call (constraint-fn-var 375)
+					(e-call (constraint-fn-var 372)
 						(e-lookup-local
 							(p-assign (ident "yetAnotherIdentity")))
 						(e-tag (name "True"))))
 				(s-let
 					(p-assign (ident "result5"))
-					(e-call (constraint-fn-var 378)
+					(e-call (constraint-fn-var 375)
 						(e-lookup-local
 							(p-assign (ident "finalIdentity")))
 						(e-dec-small (numerator "314") (denominator-power-of-ten "2") (value "3.14"))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 379)
+				(e-dispatch-call (method "plus") (constraint-fn-var 376)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "a"))))

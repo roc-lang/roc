@@ -19,7 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 OS_RANGE_TESTS = r'''
 const std = @import("std");
-const options = @import("build_options");
+const options = @import("compiler_identity");
 const Range = std.Target.Os.TaggedVersionRange;
 const semver: std.SemanticVersion.Range = .{
     .min = .{ .major = 5, .minor = 10, .patch = 1 },
@@ -188,18 +188,16 @@ def main():
         options.append(f"-Droc-deps-path={work / 'dependencies'}")
     zig_lib = [option for option in options if option.startswith("--zig-lib=")]
     options = [option for option in options if option not in zig_lib]
-    graph = run([args.zig, "build", *zig_lib, "run-test-zig-minici", "-j1", "--verbose",
+    graph = run([args.zig, "build", *zig_lib, "build-compiler-identity", "-j1", "--verbose",
                  "--summary", "all", "--cache-poison=disallowed", "--cache-dir", str(work / "cache"),
-                 "--prefix", str(work / "out"), *options, "--",
-                 "--test-filter=__artifact_identity_probe_no_tests__"], work, "graph", env)
+                 "--prefix", str(work / "out"), *options], work, "graph", env)
     compile_args = next(shlex.split(line.removeprefix("info(verbose): "))
                         for line in graph.stderr.splitlines()
-                        if "-Mcompiler_identity=" in line and "--name minici_test " in line)
-    modules = [next(arg for arg in compile_args if arg.startswith(prefix))
-               for prefix in ("-Mbuild_options=", "-Mcompiler_identity=")]
+                        if "-Mcompiler_identity=" in line and "--name compiler_identity_probe " in line)
+    identity_module = next(arg for arg in compile_args if arg.startswith("-Mcompiler_identity="))
     stdlib = compile_args[compile_args.index("--zig-lib-dir") + 1]
-    common = ["--dep", "build_options"]
-    generated_modules = ["--dep", "compiler_identity", *modules, "--zig-lib-dir", stdlib,
+    common = ["--dep", "compiler_identity"]
+    generated_modules = [identity_module, "--zig-lib-dir", stdlib,
                          "--cache-dir", str(work / "cache"), "--global-cache-dir", env["ZIG_GLOBAL_CACHE_DIR"]]
     fixture = work / "range-tests.zig"
     fixture.write_text(OS_RANGE_TESTS)
@@ -207,7 +205,7 @@ def main():
                  *generated_modules], work, "os-range-tests", env)
     assert "All 6 tests passed." in tests.stderr, tests.stderr
     fixture = work / "identity-object.zig"
-    fixture.write_text('const options = @import("build_options");\n'
+    fixture.write_text('const options = @import("compiler_identity");\n'
                        'const text = "ROC_FINAL_ID:" ++ options.compiler_compatibility_id;\n'
                        'export const production_identity: [text.len]u8 = text.*;\n')
     results = {}
@@ -220,8 +218,8 @@ def main():
         assert len(identities) == 1, f"{label}: expected one emitted identity"
         results[label] = next(iter(identities)).decode()
     assert len(set(results.values())) == len(CASES), "Distinct semantic targets/modes collided"
-    base = Path(modules[1].split("=", 1)[1]).read_text()
-    base_id = re.search(r'compiler_compatibility_id = "([0-9a-f]{64})"', base).group(1)
+    base = Path(identity_module.split("=", 1)[1]).read_text()
+    base_id = re.search(r'compiler_artifact_id = "([0-9a-f]{64})"', base).group(1)
     (work / "results.json").write_text(json.dumps({
         "base_identity": base_id, "case_identities": results,
         "synthetic_range_tests": 6, "cross_objects_executed": False,

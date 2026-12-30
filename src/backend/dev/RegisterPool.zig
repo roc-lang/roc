@@ -17,7 +17,7 @@ pub fn Methods(comptime Self: type, comptime GeneralReg: type, comptime FloatReg
         }
 
         /// Get current code offset
-        pub fn currentOffset(self: *Self) usize {
+        pub fn currentOffset(self: *const Self) usize {
             return self.emit.buf.items.len;
         }
 

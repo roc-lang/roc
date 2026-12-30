@@ -63,15 +63,41 @@ fn percentEncode(allocator: std.mem.Allocator, input: []const u8) Allocator.Erro
     return out.toOwnedSlice(allocator);
 }
 
-/// Convert a `file://` URI into a local filesystem path.
-pub fn uriToPath(allocator: std.mem.Allocator, uri: []const u8) Allocator.Error![]u8 {
+/// Errors converting a URI into a filesystem path.
+pub const UriToPathError = Allocator.Error || error{
+    /// The URI names something no local path can: a byte no path may hold
+    /// (NUL), a host on an operating system without UNC paths, or a host that
+    /// is not one name.
+    InvalidUri,
+};
+
+/// Convert a `file://` URI into a local filesystem path. The URI's authority
+/// (RFC 8089) is empty or `localhost` for a local file; any other host names
+/// a UNC path, which only Windows has.
+pub fn uriToPath(allocator: std.mem.Allocator, uri: []const u8) UriToPathError![]u8 {
     if (!std.mem.startsWith(u8, uri, "file://")) {
         return allocator.dupe(u8, uri);
     }
 
-    const rest = uri["file://".len..];
+    const after_scheme = uri["file://".len..];
+    const authority_end = std.mem.findScalar(u8, after_scheme, '/') orelse after_scheme.len;
+    const authority = after_scheme[0..authority_end];
+    const rest = after_scheme[authority_end..];
+    const is_local = authority.len == 0 or std.ascii.eqlIgnoreCase(authority, "localhost");
+    if (!is_local and builtin.os.tag != .windows) return error.InvalidUri;
+
     var decoded = try percentDecode(allocator, rest);
     errdefer allocator.free(decoded);
+    if (std.mem.findScalar(u8, decoded, 0) != null) return error.InvalidUri;
+
+    if (!is_local) {
+        const host = try percentDecode(allocator, authority);
+        defer allocator.free(host);
+        if (std.mem.findAny(u8, host, &.{ 0, '/', '\\' }) != null) return error.InvalidUri;
+        const unc = try std.mem.concat(allocator, u8, &.{ "//", host, decoded });
+        allocator.free(decoded);
+        decoded = unc;
+    }
 
     // On Windows URIs start with /C:/..., drop the leading slash
     if (builtin.os.tag == .windows and decoded.len >= 3 and decoded[0] == '/' and std.ascii.isAlphabetic(decoded[1]) and decoded[2] == ':') {

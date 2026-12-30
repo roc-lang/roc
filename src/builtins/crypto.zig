@@ -289,6 +289,15 @@ pub fn blake3HasherFinish(state_bytes: ?[*]const u8, state_len: usize, roc_ops: 
     return listFromBytes(&digest, roc_ops);
 }
 
+/// Whether two 32-byte digests are equal, taking the same time wherever they
+/// first differ, so comparing a secret-derived digest reveals nothing about
+/// how much of it matched. Both pointers address exactly `digest_len` bytes:
+/// every typed digest is built with that length.
+pub fn digestIsEq(left: ?[*]const u8, left_len: usize, right: ?[*]const u8, right_len: usize) bool {
+    std.debug.assert(left_len == digest_len and right_len == digest_len);
+    return std.crypto.timing_safe.eql([digest_len]u8, left.?[0..digest_len].*, right.?[0..digest_len].*);
+}
+
 fn listBytes(roc_list: RocList) error{TestUnexpectedResult}![]const u8 {
     if (roc_list.bytes) |ptr| return ptr[0..roc_list.length];
     if (roc_list.length == 0) return &.{};
@@ -449,5 +458,17 @@ test "SHA256 hasher state keeps the version 1 bytes" {
         const resumed = sha256HasherWrite(&saved, saved.len, input[len..].ptr, input.len - len, ops);
         const expected = sha256Digest(&input);
         try expectDigestEqual(sha256HasherFinish(resumed.bytes, resumed.length, ops), &expected);
+    }
+}
+
+test "digest equality compares every byte" {
+    var left: [digest_len]u8 = undefined;
+    for (&left, 0..) |*byte, i| byte.* = @truncate(i *% 0x9d +% 0x11);
+    try std.testing.expect(digestIsEq(&left, digest_len, &left, digest_len));
+
+    for (0..digest_len) |index| {
+        var right = left;
+        right[index] ^= 0x80;
+        try std.testing.expect(!digestIsEq(&left, digest_len, &right, digest_len));
     }
 }

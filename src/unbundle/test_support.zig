@@ -40,9 +40,13 @@ pub fn archive(allocator: std.mem.Allocator, entries: []const Entry) ArchiveErro
     }
     try writer.finishPedantically();
 
-    // A valid Zstandard single-segment frame with one final raw block avoids
-    // requiring a compression library in these decompressor-only test suites.
-    const payload = tar.written();
+    return zstdFrame(allocator, tar.written());
+}
+
+/// A valid Zstandard single-segment frame holding `payload` in one final raw
+/// block, which avoids requiring a compression library in these
+/// decompressor-only test suites. The caller owns the returned bytes.
+pub fn zstdFrame(allocator: std.mem.Allocator, payload: []const u8) std.mem.Allocator.Error![]u8 {
     std.debug.assert(payload.len <= 128 * 1024);
     const frame = try allocator.alloc(u8, 12 + payload.len);
     @memcpy(frame[0..4], "\x28\xb5\x2f\xfd");

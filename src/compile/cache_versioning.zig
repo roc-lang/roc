@@ -116,7 +116,13 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 68 records unchanged imported-file ranges in stored images.
 /// Version 69 stores a recursive tag union's payload that is a record or
 /// tuple through nominal wrappers inline, with its own recursive slots boxed.
-const checked_envelope_version: u32 = 69;
+/// Version 71 stores a separate base lookup per pattern root and preserves
+/// the payload scheme of a destructuring alias across field-kind judgment.
+/// Version 72 marks the own root of a top-level binding that always crashes as
+/// `valueless`, and resolves its body against no evidence chain.
+/// Version 73 stores each capture of a stored function at the capture's own
+/// Monotype type, never at a row its program joined it to.
+const checked_envelope_version: u32 = 73;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
@@ -218,8 +224,8 @@ test "module_env_layout golden value" {
     // an *intentional* layout change, bump `Constants.CACHE_VERSION` and replace the
     // golden bytes below with the ones this assertion prints.
     const golden: [32]u8 = .{
-        0x7D, 0x74, 0x88, 0x0E, 0xEA, 0x5F, 0x31, 0x45, 0xEB, 0x13, 0x28, 0xAF, 0x84, 0xC9, 0x05, 0x69,
-        0x3A, 0x93, 0x1C, 0x46, 0xAD, 0xE5, 0x90, 0x2E, 0x9F, 0xB2, 0xC4, 0xA2, 0xE1, 0x19, 0x59, 0x90,
+        0xEE, 0xF1, 0x1A, 0xF4, 0x94, 0xC6, 0xAF, 0x84, 0x6D, 0xEB, 0x4C, 0xD5, 0x53, 0xE3, 0xC6, 0xE4,
+        0xB3, 0x25, 0x9A, 0x35, 0x52, 0x8E, 0x5C, 0xBA, 0xFB, 0x13, 0xDF, 0x19, 0xA4, 0x6A, 0x2E, 0x38,
     };
     try std.testing.expectEqualSlices(u8, &golden, &module_env_layout);
 }

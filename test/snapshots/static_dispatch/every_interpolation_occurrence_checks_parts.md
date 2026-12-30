@@ -29,13 +29,23 @@ TYPE MISMATCH - every_interpolation_occurrence_checks_parts.md:9:21:9:35
 		(document
 			(source-region (file "every_interpolation_occurrence_checks_parts.md") (start 9 21) (end 9 35) (annotation error) (line-text "main = build(1.U64, \"not a number\")"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "U64")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -168,7 +178,7 @@ main = build(1.U64, "not a number")
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "good"))))
-						(e-interpolation (constraint-fn-var 304) (dispatcher-var 40)
+						(e-interpolation (constraint-fn-var 278) (dispatcher-var 40)
 							(first
 								(e-literal (string "")))
 							(parts
@@ -180,7 +190,7 @@ main = build(1.U64, "not a number")
 							(p-assign (ident "#interp_1"))
 							(e-lookup-local
 								(p-assign (ident "bad"))))
-						(e-interpolation (constraint-fn-var 329) (dispatcher-var 48)
+						(e-interpolation (constraint-fn-var 299) (dispatcher-var 48)
 							(first
 								(e-literal (string "")))
 							(parts
@@ -189,7 +199,7 @@ main = build(1.U64, "not a number")
 								(e-literal (string "")))))))))
 	(d-let
 		(p-assign (ident "main"))
-		(e-call (constraint-fn-var 352)
+		(e-call (constraint-fn-var 320)
 			(e-lookup-local
 				(p-assign (ident "build")))
 			(e-typed-int (value "1") (type "U64"))

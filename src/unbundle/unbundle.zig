@@ -9,14 +9,13 @@ const Allocator = std.mem.Allocator;
 const private_dir_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 const private_file_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
 const base58 = @import("base58");
-const zstd = std.compress.zstd;
+const Decompressor = @import("zstd.zig").Decompressor;
 const format = @import("format.zig");
+const tar = @import("tar.zig");
 
 // Constants
 const TAR_EXTENSION = format.TAR_EXTENSION;
 const STREAM_BUFFER_SIZE = format.STREAM_BUFFER_SIZE;
-// Buffer size for stdlib zstd decompressor: window_len + block_size_max for tar extraction
-const DECOMPRESS_BUFFER_SIZE: usize = zstd.default_window_len + zstd.block_size_max;
 // Max path bytes - use 4096 on WASM/freestanding, std.Io.Dir.max_path_bytes elsewhere
 const MAX_PATH_BYTES: usize = if (builtin.os.tag == .freestanding) 4096 else std.Io.Dir.max_path_bytes;
 
@@ -379,6 +378,23 @@ pub fn pathHasUnbundleErr(path: []const u8) ?PathValidationError {
     return .{ .path = path, .reason = reason };
 }
 
+/// Whether `name` is a single file name, with no directory part, that the
+/// archive path rules accept, so that every supported OS can create it as a
+/// file inside a given directory.
+pub fn isPortableFileName(name: []const u8) bool {
+    if (std.mem.findAny(u8, name, "/\\") != null) return false;
+    return pathInvalidReason(name) == null;
+}
+
+test "isPortableFileName accepts only single portable file names" {
+    for ([_][]const u8{ "roc_platform_abi.h", ".gitignore", "a b.txt" }) |name| {
+        try std.testing.expect(isPortableFileName(name));
+    }
+    for ([_][]const u8{ "", ".", "..", "../x", "a/b", "a\\b", "/x", "C:x", "CON", "nul.txt", "x.", "x ", "a\x00b" }) |name| {
+        try std.testing.expect(!isPortableFileName(name));
+    }
+}
+
 fn pathInvalidReason(path: []const u8) ?PathValidationReason {
     if (path.len == 0) return .empty_path;
     if (path.len > format.TAR_PATH_MAX_LENGTH) return .path_too_long;
@@ -418,7 +434,8 @@ fn pathInvalidReason(path: []const u8) ?PathValidationReason {
     return null;
 }
 
-fn linkTargetUnbundleErr(target: []const u8) ?PathValidationReason {
+/// Validates a symlink target path, returning the reason it is rejected if unsafe to unbundle.
+pub fn linkTargetUnbundleErr(target: []const u8) ?PathValidationReason {
     if (target.len > 0 and (target[0] == '/' or (builtin.os.tag == .windows and target[0] == '\\'))) {
         return .absolute_path;
     }
@@ -555,7 +572,6 @@ const CountingLimitReader = struct {
 };
 
 /// A reader that decompresses zstd data and verifies hash incrementally
-/// Uses Zig's stdlib zstd for WASM compatibility
 /// Note: Must be heap-allocated to avoid self-referential pointer invalidation
 const DecompressingHashReader = struct {
     allocator: std.mem.Allocator,
@@ -563,10 +579,9 @@ const DecompressingHashReader = struct {
     expected_hash: [32]u8,
     hash_verified: bool,
     hashing_reader: HashingReader,
-    decompressor: zstd.Decompress,
+    decompressor: Decompressor,
     counting_reader: CountingLimitReader,
     hashing_buffer: []u8,
-    decompressor_buffer: []u8,
     counting_buffer: []u8,
 
     const Self = @This();
@@ -587,10 +602,6 @@ const DecompressingHashReader = struct {
         const hashing_buffer = try allocator.alloc(u8, STREAM_BUFFER_SIZE);
         errdefer allocator.free(hashing_buffer);
 
-        // Allocate buffer for decompressor (needs window_len + block_size_max for tar)
-        const decompressor_buffer = try allocator.alloc(u8, DECOMPRESS_BUFFER_SIZE);
-        errdefer allocator.free(decompressor_buffer);
-
         // Allocate buffer for the counting reader
         const counting_buffer = try allocator.alloc(u8, STREAM_BUFFER_SIZE);
         errdefer allocator.free(counting_buffer);
@@ -604,7 +615,6 @@ const DecompressingHashReader = struct {
             .decompressor = undefined,
             .counting_reader = undefined,
             .hashing_buffer = hashing_buffer,
-            .decompressor_buffer = decompressor_buffer,
             .counting_buffer = counting_buffer,
         };
 
@@ -613,15 +623,11 @@ const DecompressingHashReader = struct {
         self.hashing_reader = HashingReader.init(input_reader, &self.hasher, hashing_buffer);
 
         // Create decompressor reading from hashing reader
-        self.decompressor = zstd.Decompress.init(
-            &self.hashing_reader.interface,
-            decompressor_buffer,
-            .{},
-        );
+        try self.decompressor.init(allocator, &self.hashing_reader.interface);
 
         // Count every decompressed byte the consumer reads
         self.counting_reader = CountingLimitReader.init(
-            &self.decompressor.reader,
+            self.decompressor.reader(),
             max_expanded_bytes,
             counting_buffer,
         );
@@ -630,8 +636,8 @@ const DecompressingHashReader = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.decompressor.deinit(self.allocator);
         self.allocator.free(self.hashing_buffer);
-        self.allocator.free(self.decompressor_buffer);
         self.allocator.free(self.counting_buffer);
         self.allocator.destroy(self);
     }
@@ -646,13 +652,16 @@ const DecompressingHashReader = struct {
         return self.counting_reader.total_bytes;
     }
 
-    /// Whether the expanded-size limit was exceeded during reading.
-    pub fn limitExceeded(self: *const Self) bool {
-        return self.counting_reader.limit_exceeded;
+    const Failure = error{ ExpandedSizeLimitExceeded, OutOfMemory };
+
+    /// Why reading failed, when it was not the archive's own bytes.
+    pub fn checkFailure(self: *const Self) Failure!void {
+        if (self.counting_reader.limit_exceeded) return error.ExpandedSizeLimitExceeded;
+        if (self.decompressor.outOfMemory()) return error.OutOfMemory;
     }
 
     /// Verify that the hash matches. This should be called after reading is complete.
-    pub fn verifyComplete(self: *Self) error{ HashMismatch, ExpandedSizeLimitExceeded }!void {
+    pub fn verifyComplete(self: *Self) (error{HashMismatch} || Failure)!void {
         // Drain remaining compressed data through the hashing reader
         // This ensures all compressed bytes are hashed even if tar didn't need them
         while (true) {
@@ -665,9 +674,7 @@ const DecompressingHashReader = struct {
             if (bytes_read == 0) break;
         }
 
-        if (self.limitExceeded()) {
-            return error.ExpandedSizeLimitExceeded;
-        }
+        try self.checkFailure();
 
         if (!self.hash_verified) {
             var actual_hash: [32]u8 = undefined;
@@ -713,35 +720,14 @@ pub fn unbundleStream(
 
     var file_name_buffer: [MAX_PATH_BYTES]u8 = undefined;
     var link_name_buffer: [MAX_PATH_BYTES]u8 = undefined;
-    var tar_iterator = std.tar.Iterator.init(decompress_reader.reader(), .{
-        .file_name_buffer = &file_name_buffer,
-        .link_name_buffer = &link_name_buffer,
-    });
+    var tar_reader = tar.Reader.init(decompress_reader.reader(), &file_name_buffer, &link_name_buffer);
 
     var data_extracted = false;
 
     while (true) {
-        const maybe_entry = tar_iterator.next() catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.InvalidCharacter,
-            error.OutOfMemory,
-            error.Overflow,
-            error.PaxInvalidAttributeEnd,
-            error.PaxNullInKeyword,
-            error.PaxNullInValue,
-            error.PaxSizeAttrOverflow,
-            error.ReadFailed,
-            error.StreamTooLong,
-            error.TarHeader,
-            error.TarHeaderChksum,
-            error.TarHeadersTooBig,
-            error.TarInsufficientBuffer,
-            error.TarNumericValueNegative,
-            error.TarNumericValueTooBig,
-            error.TarUnsupportedHeader,
-            error.UnexpectedEndOfStream,
-            => {
-                if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
+        const maybe_entry = tar_reader.next() catch |err| switch (err) {
+            error.InvalidTarHeader, error.ReadFailed => {
+                try decompress_reader.checkFailure();
                 return error.InvalidTarHeader;
             },
         };
@@ -767,8 +753,8 @@ pub fn unbundleStream(
                 // below and propagates OOM.
                 errdefer extract_writer.finishFile() catch {};
 
-                tar_iterator.streamRemaining(entry, file_writer) catch |err| {
-                    if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
+                tar_reader.streamContent(entry, file_writer) catch |err| {
+                    try decompress_reader.checkFailure();
                     return err;
                 };
                 try file_writer.flush();
@@ -798,6 +784,7 @@ pub fn unbundleStream(
     decompress_reader.verifyComplete() catch |err| switch (err) {
         error.HashMismatch => return error.HashMismatch,
         error.ExpandedSizeLimitExceeded => return error.ExpandedSizeLimitExceeded,
+        error.OutOfMemory => return error.OutOfMemory,
     };
 
     if (!data_extracted) {
@@ -830,6 +817,7 @@ pub fn unbundle(
     io: std.Io,
     filename: []const u8,
     error_context: ?*ErrorContext,
+    options: StreamOptions,
 ) UnbundleError!void {
     if (!std.mem.endsWith(u8, filename, TAR_EXTENSION)) {
         return error.InvalidFilename;
@@ -841,5 +829,5 @@ pub fn unbundle(
 
     var dir_writer = DirExtractWriter.init(extract_dir, io, allocator);
     defer dir_writer.deinit();
-    _ = try unbundleStream(allocator, input_reader, dir_writer.extractWriter(), &expected_hash, error_context, .{});
+    _ = try unbundleStream(allocator, input_reader, dir_writer.extractWriter(), &expected_hash, error_context, options);
 }

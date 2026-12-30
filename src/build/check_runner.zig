@@ -1,6 +1,7 @@
 //! Host-side checks invoked as ordinary cached build Run steps.
 const std = @import("std");
 const builtin = @import("builtin");
+const class_comparisons = @import("class_comparisons.zig");
 const unreachable_rationale = @import("unreachable_rationale.zig");
 const vendored_zig_marker = "Adapted from the Zig compiler";
 
@@ -189,6 +190,36 @@ const CheckTypeCheckerPatternsStep = struct {
                 .{violations.items.len},
             );
         }
+
+        for ([_][]const u8{ "src/check", "src/types" }) |dir_path| {
+            try scanZigTree(ctx, dir_path, .{ .skip_tests = true, .skip_comments = true }, &violations, class_comparisons.violations);
+        }
+        if (violations.items.len > 0) {
+            printViolationReport(
+                "DIRECT TYPE CLASS COMPARISON DETECTED",
+                \\Code in src/check/ and src/types/ must not compare type classes with == or !=.
+                \\
+                \\WHY THIS RULE EXISTS:
+                \\  Two variables being in one type class answers one question only: whether
+                \\  unification made them one type. Equal types can be separate classes, and
+                \\  unrelated uses of a frozen type are one class (design.md "Class Comparisons").
+                \\  A direct comparison does not say which question it means to ask.
+                \\
+                \\WHAT TO DO INSTEAD:
+                \\  - One relation (two requirements' callables): Store.sameCallable, callableHasRoot
+                \\  - One undecided variable: Store.sameVariable, variableHasRoot
+                \\  - One use, not merely one type: types.sameOccurrence, on unresolved variables
+                \\  - Already one type, so there is nothing to relate or walk again: Store.sameClass,
+                \\    classHasRoot, isClassRoot, ResolvedVarDesc.sameClassAs, isRootedAt
+                \\  - Equal types: compare their structure, never their classes
+                \\
+                \\VIOLATIONS FOUND:
+                \\
+            ,
+                violations.items,
+            );
+            return fail("Found {d} direct type class comparisons in src/check/ or src/types/. See above for what to use instead.", .{violations.items.len});
+        }
     }
 
     const ExcludedRange = struct { file: []const u8, start: usize, end: usize };
@@ -227,6 +258,9 @@ const CheckTypeCheckerPatternsStep = struct {
         // printing two visually identical types. This is presentation logic,
         // not a type-checking or identifier comparison.
         .{ .file = "report.zig", .start = 615, .end = 615 },
+        // frozen_graph.zig merges allocations of a stored image whose bytes
+        // are equal. The bytes are a value's binary contents, not text.
+        .{ .file = "frozen_graph.zig", .start = 690, .end = 694 },
     };
 
     fn isInExcludedRange(file_path: []const u8, line_number: usize) bool {

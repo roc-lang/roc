@@ -157,14 +157,17 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// allocate stack space BEFORE saving callee-saved registers to [RBP-offset],
         /// otherwise those stores would be writing below RSP which is unsafe.
         pub fn emitPrologueWithAlloc(self: *Self, stack_size: u32) Allocator.Error!void {
-            try self.emitPrologueWithAllocAndStackProbe(stack_size, false);
+            try self.emitPrologueWithAllocAndStackProbe(stack_size, false, null);
         }
 
-        pub fn emitPrologueWithAllocAndStackProbe(self: *Self, stack_size: u32, stack_probe_required: bool) Allocator.Error!void {
+        /// The prologue of a frame with `stack_size` bytes of locals,
+        /// recording its frame states in `marks` when given.
+        pub fn emitPrologueWithAllocAndStackProbe(self: *Self, stack_size: u32, stack_probe_required: bool, marks: ?*FrameBuilderMod.FrameMarks) Allocator.Error!void {
             var builder = DeferredFrameBuilder.init();
             builder.setCalleeSavedMask(self.callee_saved_used);
             builder.setStackSize(stack_size);
             builder.setStackProbeRequired(stack_probe_required);
+            if (marks) |list| builder.setMarks(list, self.allocator);
             _ = try builder.emitPrologue(&self.emit);
         }
 

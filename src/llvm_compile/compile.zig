@@ -297,8 +297,8 @@ fn canUseCoreBuiltins(app_decls: *const std.StringHashMap(void)) bool {
 fn selectBuiltinBitcode(ptr_width: u8, app_decls: *const std.StringHashMap(void)) []const u8 {
     const use_core = canUseCoreBuiltins(app_decls);
     return switch (ptr_width) {
-        32 => if (use_core) llvm_embedded.builtins32_core_bc else llvm_embedded.builtins32_bc,
-        64 => if (use_core) llvm_embedded.builtins64_core_bc else llvm_embedded.builtins64_bc,
+        32 => if (comptime llvm_embedded.has_32bit) (if (use_core) llvm_embedded.builtins32_core_bc else llvm_embedded.builtins32_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
+        64 => if (comptime llvm_embedded.has_64bit) (if (use_core) llvm_embedded.builtins64_core_bc else llvm_embedded.builtins64_bc) else unreachable, // host-only build rejects non-host targets before LLVM codegen
         else => "",
     };
 }
@@ -308,11 +308,11 @@ fn selectBuiltinBitcode(ptr_width: u8, app_decls: *const std.StringHashMap(void)
 /// 32-bit target has SHA-256 instructions Roc uses.
 fn selectSha256RoundsBitcode(ptr_width: u8, rounds: builtins.sha256.Rounds) ?[]const u8 {
     return switch (ptr_width) {
-        64 => switch (rounds) {
+        64 => if (comptime llvm_embedded.has_64bit) switch (rounds) {
             .portable => llvm_embedded.sha256_portable_bc,
-            .x86_sha => llvm_embedded.sha256_x86_sha_bc,
-            .aarch64_sha2 => llvm_embedded.sha256_aarch64_sha2_bc,
-        },
+            .x86_sha => if (comptime llvm_embedded.has_x86) llvm_embedded.sha256_x86_sha_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            .aarch64_sha2 => if (comptime llvm_embedded.has_aarch64) llvm_embedded.sha256_aarch64_sha2_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
+        } else unreachable, // host-only build rejects non-host targets before LLVM codegen
         else => null,
     };
 }
@@ -321,17 +321,17 @@ fn selectSha256RoundsBitcode(ptr_width: u8, rounds: builtins.sha256.Rounds) ?[]c
 /// at `ptr_width`.
 fn selectUtf8KernelBitcode(ptr_width: u8, kernel: builtins.utf8.Kernel) ?[]const u8 {
     return switch (ptr_width) {
-        64 => switch (kernel) {
+        64 => if (comptime llvm_embedded.has_64bit) switch (kernel) {
             .dfa => llvm_embedded.utf8_dfa_bc,
-            .x86_ssse3 => llvm_embedded.utf8_x86_ssse3_bc,
-            .aarch64_neon => llvm_embedded.utf8_aarch64_neon_bc,
+            .x86_ssse3 => if (comptime llvm_embedded.has_x86) llvm_embedded.utf8_x86_ssse3_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            .aarch64_neon => if (comptime llvm_embedded.has_aarch64) llvm_embedded.utf8_aarch64_neon_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
             .wasm_simd128 => unreachable, // no 64-bit target has the wasm instruction set
-        },
-        32 => switch (kernel) {
+        } else unreachable, // host-only build rejects non-host targets before LLVM codegen
+        32 => if (comptime llvm_embedded.has_32bit) switch (kernel) {
             .dfa => llvm_embedded.utf8_dfa32_bc,
-            .wasm_simd128 => llvm_embedded.utf8_wasm_simd128_bc,
+            .wasm_simd128 => if (comptime llvm_embedded.has_wasm) llvm_embedded.utf8_wasm_simd128_bc else unreachable, // host-only build rejects non-host targets before LLVM codegen
             .x86_ssse3, .aarch64_neon => unreachable, // no 32-bit target has these instruction sets
-        },
+        } else unreachable, // host-only build rejects non-host targets before LLVM codegen
         else => null,
     };
 }

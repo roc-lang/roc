@@ -45,6 +45,10 @@ const MachO = struct {
     const S_ATTR_DEBUG = 0x02000000;
     const S_ATTR_SOME_INSTRUCTIONS = 0x00000400;
     const S_ZEROFILL = 0x1;
+    const S_COALESCED = 0xb;
+    const S_ATTR_NO_TOC = 0x40000000;
+    const S_ATTR_STRIP_STATIC_SYMS = 0x20000000;
+    const S_ATTR_LIVE_SUPPORT = 0x08000000;
 
     // Symbol types
     const N_EXT = 0x01;
@@ -214,9 +218,9 @@ pub const Architecture = enum {
 };
 
 /// Symbol definition
-/// Ordinal of the `__bss` section: it follows the five sections every object
+/// Ordinal of the `__bss` section: it follows the six sections every object
 /// declares, so a zero-fill symbol's `n_sect` is stable.
-pub const zero_fill_section_number: u8 = 6;
+pub const zero_fill_section_number: u8 = 7;
 
 /// A symbol the object defines in one of its sections, or references
 /// undefined (section 0).
@@ -249,6 +253,10 @@ pub const MachOWriter = struct {
 
     /// DWARF debug sections plus their explicit cross-section relocations.
     debug: object.DebugSections = .{},
+    /// The text's call frame information. Its address fields need no
+    /// relocation: each holds the distance to its code in the object's one
+    /// address space, which linkers read as a reference to that code.
+    eh_frame: object.EhFrame = .{},
 
     // String table
     strtab: std.ArrayList(u8),
@@ -436,16 +444,37 @@ pub const MachOWriter = struct {
         return std.mem.alignForward(u64, text_len, section_alignment);
     }
 
-    fn zeroFillAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize) u64 {
+    /// `__eh_frame` follows the debug sections, 8-byte aligned.
+    fn ehFrameAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize) u64 {
         const debug_end = rodataAddr(text_len) + rodata_len + debug_line_len + debug_abbrev_len + debug_info_len;
-        return std.mem.alignForward(u64, debug_end, section_alignment);
+        return std.mem.alignForward(u64, debug_end, eh_frame_alignment);
+    }
+
+    fn zeroFillAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize, eh_frame_len: usize) u64 {
+        const eh_frame_end = ehFrameAddr(text_len, rodata_len, debug_line_len, debug_abbrev_len, debug_info_len) + eh_frame_len;
+        return std.mem.alignForward(u64, eh_frame_end, section_alignment);
+    }
+
+    const eh_frame_align_log2: u32 = 3;
+    const eh_frame_alignment: u32 = 1 << eh_frame_align_log2;
+
+    /// The `__eh_frame` contents `write` stores: each FDE's address field
+    /// holds the distance from the field to its code.
+    fn implicitEhFrame(self: *const Self, arena: Allocator, eh_frame_addr: u64) Allocator.Error![]u8 {
+        std.debug.assert(self.eh_frame.sites.len == 0 or self.eh_frame.addresses == .pcrel_absptr); // a Mach-O object's FDEs hold 8-byte addresses for ld64.lld
+        const bytes = try arena.dupe(u8, self.eh_frame.bytes);
+        for (self.eh_frame.sites) |site| {
+            const field_addr: i64 = @intCast(eh_frame_addr + site.field_offset);
+            std.mem.writeInt(i64, bytes[site.field_offset..][0..8], @as(i64, site.text_offset) - field_addr, .little);
+        }
+        return bytes;
     }
 
     /// Write the Mach-O object file
     pub fn write(self: *Self, output: *std.ArrayList(u8)) Allocator.Error!void {
         // Calculate sizes
         const header_size: u32 = @sizeOf(MachHeader64);
-        const section_count: u32 = 6;
+        const section_count: u32 = 7;
         const segment_cmd_size: u32 = @sizeOf(SegmentCommand64) + section_count * @sizeOf(Section64);
         const symtab_cmd_size: u32 = @sizeOf(SymtabCommand);
         const dysymtab_cmd_size: u32 = @sizeOf(DysymtabCommand);
@@ -472,7 +501,11 @@ pub const MachOWriter = struct {
         const debug_abbrev_size: u32 = @intCast(self.debug.abbrev.len);
         const debug_info_offset: u32 = debug_abbrev_offset + debug_abbrev_size;
         const debug_info_size: u32 = @intCast(self.debug.info.len);
-        const segment_file_end: u32 = debug_info_offset + debug_info_size;
+        const eh_frame_addr: u64 = ehFrameAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len);
+        const eh_frame_offset: u32 = text_offset + @as(u32, @intCast(eh_frame_addr));
+        const eh_frame_pad: u32 = eh_frame_offset - (debug_info_offset + debug_info_size);
+        const eh_frame_size: u32 = @intCast(self.eh_frame.bytes.len);
+        const segment_file_end: u32 = eh_frame_offset + eh_frame_size;
         // Segment-backed sections are contiguous. Relocation tables follow
         // the segment (8-byte aligned for `RelocationInfo` and `Nlist64`) and
         // do not inflate its file extent beyond virtual size.
@@ -547,7 +580,7 @@ pub const MachOWriter = struct {
         output.appendSliceAssumeCapacity(std.mem.asBytes(&header));
 
         const debug_addr_base: u64 = @as(u64, rodata_addr) + rodata_size;
-        const zero_fill_addr: u64 = zeroFillAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len);
+        const zero_fill_addr: u64 = zeroFillAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len, self.eh_frame.bytes.len);
 
         // Write segment command
         const segment_cmd = SegmentCommand64{
@@ -555,7 +588,7 @@ pub const MachOWriter = struct {
             .cmdsize = segment_cmd_size,
             .vmsize = zero_fill_addr + self.zero_fill_size,
             .fileoff = text_offset,
-            // The segment's file extent covers the five byte-backed sections,
+            // The segment's file extent covers the six byte-backed sections,
             // including DWARF; `__bss` adds only to its virtual size.
             .filesize = segment_file_end - text_offset,
             .maxprot = 7, // rwx
@@ -626,6 +659,17 @@ pub const MachOWriter = struct {
         };
         output.appendSliceAssumeCapacity(std.mem.asBytes(&debug_info_section));
 
+        const eh_frame_section = Section64{
+            .sectname = comptime name16("__eh_frame"),
+            .segname = comptime name16("__TEXT"),
+            .addr = eh_frame_addr,
+            .size = eh_frame_size,
+            .offset = eh_frame_offset,
+            .@"align" = eh_frame_align_log2,
+            .flags = MachO.S_COALESCED | MachO.S_ATTR_NO_TOC | MachO.S_ATTR_STRIP_STATIC_SYMS | MachO.S_ATTR_LIVE_SUPPORT,
+        };
+        output.appendSliceAssumeCapacity(std.mem.asBytes(&eh_frame_section));
+
         // `__bss` is last in the segment, as zero-fill sections must be, and
         // has no file offset: the loader maps zero pages for its extent.
         const bss_section = Section64{
@@ -643,10 +687,10 @@ pub const MachOWriter = struct {
         // must obey its declared alignment, file-backed sections must stay
         // contiguous with `segment_cmd`, and relocation/symbol tables must be
         // naturally aligned.
-        for ([_]Section64{ text_section, rodata_section, debug_line_section, debug_abbrev_section, debug_info_section, bss_section }) |sec| {
+        for ([_]Section64{ text_section, rodata_section, debug_line_section, debug_abbrev_section, debug_info_section, eh_frame_section, bss_section }) |sec| {
             const sec_align: u64 = @as(u64, 1) << @intCast(sec.@"align");
             std.debug.assert(sec.addr % sec_align == 0);
-            if (sec.flags & MachO.S_ZEROFILL == 0) {
+            if (sec.flags & 0xff != MachO.S_ZEROFILL) {
                 std.debug.assert(sec.offset % @as(u32, @intCast(sec_align)) == 0);
                 std.debug.assert(@as(u64, sec.offset - segment_cmd.fileoff) == sec.addr);
             }
@@ -710,6 +754,12 @@ pub const MachOWriter = struct {
         output.appendSliceAssumeCapacity(self.debug.info);
         applyDebugRelocations(output.items[debug_line_offset..][0..debug_line_size], self.debug.line_relocs);
         applyDebugRelocations(output.items[debug_info_offset..][0..debug_info_size], self.debug.info_relocs);
+        output.appendNTimesAssumeCapacity(0, eh_frame_pad);
+        {
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            output.appendSliceAssumeCapacity(try self.implicitEhFrame(arena_state.allocator(), eh_frame_addr));
+        }
 
         // Pad relocation tables to 8-byte alignment
         output.appendSliceAssumeCapacity(zero_pad[0..reloc_pad]);
@@ -810,26 +860,29 @@ pub const MachOWriter = struct {
                 return if (keep) class else .skip;
             }
         }.of;
-        const sections = try arena.alloc(UnitImage.Section, 6);
+        const sections = try arena.alloc(UnitImage.Section, 7);
         sections[0] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
         sections[1] = .{ .class = .data, .bytes = rodata, .size = rodata.len, .addralign = 16 };
         sections[2] = .{ .class = debug_class(keep_debug, .debug_line), .bytes = debug_line, .size = debug_line.len, .addralign = 1 };
         sections[3] = .{ .class = debug_class(keep_debug, .debug_abbrev), .bytes = self.debug.abbrev, .size = self.debug.abbrev.len, .addralign = 1 };
         sections[4] = .{ .class = debug_class(keep_debug, .debug_info), .bytes = debug_info, .size = debug_info.len, .addralign = 1 };
-        sections[5] = .{ .class = .bss, .bytes = &.{}, .size = self.zero_fill_size, .addralign = 16 };
+        sections[5] = .{ .class = .eh_frame, .bytes = self.eh_frame.bytes, .size = self.eh_frame.bytes.len, .addralign = eh_frame_alignment };
+        sections[6] = .{ .class = .bss, .bytes = &.{}, .size = self.zero_fill_size, .addralign = 16 };
         // Section start addresses in the object's one address space, which
         // a local relocation's field holds an address in.
         const rodata_addr = rodataAddr(self.text.len);
         const debug_addr_base: u64 = rodata_addr + self.rodata.len;
-        const zero_fill_addr = zeroFillAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len);
+        const zero_fill_addr = zeroFillAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len, self.eh_frame.bytes.len);
         const section_addrs = [_]u64{
             0,
             rodata_addr,
             debug_addr_base,
             debug_addr_base + self.debug.line.len,
             debug_addr_base + self.debug.line.len + self.debug.abbrev.len,
+            ehFrameAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len),
             zero_fill_addr,
         };
+        for (sections, section_addrs) |*section, addr| section.addr = addr;
 
         // The symbols in symbol-table order (locals, external definitions,
         // undefined), then one section symbol per section.
@@ -938,6 +991,10 @@ pub const MachOWriter = struct {
         // The references between debug sections, which the encoded object
         // leaves unrelocated, as `UnitImage` derives them from its bytes.
         try UnitImage.addMachODebugOffsetRelocs(arena, sections, @intCast(num_syms), &relocs);
+        // The call frame information, which the dev backend encodes in the
+        // form unit images hold; its addresses name the text section.
+        std.debug.assert(self.eh_frame.sites.len == 0 or self.eh_frame.addresses == .pcrel_sdata4); // a unit image's object is encoded in the form unit images hold
+        try UnitImage.addNormalizedEhFrame(arena, sections, 5, @intCast(num_syms), self.eh_frame.sites, &relocs);
         return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = 0, .static_data_section = 1, .x86_64 = x86_64 };
     }
 
@@ -1198,7 +1255,7 @@ test "macho segment file extent contains every declared section" {
         const section = std.mem.bytesToValue(Section64, output.items[offset..][0..@sizeOf(Section64)]);
         try std.testing.expect(section.addr + section.size <= segment.vmaddr + segment.vmsize);
         // A zero-fill section has a virtual extent and no file extent.
-        if (section.flags & MachO.S_ZEROFILL != 0) {
+        if (section.flags & 0xff == MachO.S_ZEROFILL) {
             try std.testing.expectEqual(@as(u32, 0), section.offset);
             continue;
         }
@@ -1252,7 +1309,7 @@ test "macho sections and relocation tables honor declared alignment when text si
         const section = std.mem.bytesToValue(Section64, output.items[off..][0..@sizeOf(Section64)]);
         const sec_align: u64 = @as(u64, 1) << @intCast(section.@"align");
         try std.testing.expectEqual(@as(u64, 0), section.addr % sec_align);
-        if (section.flags & MachO.S_ZEROFILL == 0) {
+        if (section.flags & 0xff != MachO.S_ZEROFILL) {
             try std.testing.expectEqual(@as(u32, 0), section.offset % @as(u32, @intCast(sec_align)));
             try std.testing.expectEqual(section.addr, @as(u64, section.offset - segment.fileoff));
         }

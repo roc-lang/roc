@@ -329,8 +329,122 @@ Builtin :: [].{
 			invalid_json : {} -> [InvalidJson(Str)]
 			invalid_json = |{}| InvalidJson("Invalid JSON")
 
-			parse_json_bool : Str -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_bool = |raw| {
+			## The error for a value of the wrong kind at the start of raw, such as
+			## an object where a list was expected. Only the error path calls this.
+			## A malformed value at raw gets its syntax error instead, so a message
+			## never names the kind of a value that is not well-formed JSON.
+			wrong_kind : JsonEncoding, Str, Str -> [InvalidJson(Str)]
+			wrong_kind = |encoding, expected, raw|
+				match Json.json_value_kind(encoding, raw) {
+					Ok(found) => InvalidJson("Expected ${expected}, but found ${Json.json_kind_description(found)}")
+					Err(err) => err
+				}
+
+			## Like wrong_kind, for a numeric type. A well-formed number that the
+			## type cannot hold (out of range, or fractional for an integer type)
+			## is named along with the type.
+			wrong_number : JsonEncoding, Str, Str -> [InvalidJson(Str)]
+			wrong_number = |encoding, type_name, raw|
+				match Json.json_value_kind(encoding, raw) {
+					Ok(Number(token)) => InvalidJson("Expected ${type_name}, but found the number ${token}")
+					Ok(found) => InvalidJson("Expected a number, but found ${Json.json_kind_description(found)}")
+					Err(err) => err
+				}
+
+			## The kind of the well-formed JSON value at the start of raw, or the
+			## syntax error that makes it malformed.
+			json_value_kind : JsonEncoding, Str -> Try([String, Number(Str), Boolean, Null, List, Object], [InvalidJson(Str)])
+			json_value_kind = |encoding, raw| {
+				trimmed = json_trim_start(raw)
+				_ = Json.skip_json_value(encoding, JsonState.Input(trimmed))?
+
+				if Str.starts_with(trimmed, "\"") {
+					Ok(String)
+				} else if Str.starts_with(trimmed, "{") {
+					Ok(Object)
+				} else if Str.starts_with(trimmed, "[") {
+					Ok(List)
+				} else {
+					# skip_json_value accepted a scalar, so splitting it succeeds
+					scalar_parts = Json.split_json_scalar_tail(trimmed)?
+					scalar = scalar_parts.value
+
+					if Str.is_eq(scalar, "null") {
+						Ok(Null)
+					} else if Str.is_eq(scalar, "true") or Str.is_eq(scalar, "false") {
+						Ok(Boolean)
+					} else {
+						Ok(Number(scalar))
+					}
+				}
+			}
+
+			json_kind_description : [String, Number(Str), Boolean, Null, List, Object] -> Str
+			json_kind_description = |kind|
+				match kind {
+					String => "a string"
+					Number(_) => "a number"
+					Boolean => "a boolean"
+					Null => "null"
+					List => "a list"
+					Object => "an object"
+				}
+
+			## The error for a JSON array whose item count differs from a
+			## fixed arity. raw starts at the first item not read yet (or at the
+			## closing bracket), and read items have been read before it. Only the
+			## error path calls this; it counts the remaining items, so a
+			## malformed array gets its syntax error instead.
+			wrong_item_count : JsonEncoding, U64, U64, Str -> [InvalidJson(Str)]
+			wrong_item_count = |encoding, expected, read, raw| {
+				var $remaining = json_trim_start(raw)
+				var $count = read
+
+				if !Str.starts_with($remaining, "]") {
+					while True {
+						match Json.skip_json_value(encoding, JsonState.Input($remaining)) {
+							Ok(Input(after_item)) => {
+								$count = $count + 1
+								after_item_trimmed = json_trim_start(after_item)
+
+								if Str.starts_with(after_item_trimmed, "]") {
+									break
+								}
+
+								if !Str.starts_with(after_item_trimmed, ",") {
+									return Json.invalid_json({})
+								}
+
+								after_comma = json_trim_start(Str.drop_prefix(after_item_trimmed, ","))
+
+								if Str.starts_with(after_comma, "]") {
+									if JsonEncoding.allows_trailing_commas(encoding) {
+										break
+									} else {
+										return Json.invalid_json({})
+									}
+								}
+
+								$remaining = after_comma
+							}
+							Err(err) => return err
+						}
+					}
+				}
+
+				InvalidJson("Expected a list of ${Json.json_item_count(expected)}, but found a list of ${Json.json_item_count($count)}")
+			}
+
+			json_item_count : U64 -> Str
+			json_item_count = |count|
+				if count == 1 {
+					"1 item"
+				} else {
+					"${count.to_str()} items"
+				}
+
+			parse_json_bool : JsonEncoding, Str -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_bool = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
@@ -339,32 +453,32 @@ Builtin :: [].{
 				} else if Str.is_eq(parts.value, "false") {
 					Ok({ value: False, rest: JsonState.Input(json_trim_start(parts.after)) })
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "a boolean", trimmed))
 				}
 			}
 
-			parse_json_null : Str -> Try(JsonState, [InvalidJson(Str)])
-			parse_json_null = |raw| {
+			parse_json_null : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
+			parse_json_null = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
 				if Str.is_eq(parts.value, "null") {
 					Ok(JsonState.Input(json_trim_start(parts.after)))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "null", trimmed))
 				}
 			}
 
 			## A JSON array never declares its item count up front, so list
 			## parsing always runs in Uncounted mode.
-			parse_list_start_from_json : Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_list_start_from_json = |raw| {
+			parse_list_start_from_json : JsonEncoding, Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
+			parse_list_start_from_json = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 
 				if Str.starts_with(trimmed, "[") {
 					Ok(Uncounted(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "[")))))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "a list", trimmed))
 				}
 			}
 
@@ -405,12 +519,12 @@ Builtin :: [].{
 			## JSON writes tuples as arrays. Because the arity is known, a
 			## mismatch is detected here rather than by the driver, so the error
 			## can point at the item position that actually disagreed.
-			parse_tuple_start_from_json : Str, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_start_from_json = |raw, len| {
+			parse_tuple_start_from_json : JsonEncoding, Str, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tuple_start_from_json = |encoding, raw, len| {
 				trimmed = json_trim_start(raw)
 
 				if !Str.starts_with(trimmed, "[") {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_kind(encoding, "a list", trimmed))
 				}
 
 				after_open = json_trim_start(Str.drop_prefix(trimmed, "["))
@@ -419,20 +533,26 @@ Builtin :: [].{
 					if Str.starts_with(after_open, "]") {
 						Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_open, "]"))))
 					} else {
-						Err(Json.invalid_json({}))
+						Err(Json.wrong_item_count(encoding, 0, 0, after_open))
 					}
 				} else if Str.starts_with(after_open, "]") {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_item_count(encoding, len, 0, after_open))
 				} else {
 					Ok(JsonState.Input(after_open))
 				}
 			}
 
-			parse_tuple_next_from_json : Str -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_next_from_json = |raw| {
+			## index is the zero-based index of the item about to be read, so
+			## index items have been read before raw.
+			parse_tuple_next_from_json : JsonEncoding, Str, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
+			parse_tuple_next_from_json = |encoding, raw, index, len| {
 				trimmed = json_trim_start(raw)
 
 				if !Str.starts_with(trimmed, ",") {
+					if Str.starts_with(trimmed, "]") {
+						return Err(Json.wrong_item_count(encoding, len, index, trimmed))
+					}
+
 					return Err(Json.invalid_json({}))
 				}
 
@@ -451,12 +571,18 @@ Builtin :: [].{
 					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "]"))))
 				}
 
-				if Str.starts_with(trimmed, ",") and JsonEncoding.allows_trailing_commas(encoding) {
+				if Str.starts_with(trimmed, ",") {
 					after_comma = json_trim_start(Str.drop_prefix(trimmed, ","))
 
 					if Str.starts_with(after_comma, "]") {
-						return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
+						if JsonEncoding.allows_trailing_commas(encoding) {
+							return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
+						}
+
+						return Err(Json.invalid_json({}))
 					}
+
+					return Err(Json.wrong_item_count(encoding, len, len, after_comma))
 				}
 
 				Err(Json.invalid_json({}))
@@ -467,20 +593,20 @@ Builtin :: [].{
 			## JSON literal and must end at a JSON scalar delimiter or at the end of input.
 			## Every Roc-only continuation (`_`, radix prefixes, `+`, `inf`, int exponents)
 			## is therefore consumed into the token and rejected by `is_json_literal`.
-			parse_json_number_prefix : Str, (Str -> { err : U8, rest : Str, value : a }), (Str -> Bool) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_number_prefix = |raw, parse_prefix, is_json_literal| {
+			parse_json_number_prefix : JsonEncoding, Str, Str, (Str -> { err : U8, rest : Str, value : a }), (Str -> Bool) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_number_prefix = |encoding, type_name, raw, parse_prefix, is_json_literal| {
 				trimmed = json_trim_start(raw)
 				parsed = parse_prefix(trimmed)
 
 				if parsed.err != 0 {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 
 				rest_len = Str.count_utf8_bytes(parsed.rest)
 				ends_scalar = rest_len == 0 or is_json_scalar_delimiter(str_get_utf8_byte_unsafe(parsed.rest, 0))
 
 				if !ends_scalar {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 
 				token = match Str.drop_last_bytes(trimmed, rest_len) {
@@ -493,22 +619,22 @@ Builtin :: [].{
 				if is_json_literal(token) {
 					Ok({ value: parsed.value, rest: JsonState.Input(json_trim_start(parsed.rest)) })
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 			}
 
-			parse_json_number : Str, (Str -> Try(a, [BadNumStr])) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
-			parse_json_number = |raw, parse_num| {
+			parse_json_number : JsonEncoding, Str, Str, (Str -> Try(a, [BadNumStr])) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
+			parse_json_number = |encoding, type_name, raw, parse_num| {
 				trimmed = json_trim_start(raw)
 				parts = Json.split_json_scalar_tail(trimmed)?
 
 				if Json.is_json_number(parts.value) {
 					match parse_num(parts.value) {
 						Ok(value) => Ok({ value, rest: JsonState.Input(json_trim_start(parts.after)) })
-						Err(_) => Err(Json.invalid_json({}))
+						Err(_) => Err(Json.wrong_number(encoding, type_name, trimmed))
 					}
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_number(encoding, type_name, trimmed))
 				}
 			}
 
@@ -698,22 +824,17 @@ Builtin :: [].{
 					},
 				)
 
+			## This and the other functions that write into a container match on
+			## each result rather than use `?`. Optimized builds inline them at
+			## every field and item, which resolves the encoder each is passed,
+			## and a function with an early return is never inlined that way.
 			write_record_field : JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
 			write_record_field = |state, field, write_value| {
-				with_comma = if state.needs_comma {
-					u8_append(state.output, 44)
-				} else {
-					state.output
+				output = Json.append_json_string(state.output, state.needs_comma, field, True)
+				match write_value(JsonEncodeState.{ output }) {
+					Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+					Err(err) => Err(err)
 				}
-				output = u8_append(Json.append_json_quoted_string(with_comma, field), 58)
-
-				encoded = write_value(JsonEncodeState.{ output })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
 			}
 
 			write_dict_entry : JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
@@ -724,14 +845,14 @@ Builtin :: [].{
 					state.output
 				}
 
-				keyed = write_key(JsonEncodeState.{ output: with_comma })?
-				encoded = write_value(JsonEncodeState.{ output: u8_append(keyed.output, 58) })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
+				match write_key(JsonEncodeState.{ output: with_comma }) {
+					Ok(keyed) =>
+						match write_value(JsonEncodeState.{ output: u8_append(keyed.output, 58) }) {
+							Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+							Err(err) => Err(err)
+						}
+					Err(err) => Err(err)
+				}
 			}
 
 			write_sequence_item : JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
@@ -742,13 +863,10 @@ Builtin :: [].{
 					state.output
 				}
 
-				encoded = write_value(JsonEncodeState.{ output })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
+				match write_value(JsonEncodeState.{ output }) {
+					Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+					Err(err) => Err(err)
+				}
 			}
 
 			append_json_string_bytes : List(U8), Str -> List(U8)
@@ -758,74 +876,78 @@ Builtin :: [].{
 				var $index = 0
 
 				while $index < len {
-					$out = u8_append($out, str_get_utf8_byte_unsafe(value, $index))
+					$out = u8_list_append_unsafe($out, str_get_utf8_byte_unsafe(value, $index))
 					$index = $index + 1
 				}
 
 				$out
 			}
 
-			append_json_quoted_string : List(U8), Str -> List(U8)
-			append_json_quoted_string = |out, value| {
+			## Append `value` as a quoted JSON string, after a comma when
+			## `after_comma` and with a colon behind it when `before_colon`.
+			##
+			## `$out` always has room for the rest of `value` with nothing
+			## escaped, the closing quote and the colon, so only an escape checks
+			## the capacity again.
+			append_json_string : List(U8), Bool, Str, Bool -> List(U8)
+			append_json_string = |out, after_comma, value, before_colon| {
 				len = Str.count_utf8_bytes(value)
-				var $out = u8_list_reserve_for_append(out, len + 2)
+				var $out = u8_list_reserve_for_append(out, len + 4)
 				var $index = 0
 
-				$out = u8_append($out, 34)
+				if after_comma {
+					$out = u8_list_append_unsafe($out, 44)
+				}
+
+				$out = u8_list_append_unsafe($out, 34)
 
 				while $index < len {
 					byte = str_get_utf8_byte_unsafe(value, $index)
-					$out = Json.append_json_string_byte($out, byte)
+
+					$out = if byte >= 32 and byte != 34 and byte != 92 {
+						u8_list_append_unsafe($out, byte)
+					} else {
+						# The longest escape is six bytes, in place of the one
+						# byte `len - $index` counts for it.
+						Json.append_json_escape(u8_list_reserve_for_append($out, len - $index + 7), byte)
+					}
+
 					$index = $index + 1
 				}
 
-				$out = u8_append($out, 34)
-				$out
+				$out = u8_list_append_unsafe($out, 34)
+
+				if before_colon {
+					u8_list_append_unsafe($out, 58)
+				} else {
+					$out
+				}
 			}
 
-			append_json_string_byte : List(U8), U8 -> List(U8)
-			append_json_string_byte = |bytes, byte|
-				if byte == 34 {
-					u8_append(u8_append(bytes, 92), 34)
-				} else if byte == 92 {
-					u8_append(u8_append(bytes, 92), 92)
+			## Append the escape for a byte JSON strings cannot hold as it is: a
+			## quote, a backslash or a control character. `out` must have room
+			## for six more bytes.
+			append_json_escape : List(U8), U8 -> List(U8)
+			append_json_escape = |out, byte| {
+				escaped = u8_list_append_unsafe(out, 92)
+
+				if byte == 34 or byte == 92 {
+					u8_list_append_unsafe(escaped, byte)
 				} else if byte == 8 {
-					u8_append(u8_append(bytes, 92), 98)
+					u8_list_append_unsafe(escaped, 98)
 				} else if byte == 9 {
-					u8_append(u8_append(bytes, 92), 116)
+					u8_list_append_unsafe(escaped, 116)
 				} else if byte == 10 {
-					u8_append(u8_append(bytes, 92), 110)
+					u8_list_append_unsafe(escaped, 110)
 				} else if byte == 12 {
-					u8_append(u8_append(bytes, 92), 102)
+					u8_list_append_unsafe(escaped, 102)
 				} else if byte == 13 {
-					u8_append(u8_append(bytes, 92), 114)
-				} else if byte < 32 {
-					Json.append_json_unicode_escape(bytes, byte)
+					u8_list_append_unsafe(escaped, 114)
 				} else {
-					u8_append(bytes, byte)
+					unicode = u8_list_append_unsafe(u8_list_append_unsafe(u8_list_append_unsafe(escaped, 117), 48), 48)
+					high = u8_list_append_unsafe(unicode, Json.hex_digit_byte(byte / 16))
+					u8_list_append_unsafe(high, Json.hex_digit_byte(byte % 16))
 				}
-
-			append_json_unicode_escape : List(U8), U8 -> List(U8)
-			append_json_unicode_escape = |bytes, byte| {
-				high = byte / 16
-				low = byte % 16
-
-				u8_append(
-					u8_append(
-						u8_append(
-							u8_append(
-								u8_append(
-									u8_append(bytes, 92),
-									117,
-								),
-								48,
-							),
-							48,
-						),
-						Json.hex_digit_byte(high),
-					),
-					Json.hex_digit_byte(low),
-				)
 			}
 
 			hex_digit_byte : U8 -> U8
@@ -836,14 +958,14 @@ Builtin :: [].{
 					value + 87
 				}
 
-			parse_record_start_from_json : Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_record_start_from_json = |raw| {
+			parse_record_start_from_json : JsonEncoding, Str -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
+			parse_record_start_from_json = |encoding, raw| {
 				trimmed = json_trim_start(raw)
 
 				if Str.starts_with(trimmed, "{") {
 					Ok(Uncounted(JsonState.Input(json_trim_start(Str.drop_prefix(trimmed, "{")))))
 				} else {
-					Err(Json.invalid_json({}))
+					Err(Json.wrong_kind(encoding, "an object", trimmed))
 				}
 			}
 
@@ -952,130 +1074,120 @@ Builtin :: [].{
 				}
 			}
 
+			## Skip one JSON value, checking its syntax without decoding it. Input decides
+			## how deeply a skipped value nests, so this is a loop rather than a recursion:
+			## each open container costs one bit, and only values nested more than 63
+			## levels deep allocate.
 			skip_json_value : JsonEncoding, JsonState -> Try(JsonState, [InvalidJson(Str)])
 			skip_json_value = |encoding, state|
 				match state {
 					Input(raw) => {
-						trimmed = json_trim_start(raw)
+						var $index = json_whitespace_end(raw, 0)
 
-						if Str.starts_with(trimmed, "\"") {
-							after_string = skip_json_string_tail(Str.drop_prefix(trimmed, "\""))?
-							Ok(JsonState.Input(json_trim_start(after_string)))
-						} else if Str.starts_with(trimmed, "{") {
-							Json.skip_json_object(encoding, trimmed)
-						} else if Str.starts_with(trimmed, "[") {
-							Json.skip_json_array(encoding, trimmed)
-						} else {
-							scalar_parts = Json.split_json_scalar_tail(trimmed)?
-							if Json.is_json_scalar(scalar_parts.value) {
-								Ok(JsonState.Input(json_trim_start(scalar_parts.after)))
+						# The open containers, innermost in the lowest bit: 1 for an object, 0
+						# for an array. The highest set bit is a marker rather than a container,
+						# so 1 means that nothing is open. A full word moves to $outer_open.
+						var $open = 1.U64
+						var $outer_open = []
+
+						while True {
+							# $index is at the start of a value.
+							byte = json_byte_at(raw, $index)
+							var $value_ended = True
+
+							if byte == '{' or byte == '[' {
+								is_object = byte == '{'
+								after_open = json_whitespace_end(raw, $index + 1)
+
+								if json_byte_at(raw, after_open) == json_closing_byte(is_object) {
+									$index = after_open + 1
+								} else {
+									if $open >= 0x8000_0000_0000_0000 {
+										$outer_open = List.append($outer_open, $open)
+										$open = 1
+									}
+
+									$open = $open.shl_wrap(1).bitwise_or(if (is_object) 1 else 0)
+									$index = if (is_object) Json.skip_json_object_key(raw, after_open)? else after_open
+									$value_ended = False
+								}
+							} else if byte == '"' {
+								$index = skip_json_string(raw, $index + 1)?
 							} else {
-								Err(Json.invalid_json({}))
+								scalar_end = json_scalar_end(raw, $index)
+
+								# both cut points are at ASCII bytes or the ends of raw
+								if !Json.is_json_scalar(str_substring_unsafe(raw, $index, scalar_end - $index)) {
+									return Err(Json.invalid_json({}))
+								}
+
+								$index = scalar_end
+							}
+
+							# $index is just past a value. Close every container that ends here,
+							# then move to the next value of the innermost one still open.
+							while $value_ended {
+								$index = json_whitespace_end(raw, $index)
+
+								if $open == 1 {
+									# a value ends at an ASCII byte or the end of raw
+									return Ok(JsonState.Input(str_drop_first_bytes_unsafe(raw, $index)))
+								}
+
+								in_object = $open.bitwise_and(1) == 1
+								closing_byte = json_closing_byte(in_object)
+								after_value = json_byte_at(raw, $index)
+
+								if after_value == ',' {
+									$index = json_whitespace_end(raw, $index + 1)
+
+									if json_byte_at(raw, $index) != closing_byte {
+										if in_object {
+											$index = Json.skip_json_object_key(raw, $index)?
+										}
+
+										break
+									}
+
+									if !JsonEncoding.allows_trailing_commas(encoding) {
+										return Err(Json.invalid_json({}))
+									}
+								} else if after_value != closing_byte {
+									return Err(Json.invalid_json({}))
+								}
+
+								$index = $index + 1
+								$open = $open.shr_zf_wrap(1)
+
+								if $open == 1 {
+									match List.last($outer_open) {
+										Ok(outer) => {
+											$open = outer
+											$outer_open = List.drop_last($outer_open, 1)
+										}
+										Err(_) => {}
+									}
+								}
 							}
 						}
 					}
 				}
 
-			skip_json_object : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
-			skip_json_object = |encoding, raw| {
-				remaining = json_trim_start(raw)
-
-				if !Str.starts_with(remaining, "{") {
+			## Skip the object key at byte `index` and the colon after it. Returns the index
+			## of the first byte of the field's value.
+			skip_json_object_key : Str, U64 -> Try(U64, [InvalidJson(Str)])
+			skip_json_object_key = |s, index| {
+				if json_byte_at(s, index) != '"' {
 					return Err(Json.invalid_json({}))
 				}
 
-				var $after_field = json_trim_start(Str.drop_prefix(remaining, "{"))
+				colon = json_whitespace_end(s, skip_json_string(s, index + 1)?)
 
-				if Str.starts_with($after_field, "}") {
-					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix($after_field, "}"))))
-				}
-
-				while True {
-					if !Str.starts_with($after_field, "\"") {
-						return Err(Json.invalid_json({}))
-					}
-
-					after_skipped_key = skip_json_string_tail(Str.drop_prefix($after_field, "\""))?
-					after_key = json_trim_start(after_skipped_key)
-
-					if !Str.starts_with(after_key, ":") {
-						return Err(Json.invalid_json({}))
-					}
-
-					after_colon = json_trim_start(Str.drop_prefix(after_key, ":"))
-					skipped = Json.skip_json_value(encoding, JsonState.Input(after_colon))?
-
-					match skipped {
-						Input(after_value) => {
-							after_value_trimmed = json_trim_start(after_value)
-
-							if Str.starts_with(after_value_trimmed, "}") {
-								return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_value_trimmed, "}"))))
-							}
-
-							if !Str.starts_with(after_value_trimmed, ",") {
-								return Err(Json.invalid_json({}))
-							}
-
-							after_comma = json_trim_start(Str.drop_prefix(after_value_trimmed, ","))
-
-							if Str.starts_with(after_comma, "}") {
-								if JsonEncoding.allows_trailing_commas(encoding) {
-									return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "}"))))
-								} else {
-									return Err(Json.invalid_json({}))
-								}
-							}
-
-							$after_field = after_comma
-						}
-					}
-				}
-			}
-
-			skip_json_array : JsonEncoding, Str -> Try(JsonState, [InvalidJson(Str)])
-			skip_json_array = |encoding, raw| {
-				remaining = json_trim_start(raw)
-
-				if !Str.starts_with(remaining, "[") {
+				if json_byte_at(s, colon) != ':' {
 					return Err(Json.invalid_json({}))
 				}
 
-				var $after_value = json_trim_start(Str.drop_prefix(remaining, "["))
-
-				if Str.starts_with($after_value, "]") {
-					return Ok(JsonState.Input(json_trim_start(Str.drop_prefix($after_value, "]"))))
-				}
-
-				while True {
-					skipped = Json.skip_json_value(encoding, JsonState.Input($after_value))?
-
-					match skipped {
-						Input(after_nested_value) => {
-							after_nested_value_trimmed = json_trim_start(after_nested_value)
-
-							if Str.starts_with(after_nested_value_trimmed, "]") {
-								return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_nested_value_trimmed, "]"))))
-							}
-
-							if !Str.starts_with(after_nested_value_trimmed, ",") {
-								return Err(Json.invalid_json({}))
-							}
-
-							after_comma = json_trim_start(Str.drop_prefix(after_nested_value_trimmed, ","))
-
-							if Str.starts_with(after_comma, "]") {
-								if JsonEncoding.allows_trailing_commas(encoding) {
-									return Ok(JsonState.Input(json_trim_start(Str.drop_prefix(after_comma, "]"))))
-								} else {
-									return Err(Json.invalid_json({}))
-								}
-							}
-
-							$after_value = after_comma
-						}
-					}
-				}
+				Ok(json_whitespace_end(s, colon + 1))
 			}
 
 			parse_tag_union_from_json : Str, JsonEncoding, ParseTagUnionSpec(a, JsonEncoding, JsonState, [InvalidJson(Str)]) -> Try({ value : a, rest : JsonState }, [InvalidJson(Str)])
@@ -1100,7 +1212,7 @@ Builtin :: [].{
 				}
 
 				if !Str.starts_with(remaining, "{") {
-					return Err(Json.invalid_json({}))
+					return Err(Json.wrong_kind(encoding, "a string or an object", remaining))
 				}
 
 				after_open = json_trim_start(Str.drop_prefix(remaining, "{"))
@@ -1172,7 +1284,7 @@ Builtin :: [].{
 					match state {
 						Input(raw) => {
 							empty = Json.consume_empty_json_object(raw)?
-							Ok(JsonState.Input(Str.trim_start(empty.after)))
+							Ok(JsonState.Input(json_trim_start(empty.after)))
 						}
 					}
 				} else if count == 1 {
@@ -1457,37 +1569,14 @@ Builtin :: [].{
 			## keeps that delimiter. Both results are zero-copy slices.
 			split_json_scalar_tail : Str -> Try({ value : Str, after : Str }, [InvalidJson(Str)])
 			split_json_scalar_tail = |raw| {
-				len = Str.count_utf8_bytes(raw)
-				var $index = 0
-				var $found = False
+				end = json_scalar_end(raw, 0)
 
-				while $index < len {
-					if is_json_scalar_delimiter(str_get_utf8_byte_unsafe(raw, $index)) {
-						$found = True
-						break
-					} else {
-						$index = $index + 1
-					}
-				}
-
-				if $found {
-					if $index == 0 {
-						Err(Json.invalid_json({}))
-					} else {
-						value = match Str.drop_last_bytes(raw, len - $index) {
-							Ok(v) => v
-							Err(BadUtf8) => {
-								crash "Json scalar splitter invariant violated: ASCII delimiter was not a UTF-8 boundary"
-							}
-						}
-						# the cut is at an ASCII delimiter, so it is a UTF-8 boundary
-						after = str_drop_first_bytes_unsafe(raw, $index)
-						Ok({ value, after })
-					}
-				} else if $index == 0 {
+				if end == 0 {
 					Err(Json.invalid_json({}))
 				} else {
-					Ok({ value: raw, after: "" })
+					# the cut is at an ASCII delimiter or the end of raw, so it is a
+					# UTF-8 boundary
+					Ok({ value: str_substring_unsafe(raw, 0, end), after: str_drop_first_bytes_unsafe(raw, end) })
 				}
 			}
 		}
@@ -1510,7 +1599,7 @@ Builtin :: [].{
 				}
 
 			parse_str : JsonEncoding, JsonState -> Try({ value : Str, rest : JsonState }, [InvalidJson(Str)])
-			parse_str = |_, state|
+			parse_str = |encoding, state|
 				match state {
 					Input(raw) => {
 						trimmed = json_trim_start(raw)
@@ -1519,105 +1608,105 @@ Builtin :: [].{
 							rest = json_trim_start(string_parts.after)
 							Ok({ value: string_parts.value, rest: JsonState.Input(rest) })
 						} else {
-							Err(Json.invalid_json({}))
+							Err(Json.wrong_kind(encoding, "a string", trimmed))
 						}
 					}
 				}
 
 			parse_bool : JsonEncoding, JsonState -> Try({ value : Bool, rest : JsonState }, [InvalidJson(Str)])
-			parse_bool = |_, state|
+			parse_bool = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_bool(raw)
+					Input(raw) => Json.parse_json_bool(encoding, raw)
 				}
 
 			parse_u8 : JsonEncoding, JsonState -> Try({ value : U8, rest : JsonState }, [InvalidJson(Str)])
-			parse_u8 = |_, state|
+			parse_u8 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u8_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U8", raw, u8_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i8 : JsonEncoding, JsonState -> Try({ value : I8, rest : JsonState }, [InvalidJson(Str)])
-			parse_i8 = |_, state|
+			parse_i8 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i8_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I8", raw, i8_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u16 : JsonEncoding, JsonState -> Try({ value : U16, rest : JsonState }, [InvalidJson(Str)])
-			parse_u16 = |_, state|
+			parse_u16 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u16_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U16", raw, u16_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i16 : JsonEncoding, JsonState -> Try({ value : I16, rest : JsonState }, [InvalidJson(Str)])
-			parse_i16 = |_, state|
+			parse_i16 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i16_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I16", raw, i16_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u32 : JsonEncoding, JsonState -> Try({ value : U32, rest : JsonState }, [InvalidJson(Str)])
-			parse_u32 = |_, state|
+			parse_u32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u32_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U32", raw, u32_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i32 : JsonEncoding, JsonState -> Try({ value : I32, rest : JsonState }, [InvalidJson(Str)])
-			parse_i32 = |_, state|
+			parse_i32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i32_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I32", raw, i32_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u64 : JsonEncoding, JsonState -> Try({ value : U64, rest : JsonState }, [InvalidJson(Str)])
-			parse_u64 = |_, state|
+			parse_u64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u64_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U64", raw, u64_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i64 : JsonEncoding, JsonState -> Try({ value : I64, rest : JsonState }, [InvalidJson(Str)])
-			parse_i64 = |_, state|
+			parse_i64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i64_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I64", raw, i64_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_u128 : JsonEncoding, JsonState -> Try({ value : U128, rest : JsonState }, [InvalidJson(Str)])
-			parse_u128 = |_, state|
+			parse_u128 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, u128_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "a U128", raw, u128_from_str_prefix_raw, Json.is_json_unsigned_int_literal)
 				}
 
 			parse_i128 : JsonEncoding, JsonState -> Try({ value : I128, rest : JsonState }, [InvalidJson(Str)])
-			parse_i128 = |_, state|
+			parse_i128 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, i128_from_str_prefix_raw, Json.is_json_signed_int_literal)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an I128", raw, i128_from_str_prefix_raw, Json.is_json_signed_int_literal)
 				}
 
 			parse_dec : JsonEncoding, JsonState -> Try({ value : Dec, rest : JsonState }, [InvalidJson(Str)])
-			parse_dec = |_, state|
+			parse_dec = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number(raw, Json.dec_from_json_number)
+					Input(raw) => Json.parse_json_number(encoding, "a Dec", raw, Json.dec_from_json_number)
 				}
 
 			parse_f32 : JsonEncoding, JsonState -> Try({ value : F32, rest : JsonState }, [InvalidJson(Str)])
-			parse_f32 = |_, state|
+			parse_f32 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, f32_from_str_prefix_raw, Json.is_json_number)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an F32", raw, f32_from_str_prefix_raw, Json.is_json_number)
 				}
 
 			parse_f64 : JsonEncoding, JsonState -> Try({ value : F64, rest : JsonState }, [InvalidJson(Str)])
-			parse_f64 = |_, state|
+			parse_f64 = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_number_prefix(raw, f64_from_str_prefix_raw, Json.is_json_number)
+					Input(raw) => Json.parse_json_number_prefix(encoding, "an F64", raw, f64_from_str_prefix_raw, Json.is_json_number)
 				}
 
 			parse_null : JsonEncoding, JsonState -> Try(JsonState, [InvalidJson(Str)])
-			parse_null = |_, state|
+			parse_null = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_json_null(raw)
+					Input(raw) => Json.parse_json_null(encoding, raw)
 				}
 
 			parse_list_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_list_start = |_, state|
+			parse_list_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_list_start_from_json(raw)
+					Input(raw) => Json.parse_list_start_from_json(encoding, raw)
 				}
 
 			parse_list_next : JsonEncoding, JsonState -> Try([Item(JsonState), Done(JsonState)], [InvalidJson(Str)])
@@ -1633,15 +1722,15 @@ Builtin :: [].{
 				}
 
 			parse_tuple_start : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_start = |_, state, len|
+			parse_tuple_start = |encoding, state, len|
 				match state {
-					Input(raw) => Json.parse_tuple_start_from_json(raw, len)
+					Input(raw) => Json.parse_tuple_start_from_json(encoding, raw, len)
 				}
 
 			parse_tuple_next : JsonEncoding, JsonState, U64, U64 -> Try(JsonState, [InvalidJson(Str)])
-			parse_tuple_next = |_, state, _, _|
+			parse_tuple_next = |encoding, state, index, len|
 				match state {
-					Input(raw) => Json.parse_tuple_next_from_json(raw)
+					Input(raw) => Json.parse_tuple_next_from_json(encoding, raw, index, len)
 				}
 
 			parse_tuple_end : JsonEncoding, JsonState, U64 -> Try(JsonState, [InvalidJson(Str)])
@@ -1654,9 +1743,9 @@ Builtin :: [].{
 			## parsing always runs in Uncounted mode: the driver learns the end
 			## of the record from parse_record_field or parse_record_after_field.
 			parse_record_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_record_start = |_, state|
+			parse_record_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_record_start_from_json(raw)
+					Input(raw) => Json.parse_record_start_from_json(encoding, raw)
 				}
 
 			parse_record_field : JsonEncoding,
@@ -1685,9 +1774,9 @@ Builtin :: [].{
 			## A JSON object never declares its entry count up front, so dict
 			## parsing always runs in Uncounted mode.
 			parse_dict_start : JsonEncoding, JsonState -> Try([Counted({ len : U64, rest : JsonState }), Uncounted(JsonState)], [InvalidJson(Str)])
-			parse_dict_start = |_, state|
+			parse_dict_start = |encoding, state|
 				match state {
-					Input(raw) => Json.parse_record_start_from_json(raw)
+					Input(raw) => Json.parse_record_start_from_json(encoding, raw)
 				}
 
 			parse_dict_next : JsonEncoding, JsonState -> Try([Entry(JsonState), Done(JsonState)], [InvalidJson(Str)])
@@ -1753,14 +1842,17 @@ Builtin :: [].{
 								tag,
 								|payload_state|
 									if count == 1 {
-										finished = write_payloads(
+										match write_payloads(
 											JsonContainerEncodeState.{ output: payload_state.output, needs_comma: False },
-											|item_state, write_value| {
-												encoded = write_value(JsonEncodeState.{ output: item_state.output })?
-												Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
-											},
-										)?
-										Ok(JsonEncodeState.{ output: finished.output })
+											|item_state, write_value|
+												match write_value(JsonEncodeState.{ output: item_state.output }) {
+													Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+													Err(err) => Err(err)
+												},
+										) {
+											Ok(finished) => Ok(JsonEncodeState.{ output: finished.output })
+											Err(err) => Err(err)
+										}
 									} else {
 										JsonEncoding.encode_tuple(payload_state, count, write_payloads)
 									},
@@ -1771,15 +1863,21 @@ Builtin :: [].{
 			encode_record : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
 			encode_record = |state, _, write_fields| {
 				started = JsonContainerEncodeState.{ output: u8_append(state.output, 123), needs_comma: False }
-				finished = write_fields(started, Json.write_record_field)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+
+				match write_fields(started, Json.write_record_field) {
+					Ok(finished) => Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+					Err(err) => Err(err)
+				}
 			}
 
 			encode_tuple : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
 			encode_tuple = |state, _, write_items| {
 				started = JsonContainerEncodeState.{ output: u8_append(state.output, 91), needs_comma: False }
-				finished = write_items(started, Json.write_sequence_item)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 93) })
+
+				match write_items(started, Json.write_sequence_item) {
+					Ok(finished) => Ok(JsonEncodeState.{ output: u8_append(finished.output, 93) })
+					Err(err) => Err(err)
+				}
 			}
 
 			encode_list : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
@@ -1790,15 +1888,18 @@ Builtin :: [].{
 			encode_dict : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
 			encode_dict = |state, _, write_entries| {
 				started = JsonContainerEncodeState.{ output: u8_append(state.output, 123), needs_comma: False }
-				finished = write_entries(started, Json.write_dict_entry)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+
+				match write_entries(started, Json.write_dict_entry) {
+					Ok(finished) => Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+					Err(err) => Err(err)
+				}
 			}
 
 			encode_str : Str, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
 			encode_str = |value, state|
 				Ok(
 					JsonEncodeState.{
-						output: Json.append_json_quoted_string(state.output, value),
+						output: Json.append_json_string(state.output, False, value, False),
 					},
 				)
 
@@ -2080,9 +2181,13 @@ Builtin :: [].{
 			parse_u64 = |_, state| {
 				value_parts = HttpHeader.take_header_value(state.raw)?
 
-				match u64_from_str(value_parts.value) {
-					Ok(value) => Ok({ value, rest: HttpHeaderState.{ raw: value_parts.after } })
-					Err(_) => Err(BadHeader)
+				if http_header_is_digits(value_parts.value) {
+					match u64_from_str(value_parts.value) {
+						Ok(value) => Ok({ value, rest: HttpHeaderState.{ raw: value_parts.after } })
+						Err(_) => Err(BadHeader)
+					}
+				} else {
+					Err(BadHeader)
 				}
 			}
 
@@ -2215,8 +2320,8 @@ Builtin :: [].{
 			take_header_value : Str -> Try({ value : Str, after : Str }, [BadHeader])
 			take_header_value = |raw|
 				match Str.split_first(raw, "\r\n") {
-					Ok({ before, after }) => Ok({ value: Str.trim(before), after })
-					Err(NotFound) => Ok({ value: Str.trim(raw), after: "" })
+					Ok({ before, after }) => Ok({ value: http_header_trim_ows(before), after })
+					Err(NotFound) => Ok({ value: http_header_trim_ows(raw), after: "" })
 				}
 
 			underscores_to_dashes : Str -> Str
@@ -2546,15 +2651,17 @@ Builtin :: [].{
 			make = |index| {
 				byte_count = Str.count_utf8_bytes(str)
 
-				iter_from_step(
-					Ok(byte_count - index),
-					||
-						if index == byte_count {
-							Done
-						} else {
-							One({ item: str_get_utf8_byte_unsafe(str, index), rest: make(index + 1) })
-						},
-				)
+				Iter.{
+					len_if_known: Ok(byte_count - index),
+					step: {
+						||
+							if index == byte_count {
+								Done
+							} else {
+								One({ item: str_get_utf8_byte_unsafe(str, index), rest: make(index + 1) })
+							}
+					},
+				}
 			}
 
 			make(0)
@@ -3067,8 +3174,12 @@ Builtin :: [].{
 					}
 
 				## Returns `True` if both SHA-256 digests contain the same bytes.
+				##
+				## The comparison takes the same time no matter where the digests
+				## differ, so comparing a digest of secret data does not reveal how
+				## many of its leading bytes matched.
 				is_eq : Digest, Digest -> Bool
-				is_eq = |left, right| List.is_eq(left.bytes, right.bytes)
+				is_eq = |left, right| crypto_digest_is_eq(left.bytes, right.bytes)
 
 				## Feed the digest bytes into a regular non-cryptographic [Hasher].
 				to_hash : Digest, Builtin.Hasher -> Builtin.Hasher
@@ -3149,8 +3260,12 @@ Builtin :: [].{
 					}
 
 				## Returns `True` if both BLAKE3 digests contain the same bytes.
+				##
+				## The comparison takes the same time no matter where the digests
+				## differ, so comparing a digest of secret data does not reveal how
+				## many of its leading bytes matched.
 				is_eq : Digest, Digest -> Bool
-				is_eq = |left, right| List.is_eq(left.bytes, right.bytes)
+				is_eq = |left, right| crypto_digest_is_eq(left.bytes, right.bytes)
 
 				## Feed the digest bytes into a regular non-cryptographic [Hasher].
 				to_hash : Digest, Builtin.Hasher -> Builtin.Hasher
@@ -3199,6 +3314,13 @@ Builtin :: [].{
 
 	Iter(item) :: {
 		# The sequence being iterated, or e.g. a range, is captured in the step thunk.
+		# Every builtin `Iter` and `Stream` value is a record literal whose step
+		# thunk is the value of a block (`step: { || ... }`): a lambda that supplies
+		# a block's value is not generalized on its own, so the thunk's result has
+		# exactly the closed type of this field and compiles to a fixed layout,
+		# the thunk has no type variables of its own for a construction to fill,
+		# and as part of the record's value it is the packing a loop's step slot
+		# receives (design.md "Loop Step Slots").
 		len_if_known : Try(U64, [Unknown]),
 		step : () -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done],
 	}.{
@@ -3208,33 +3330,47 @@ Builtin :: [].{
 		# `Ok(n)` is a promise: yielding more than n items crashes. Fewer is allowed.
 		custom : state, Try(U64, [Unknown]), (state -> Try((item, state), [NoMore])) -> Iter(item)
 		custom = |seed, known_len, advance|
-			iter_from_step(
-				known_len,
-				||
-					match advance(seed) {
-						Ok((item, next_seed)) =>
-							One({
-								item,
-								rest: Iter.custom(
-									next_seed,
-									# A source that outlives its `Ok` count crashes on this
-									# subtraction, before the extra item reaches the unchecked
-									# append in `List.from_iter`. No extra branch here: ranges
-									# are built on `custom`, and loops rely on this step
-									# optimizing away completely.
-									match known_len {
-										Ok(l) => Ok(l - 1)
-										Err(Unknown) => Err(Unknown)
-									},
-									advance,
-								),
-							})
-						Err(NoMore) => Done
-					},
-			)
+			Iter.{
+				len_if_known: known_len,
+				step: {
+					||
+						match advance(seed) {
+							Ok((item, next_seed)) =>
+								One({
+									item,
+									rest: Iter.custom(
+										next_seed,
+										# A source that outlives its `Ok` count crashes on this
+										# subtraction, before the extra item reaches the unchecked
+										# append in `List.from_iter`. No extra branch here: ranges
+										# are built on `custom`, and loops rely on this step
+										# optimizing away completely.
+										match known_len {
+											Ok(l) => Ok(l - 1)
+											Err(Unknown) => Err(Unknown)
+										},
+										advance,
+									),
+								})
+							Err(NoMore) => Done
+						}
+				},
+			}
 
 		iter : Iter(item) -> Iter(item)
 		iter = |self| self
+
+		## Returns an iterator that yields no items.
+		## ```roc
+		## expect Iter.empty().collect() == []
+		## ```
+		empty : () -> Iter(item)
+		empty = || Iter.{
+			len_if_known: Ok(0),
+			step: {
+				|| Done
+			},
+		}
 
 		## Returns an iterator that yields exactly one item.
 		## ```roc
@@ -3243,22 +3379,24 @@ Builtin :: [].{
 		single : item -> Iter(item)
 		single = |item| {
 			# The post-item empty state is a `pending = Bool.False` value of this
-			# same iterator rather than the distinct `range_done` type, so the
+			# same iterator rather than the distinct `Iter.empty` type, so the
 			# `rest` a consumer holds by value keeps one monomorphic type.
 			make = |pending|
-				iter_from_step(
-					if pending {
+				Iter.{
+					len_if_known: if pending {
 						Ok(1)
 					} else {
 						Ok(0)
 					},
-					||
-						if pending {
-							One({ item, rest: make(Bool.False) })
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if pending {
+								One({ item, rest: make(Bool.False) })
+							} else {
+								Done
+							}
+					},
+				}
 
 			make(Bool.True)
 		}
@@ -3270,13 +3408,19 @@ Builtin :: [].{
 		## ```
 		prepended : Iter(item), item -> Iter(item)
 		prepended = |rest, item|
-			iter_from_step(
-				match rest.len_if_known {
-					Ok(n) => Ok(n + 1)
+			Iter.{
+				len_if_known: match rest.len_if_known {
+					Ok(n) => if n == 18446744073709551615 {
+						Err(Unknown)
+					} else {
+						Ok(n + 1)
+					}
 					Err(Unknown) => Err(Unknown)
 				},
-				|| One({ item, rest }),
-			)
+				step: {
+					|| One({ item, rest })
+				},
+			}
 
 		## Returns an iterator that yields all items from the first iterator,
 		## then all items from the second iterator.
@@ -3286,8 +3430,8 @@ Builtin :: [].{
 		concat : Iter(item), Iter(item) -> Iter(item)
 		concat = |first_iterator, second_iterator| {
 			make = |remaining_first, remaining_second|
-				iter_from_step(
-					match remaining_first.len_if_known {
+				Iter.{
+					len_if_known: match remaining_first.len_if_known {
 						Ok(first_len) => match remaining_second.len_if_known {
 							Ok(second_len) => if second_len > 18446744073709551615 - first_len {
 								Err(Unknown)
@@ -3298,23 +3442,25 @@ Builtin :: [].{
 						}
 						Err(Unknown) => Err(Unknown)
 					},
-					||
-						# Once `remaining_first` is exhausted it is kept (not swapped
-						# for `range_done()`) so `make`'s inner-iterator argument keeps
-						# a single monomorphic type for the whole chain. An exhausted
-						# iterator reports length 0 and its `next` stays `Done`, so this
-						# is length- and result-equivalent.
-						match Iter.next(remaining_first) {
-							Done =>
-								match Iter.next(remaining_second) {
-									Done => Done
-									Skip({ rest }) => Skip({ rest: make(remaining_first, rest) })
-									One({ item, rest }) => One({ item, rest: make(remaining_first, rest) })
-								}
-							Skip({ rest }) => Skip({ rest: make(rest, remaining_second) })
-							One({ item, rest }) => One({ item, rest: make(rest, remaining_second) })
-						},
-				)
+					step: {
+						||
+							# Once `remaining_first` is exhausted it is kept (not swapped
+							# for `Iter.empty()`) so `make`'s inner-iterator argument keeps
+							# a single monomorphic type for the whole chain. An exhausted
+							# iterator reports length 0 and its `next` stays `Done`, so this
+							# is length- and result-equivalent.
+							match Iter.next(remaining_first) {
+								Done =>
+									match Iter.next(remaining_second) {
+										Done => Done
+										Skip({ rest }) => Skip({ rest: make(remaining_first, rest) })
+										One({ item, rest }) => One({ item, rest: make(remaining_first, rest) })
+									}
+								Skip({ rest }) => Skip({ rest: make(rest, remaining_second) })
+								One({ item, rest }) => One({ item, rest: make(rest, remaining_second) })
+							}
+					},
+				}
 
 			make(first_iterator, second_iterator)
 		}
@@ -3330,8 +3476,8 @@ Builtin :: [].{
 		append : Iter(item), item -> Iter(item)
 		append = |iterator, last| {
 			make = |current, pending_last|
-				iter_from_step(
-					if pending_last {
+				Iter.{
+					len_if_known: if pending_last {
 						match current.len_if_known {
 							Ok(len) =>
 								if len == 18446744073709551615 {
@@ -3344,17 +3490,19 @@ Builtin :: [].{
 					} else {
 						Ok(0)
 					},
-					||
-						if pending_last {
-							match Iter.next(current) {
-								Done => One({ item: last, rest: make(current, Bool.False) })
-								Skip({ rest }) => Skip({ rest: make(rest, Bool.True) })
-								One({ item, rest }) => One({ item, rest: make(rest, Bool.True) })
+					step: {
+						||
+							if pending_last {
+								match Iter.next(current) {
+									Done => One({ item: last, rest: make(current, Bool.False) })
+									Skip({ rest }) => Skip({ rest: make(rest, Bool.True) })
+									One({ item, rest }) => One({ item, rest: make(rest, Bool.True) })
+								}
+							} else {
+								Done
 							}
-						} else {
-							Done
-						},
-				)
+					},
+				}
 
 			make(iterator, Bool.True)
 		}
@@ -3383,16 +3531,74 @@ Builtin :: [].{
 		map = |iterator, transform|
 			match iterator {
 				{ len_if_known: known_len, .. } =>
-					iter_from_step(
-						known_len,
-						||
-							match Iter.next(iterator) {
-								Done => Done
-								Skip({ rest }) => Skip({ rest: Iter.map(rest, transform) })
-								One({ item, rest }) => One({ item: transform(item), rest: Iter.map(rest, transform) })
-							},
-					)
+					Iter.{
+						len_if_known: known_len,
+						step: {
+							||
+								match Iter.next(iterator) {
+									Done => Done
+									Skip({ rest }) => Skip({ rest: Iter.map(rest, transform) })
+									One({ item, rest }) => One({ item: transform(item), rest: Iter.map(rest, transform) })
+								}
+						},
+					}
 			}
+
+		## Run the given function on each item of an iterator, and return an
+		## iterator that yields every item of each iterator it returns, in order.
+		##
+		## Only the outer iterator and one inner iterator are held at a time, so
+		## the cost of an item does not grow with the number of inner iterators.
+		## In a chain of [Iter.concat], each item goes through many of the
+		## chain's `concat`s instead.
+		##
+		## You may know a similar function named `flat_map` or `concat_map` in other languages.
+		## ```roc
+		## expect [1.U64, 2, 3].iter().join_map(|n| (0..<n).iter()).collect() == [0, 0, 1, 0, 1, 2]
+		##
+		## expect ["ab", "", "c"].iter().join_map(|s| s.to_utf8().iter()).collect() == [97, 98, 99]
+		## ```
+		join_map : Iter(a), (a -> Iter(b)) -> Iter(b)
+		join_map = |iterator, transform| {
+			# `current` is the inner iterator being drained, or `NoInner` before
+			# the first item and after an inner iterator finishes. Advancing to
+			# the next inner iterator yields `Skip`, so every step does constant
+			# work even when many inner iterators in a row are empty.
+			make = |outer, current|
+				Iter.{
+					len_if_known: match outer.len_if_known {
+						Ok(outer_len) =>
+							if outer_len == 0 {
+								match current {
+									Ok(inner) => inner.len_if_known
+									Err(NoInner) => Ok(0)
+								}
+							} else {
+								Err(Unknown)
+							}
+						Err(Unknown) => Err(Unknown)
+					},
+					step: {
+						||
+							match current {
+								Ok(inner) =>
+									match Iter.next(inner) {
+										One({ item, rest }) => One({ item, rest: make(outer, Ok(rest)) })
+										Skip({ rest }) => Skip({ rest: make(outer, Ok(rest)) })
+										Done => Skip({ rest: make(outer, Err(NoInner)) })
+									}
+								Err(NoInner) =>
+									match Iter.next(outer) {
+										Done => Done
+										Skip({ rest }) => Skip({ rest: make(rest, Err(NoInner)) })
+										One({ item, rest }) => Skip({ rest: make(rest, Ok(transform(item))) })
+									}
+							}
+					},
+				}
+
+			make(iterator, Err(NoInner))
+		}
 
 		## Returns an iterator that pairs each item with its position among the
 		## items this iterator yields. The first yielded item gets index `0`, and
@@ -3407,37 +3613,41 @@ Builtin :: [].{
 
 		keep_if : Iter(a), (a -> Bool) -> Iter(a)
 		keep_if = |iterator, predicate|
-			iter_from_step(
-				Err(Unknown),
-				||
-					match Iter.next(iterator) {
-						Done => Done
-						Skip({ rest }) => Skip({ rest: Iter.keep_if(rest, predicate) })
-						One({ item, rest }) =>
-							if predicate(item) {
-								One({ item, rest: Iter.keep_if(rest, predicate) })
-							} else {
-								Skip({ rest: Iter.keep_if(rest, predicate) })
-							}
-					},
-			)
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: {
+					||
+						match Iter.next(iterator) {
+							Done => Done
+							Skip({ rest }) => Skip({ rest: Iter.keep_if(rest, predicate) })
+							One({ item, rest }) =>
+								if predicate(item) {
+									One({ item, rest: Iter.keep_if(rest, predicate) })
+								} else {
+									Skip({ rest: Iter.keep_if(rest, predicate) })
+								}
+						}
+				},
+			}
 
 		drop_if : Iter(a), (a -> Bool) -> Iter(a)
 		drop_if = |iterator, predicate|
-			iter_from_step(
-				Err(Unknown),
-				||
-					match Iter.next(iterator) {
-						Done => Done
-						Skip({ rest }) => Skip({ rest: Iter.drop_if(rest, predicate) })
-						One({ item, rest }) =>
-							if predicate(item) {
-								Skip({ rest: Iter.drop_if(rest, predicate) })
-							} else {
-								One({ item, rest: Iter.drop_if(rest, predicate) })
-							}
-					},
-			)
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: {
+					||
+						match Iter.next(iterator) {
+							Done => Done
+							Skip({ rest }) => Skip({ rest: Iter.drop_if(rest, predicate) })
+							One({ item, rest }) =>
+								if predicate(item) {
+									Skip({ rest: Iter.drop_if(rest, predicate) })
+								} else {
+									One({ item, rest: Iter.drop_if(rest, predicate) })
+								}
+						}
+				},
+			}
 
 		## Run the given function on each item of an iterator, and return an
 		## iterator of the values it wrapped in `Ok`. Items the function maps
@@ -3445,25 +3655,27 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_oks(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [2, 4]
 		## ```
 		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
 		keep_oks = |iterator, transform|
-			iter_from_step(
-				Err(Unknown),
-				|| match Iter.next(iterator) {
-					Done => Done
-					Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
-					One({ item, rest }) => match transform(item) {
-						Ok(after) => One({
-							item: after,
-							rest: Iter.keep_oks(rest, transform),
-						})
-						Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: {
+					|| match Iter.next(iterator) {
+						Done => Done
+						Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
+						One({ item, rest }) => match transform(item) {
+							Ok(after) => One({
+								item: after,
+								rest: Iter.keep_oks(rest, transform),
+							})
+							Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
+						}
 					}
 				},
-			)
+			}
 
 		## Run the given function on each item of an iterator, and return an
 		## iterator of the values it wrapped in `Err`. Items the function maps
@@ -3471,25 +3683,27 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_errs(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [1, 3]
 		## ```
 		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
 		keep_errs = |iterator, transform|
-			iter_from_step(
-				Err(Unknown),
-				|| match Iter.next(iterator) {
-					Done => Done
-					Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
-					One({ item, rest }) => match transform(item) {
-						Err(after) => One({
-							item: after,
-							rest: Iter.keep_errs(rest, transform),
-						})
-						Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: {
+					|| match Iter.next(iterator) {
+						Done => Done
+						Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
+						One({ item, rest }) => match transform(item) {
+							Err(after) => One({
+								item: after,
+								rest: Iter.keep_errs(rest, transform),
+							})
+							Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
+						}
 					}
 				},
-			)
+			}
 
 		fold : Iter(a), acc, (acc, a -> acc) -> acc
 		fold = |iterator, init, step| {
@@ -3615,8 +3829,8 @@ Builtin :: [].{
 		take_first = |iterator, n|
 			match iterator {
 				{ len_if_known: known_len, .. } =>
-					iter_from_step(
-						match known_len {
+					Iter.{
+						len_if_known: match known_len {
 							Ok(len) => Ok(
 								if len < n {
 									len
@@ -3630,17 +3844,19 @@ Builtin :: [].{
 								Err(Unknown)
 							}
 						},
-						||
-							if n == 0 {
-								Done
-							} else {
-								match Iter.next(iterator) {
-									Done => Done
-									Skip({ rest }) => Skip({ rest: Iter.take_first(rest, n) })
-									One({ item, rest }) => One({ item, rest: Iter.take_first(rest, n - 1) })
+						step: {
+							||
+								if n == 0 {
+									Done
+								} else {
+									match Iter.next(iterator) {
+										Done => Done
+										Skip({ rest }) => Skip({ rest: Iter.take_first(rest, n) })
+										One({ item, rest }) => One({ item, rest: Iter.take_first(rest, n - 1) })
+									}
 								}
-							},
-					)
+						},
+					}
 			}
 
 		## Returns an iterator that skips the first `n` items of this iterator.
@@ -3654,8 +3870,8 @@ Builtin :: [].{
 		drop_first = |iterator, n|
 			match iterator {
 				{ len_if_known: known_len, .. } =>
-					iter_from_step(
-						match known_len {
+					Iter.{
+						len_if_known: match known_len {
 							Ok(len) => Ok(
 								if len < n {
 									0
@@ -3665,18 +3881,20 @@ Builtin :: [].{
 							)
 							Err(Unknown) => Err(Unknown)
 						},
-						||
-							match Iter.next(iterator) {
-								Done => Done
-								Skip({ rest }) => Skip({ rest: Iter.drop_first(rest, n) })
-								One({ item, rest }) =>
-									if n == 0 {
-										One({ item, rest: Iter.drop_first(rest, 0) })
-									} else {
-										Skip({ rest: Iter.drop_first(rest, n - 1) })
-									}
-							},
-					)
+						step: {
+							||
+								match Iter.next(iterator) {
+									Done => Done
+									Skip({ rest }) => Skip({ rest: Iter.drop_first(rest, n) })
+									One({ item, rest }) =>
+										if n == 0 {
+											One({ item, rest: Iter.drop_first(rest, 0) })
+										} else {
+											Skip({ rest: Iter.drop_first(rest, n - 1) })
+										}
+								}
+						},
+					}
 			}
 
 		## Returns an iterator that yields the first item and then every `n`th item
@@ -3706,15 +3924,17 @@ Builtin :: [].{
 		## Carries the source's length forward so [Stream.collect!] can pre-size.
 		from_iter : Iter(item) -> Stream(item)
 		from_iter = |iterator|
-			stream_from_step(
-				Iter.len_if_known(iterator),
-				||
-					match Iter.next(iterator) {
-						Done => Done
-						Skip({ rest }) => Skip({ rest: Stream.from_iter(rest) })
-						One({ item, rest }) => One({ item, rest: Stream.from_iter(rest) })
-					},
-			)
+			Stream.{
+				len_if_known: Iter.len_if_known(iterator),
+				step!: {
+					||
+						match Iter.next(iterator) {
+							Done => Done
+							Skip({ rest }) => Skip({ rest: Stream.from_iter(rest) })
+							One({ item, rest }) => One({ item, rest: Stream.from_iter(rest) })
+						}
+				},
+			}
 
 		## Build a lazy, effectful stream from a seed; the effectful counterpart of [Iter.custom].
 		## Each pull runs `advance!` exactly once: `Ok((item, next_state))` yields `item` and
@@ -3728,28 +3948,30 @@ Builtin :: [].{
 		## resource is released rather than retained by the rest of the stream.
 		custom : state, Try(U64, [Unknown]), (state => Try((item, state), [NoMore])) -> Stream(item)
 		custom = |seed, known_len, advance!|
-			stream_from_step(
-				known_len,
-				||
-					match advance!(seed) {
-						Ok((item, next_seed)) =>
-							One({
-								item,
-								rest: Stream.custom(
-									next_seed,
-									# A source that outlives its `Ok` count degrades to
-									# `Err(Unknown)` instead of underflowing the countdown.
-									match known_len {
-										Ok(0) => Err(Unknown)
-										Ok(l) => Ok(l - 1)
-										Err(Unknown) => Err(Unknown)
-									},
-									advance!,
-								),
-							})
-						Err(NoMore) => Done
-					},
-			)
+			Stream.{
+				len_if_known: known_len,
+				step!: {
+					||
+						match advance!(seed) {
+							Ok((item, next_seed)) =>
+								One({
+									item,
+									rest: Stream.custom(
+										next_seed,
+										# A source that outlives its `Ok` count degrades to
+										# `Err(Unknown)` instead of underflowing the countdown.
+										match known_len {
+											Ok(0) => Err(Unknown)
+											Ok(l) => Ok(l - 1)
+											Err(Unknown) => Err(Unknown)
+										},
+										advance!,
+									),
+								})
+							Err(NoMore) => Done
+						}
+				},
+			}
 
 		## Transform each item of this stream. The transform may run effects; because
 		## the stream's steps are already effectful, building the mapped stream stays
@@ -3758,15 +3980,17 @@ Builtin :: [].{
 		map = |source, transform!|
 			match source {
 				{ len_if_known: known_len, .. } =>
-					stream_from_step(
-						known_len,
-						||
-							match Stream.next!(source) {
-								Done => Done
-								Skip({ rest }) => Skip({ rest: Stream.map(rest, transform!) })
-								One({ item, rest }) => One({ item: transform!(item), rest: Stream.map(rest, transform!) })
-							},
-					)
+					Stream.{
+						len_if_known: known_len,
+						step!: {
+							||
+								match Stream.next!(source) {
+									Done => Done
+									Skip({ rest }) => Skip({ rest: Stream.map(rest, transform!) })
+									One({ item, rest }) => One({ item: transform!(item), rest: Stream.map(rest, transform!) })
+								}
+						},
+					}
 			}
 
 		## Transform each item of this stream with an effectful function.
@@ -3783,47 +4007,51 @@ Builtin :: [].{
 		## The predicate may run effects; it runs once per item as the stream is driven.
 		keep_if : Stream(a), (a => Bool) -> Stream(a)
 		keep_if = |source, predicate!|
-			stream_from_step(
-				Err(Unknown),
-				||
-					match Stream.next!(source) {
-						Done => Done
-						Skip({ rest }) => Skip({ rest: Stream.keep_if(rest, predicate!) })
-						One({ item, rest }) =>
-							if predicate!(item) {
-								One({ item, rest: Stream.keep_if(rest, predicate!) })
-							} else {
-								Skip({ rest: Stream.keep_if(rest, predicate!) })
-							}
-					},
-			)
+			Stream.{
+				len_if_known: Err(Unknown),
+				step!: {
+					||
+						match Stream.next!(source) {
+							Done => Done
+							Skip({ rest }) => Skip({ rest: Stream.keep_if(rest, predicate!) })
+							One({ item, rest }) =>
+								if predicate!(item) {
+									One({ item, rest: Stream.keep_if(rest, predicate!) })
+								} else {
+									Skip({ rest: Stream.keep_if(rest, predicate!) })
+								}
+						}
+				},
+			}
 
 		## Returns a stream without the items for which `predicate!` returns `Bool.True`.
 		## The predicate may run effects; it runs once per item as the stream is driven.
 		drop_if : Stream(a), (a => Bool) -> Stream(a)
 		drop_if = |source, predicate!|
-			stream_from_step(
-				Err(Unknown),
-				||
-					match Stream.next!(source) {
-						Done => Done
-						Skip({ rest }) => Skip({ rest: Stream.drop_if(rest, predicate!) })
-						One({ item, rest }) =>
-							if predicate!(item) {
-								Skip({ rest: Stream.drop_if(rest, predicate!) })
-							} else {
-								One({ item, rest: Stream.drop_if(rest, predicate!) })
-							}
-					},
-			)
+			Stream.{
+				len_if_known: Err(Unknown),
+				step!: {
+					||
+						match Stream.next!(source) {
+							Done => Done
+							Skip({ rest }) => Skip({ rest: Stream.drop_if(rest, predicate!) })
+							One({ item, rest }) =>
+								if predicate!(item) {
+									Skip({ rest: Stream.drop_if(rest, predicate!) })
+								} else {
+									One({ item, rest: Stream.drop_if(rest, predicate!) })
+								}
+						}
+				},
+			}
 
 		## Returns a stream that yields at most the first `n` items of this stream.
 		## Once `n` items have been yielded, the source is not pulled again.
 		take_first : Stream(item), U64 -> Stream(item)
 		take_first = |source, n|
 			match source {
-				{ len_if_known: known_len, .. } => stream_from_step(
-					match known_len {
+				{ len_if_known: known_len, .. } => Stream.{
+					len_if_known: match known_len {
 						Ok(len) => Ok(
 							if len < n {
 								len
@@ -3837,17 +4065,19 @@ Builtin :: [].{
 							Err(Unknown)
 						}
 					},
-					||
-						if n == 0 {
-							Done
-						} else {
-							match Stream.next!(source) {
-								Done => Done
-								Skip({ rest }) => Skip({ rest: Stream.take_first(rest, n) })
-								One({ item, rest }) => One({ item, rest: Stream.take_first(rest, n - 1) })
+					step!: {
+						||
+							if n == 0 {
+								Done
+							} else {
+								match Stream.next!(source) {
+									Done => Done
+									Skip({ rest }) => Skip({ rest: Stream.take_first(rest, n) })
+									One({ item, rest }) => One({ item, rest: Stream.take_first(rest, n - 1) })
+								}
 							}
-						},
-				)
+					},
+				}
 			}
 
 		## Returns a stream that skips the first `n` items of this stream. The skipped
@@ -3855,8 +4085,8 @@ Builtin :: [].{
 		drop_first : Stream(item), U64 -> Stream(item)
 		drop_first = |source, n|
 			match source {
-				{ len_if_known: known_len, .. } => stream_from_step(
-					match known_len {
+				{ len_if_known: known_len, .. } => Stream.{
+					len_if_known: match known_len {
 						Ok(len) => Ok(
 							if len < n {
 								0
@@ -3866,18 +4096,20 @@ Builtin :: [].{
 						)
 						Err(Unknown) => Err(Unknown)
 					},
-					||
-						match Stream.next!(source) {
-							Done => Done
-							Skip({ rest }) => Skip({ rest: Stream.drop_first(rest, n) })
-							One({ item, rest }) =>
-								if n == 0 {
-									One({ item, rest: Stream.drop_first(rest, 0) })
-								} else {
-									Skip({ rest: Stream.drop_first(rest, n - 1) })
-								}
-						},
-				)
+					step!: {
+						||
+							match Stream.next!(source) {
+								Done => Done
+								Skip({ rest }) => Skip({ rest: Stream.drop_first(rest, n) })
+								One({ item, rest }) =>
+									if n == 0 {
+										One({ item, rest: Stream.drop_first(rest, 0) })
+									} else {
+										Skip({ rest: Stream.drop_first(rest, n - 1) })
+									}
+							}
+					},
+				}
 			}
 
 		## Returns this stream unchanged. A `for!` loop calls `stream` on the value it
@@ -3986,15 +4218,17 @@ Builtin :: [].{
 			make = |index| {
 				length = List.len(list)
 
-				iter_from_step(
-					Ok(length - index),
-					||
-						if index == length {
-							Done
-						} else {
-							One({ item: list_get_unsafe(list, index), rest: make(index + 1) })
-						},
-				)
+				Iter.{
+					len_if_known: Ok(length - index),
+					step: {
+						||
+							if index == length {
+								Done
+							} else {
+								One({ item: list_get_unsafe(list, index), rest: make(index + 1) })
+							}
+					},
+				}
 			}
 
 			make(0)
@@ -4014,17 +4248,61 @@ Builtin :: [].{
 			# `remaining` is both the number of items still to yield and the index
 			# just past the next one, so the length stays exact as it counts down.
 			make = |remaining|
-				iter_from_step(
-					Ok(remaining),
-					||
-						if remaining == 0 {
-							Done
-						} else {
-							One({ item: list_get_unsafe(list, remaining - 1), rest: make(remaining - 1) })
-						},
-				)
+				Iter.{
+					len_if_known: Ok(remaining),
+					step: {
+						||
+							if remaining == 0 {
+								Done
+							} else {
+								One({ item: list_get_unsafe(list, remaining - 1), rest: make(remaining - 1) })
+							}
+					},
+				}
 
 			make(List.len(list))
+		}
+
+		## Returns an empty iterator when the list is empty, or an infinite lazy
+		## iterator that repeatedly cycles through a nonempty list's items. Bound a
+		## nonempty cycle (for example with [Iter.take_first]) before collecting it.
+		## ```roc
+		## expect [1, 2].cycle().take_first(4).collect() == [1, 2, 1, 2]
+		## expect [].cycle().collect() == []
+		## ```
+		cycle : List(item) -> Iter(item)
+		cycle = |list| {
+			make = |index| {
+				length = List.len(list)
+
+				Iter.{
+					len_if_known: if length == 0 {
+						Ok(0)
+					} else {
+						Err(Unknown)
+					},
+					step: {
+						||
+							if length == 0 {
+								Done
+							} else {
+								next_index = index + 1
+								wrapped_index = if next_index == length {
+									0
+								} else {
+									next_index
+								}
+
+								One({
+									item: list_get_unsafe(list, index),
+									rest: make(wrapped_index),
+								})
+							}
+					},
+				}
+			}
+
+			make(0)
 		}
 
 		## Build a list from a pure [Iter], pre-sizing the allocation from the
@@ -4619,20 +4897,25 @@ Builtin :: [].{
 			if index > length {
 				Err(OutOfBounds)
 			} else {
-				# The two loops append exactly `index` then `length - index` items plus
-				# the inserted one, so every unchecked append stays within `length + 1`.
-				var $result = List.with_capacity(length + 1)
-				var $i = 0
-				while $i < index {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
+				# The reserved list is uniquely owned and not a slice, so its items
+				# can be moved within the buffer without refcount work. Appending
+				# puts the item at the end; when it belongs earlier, it is taken back
+				# out, the items from `index` on shift one slot toward the end, and
+				# the item fills the vacated slot.
+				appended = list_append_unsafe(list_reserve_for_append(list, 1), item)
+				if index == length {
+					Ok(appended)
+				} else {
+					inserted = list_move_out_unsafe(appended, length)
+					var $out = appended
+					var $slot = length
+					while $slot > index {
+						previous = minus_infallible($slot, 1)
+						$out = list_move_in_unsafe($out, $slot, list_move_out_unsafe($out, previous))
+						$slot = previous
+					}
+					Ok(list_move_in_unsafe($out, index, inserted))
 				}
-				$result = list_append_unsafe($result, item)
-				while $i < length {
-					$result = list_append_unsafe($result, list_get_unsafe(list, $i))
-					$i = $i + 1
-				}
-				Ok($result)
 			}
 		}
 
@@ -4642,11 +4925,7 @@ Builtin :: [].{
 		## expect [].rev() == []
 		## ```
 		rev : List(item) -> List(item)
-		rev = |list| {
-			# TODO: Optimize with in-place update when list is unique
-			empty_list = List.with_capacity(list.len())
-			list.fold_rev(empty_list, |item, newlist| list_append_unsafe(newlist, item))
-		}
+		rev = |list| list_reverse(list)
 
 		for_each! : List(item), (item => {}) => {}
 		for_each! = |items, fun!| {
@@ -4671,7 +4950,7 @@ Builtin :: [].{
 			# Read only for its type, the returned list's, which the reuse check
 			# compares with the input's and the retyped buffer takes.
 			output = []
-			match list_map_can_reuse(prepared_list, transform, output) {
+			match list_map_can_reuse(prepared_list, output) {
 				1 => {
 					length = prepared_list.len()
 					var $out = list_map_cast_unsafe(prepared_list, output)
@@ -4813,16 +5092,21 @@ Builtin :: [].{
 			length = prepared.len()
 			match list_owned_unique(prepared) {
 				1 => {
-					# Swap each kept item down to the end of the kept prefix, so the
-					# kept items stay in order and the dropped ones collect behind
-					# them for drop_last to release.
+					# Each kept item trades slots with the first dropped item, so the
+					# kept items stay in order and every slot still holds exactly one
+					# item. Dropping the last items then releases the dropped ones,
+					# and a seamless slice keeps them for the allocation it shares to
+					# release, which is all a list that is the only reference to its
+					# items can promise.
 					var $out = prepared
 					var $kept = 0
 					var $index = 0
 					while $index < length {
 						if predicate(list_get_unsafe($out, $index)) {
 							if $kept != $index {
-								$out = list_swap_unsafe($out, $kept, $index)
+								dropped = list_move_out_unsafe($out, $kept)
+								$out = list_move_in_unsafe($out, $kept, list_move_out_unsafe($out, $index))
+								$out = list_move_in_unsafe($out, $index, dropped)
 							}
 							$kept = $kept + 1
 						}
@@ -4917,60 +5201,113 @@ Builtin :: [].{
 		## the values it wrapped in `Ok`. Items the function maps to `Err` are
 		## dropped. Use [List.keep_errs] to keep the `Err` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_oks(|n| if n.is_even() { Ok(n) } else { Err({}) }) == [2, 4]
+		## expect [1.I64, 2, 3, 4].keep_oks(|n| if (n.is_even()) Ok(n) else Err({})) == [2, 4]
 		## ```
 		keep_oks : List(before), (before -> Try(after, _err)) -> List(after)
 		keep_oks = |list, transform| {
-			# Allocated when the first Ok value needs a place, so a list with no
-			# Ok value allocates nothing.
-			length = List.len(list)
-			var $out = []
-			var $index = 0
-			while $index < length {
-				$out = match transform(list_get_unsafe(list, $index)) {
-					Ok(after) => {
-						reserved = if $out.is_empty() {
-							List.with_capacity(length)
-						} else {
-							$out
+			prepared = list_map_prepare_reuse(list)
+			length = prepared.len()
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared, output) {
+				1 => {
+					# Each Ok value goes into the lowest emptied slot, so the kept
+					# values stay in order and the slots past them hold nothing to
+					# release when the length is cut.
+					var $out = list_map_cast_unsafe(prepared, output)
+					var $kept = 0
+					var $index = 0
+					while $index < length {
+						match transform(list_map_extract_unsafe($out, $index, prepared)) {
+							Ok(after) => {
+								$out = list_map_write_unsafe($out, $kept, after)
+								$kept = $kept + 1
+							}
+							Err(_) => {}
 						}
-						list_append_unsafe(reserved, after)
+						$index = $index + 1
 					}
-					Err(_) => $out
+					list_set_len_unsafe($out, $kept)
 				}
-				$index = $index + 1
+				_ => {
+					# Allocated when the first Ok value needs a place, so a list with
+					# no Ok value allocates nothing.
+					var $out = []
+					var $index = 0
+					while $index < length {
+						$out = match transform(list_get_unsafe(prepared, $index)) {
+							Ok(after) => {
+								reserved = if $out.is_empty() {
+									List.with_capacity(length)
+								} else {
+									$out
+								}
+								list_append_unsafe(reserved, after)
+							}
+							Err(_) => $out
+						}
+						$index = $index + 1
+					}
+					$out
+				}
 			}
-			$out
 		}
 
 		## Run the given function on each item of a list, and return a list of
 		## the values it wrapped in `Err`. Items the function maps to `Ok` are
 		## dropped. Use [List.keep_oks] to keep the `Ok` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_errs(|n| if n.is_even() { Ok(n) } else { Err(n) }) == [1, 3]
+		## expect [1.I64, 2, 3, 4].keep_errs(|n| if (n.is_even()) Ok(n) else Err(n)) == [1, 3]
 		## ```
 		keep_errs : List(before), (before -> Try(_ok, after)) -> List(after)
 		keep_errs = |list, transform| {
-			# Allocated when the first Err value needs a place, so a list with no
-			# Err value allocates nothing.
-			length = List.len(list)
-			var $out = []
-			var $index = 0
-			while $index < length {
-				$out = match transform(list_get_unsafe(list, $index)) {
-					Err(after) => {
-						reserved = if $out.is_empty() {
-							List.with_capacity(length)
-						} else {
-							$out
+			prepared = list_map_prepare_reuse(list)
+			length = prepared.len()
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared, output) {
+				1 => {
+					# Each Err value goes into the lowest emptied slot, as in
+					# List.keep_oks.
+					var $out = list_map_cast_unsafe(prepared, output)
+					var $kept = 0
+					var $index = 0
+					while $index < length {
+						match transform(list_map_extract_unsafe($out, $index, prepared)) {
+							Err(after) => {
+								$out = list_map_write_unsafe($out, $kept, after)
+								$kept = $kept + 1
+							}
+							Ok(_) => {}
 						}
-						list_append_unsafe(reserved, after)
+						$index = $index + 1
 					}
-					Ok(_) => $out
+					list_set_len_unsafe($out, $kept)
 				}
-				$index = $index + 1
+				_ => {
+					# Allocated when the first Err value needs a place, so a list
+					# with no Err value allocates nothing.
+					var $out = []
+					var $index = 0
+					while $index < length {
+						$out = match transform(list_get_unsafe(prepared, $index)) {
+							Err(after) => {
+								reserved = if $out.is_empty() {
+									List.with_capacity(length)
+								} else {
+									$out
+								}
+								list_append_unsafe(reserved, after)
+							}
+							Ok(_) => $out
+						}
+						$index = $index + 1
+					}
+					$out
+				}
 			}
-			$out
 		}
 
 		## Run the given function on each item of a list, and return the
@@ -4992,12 +5329,43 @@ Builtin :: [].{
 					},
 			)
 
+		## Count how many times each distinct item occurs in a list. Returns a
+		## [Dict] from each item to its count (its frequency in the list).
+		##
+		## The entries are in the order each item first appears in the list. When
+		## several items are equal, the first of them becomes the key.
+		##
+		## To count only the items for which a function returns `Bool.True`,
+		## use [List.count_if].
+		## ```roc
+		## expect ["a", "b", "a", "c", "a"].tally() == Dict.from_list([("a", 3), ("b", 1), ("c", 1)])
+		## expect [3, 1, 3, 2].tally().to_list() == [(3, 2), (1, 1), (2, 1)]
+		## ```
+		tally : List(a) -> Dict(a, U64)
+			where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+		tally = |list|
+			List.fold(
+				list,
+				Dict.empty(),
+				|counts, item| match counts {
+					HashMap(data) => match dict_find(data, item) {
+						Found(found) => {
+							# Keep the first key, like Set.insert, rather than Dict.update's latest one.
+							(key, _) = list_get_unsafe(data.entries, found.entry_index)
+							entries = list_set_unsafe(data.entries, found.entry_index, (key, found.value + 1))
+							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+						}
+						Missing(missing) => HashMap(dict_insert_absent_data(data, missing, item, 1))
+					}
+				},
+			)
+
 		## Like [List.map], but the transform can fail. Runs a `Try`-returning
 		## function on each item and collects the `Ok` values. Stops at the first
 		## `Err` and returns it, so the result is either all the transformed values
 		## or the first failure.
 		## ```roc
-		## expect [1.I64, 2, 3].map_try(|n| if n < 3 { Ok(n) } else { Err(TooBig) }) == Err(TooBig)
+		## expect [1.I64, 2, 3].map_try(|n| if (n < 3) Ok(n) else Err(TooBig)) == Err(TooBig)
 		## ```
 		map_try : List(a), (a -> Try(b, err)) -> Try(List(b), err)
 		map_try = |list, transform| {
@@ -5146,7 +5514,7 @@ Builtin :: [].{
 		## Like [List.fold], but the step function can fail. Threads `state` through
 		## the list, and if a step returns `Err`, stops and returns it.
 		## ```roc
-		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if n < 3 { Ok(sum + n) } else { Err(Stop) }) == Err(Stop)
+		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if (n < 3) Ok(sum + n) else Err(Stop)) == Err(Stop)
 		## ```
 		fold_try : List(item), state, (state, item -> Try(state, err)) -> Try(state, err)
 		fold_try = |list, initial, step| {
@@ -5492,7 +5860,17 @@ Builtin :: [].{
 			List.sublist(list, { len: n, start: 0 })
 		}
 
-		## Removes every item while preserving the current capacity.
+		## Removes every item.
+		##
+		## A unique list (nothing else refers to it) is cleared in place and keeps
+		## its allocation, so its capacity is unchanged and refilling it does not
+		## allocate. A list built at compile time, such as a list literal, clears
+		## to a new empty list with that list's capacity.
+		##
+		## A list that shares its items with another reference, or is a slice of
+		## a larger list (for example from `drop_first` or `sublist`), clears to
+		## an empty list with a capacity of 0 without allocating. The other
+		## reference's items are left alone.
 		## ```roc
 		## expect [1.I64, 2, 3].clear() == []
 		## ```
@@ -6398,10 +6776,12 @@ Builtin :: [].{
 			})
 		}
 
-		## Returns the number of entries the dictionary can hold before growing.
+		## Returns the number of entries the dictionary can hold before growing:
+		## inserting new keys until it holds this many reallocates neither its
+		## entries nor its hash table.
 		capacity : Dict(_k, _v) -> U64
 		capacity = |dict| match dict {
-			HashMap(data) => data.max_entries_before_grow
+			HashMap(data) => dict_data_capacity(data)
 		}
 
 		## Ensure this dictionary has room for at least this many additional entries.
@@ -6433,16 +6813,36 @@ Builtin :: [].{
 			}
 		}
 
-		## Remove every entry while preserving the current capacity.
+		## Removes every entry.
+		##
+		## A unique dictionary (nothing else refers to its storage) is cleared in
+		## place and keeps its allocations, so its capacity is unchanged and
+		## refilling it does not allocate. A dictionary built at compile time
+		## clears to a new empty dictionary with that dictionary's capacity.
+		##
+		## A dictionary that shares any of its storage with another reference
+		## clears to an empty dictionary with a capacity of 0 without allocating.
+		## The other reference's entries are left alone. Overwriting or mapping
+		## the values of a shared dictionary gives the result entries of its own,
+		## but it still shares the original's hash table.
 		clear : Dict(k, v) -> Dict(k, v)
 		clear = |dict| match dict {
 			HashMap(data) => {
-				HashMap({
-					entries: List.take_first(data.entries, 0),
-					buckets: List.map(data.buckets, |_| dict_empty_bucket),
-					max_entries_before_grow: data.max_entries_before_grow,
-					shifts: data.shifts,
-				})
+				entries = List.clear(data.entries)
+				# When the entries left no room there is nothing to keep a table
+				# for. Otherwise the table is cleared by the same rule as the
+				# entries, so one another reference holds is dropped, not copied.
+				buckets = if (List.capacity(entries) == 0) [] else dict_clear_buckets(data.buckets)
+				if List.is_empty(buckets) {
+					HashMap({ entries, buckets, max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
+				} else {
+					HashMap({
+						entries,
+						buckets,
+						max_entries_before_grow: data.max_entries_before_grow,
+						shifts: dict_shifts_for_current_seed(data.shifts),
+					})
+				}
 			}
 		}
 
@@ -6567,9 +6967,9 @@ Builtin :: [].{
 		remove : Dict(k, v), k -> Dict(k, v)
 			where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 		remove = |dict, key| match dict {
-			HashMap(data) => match dict_find(data, key) {
-				Found(found) => HashMap(dict_remove_bucket_data(data, found.bucket_index))
-				Missing(_) => dict
+			HashMap(data) => match dict_find_for_insert(data, key) {
+				Found({ data: next_data, bucket_index, .. }) => HashMap(dict_remove_bucket_data(next_data, bucket_index))
+				Missing({ data: next_data, .. }) => HashMap(next_data)
 			}
 		}
 
@@ -6762,24 +7162,36 @@ Builtin :: [].{
 		##            .keep_if(|(_k, v)| v >= 18)
 		##            .len() == 2
 		## ```
+		## ## Performance Details
+		##
+		## A unique dictionary (nothing else refers to its storage) is filtered in
+		## place. It allocates nothing and keeps its capacity.
+		##
+		## If the dictionary is shared and every pair is kept, Roc returns the
+		## original dictionary unaltered. Otherwise the result gets storage of its
+		## own, sized for the pairs it had and kept rather than for any extra
+		## capacity the original had reserved.
 		keep_if : Dict(k, v), ((k, v) -> Bool) -> Dict(k, v)
 			where [k.to_hash : k, Hasher -> Hasher]
 		keep_if = |dict, predicate| match dict {
 			HashMap(data) => {
 				length = List.len(data.entries)
-				var $entries = List.with_capacity(length)
-				var $index = 0
-				while $index < length {
-					(key, value) = list_get_unsafe(data.entries, $index)
-					if predicate((key, value)) {
-						$entries = List.append($entries, (key, value))
+				entries = List.keep_if(data.entries, predicate)
+				kept = List.len(entries)
+				if kept == length {
+					# Every entry kept its index, so the bucket table still
+					# describes them.
+					HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+				} else {
+					table = { buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts }
+					metadata = dict_empty_table(table, kept)
+					if List.is_empty(metadata.buckets) {
+						Dict.empty()
+					} else {
+						buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
+						HashMap({ entries, buckets, max_entries_before_grow: metadata.max_entries_before_grow, shifts: metadata.shifts })
 					}
-					$index = $index + 1
 				}
-				empty_buckets = List.map(data.buckets, |_| dict_empty_bucket)
-				shifts = dict_shifts_for_current_seed(data.shifts)
-				buckets = dict_fill_buckets_from_entries(empty_buckets, $entries, shifts)
-				HashMap({ entries: $entries, buckets, max_entries_before_grow: data.max_entries_before_grow, shifts })
 			}
 		}
 
@@ -6794,6 +7206,9 @@ Builtin :: [].{
 		##            .drop_if(|(_k, v)| v >= 18)
 		##            .len() == 1
 		## ```
+		## ## Performance Details
+		##
+		## `Dict.drop_if` has the same performance characteristics as [Dict.keep_if].
 		drop_if : Dict(k, v), ((k, v) -> Bool) -> Dict(k, v)
 			where [k.to_hash : k, Hasher -> Hasher]
 		drop_if = |dict, predicate| Dict.keep_if(dict, |pair| !predicate(pair))
@@ -6950,7 +7365,7 @@ Builtin :: [].{
 		## ```roc
 		## alter = |possible_value| match possible_value {
 		## 	Err(Missing) => Ok(Bool.False)
-		## 	Ok(value) => if value Err(Missing) else Ok(Bool.True)
+		## 	Ok(value) => if (value) Err(Missing) else Ok(Bool.True)
 		## }
 		##
 		## expect Dict.is_eq(
@@ -6961,19 +7376,39 @@ Builtin :: [].{
 		update : Dict(k, v), k, (Try(v, [Missing]) -> Try(v, [Missing])) -> Dict(k, v)
 			where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 		update = |dict, key, alter| match dict {
-			HashMap(data) => match dict_find(data, key) {
-				Found(found) =>
-					match alter(Try.Ok(found.value)) {
-						Try.Ok(new_value) => {
-							entries = list_set_unsafe(data.entries, found.entry_index, (key, new_value))
-							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
-						}
-						Try.Err(Missing) => HashMap(dict_remove_bucket_data(data, found.bucket_index))
+			HashMap(data) => match dict_find_for_insert(data, key) {
+				Found({ data: next_data, bucket_index, entry_index }) => {
+					# A uniquely owned entries list hands the present value to `alter`
+					# by moving its entry out of the slot, as `List.update` does, so
+					# `alter` can mutate a refcounted value in place. A shared list
+					# reads the value and leaves the original entries unchanged.
+					prepared = list_map_prepare_reuse(next_data.entries)
+					unique = list_owned_unique(prepared)
+					(_, found_value) = match unique {
+						1 => list_move_out_unsafe(prepared, entry_index)
+						_ => list_get_unsafe(prepared, entry_index)
 					}
-				Missing(missing) =>
+					match alter(Try.Ok(found_value)) {
+						Try.Ok(new_value) => {
+							entries = match unique {
+								1 => list_move_in_unsafe(prepared, entry_index, (key, new_value))
+								_ => list_set_unsafe(prepared, entry_index, (key, new_value))
+							}
+							HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
+						}
+						Try.Err(Missing) => {
+							prepared_data = { entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts }
+							match unique {
+								1 => HashMap(dict_remove_vacated_bucket_data(prepared_data, bucket_index))
+								_ => HashMap(dict_remove_bucket_data(prepared_data, bucket_index))
+							}
+						}
+					}
+				}
+				Missing({ data: next_data, bucket_index, dist_and_fingerprint }) =>
 					match alter(Try.Err(Missing)) {
-						Try.Ok(new_value) => HashMap(dict_insert_absent_data(data, missing, key, new_value))
-						Try.Err(Missing) => dict
+						Try.Ok(new_value) => HashMap(dict_insert_absent_data(next_data, { bucket_index, dist_and_fingerprint }, key, new_value))
+						Try.Err(Missing) => HashMap(next_data)
 					}
 			}
 		}
@@ -7168,7 +7603,9 @@ Builtin :: [].{
 		with_capacity : U64 -> Set(_item)
 		with_capacity = |requested| Set.(Dict.with_capacity(requested))
 
-		## Returns the number of values the set can hold before growing its hash table.
+		## Returns the number of values the set can hold before growing: inserting
+		## new values until it holds this many reallocates neither its storage nor
+		## its hash table.
 		capacity : Set(_item) -> U64
 		capacity = |Set.(dict)| Dict.capacity(dict)
 
@@ -7182,7 +7619,16 @@ Builtin :: [].{
 			where [item.to_hash : item, Hasher -> Hasher]
 		release_excess_capacity = |Set.(dict)| Set.(Dict.release_excess_capacity(dict))
 
-		## Removes every value while preserving the current capacity.
+		## Removes every value.
+		##
+		## A unique set (nothing else refers to its storage) is cleared in place
+		## and keeps its allocations, so its capacity is unchanged and refilling
+		## it does not allocate. A set built at compile time clears to a new empty
+		## set with that set's capacity.
+		##
+		## A set that shares its values with another reference clears to an empty
+		## set with a capacity of 0 without allocating. The other reference's
+		## values are left alone.
 		clear : Set(item) -> Set(item)
 		clear = |Set.(dict)| Set.(Dict.clear(dict))
 
@@ -7931,29 +8377,31 @@ Builtin :: [].{
 			## ```
 			to : U8, U8 -> Iter(U8)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(U8.to_u64(end) - U8.to_u64(start) + 1)
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match U8.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										U8.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match U8.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											U8.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `U8` and ending with the other `U8` minus one.
 			## (Use [U8.to] instead to end with the other `U8` exactly, instead of minus one.)
@@ -8515,15 +8963,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I8, I8 -> I8
 
-			## Return the modulus of the first [I8] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I8.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I8] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I8.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I8.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I8.mod_by(7, 3) == 1
 			##
 			## expect I8.mod_by(-7, 3) == 2
+			##
+			## expect I8.mod_by(7, -3) == -2
 			## ```
 			mod_by : I8, I8 -> I8
 
@@ -8691,29 +9142,31 @@ Builtin :: [].{
 			## ```
 			to : I8, I8 -> Iter(I8)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(I64.to_u64_wrap(I8.to_i64(end) - I8.to_i64(start) + 1))
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match I8.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										I8.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match I8.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											I8.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `I8` and ending with the other `I8` minus one.
 			## (Use [I8.to] instead to end with the other `I8` exactly, instead of minus one.)
@@ -9519,29 +9972,31 @@ Builtin :: [].{
 			## ```
 			to : U16, U16 -> Iter(U16)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(U16.to_u64(end) - U16.to_u64(start) + 1)
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match U16.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										U16.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match U16.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											U16.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `U16` and ending with the other `U16` minus one.
 			## (Use [U16.to] instead to end with the other `U16` exactly, instead of minus one.)
@@ -10225,15 +10680,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I16, I16 -> I16
 
-			## Return the modulus of the first [I16] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I16.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I16] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I16.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I16.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I16.mod_by(7, 3) == 1
 			##
 			## expect I16.mod_by(-7, 3) == 2
+			##
+			## expect I16.mod_by(7, -3) == -2
 			## ```
 			mod_by : I16, I16 -> I16
 
@@ -10424,29 +10882,31 @@ Builtin :: [].{
 			## ```
 			to : I16, I16 -> Iter(I16)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(I64.to_u64_wrap(I16.to_i64(end) - I16.to_i64(start) + 1))
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match I16.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										I16.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match I16.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											I16.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `I16` and ending with the other `I16` minus one.
 			## (Use [I16.to] instead to end with the other `I16` exactly, instead of minus one.)
@@ -11268,29 +11728,31 @@ Builtin :: [].{
 			## ```
 			to : U32, U32 -> Iter(U32)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(U32.to_u64(end) - U32.to_u64(start) + 1)
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match U32.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										U32.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match U32.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											U32.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `U32` and ending with the other `U32` minus one.
 			## (Use [U32.to] instead to end with the other `U32` exactly, instead of minus one.)
@@ -12008,15 +12470,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I32, I32 -> I32
 
-			## Return the modulus of the first [I32] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I32.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I32] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I32.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I32.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I32.mod_by(7, 3) == 1
 			##
 			## expect I32.mod_by(-7, 3) == 2
+			##
+			## expect I32.mod_by(7, -3) == -2
 			## ```
 			mod_by : I32, I32 -> I32
 
@@ -12207,29 +12672,31 @@ Builtin :: [].{
 			## ```
 			to : I32, I32 -> Iter(I32)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(I64.to_u64_wrap(I32.to_i64(end) - I32.to_i64(start) + 1))
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match I32.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										I32.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match I32.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											I32.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `I32` and ending with the other `I32` minus one.
 			## (Use [I32.to] instead to end with the other `I32` exactly, instead of minus one.)
@@ -13093,8 +13560,8 @@ Builtin :: [].{
 			## ```
 			to : U64, U64 -> Iter(U64)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						match U64.plus_try(end - start, 1) {
@@ -13102,23 +13569,25 @@ Builtin :: [].{
 							Err(Overflow) => Err(Unknown)
 						}
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match U64.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										U64.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match U64.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											U64.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `U64` and ending with the other `U64` minus one.
 			## (Use [U64.to] instead to end with the other `U64` exactly, instead of minus one.)
@@ -13874,15 +14343,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I64, I64 -> I64
 
-			## Return the modulus of the first [I64] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I64.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I64] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I64.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I64.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I64.mod_by(7, 3) == 1
 			##
 			## expect I64.mod_by(-7, 3) == 2
+			##
+			## expect I64.mod_by(7, -3) == -2
 			## ```
 			mod_by : I64, I64 -> I64
 
@@ -14073,35 +14545,34 @@ Builtin :: [].{
 			## ```
 			to : I64, I64 -> Iter(I64)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						match I64.minus_try(end, start) {
-							Ok(diff) => match I64.plus_try(diff, 1) {
-								Ok(d1) => Ok(I64.to_u64_wrap(d1))
-								Err(Overflow) => Err(Unknown)
-							}
+						match start.abs_diff(end).plus_try(1) {
+							Ok(len) => Ok(len)
 							Err(Overflow) => Err(Unknown)
 						}
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match I64.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										I64.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match I64.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											I64.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `I64` and ending with the other `I64` minus one.
 			## (Use [I64.to] instead to end with the other `I64` exactly, instead of minus one.)
@@ -14120,10 +14591,7 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match I64.minus_try(end, start) {
-							Ok(diff) => Ok(I64.to_u64_wrap(diff))
-							Err(Overflow) => Err(Unknown)
-						}
+						Ok(start.abs_diff(end))
 					},
 					|current|
 						if current < end {
@@ -14958,8 +15426,8 @@ Builtin :: [].{
 			## ```
 			to : U128, U128 -> Iter(U128)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						match U128.to_u64_try(end - start) {
@@ -14970,23 +15438,25 @@ Builtin :: [].{
 							Err(OutOfRange) => Err(Unknown)
 						}
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match U128.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										U128.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match U128.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											U128.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `U128` and ending with the other `U128` minus one.
 			## (Use [U128.to] instead to end with the other `U128` exactly, instead of minus one.)
@@ -15779,15 +16249,18 @@ Builtin :: [].{
 			## ```
 			rem_by : I128, I128 -> I128
 
-			## Return the modulus of the first [I128] by the second. The modulus is
-			## the remainder left after dividing one number by another, and is
-			## always in the range `0` up to (but not including) the absolute value
-			## of the divisor. Unlike [I128.rem_by], the sign of the result matches the
-			## sign of the divisor.
+			## Return the modulus of the first [I128] by the second: the remainder left
+			## after dividing with the quotient rounded toward negative infinity, as
+			## [I128.div_floor_by] does. The result is `0` or has the sign of the
+			## divisor, and its absolute value is less than the absolute value of the
+			## divisor. Unlike [I128.rem_by], whose result has the sign of the dividend,
+			## a negative divisor gives a result from just above the divisor up to `0`.
 			## ```roc
 			## expect I128.mod_by(7, 3) == 1
 			##
 			## expect I128.mod_by(-7, 3) == 2
+			##
+			## expect I128.mod_by(7, -3) == -2
 			## ```
 			mod_by : I128, I128 -> I128
 
@@ -15979,38 +16452,37 @@ Builtin :: [].{
 			## ```
 			to : I128, I128 -> Iter(I128)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
-						match I128.minus_try(end, start) {
-							Ok(diff) => match I128.to_u64_try(diff) {
-								Ok(diff_u64) => match U64.plus_try(diff_u64, 1) {
-									Ok(len) => Ok(len)
-									Err(Overflow) => Err(Unknown)
-								}
-								Err(OutOfRange) => Err(Unknown)
+						match start.abs_diff(end).to_u64_try() {
+							Ok(diff) => match diff.plus_try(1) {
+								Ok(len) => Ok(len)
+								Err(Overflow) => Err(Unknown)
 							}
-							Err(Overflow) => Err(Unknown)
+							Err(OutOfRange) => Err(Unknown)
 						}
 					},
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match I128.plus_try(start, 1) {
-									Ok(next) => if next <= end {
-										I128.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match I128.plus_try(start, 1) {
+										Ok(next) => if next <= end {
+											I128.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of integers beginning with this `I128` and ending with the other `I128` minus one.
 			## (Use [I128.to] instead to end with the other `I128` exactly, instead of minus one.)
@@ -16029,12 +16501,9 @@ Builtin :: [].{
 					if start >= end {
 						Ok(0)
 					} else {
-						match I128.minus_try(end, start) {
-							Ok(diff) => match I128.to_u64_try(diff) {
-								Ok(len) => Ok(len)
-								Err(OutOfRange) => Err(Unknown)
-							}
-							Err(Overflow) => Err(Unknown)
+						match start.abs_diff(end).to_u64_try() {
+							Ok(len) => Ok(len)
+							Err(OutOfRange) => Err(Unknown)
 						}
 					},
 					|current|
@@ -16602,7 +17071,8 @@ Builtin :: [].{
 				}
 			}
 
-			## Negate a [Dec].
+			## Negate a [Dec]. Crashes on [Dec.lowest], since its positive magnitude
+			## does not fit in a [Dec].
 			## ```roc
 			## expect Dec.negate(3.5) == -3.5
 			##
@@ -16639,8 +17109,13 @@ Builtin :: [].{
 				}
 			}
 
+			# A Dec range has exactly the members of the I128 range of its attos,
+			# so its length is counted there: the distance between the bounds always
+			# fits in a U128 even when `upper - lower` overflows a Dec, and
+			# dividing whole attos never truncates a fraction away.
 			range_len_if_known : Dec, Dec, Dec, [Exclusive, Inclusive] -> Try(U64, [Unknown])
-			range_len_if_known = range_len_dec
+			range_len_if_known = |lower, upper, step, upper_bound|
+				I128.range_len_if_known(Dec.to_attos(lower), Dec.to_attos(upper), Dec.to_attos(step), upper_bound)
 
 			range_iter : Dec, Dec, Dec, [Exclusive, Inclusive], [To, From], Try(U64, [Unknown]) -> Iter(Dec)
 			range_iter = range_iter_standard
@@ -16830,14 +17305,36 @@ Builtin :: [].{
 			## ```
 			div_trunc_by : Dec, Dec -> Dec
 
-			## Divide the first [Dec] by the second, rounding the result toward negative infinity.
+			## Divide the first [Dec] by the second, rounding the exact quotient toward
+			## negative infinity to a whole number. Crashes if the second [Dec] is zero
+			## or the result does not fit in a [Dec].
 			## ```roc
 			## expect Dec.div_floor_by(7.5, 2.0) == 3.0
 			##
 			## expect Dec.div_floor_by(-7.5, 2.0) == -4.0
 			## ```
 			div_floor_by : Dec, Dec -> Dec
-			div_floor_by = |a, b| dec_floor_to_whole(Dec.div_by(a, b))
+			div_floor_by = |a, b| {
+				a_attos = Dec.to_attos(a)
+				b_attos = Dec.to_attos(b)
+				if b_attos == 0 {
+					crash "Decimal division by 0!"
+				}
+				# Both operands share the 10^18 scale, so a / b is exactly
+				# a_attos / b_attos, and the floor of that integer ratio is the
+				# answer. Flooring `Dec.div_by(a, b)` would instead floor a quotient
+				# already truncated toward zero to 18 places, which loses a
+				# negative fraction lying beyond the 18th place.
+				if a_attos == I128.lowest and b_attos == -1 {
+					crash "Decimal division overflow!"
+				}
+				match dec_attos_multiple_try(I128.div_floor_by(a_attos, b_attos), dec_attos_per_whole) {
+					Ok(floored) => floored
+					Err(Overflow) => {
+						crash "Decimal division overflow!"
+					}
+				}
+			}
 
 			## Return the remainder of dividing the first [Dec] by the second.
 			## The sign of the result matches the sign of the dividend.
@@ -16848,7 +17345,9 @@ Builtin :: [].{
 			## ```
 			rem_by : Dec, Dec -> Dec
 
-			## Return the absolute difference between two [Dec] values.
+			## Return the absolute difference between two [Dec] values. Crashes if the
+			## difference is greater than [Dec.highest], as in
+			## `Dec.abs_diff(Dec.lowest, 0)`.
 			## ```roc
 			## expect Dec.abs_diff(2.5, 5.0) == 2.5
 			##
@@ -17515,9 +18014,13 @@ Builtin :: [].{
 			to_u128_wrap : Dec -> U128
 
 			## Convert a [Dec] to a [U128], returning `Err(OutOfRange)` if the
-			## value is negative. The fractional part is truncated toward zero.
+			## integer part is negative. The fractional part is truncated toward
+			## zero before the range check, so a value between `-1` and `0` has
+			## integer part `0` and succeeds.
 			## ```roc
 			## expect Dec.to_u128_try(42.5) == Ok(42)
+			##
+			## expect Dec.to_u128_try(-0.5) == Ok(0)
 			##
 			## expect Dec.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -17562,25 +18065,27 @@ Builtin :: [].{
 			## ```
 			to : Dec, Dec -> Iter(Dec)
 			to = |start, end|
-				iter_from_step(
-					Err(Unknown),
-					||
-						if start <= end {
-							One({
-								item: start,
-								rest: match Dec.plus_try(start, 1.0) {
-									Ok(next) => if next <= end {
-										Dec.to(next, end)
-									} else {
-										range_done()
-									}
-									Err(Overflow) => range_done()
-								},
-							})
-						} else {
-							Done
-						},
-				)
+				Iter.{
+					len_if_known: Err(Unknown),
+					step: {
+						||
+							if start <= end {
+								One({
+									item: start,
+									rest: match Dec.plus_try(start, 1.0) {
+										Ok(next) => if next <= end {
+											Dec.to(next, end)
+										} else {
+											Iter.empty()
+										}
+										Err(Overflow) => Iter.empty()
+									},
+								})
+							} else {
+								Done
+							}
+					},
+				}
 
 			## Iterator of decimals beginning with this `Dec` and ending with the
 			## other `Dec` minus one, stepping by `1.0`. (Use [Dec.to] instead to
@@ -18521,12 +19026,16 @@ Builtin :: [].{
 			## ```
 			to_u8_wrap : F32 -> U8
 
-			## Convert an [F32] to a [U8], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## Convert an [F32] to a [U8], returning `Err(OutOfRange)` if the integer
+			## part does not fit, or if the value is `NaN`, `inf`, or `-inf`. The
+			## fractional part is truncated toward zero before the range check, so a
+			## value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `255` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u8_try(42.7) == Ok(42)
+			##
+			## expect F32.to_u8_try(-0.5) == Ok(0)
 			##
 			## expect F32.to_u8_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -18542,11 +19051,17 @@ Builtin :: [].{
 			to_u16_wrap : F32 -> U16
 
 			## Convert an [F32] to a [U16], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `65535` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u16_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u16_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u16_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u16_try : F32 -> Try(U16, [OutOfRange])
 			to_u16_try = |num| out_of_range_try(f32_to_u16_try_unsafe(num))
@@ -18560,11 +19075,17 @@ Builtin :: [].{
 			to_u32_wrap : F32 -> U32
 
 			## Convert an [F32] to a [U32], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `4294967295` succeed; other values
+			## return `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u32_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u32_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u32_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u32_try : F32 -> Try(U32, [OutOfRange])
 			to_u32_try = |num| out_of_range_try(f32_to_u32_try_unsafe(num))
@@ -18578,11 +19099,17 @@ Builtin :: [].{
 			to_u64_wrap : F32 -> U64
 
 			## Convert an [F32] to a [U64], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `18446744073709551615` succeed; other
+			## values return `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u64_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u64_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u64_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u64_try : F32 -> Try(U64, [OutOfRange])
 			to_u64_try = |num| out_of_range_try(f32_to_u64_try_unsafe(num))
@@ -18596,11 +19123,18 @@ Builtin :: [].{
 			to_u128_wrap : F32 -> U128
 
 			## Convert an [F32] to a [U128], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to
+			## `340282366920938463463374607431768211455` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u128_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u128_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u128_try : F32 -> Try(U128, [OutOfRange])
 			to_u128_try = |num| out_of_range_try(f32_to_u128_try_unsafe(num))
@@ -19536,12 +20070,16 @@ Builtin :: [].{
 			## ```
 			to_u8_wrap : F64 -> U8
 
-			## Convert an [F64] to a [U8], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## Convert an [F64] to a [U8], returning `Err(OutOfRange)` if the integer
+			## part does not fit, or if the value is `NaN`, `inf`, or `-inf`. The
+			## fractional part is truncated toward zero before the range check, so a
+			## value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `255` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u8_try(42.7) == Ok(42)
+			##
+			## expect F64.to_u8_try(-0.5) == Ok(0)
 			##
 			## expect F64.to_u8_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -19557,11 +20095,17 @@ Builtin :: [].{
 			to_u16_wrap : F64 -> U16
 
 			## Convert an [F64] to a [U16], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `65535` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u16_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u16_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u16_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u16_try : F64 -> Try(U16, [OutOfRange])
 			to_u16_try = |num| out_of_range_try(f64_to_u16_try_unsafe(num))
@@ -19575,11 +20119,17 @@ Builtin :: [].{
 			to_u32_wrap : F64 -> U32
 
 			## Convert an [F64] to a [U32], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `4294967295` succeed; other values
+			## return `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u32_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u32_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u32_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u32_try : F64 -> Try(U32, [OutOfRange])
 			to_u32_try = |num| out_of_range_try(f64_to_u32_try_unsafe(num))
@@ -19593,11 +20143,17 @@ Builtin :: [].{
 			to_u64_wrap : F64 -> U64
 
 			## Convert an [F64] to a [U64], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `18446744073709551615` succeed; other
+			## values return `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u64_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u64_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u64_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u64_try : F64 -> Try(U64, [OutOfRange])
 			to_u64_try = |num| out_of_range_try(f64_to_u64_try_unsafe(num))
@@ -19611,11 +20167,18 @@ Builtin :: [].{
 			to_u128_wrap : F64 -> U128
 
 			## Convert an [F64] to a [U128], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to
+			## `340282366920938463463374607431768211455` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u128_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u128_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u128_try : F64 -> Try(U128, [OutOfRange])
 			to_u128_try = |num| out_of_range_try(f64_to_u128_try_unsafe(num))
@@ -20177,10 +20740,10 @@ Builtin :: [].{
 			## 8-tap-filter workhorse of convolution and color conversion
 			## kernels.
 			##
-			## Lowers to `pmaddubsw` on x86-64 (whose saturation semantics
-			## this operation pins), and to widening-multiply + saturating
-			## pairwise-add sequences on AArch64 NEON and wasm (no single
-			## instruction there).
+			## Lowers to `pmaddubsw` on x86-64 with SSSE3 (whose saturation
+			## semantics this operation pins). Elsewhere it multiplies the
+			## bytes widened to 16 bits (every product fits) and adds each
+			## even product to the odd one after it with a saturating add.
 			dot_pairs_saturated : U8x16, I8x16 -> I16x8
 
 			## Sums of absolute differences: result lane 0 of the [U64x2] is
@@ -24059,6 +24622,8 @@ crypto_blake3_hasher_write : List(U8), List(U8) -> List(U8)
 
 crypto_blake3_hasher_finish : List(U8) -> List(U8)
 
+crypto_digest_is_eq : List(U8), List(U8) -> Bool
+
 dict_seed : () -> U64
 dict_seed = || dict_pseudo_seed()
 
@@ -24152,6 +24717,58 @@ dict_allocate_buckets_for_capacity = |requested| {
 	}
 }
 
+# Returns an empty bucket table to fill with `needed` entries. The given table is
+# emptied in place when nothing else refers to it. Otherwise the result is a new
+# table sized for those entries, so a shared table is never copied.
+dict_empty_table : Dict.DictMetadata, U64 -> Dict.DictMetadata
+dict_empty_table = |table, needed| {
+	buckets = list_map_prepare_reuse(table.buckets)
+	if list_owned_unique(buckets) == 1 {
+		{
+			buckets: dict_empty_owned_buckets(buckets),
+			max_entries_before_grow: table.max_entries_before_grow,
+			shifts: dict_shifts_for_current_seed(table.shifts),
+		}
+	} else {
+		dict_allocate_buckets_for_capacity(needed)
+	}
+}
+
+# Empties a bucket table as `List.clear` empties a list: in place when nothing
+# else refers to it, into a new table when it was built at compile time, and
+# otherwise to no table at all.
+dict_clear_buckets : List(Dict.DictBucket) -> List(Dict.DictBucket)
+dict_clear_buckets = |table| {
+	buckets = list_map_prepare_reuse(table)
+	if list_owned_unique(buckets) == 1 {
+		dict_empty_owned_buckets(buckets)
+	} else {
+		bucket_count = List.len(buckets)
+		var $cleared = List.clear(buckets)
+		if List.capacity($cleared) > 0 {
+			var $index = 0
+			while $index < bucket_count {
+				$cleared = list_append_unsafe($cleared, dict_empty_bucket)
+				$index = $index + 1
+			}
+		}
+		$cleared
+	}
+}
+
+# Empties every bucket of a table nothing else refers to.
+dict_empty_owned_buckets : List(Dict.DictBucket) -> List(Dict.DictBucket)
+dict_empty_owned_buckets = |buckets| {
+	bucket_count = List.len(buckets)
+	var $emptied = buckets
+	var $index = 0
+	while $index < bucket_count {
+		$emptied = list_move_in_unsafe($emptied, $index, dict_empty_bucket)
+		$index = $index + 1
+	}
+	$emptied
+}
+
 dict_add_capacity : U64, U64 -> U64
 dict_add_capacity = |a, b|
 	if b > U64.highest - a {
@@ -24195,14 +24812,29 @@ dict_next_bucket_index = |bucket_index, bucket_count|
 		bucket_index + 1
 	}
 
+# The entry list and the bucket table are sized separately: the table rounds
+# up to a power of two, so its growth threshold can exceed the room in the
+# entry list, and an entry list can outgrow the threshold through appends.
+# The dictionary holds new entries without growing only while both have room.
+dict_data_capacity : Dict.DictData(k, v) -> U64
+dict_data_capacity = |data| List.capacity(data.entries).min(data.max_entries_before_grow)
+
 dict_ensure_capacity : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
 	where [k.to_hash : k, Hasher -> Hasher]
 dict_ensure_capacity = |data, desired| {
 	if desired <= data.max_entries_before_grow {
 		data
 	} else {
-		metadata = dict_allocate_buckets_for_capacity(desired)
-		entries = List.reserve(data.entries, desired - List.len(data.entries))
+		# `Dict.clear` can leave an entry list with room and no table. The next
+		# table is sized for that room, so refilling it does not grow again.
+		table_capacity = if List.is_empty(data.buckets) {
+			desired.max(List.capacity(data.entries).min(dict_max_entry_count))
+		} else {
+			desired
+		}
+		metadata = dict_allocate_buckets_for_capacity(table_capacity)
+		entries_len = List.len(data.entries)
+		entries = List.reserve(data.entries, desired - entries_len)
 		buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
 		{ entries, buckets, max_entries_before_grow: metadata.max_entries_before_grow, shifts: metadata.shifts }
 	}
@@ -24372,34 +25004,21 @@ dict_insert_new_data = |data, bucket_index, dist_and_fingerprint, key, value| {
 dict_remove_bucket_data : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
 	where [k.to_hash : k, Hasher -> Hasher]
 dict_remove_bucket_data = |data, bucket_index| {
-	removed_bucket = list_get_unsafe(data.buckets, bucket_index)
-	removed_entry_index = removed_bucket.entry_index
-	removed_entry_index_u64 = U32.to_u64(removed_entry_index)
-
-	removed = dict_remove_bucket_from_probe(data.buckets, bucket_index)
-	buckets_without_removed = list_set_unsafe(removed.buckets, removed.empty_bucket_index, dict_empty_bucket)
+	unlinked = dict_unlink_bucket(data.buckets, bucket_index)
+	removed_entry_index_u64 = U32.to_u64(unlinked.entry_index)
 
 	last_entry_index = List.len(data.entries) - 1
 	if removed_entry_index_u64 == last_entry_index {
 		{
 			entries: List.drop_last(data.entries, 1),
-			buckets: buckets_without_removed,
+			buckets: unlinked.buckets,
 			max_entries_before_grow: data.max_entries_before_grow,
 			shifts: data.shifts,
 		}
 	} else {
 		entries_swapped = list_swap_unsafe(data.entries, removed_entry_index_u64, last_entry_index)
 		(moved_key, _) = list_get_unsafe(entries_swapped, removed_entry_index_u64)
-		moved_hash = dict_hash_key(moved_key, data.shifts)
-		moved_base_bucket_index = dict_bucket_index_from_hash(moved_hash, data.shifts)
-		moved_entry_index = dict_entry_index_from_u64(last_entry_index)
-		moved_bucket_index = dict_scan_for_entry_index(buckets_without_removed, moved_base_bucket_index, moved_entry_index)
-		moved_bucket = list_get_unsafe(buckets_without_removed, moved_bucket_index)
-		buckets = list_set_unsafe(
-			buckets_without_removed,
-			moved_bucket_index,
-			{ dist_and_fingerprint: moved_bucket.dist_and_fingerprint, entry_index: removed_entry_index },
-		)
+		buckets = dict_relink_moved_entry(unlinked.buckets, moved_key, data.shifts, last_entry_index, unlinked.entry_index)
 
 		{
 			entries: List.drop_last(entries_swapped, 1),
@@ -24408,6 +25027,68 @@ dict_remove_bucket_data = |data, bucket_index| {
 			shifts: data.shifts,
 		}
 	}
+}
+
+# Removes the entry that the bucket at `bucket_index` names, when the entries
+# list is uniquely owned and that entry has already been moved out of its slot.
+# The last entry moves into the vacated slot and the length is cut, so no entry
+# is released here: the moved-out entry belongs to whoever moved it out.
+dict_remove_vacated_bucket_data : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
+	where [k.to_hash : k, Hasher -> Hasher]
+dict_remove_vacated_bucket_data = |data, bucket_index| {
+	unlinked = dict_unlink_bucket(data.buckets, bucket_index)
+	removed_entry_index_u64 = U32.to_u64(unlinked.entry_index)
+
+	vacated = data.entries
+	last_entry_index = List.len(vacated) - 1
+	if removed_entry_index_u64 == last_entry_index {
+		{
+			entries: list_set_len_unsafe(vacated, last_entry_index),
+			buckets: unlinked.buckets,
+			max_entries_before_grow: data.max_entries_before_grow,
+			shifts: data.shifts,
+		}
+	} else {
+		filled = list_move_in_unsafe(vacated, removed_entry_index_u64, list_move_out_unsafe(vacated, last_entry_index))
+		entries = list_set_len_unsafe(filled, last_entry_index)
+		(moved_key, _) = list_get_unsafe(entries, removed_entry_index_u64)
+		buckets = dict_relink_moved_entry(unlinked.buckets, moved_key, data.shifts, last_entry_index, unlinked.entry_index)
+
+		{
+			entries,
+			buckets,
+			max_entries_before_grow: data.max_entries_before_grow,
+			shifts: data.shifts,
+		}
+	}
+}
+
+# Takes the bucket at `bucket_index` out of its probe sequence, returning the
+# bucket table without it and the index of the entry it named.
+dict_unlink_bucket : List(Dict.DictBucket), U64 -> { buckets : List(Dict.DictBucket), entry_index : U32 }
+dict_unlink_bucket = |buckets, bucket_index| {
+	removed_bucket = list_get_unsafe(buckets, bucket_index)
+	removed = dict_remove_bucket_from_probe(buckets, bucket_index)
+	{
+		buckets: list_set_unsafe(removed.buckets, removed.empty_bucket_index, dict_empty_bucket),
+		entry_index: removed_bucket.entry_index,
+	}
+}
+
+# Points the bucket that names the entry at `from_index`, whose key is
+# `moved_key`, at `to_index` instead, after that entry moved there.
+dict_relink_moved_entry : List(Dict.DictBucket), k, U8, U64, U32 -> List(Dict.DictBucket)
+	where [k.to_hash : k, Hasher -> Hasher]
+dict_relink_moved_entry = |buckets, moved_key, shifts, from_index, to_index| {
+	moved_hash = dict_hash_key(moved_key, shifts)
+	moved_base_bucket_index = dict_bucket_index_from_hash(moved_hash, shifts)
+	moved_bucket_index = dict_scan_for_entry_index(buckets, moved_base_bucket_index, dict_entry_index_from_u64(from_index))
+	moved_bucket = list_get_unsafe(buckets, moved_bucket_index)
+	list_set_unsafe(
+		buckets,
+		moved_bucket_index,
+		{ dist_and_fingerprint: moved_bucket.dist_and_fingerprint, entry_index: to_index },
+	)
 }
 
 dict_remove_bucket_from_probe : List(Dict.DictBucket), U64 -> { buckets : List(Dict.DictBucket), empty_bucket_index : U64 }
@@ -25093,31 +25774,49 @@ dec_round_to_multiple_try = |self, step_attos, ties| {
 	dec_attos_multiple_try(quotient, step_attos)
 }
 
-dec_floor_to_whole : Dec -> Dec
-dec_floor_to_whole = |self| {
-	truncated = Dec.div_trunc_by(self, 1.0)
-	if self < truncated {
-		truncated - 1.0
-	} else {
-		truncated
-	}
-}
-
+# Round to the nearest whole number, halfway values away from zero. The
+# distance between a float and its floor or ceiling is exact (it holds only the
+# value's fractional bits), so comparing it with one half decides the rounding
+# exactly; adding one half first would round the sum itself, turning
+# 0.49999997 into 1 and an odd integer above 2^23 into the next even one. The
+# step to the next whole number is only taken when a fraction exists, where it
+# is exact too. NaN and infinities stay NaN or infinite.
 f32_round_to_whole : F32 -> F32
 f32_round_to_whole = |self| {
 	if self >= 0 {
-		f32_floor_unsafe(self + 0.5)
+		floored = f32_floor_unsafe(self)
+		if self - floored >= 0.5 {
+			floored + 1.0
+		} else {
+			floored
+		}
 	} else {
-		f32_ceiling_unsafe(self - 0.5)
+		ceiled = f32_ceiling_unsafe(self)
+		if ceiled - self >= 0.5 {
+			ceiled - 1.0
+		} else {
+			ceiled
+		}
 	}
 }
 
+# The F64 counterpart of `f32_round_to_whole`.
 f64_round_to_whole : F64 -> F64
 f64_round_to_whole = |self| {
 	if self >= 0 {
-		f64_floor_unsafe(self + 0.5)
+		floored = f64_floor_unsafe(self)
+		if self - floored >= 0.5 {
+			floored + 1.0
+		} else {
+			floored
+		}
 	} else {
-		f64_ceiling_unsafe(self - 0.5)
+		ceiled = f64_ceiling_unsafe(self)
+		if ceiled - self >= 0.5 {
+			ceiled - 1.0
+		} else {
+			ceiled
+		}
 	}
 }
 
@@ -27510,34 +28209,6 @@ range_len_u128 = |distance, step, upper_bound|
 		}
 	}
 
-range_len_dec : Dec, Dec, Dec, [Exclusive, Inclusive] -> Try(U64, [Unknown])
-range_len_dec = |lower, upper, step, upper_bound| {
-	has_members = step > 0 and match upper_bound {
-		Exclusive => lower < upper
-		Inclusive => lower <= upper
-	}
-	if !has_members {
-		Ok(0)
-	} else {
-		match upper.minus_try(lower) {
-			Err(Overflow) => Err(Unknown)
-			Ok(distance) => {
-				count_try = match upper_bound {
-					Exclusive => (distance / step).ceiling_to_u64_try()
-					Inclusive => match (distance / step).floor_to_u64_try() {
-						Err(OutOfRange) => Err(OutOfRange)
-						Ok(base) => base.plus_try(1)
-					}
-				}
-				match count_try {
-					Ok(len) => Ok(len)
-					Err(_) => Err(Unknown)
-				}
-			}
-		}
-	}
-}
-
 # Return `value mod step` normalized into `[0, step)`. The explicit checked
 # arithmetic is shared by signed integers and Dec; unsigned remainders simply
 # take the nonnegative branch.
@@ -27717,56 +28388,39 @@ range_iter_float = |current, upper, step, upper_bound, direction, len_if_known| 
 	)
 }
 
-iter_from_step : Try(U64, [Unknown]), (() -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]) -> Iter(item)
-iter_from_step = |len_if_known, step| {
-	len_if_known,
-	step,
-}
-
-# The `Stream` counterpart of `iter_from_step`: every `Stream` source and
-# adapter builds its value through this one registered constructor, so Monotype
-# can give the result its exact minted representation.
-stream_from_step : Try(U64, [Unknown]), (() => [One({ item : item, rest : Stream(item) }), Skip({ rest : Stream(item) }), Done]) -> Stream(item)
-stream_from_step = |len_if_known, step!| {
-	len_if_known,
-	step!,
-}
-
-range_done : () -> Iter(item)
-range_done = || iter_from_step(
-	Ok(0),
-	|| Done,
-)
-
 # The recursive worker behind `Iter.with_index`. It is a registered iterator
 # adapter (`static_dispatch_registry.zig`), so it must take the source iterator
 # first and exactly one other argument; the public `with_index` is the arity-1
 # wrapper that seeds the counter.
 iter_with_index : Iter(a), U64 -> Iter((U64, a))
 iter_with_index = |src, index|
-	iter_from_step(
-		src.len_if_known,
-		||
-			match Iter.next(src) {
-				Done => Done
-				Skip({ rest }) => Skip({ rest: iter_with_index(rest, index) })
-				One({ item, rest }) => One({ item: (index, item), rest: iter_with_index(rest, index + 1) })
-			},
-	)
+	Iter.{
+		len_if_known: src.len_if_known,
+		step: {
+			||
+				match Iter.next(src) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: iter_with_index(rest, index) })
+					One({ item, rest }) => One({ item: (index, item), rest: iter_with_index(rest, index + 1) })
+				}
+		},
+	}
 
 # The recursive worker behind `Stream.with_index`; the public `with_index` is
 # the arity-1 wrapper that seeds the counter.
 stream_with_index : Stream(a), U64 -> Stream((U64, a))
 stream_with_index = |src, index|
-	stream_from_step(
-		Stream.len_if_known(src),
-		||
-			match Stream.next!(src) {
-				Done => Done
-				Skip({ rest }) => Skip({ rest: stream_with_index(rest, index) })
-				One({ item, rest }) => One({ item: (index, item), rest: stream_with_index(rest, index + 1) })
-			},
-	)
+	Stream.{
+		len_if_known: Stream.len_if_known(src),
+		step!: {
+			||
+				match Stream.next!(src) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: stream_with_index(rest, index) })
+					One({ item, rest }) => One({ item: (index, item), rest: stream_with_index(rest, index + 1) })
+				}
+		},
+	}
 
 # The recursive worker behind `Iter.step_by`, carrying `(stride, pending)`: how
 # far apart yielded items are, and how many yielded items are still to be
@@ -27777,8 +28431,8 @@ stream_with_index = |src, index|
 # adapter takes the source iterator plus exactly one other argument.
 iter_step_by : Iter(item), (U64, U64) -> Iter(item)
 iter_step_by = |src, (stride, pending)|
-	iter_from_step(
-		match src.len_if_known {
+	Iter.{
+		len_if_known: match src.len_if_known {
 			Ok(len) => if stride == 0 or len <= pending {
 				Ok(0)
 			} else {
@@ -27790,22 +28444,24 @@ iter_step_by = |src, (stride, pending)|
 				Err(Unknown)
 			}
 		},
-		||
-			if stride == 0 {
-				Done
-			} else {
-				match Iter.next(src) {
-					Done => Done
-					Skip({ rest }) => Skip({ rest: iter_step_by(rest, (stride, pending)) })
-					One({ item, rest }) =>
-						if pending == 0 {
-							One({ item, rest: iter_step_by(rest, (stride, stride - 1)) })
-						} else {
-							Skip({ rest: iter_step_by(rest, (stride, pending - 1)) })
-						}
+		step: {
+			||
+				if stride == 0 {
+					Done
+				} else {
+					match Iter.next(src) {
+						Done => Done
+						Skip({ rest }) => Skip({ rest: iter_step_by(rest, (stride, pending)) })
+						One({ item, rest }) =>
+							if pending == 0 {
+								One({ item, rest: iter_step_by(rest, (stride, stride - 1)) })
+							} else {
+								Skip({ rest: iter_step_by(rest, (stride, pending - 1)) })
+							}
+					}
 				}
-			},
-	)
+		},
+	}
 
 ## The result of scanning a JSON string body; all fields are zero-copy slices.
 ## `after` is the text following the closing quote. The body is:
@@ -27817,31 +28473,40 @@ ScannedJsonString : { after : Str, body : [NoEscapes(Str), HasEscapes(Str)] }
 ## along the way.
 scan_json_string_tail : Str -> Try(ScannedJsonString, [InvalidJson(Str)])
 scan_json_string_tail = |tail| {
-	len = Str.count_utf8_bytes(tail)
-	var $index = 0
+	{ end, had_escape } = find_json_string_end(tail, 0)?
+
+	# The quote is ASCII, so both cut points are UTF-8 boundaries and the
+	# slices are valid strings; slicing past the quote also skips it.
+	raw = str_substring_unsafe(tail, 0, end)
+	after = str_drop_first_bytes_unsafe(tail, end + 1)
+
+	Ok({ after, body: if (had_escape) HasEscapes(raw) else NoEscapes(raw) })
+}
+
+## Find the closing (unescaped) quote of the JSON string whose body begins at
+## byte `start`, validating escapes along the way. `end` is the quote's index.
+find_json_string_end : Str, U64 -> Try({ end : U64, had_escape : Bool }, [InvalidJson(Str)])
+find_json_string_end = |s, start| {
+	len = Str.count_utf8_bytes(s)
+	var $index = start
 	var $had_escape = False
 
 	# Walk the string's bytes in place, consuming each escape atomically, until the
 	# closing quote. Every escape must be validated so that invalid escapes are
 	# rejected as invalid JSON (even inside skipped strings).
 	while $index < len {
-		byte = str_get_utf8_byte_unsafe(tail, $index)
+		byte = str_get_utf8_byte_unsafe(s, $index)
 		match byte {
 			# Because we consume escapes atomically, if we hit a quote we know that it's the end
 			# of the string.
 			'"' => {
-				# The quote is ASCII, so both cut points are UTF-8 boundaries and the
-				# slices are valid strings; slicing past the quote also skips it.
-				raw = str_substring_unsafe(tail, 0, $index)
-				after = str_drop_first_bytes_unsafe(tail, $index + 1)
-
-				return Ok({ after, body: if ($had_escape) HasEscapes(raw) else NoEscapes(raw) })
+				return Ok({ end: $index, had_escape: $had_escape })
 			}
 			# If we find any backslashes, we mark that we found an escape and consume the full
 			# escape sequence atomically
 			'\\' => {
 				$had_escape = True
-				escape = parse_json_escaped_code_point(tail, $index)?
+				escape = parse_json_escaped_code_point(s, $index)?
 				$index = $index + escape.consumed
 			}
 			# For any other byte besides a quote or a backslash, we continue.
@@ -27860,13 +28525,14 @@ scan_json_string_tail = |tail| {
 	Err(InvalidJson("unterminated string"))
 }
 
-## Find the end of a JSON string, for skipped values whose content is discarded.
-## Escapes are still validated (invalid escapes in skipped fields remain invalid
-## JSON), but the body is never decoded. Returns the text after the closing quote.
-skip_json_string_tail : Str -> Try(Str, [InvalidJson(Str)])
-skip_json_string_tail = |tail| {
-	{ after, .. } = scan_json_string_tail(tail)?
-	Ok(after)
+## The index just past the closing quote of the JSON string whose body begins at
+## byte `start`, for skipped values whose content is discarded. Escapes are still
+## validated (invalid escapes in skipped fields remain invalid JSON), but the
+## body is never decoded.
+skip_json_string : Str, U64 -> Try(U64, [InvalidJson(Str)])
+skip_json_string = |s, start| {
+	{ end, .. } = find_json_string_end(s, start)?
+	Ok(end + 1)
 }
 
 ## Decode a JSON string body: walk it, mapping each escape sequence to its code point and
@@ -28015,9 +28681,22 @@ is_json_whitespace = |byte|
 ## not treated as skippable. Only the whitespace prefix itself is ever copied
 ## or revalidated, so a call costs O(leading whitespace).
 json_trim_start : Str -> Str
-json_trim_start = |s| {
+json_trim_start = |s|
+	# Most calls find nothing to drop, so that case is decided before the loop.
+	if is_json_whitespace(json_byte_at(s, 0)) {
+		# the dropped prefix is ASCII whitespace, so the cut is a UTF-8 boundary
+		str_drop_first_bytes_unsafe(s, json_whitespace_end(s, 1))
+	} else {
+		s
+	}
+
+## The index of the first byte at or after `start` that is not JSON whitespace,
+## or the length of `s` when there is none.
+json_whitespace_end : Str, U64 -> U64
+json_whitespace_end = |s, start| {
 	len = Str.count_utf8_bytes(s)
-	var $index = 0
+	var $index = start
+
 	while $index < len {
 		if is_json_whitespace(str_get_utf8_byte_unsafe(s, $index)) {
 			$index = $index + 1
@@ -28026,12 +28705,104 @@ json_trim_start = |s| {
 		}
 	}
 
-	if $index == 0 {
-		s
-	} else {
-		# the dropped prefix is ASCII whitespace, so the cut is a UTF-8 boundary
-		str_drop_first_bytes_unsafe(s, $index)
+	$index
+}
+
+## The index of the delimiter that ends the JSON scalar beginning at byte
+## `start`, or the length of `s` when nothing follows the scalar.
+json_scalar_end : Str, U64 -> U64
+json_scalar_end = |s, start| {
+	len = Str.count_utf8_bytes(s)
+	var $index = start
+
+	while $index < len {
+		if is_json_scalar_delimiter(str_get_utf8_byte_unsafe(s, $index)) {
+			break
+		} else {
+			$index = $index + 1
+		}
 	}
+
+	$index
+}
+
+## The byte at `index`, or 0 past the end of `s`. No JSON token begins with a 0
+## byte, so a caller comparing against a token's first byte needs no end check.
+json_byte_at : Str, U64 -> U8
+json_byte_at = |s, index|
+	if index < Str.count_utf8_bytes(s) {
+		str_get_utf8_byte_unsafe(s, index)
+	} else {
+		0
+	}
+
+## The byte that closes a JSON object, or a JSON array when `is_object` is False.
+json_closing_byte : Bool -> U8
+json_closing_byte = |is_object| if (is_object) '}' else ']'
+
+## Optional whitespace around HTTP header values per RFC 9110 (`OWS`):
+## space and horizontal tab only.
+http_header_is_ows : U8 -> Bool
+http_header_is_ows = |byte|
+	match byte {
+		' ' | '\t' => True
+		_ => False
+	}
+
+## Drop the optional whitespace around a header value (RFC 9110 `OWS`: spaces
+## and horizontal tabs) as a zero-copy slice. Unlike Str.trim, every other byte,
+## including other Unicode whitespace such as a form feed or a no-break space,
+## is part of the value.
+http_header_trim_ows : Str -> Str
+http_header_trim_ows = |s| {
+	len = Str.count_utf8_bytes(s)
+	var $start = 0
+	while $start < len {
+		if http_header_is_ows(str_get_utf8_byte_unsafe(s, $start)) {
+			$start = $start + 1
+		} else {
+			break
+		}
+	}
+
+	var $end = len
+	while $end > $start {
+		if http_header_is_ows(str_get_utf8_byte_unsafe(s, $end - 1)) {
+			$end = $end - 1
+		} else {
+			break
+		}
+	}
+
+	if $start == 0 and $end == len {
+		s
+	} else if $start == $end {
+		""
+	} else {
+		# both cuts are next to ASCII whitespace, so they are UTF-8 boundaries
+		str_substring_unsafe(s, $start, $end - $start)
+	}
+}
+
+## Non-empty ASCII decimal digits (`1*DIGIT` per RFC 9110).
+http_header_is_digits : Str -> Bool
+http_header_is_digits = |s| {
+	len = Str.count_utf8_bytes(s)
+	if len == 0 {
+		return False
+	}
+
+	var $index = 0
+	while $index < len {
+		byte = str_get_utf8_byte_unsafe(s, $index)
+		if byte >= '0' and byte <= '9' {
+			$index = $index + 1
+		} else {
+			return False
+		}
+	}
+
+	True
 }
 
 ## A byte that ends a JSON scalar: `,`, `}`, `]`, or JSON whitespace.
@@ -28132,7 +28903,7 @@ list_map_prepare_reuse : List(input) -> List(input)
 # The output list is never evaluated: its type is the returned list's, so its
 # item is the one the in-place loop writes.
 # Note: success is U8 (0 = false, 1 = true) since Bool is not available at top level
-list_map_can_reuse : List(input), (input -> output), List(output) -> U8
+list_map_can_reuse : List(input), List(output) -> U8
 
 # Implemented by the compiler. Retypes a unique, non-slice list in place so
 # List.map can overwrite its items without allocating a new list. Must only
@@ -28153,20 +28924,37 @@ list_map_extract_unsafe : List(output), U64, List(input) -> input
 list_map_write_unsafe : List(output), U64, output -> List(output)
 
 # Implemented by the compiler: the same move as list_map_extract_unsafe
-# for a list whose item type does not change. Moves the item at the index out
-# of a uniquely owned list's buffer, doing no refcount work; the slot keeps
-# stale bytes until list_move_in_unsafe refills it. No bounds checks.
+# for a list whose item type does not change. Moves the item at a caller-valid
+# index (below the length, or within spare capacity the caller allocated such
+# as `sort`'s scratch list `swap`) out of a uniquely owned list's buffer,
+# touching only that slot and doing no refcount work; the slot keeps stale
+# bytes until list_move_in_unsafe refills it. No bounds checks.
 list_move_out_unsafe : List(item), U64 -> item
 
 # Implemented by the compiler: the same operation as list_map_write_unsafe
-# for a list whose item type does not change. Stores an owned item into the
-# slot at the index, doing no refcount work. No bounds checks.
+# for a list whose item type does not change. Stores an owned item into a
+# caller-valid slot (below the length, or within spare capacity the caller
+# allocated such as `sort`'s scratch list `swap`), touching only that slot and
+# doing no refcount work. No bounds checks.
 list_move_in_unsafe : List(item), U64, item -> List(item)
+
+# Implemented by the compiler. Sets a uniquely owned, non-slice list's length to
+# one no greater than its current length, keeping its capacity and doing no
+# refcount work: the caller has already moved out or released every item past
+# the new length. No bounds checks. Only a `list_map_can_reuse` answer of 1
+# establishes what it needs: a 1 from `list_owned_unique` may have been proven
+# for a unique seamless slice, so the compiler never proves one for a list
+# that can reach this.
+list_set_len_unsafe : List(item), U64 -> List(item)
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list is
 # uniquely owned, not a seamless slice, and has an allocation, so its buffer
-# may be rewritten in place. Reads the refcount without changing it; a list
-# the compiler proved unique makes it a constant 1.
+# may be rewritten in place. Reads the refcount without changing it. A list
+# the compiler proved unique makes it a constant 1, also for a unique seamless
+# slice or a list with no allocation, unless the list can reach an operation
+# that needs a whole allocation, such as `list_set_len_unsafe`. Code it selects
+# with a 1 may therefore assume only that the list is the only reference to
+# the items below its length.
 list_owned_unique : List(item) -> U64
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list's item
@@ -28217,6 +29005,10 @@ list_release_excess_capacity : List(item) -> List(item)
 # Implemented by the compiler: removes every item, keeping the allocation and
 # its capacity when the list is uniquely owned
 list_clear : List(item) -> List(item)
+
+# Implemented by the compiler: reverses the items, in place when the list is
+# uniquely owned and into a copy otherwise
+list_reverse : List(item) -> List(item)
 
 # Unsafe conversion functions - these return simple records instead of Try types
 # They are low-level operations that get replaced by the compiler

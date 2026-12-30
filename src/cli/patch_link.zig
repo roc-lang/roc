@@ -1,5 +1,5 @@
-//! The patch link of a fast dev link of an ELF executable (Linux or a BSD,
-//! x86_64 or AArch64): the
+//! The patch link of a fast dev link of an ELF executable (Linux, FreeBSD or
+//! NetBSD, x86_64 or AArch64): the
 //! executable is the pre-linked host's bytes (`host_prelink.zig`) followed
 //! by the app region, made of the unit images (`backend.dev.UnitImage`) the
 //! program reaches and the support image, placed at addresses that are a
@@ -7,17 +7,19 @@
 //!
 //! The app region is two segments: one read-and-execute segment holding
 //! the `provides` windows and every image's code block (text, then its
-//! read-only data, without the atoms the program does not reach, then on
-//! AArch64 a veneer per import, `jump_window`), and one read-write segment
+//! read-only data, without the atoms the program does not reach, after a
+//! veneer per import on AArch64, `jump_window`), then the call frame
+//! information of the host and the placed code with its index,
+//! `eh_frame_link.zig`), and one read-write segment
 //! holding every image's data and zero-fill. Every reference left in an
 //! image is a patch site the link fills; an import resolves first inside
 //! the app region, then against the host's kept symbols, and an AArch64
 //! branch that cannot reach its import takes the import's veneer. A
 //! reference an image resolved between two of its atoms is fixed again
 //! only when dropping unreached atoms changed what its field encodes
-//! (`UnitImage.RefKind.moved`). Debug information and symbols are appended
-//! after the segments, with the host's own, under a rebuilt section header
-//! table.
+//! (`UnitImage.RefKind.moved`). Symbols and the debug information of the
+//! code the link places (`debug_link.zig`) are appended after the segments,
+//! with the host's own, under a rebuilt section header table.
 //!
 //! The output file is written through a shared mapping of the file, whose
 //! blocks are allocated before any write so running out of room is reported
@@ -36,9 +38,13 @@ const unit_walk = @import("unit_walk.zig");
 const fanout = @import("patch_fanout.zig");
 const link_output = @import("link_output.zig");
 const jump_window = @import("jump_window.zig");
+const eh_frame_link = @import("eh_frame_link.zig");
+const debug_link = @import("debug_link.zig");
 
 const Allocator = std.mem.Allocator;
 const UnitImage = backend.dev.UnitImage;
+const eh_frame = backend.dev.object.eh_frame;
+const gnu_property = backend.dev.object.gnu_property;
 const Executor = base.post_check_task_executor.Executor;
 
 const page_size: u64 = 4096;
@@ -48,6 +54,7 @@ const page_size: u64 = 4096;
 const aarch64_segment_align: u64 = 65536;
 const sym_size = 24;
 const PT_LOAD = 1;
+const PT_GNU_EH_FRAME = 0x6474e550;
 const PF_X = 1;
 const PF_W = 2;
 const PF_R = 4;
@@ -144,8 +151,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     var walk: unit_walk.Walk = .{ .gpa = gpa, .images = images.items, .resolver = .{ .exports = &exports, .host = .{ .context = &host_view, .find = findHostSymbol }, .host_required = inputs.host_required, .pool = &pool } };
     defer walk.deinit();
     try walk.init();
-    // The checked program defines every `provides` symbol (the checker
-    // rejects an app that lacks one), so each resolves to an export.
+    // The link step rejects a program that lacks a `provides` symbol, so
+    // each resolves to an export.
     for (0..inputs.host.provideCount()) |index| {
         const found = exports.get(inputs.host.provideName(index)) orelse base.invariant("fast dev link invariant violated: no unit image defines the provided symbol {s}", .{inputs.host.provideName(index)});
         try walk.reachSymbol(found.image, found.symbol);
@@ -215,23 +222,35 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer gpa.free(places);
     @memset(places, .{});
     defer for (places) |place| if (place.atoms.len != 0) gpa.free(place.atoms);
+    // The output keeps the host's Branch Target Identification claim only
+    // when every placed image makes it too (design.md "Branch Target
+    // Identification"). Stored pool images hold only data.
+    const guarded = host.btiFeatureOffset() != null and for (order.items) |index| {
+        if (!images.items[index].view.branchTargetIdentification()) break false;
+    } else true;
+    const branch_reach = assumedBranchReach();
+    var landings: Landings = .{};
+    defer landings.deinit(gpa);
+    if (guarded) try landings.plan(gpa, images.items, walk.states, order.items, branch_reach);
     // Fixed provide windows open the app region; section-backed windows
     // are in the host, independently of whether it is an executable.
     var rx_size: u64 = if (host.hasWindowSections()) 0 else std.mem.alignForward(u64, provide_count * host_prelink.provide_window, page_size);
     for (order.items) |index| {
         const view = images.items[index].view;
-        rx_size = std.mem.alignForward(u64, rx_size, page_size);
+        // An image's veneers and landing stubs end where its block starts,
+        // which is where its code does, so the size of its data never puts
+        // them out of its branches' reach.
+        const veneers_size: u64 = if (arm64) view.imports().len * jump_window.veneer_size else 0;
+        const landings_size = landings.countOf(index) * jump_window.landing_stub_size;
+        rx_size = std.mem.alignForward(u64, rx_size + veneers_size + landings_size, page_size);
         places[index].block = host_prelink.app_base + rx_size;
+        places[index].landings = places[index].block - landings_size;
+        places[index].veneers = places[index].landings - veneers_size;
         const compact = try compactAtoms(gpa, view, reached_atoms[index]);
         places[index].atoms = compact.offsets;
         places[index].block_size = compact.size;
         timing.hole_bytes += view.block().len - compact.size;
         rx_size += compact.size;
-        if (arm64) {
-            rx_size = std.mem.alignForward(u64, rx_size, 4);
-            places[index].veneers = host_prelink.app_base + rx_size;
-            rx_size += view.imports().len * jump_window.veneer_size;
-        }
     }
     // A position-independent image's dynamic relocation table, the host's entries then
     // one relative relocation per absolute word the app holds, follows the
@@ -252,6 +271,46 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         rela_vaddr = host_prelink.app_base + rx_size;
         rela_size = host.header.rela_size + count * rela_size_bytes;
         rx_size += rela_size;
+    }
+    // The call frame information: the host's records, moved here, then
+    // each placed image's kept records, then a terminator, and the index
+    // over all of their FDEs that `PT_GNU_EH_FRAME` names. The records
+    // are contiguous, as unwinders walk them.
+    // The host's part is what its prelink recorded of it, so a link reads
+    // none of its records.
+    const host_records = host.ehRecords();
+    const eh_records = try gpa.alloc(eh_frame_link.ImageRecords, images.items.len);
+    @memset(eh_records, .{});
+    defer {
+        for (eh_records) |*records| records.deinit(gpa);
+        gpa.free(eh_records);
+    }
+    var app_fde_count: u64 = 0;
+    for (order.items) |index| {
+        eh_records[index] = try eh_frame_link.ImageRecords.plan(gpa, images.items[index].view, reached_atoms[index]);
+        app_fde_count += eh_records[index].fde_count;
+    }
+    const fde_count = host.ehIndex().len + app_fde_count;
+    const app_fdes = try gpa.alloc(eh_frame_link.PlacedFde, @intCast(app_fde_count));
+    defer gpa.free(app_fdes);
+    var eh_frame_vaddr: u64 = 0;
+    var eh_frame_size: u64 = 0;
+    var eh_frame_hdr_vaddr: u64 = 0;
+    const eh_frame_hdr_size: u64 = if (fde_count != 0) eh_frame_link.headerSize(fde_count) else 0;
+    if (fde_count != 0) {
+        rx_size = std.mem.alignForward(u64, rx_size, 8);
+        eh_frame_vaddr = host_prelink.app_base + rx_size;
+        eh_frame_size = host_records.len;
+        for (order.items) |index| {
+            places[index].eh_frame = eh_frame_vaddr + eh_frame_size;
+            places[index].eh_frame_size = eh_records[index].size;
+            eh_frame_size += eh_records[index].size;
+        }
+        eh_frame_size += eh_frame_link.terminator.len;
+        rx_size += eh_frame_size;
+        rx_size = std.mem.alignForward(u64, rx_size, 4);
+        eh_frame_hdr_vaddr = host_prelink.app_base + rx_size;
+        rx_size += eh_frame_hdr_size;
     }
     const rw_offset = std.mem.alignForward(u64, app_offset + rx_size, segment_align);
     const rw_base = host_prelink.app_base + (rw_offset - app_offset);
@@ -279,17 +338,16 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
 
     // The file tail: debug sections, symbols, section names, headers.
     var tail_at = rw_offset + rw_file_size;
-    const debug_regions = [_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line };
+    for (order.items) |index| places[index].debug_kept = .plan(images.items[index].view, reached_atoms[index]);
     const debug_host_index = [_]u32{ host.header.debug_abbrev_index, host.header.debug_info_index, host.header.debug_line_index };
     var debug_offsets: [3]u64 = undefined;
     var debug_sizes: [3]u64 = undefined;
-    for (debug_regions, debug_host_index, 0..) |region, host_index, slot| {
+    for (debug_host_index, 0..) |host_index, slot| {
         debug_offsets[slot] = tail_at;
         var size: u64 = if (host_index != 0) host.section(host_index).size else 0;
         for (order.items) |index| {
-            const fragment = images.items[index].view.regionBytes(region);
             places[index].debug[slot] = size;
-            size += fragment.len;
+            size += places[index].debug_kept.sizes[slot];
         }
         debug_sizes[slot] = size;
         tail_at += size;
@@ -355,6 +413,23 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             var added = header;
             added.name = try addName(gpa, &names, debug_name);
             try headers.append(gpa, added);
+        }
+    }
+    if (fde_count != 0) {
+        const unwind = [_]struct { index: u32, name: []const u8, vaddr: u64, size: u64, alignment: u64 }{
+            .{ .index = host.header.eh_frame_index, .name = ".eh_frame", .vaddr = eh_frame_vaddr, .size = eh_frame_size, .alignment = 8 },
+            .{ .index = host.header.eh_frame_hdr_index, .name = ".eh_frame_hdr", .vaddr = eh_frame_hdr_vaddr, .size = eh_frame_hdr_size, .alignment = 4 },
+        };
+        for (unwind) |section| {
+            const offset = app_offset + (section.vaddr - host_prelink.app_base);
+            if (section.index != 0) {
+                const header = &headers.items[section.index];
+                header.addr = section.vaddr;
+                header.offset = offset;
+                header.size = section.size;
+            } else {
+                try headers.append(gpa, .{ .name = try addName(gpa, &names, section.name), .type = SHT_PROGBITS, .flags = SHF_ALLOC, .addr = section.vaddr, .offset = offset, .size = section.size, .link = 0, .info = 0, .addralign = section.alignment, .entsize = 0 });
+            }
         }
     }
     const first_global = 1 + app_symbol_count + (if (host_symtab) |symtab| symtab.info -| 1 else 0);
@@ -423,6 +498,11 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const fan_out_started = now(std_io);
     const context: Context = .{
         .out = mapped,
+        .host = host,
+        .states = walk.states,
+        .guarded = guarded,
+        .landings = &landings,
+        .branch_reach = branch_reach,
         .images = images.items,
         .places = places,
         .resolved = resolved,
@@ -463,12 +543,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             try fanout.addCopies(gpa, &copy_list, view.block()[first..end], context.fileOffsetOf(place.block) + place.atoms[first_atom].get().?);
         }
         if (view.data().len != 0) try fanout.addCopies(gpa, &copy_list, view.data(), context.fileOffsetOf(place.data));
-        for ([_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line }, 0..) |region, slot| {
-            try fanout.addCopies(gpa, &copy_list, view.regionBytes(region), debug_offsets[slot] + place.debug[slot]);
-        }
         try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
-        try fanout.addRanges(gpa, &site_ranges, index, view.sites().len);
+        try fanout.addRanges(gpa, &site_ranges, index, view.sitesOutsideEhFrame().len);
         try fanout.addRanges(gpa, &ref_ranges, index, view.atoms().len);
     }
     if (host_symtab) |symtab| try fanout.addCopies(gpa, &copy_list, hostBytes(host, symtab.offset + sym_size, symtab.size -| sym_size), symtab_offset + (1 + app_symbol_count) * sym_size);
@@ -488,10 +565,42 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     for (copy_batches) |batch| try copies.append(gpa, .{ .context = &context, .work = .{ .copies = batch } });
     for (symbol_ranges.items) |range| try copies.append(gpa, .{ .context = &context, .work = .{ .symbols = range } });
     if (arm64) for (order.items) |index| try copies.append(gpa, .{ .context = &context, .work = .{ .veneers = index } });
+    for (order.items) |index| {
+        if (!places[index].debug_kept.isEmpty()) try copies.append(gpa, .{ .context = &context, .work = .{ .debug = index } });
+    }
     var patches: std.ArrayList(Task) = .empty;
     defer patches.deinit(gpa);
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
     for (ref_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .refs = range } });
+    // The call frame information's records, before the waves: the host's
+    // moved to their new place, then each image's kept ones with their
+    // addresses filled.
+    if (fde_count != 0) {
+        const records_out = mapped[@intCast(context.fileOffsetOf(eh_frame_vaddr))..][0..@intCast(eh_frame_size)];
+        @memcpy(records_out[0..host_records.len], host_records);
+        if (host_records.len != 0 and !eh_frame.moveFields(records_out[0..host_records.len], host.ehMoves(), host.section(host.header.eh_frame_index).addr, eh_frame_vaddr)) {
+            base.invariant("fast dev link invariant violated: the host's call frame pointers no longer fit once moved", .{});
+        }
+        var fde_at: usize = 0;
+        for (order.items) |index| {
+            const place = places[index];
+            const records = eh_records[index];
+            records.write(
+                images.items[index].view,
+                records_out[@intCast(place.eh_frame - eh_frame_vaddr)..][0..place.eh_frame_size],
+                place.eh_frame,
+                BlockCode{ .place = &places[index], .view = images.items[index].view },
+                app_fdes[fde_at..][0..records.fde_count],
+            );
+            fde_at += records.fde_count;
+        }
+        @memcpy(records_out[records_out.len - eh_frame_link.terminator.len ..], &eh_frame_link.terminator);
+    }
+    for (landings.slots.keys(), landings.slots.values()) |target, slot| {
+        const place = places[target.image];
+        const address = place.landings + @as(u64, slot) * jump_window.landing_stub_size;
+        jump_window.writeLandingStub(mapped[@intCast(context.fileOffsetOf(address))..][0..jump_window.landing_stub_size], address, place.symbolAddress(images.items[target.image].view, target.symbol));
+    }
     try fanout.runTasks(gpa, executor, Task, copies.items);
     try fanout.runTasks(gpa, executor, Task, patches.items);
     for (copies.items) |task| timing.bytes_written += task.bytes;
@@ -527,8 +636,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             },
             // Zero-fill: the window is already zero.
             .bss => {},
-            .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
-            .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+            .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
+            .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
         }
     }
     if (host.positionIndependent()) {
@@ -560,6 +669,27 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const phdrs = mapped[@intCast(host.header.phdr_offset)..][0 .. host.header.phnum * 56];
     writeLoad(phdrs[host.header.first_spare * 56 ..][0..56], app_offset, host_prelink.app_base, rx_size, rx_size, PF_R | PF_X, segment_align);
     if (rw_mem_size != 0) writeLoad(phdrs[(host.header.first_spare + 1) * 56 ..][0..56], rw_offset, rw_base, rw_file_size, rw_mem_size, PF_R | PF_W, segment_align);
+    if (fde_count != 0) {
+        const hdr_offset = context.fileOffsetOf(eh_frame_hdr_vaddr);
+        eh_frame_link.writeHeader(mapped[@intCast(hdr_offset)..][0..@intCast(eh_frame_hdr_size)], eh_frame_hdr_vaddr, eh_frame_vaddr, host.ehIndex(), app_fdes) catch |err| switch (err) {
+            error.HeaderOutOfRange => unreachable, // the layout keeps every indexed address below `maxInt(i32)`
+        };
+        const entry = phdrs[host.header.eh_frame_phdr * 56 ..][0..56];
+        std.mem.writeInt(u32, entry[0..4], PT_GNU_EH_FRAME, .little);
+        std.mem.writeInt(u32, entry[4..8], PF_R, .little);
+        std.mem.writeInt(u64, entry[8..16], hdr_offset, .little);
+        std.mem.writeInt(u64, entry[16..24], eh_frame_hdr_vaddr, .little);
+        std.mem.writeInt(u64, entry[24..32], eh_frame_hdr_vaddr, .little);
+        std.mem.writeInt(u64, entry[32..40], eh_frame_hdr_size, .little);
+        std.mem.writeInt(u64, entry[40..48], eh_frame_hdr_size, .little);
+        std.mem.writeInt(u64, entry[48..56], 4, .little);
+    }
+    if (host.btiFeatureOffset()) |feature_offset| {
+        if (!guarded) {
+            const word = mapped[@intCast(feature_offset)..][0..4];
+            std.mem.writeInt(u32, word, std.mem.readInt(u32, word, .little) & ~@as(u32, gnu_property.GNU_PROPERTY_AARCH64_FEATURE_1_BTI), .little);
+        }
+    }
     var build_id = std.crypto.hash.sha2.Sha256.init(.{});
     build_id.update("roc-fast-dev-link-build-id-v1");
     build_id.update(&host.header.host_digest);
@@ -587,6 +717,86 @@ fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     return host.findSymbol(name);
 }
 
+/// The address of the code an image's call frame site names: its block
+/// atom, where the link moved it.
+const BlockCode = struct {
+    place: *const Place,
+    view: UnitImage.View,
+
+    pub fn of(self: BlockCode, site: UnitImage.Site) u64 {
+        return @intCast(@as(i64, @intCast(self.place.block - self.place.shift(self.view, site.target))) + site.addend);
+    }
+};
+
+/// The direct branch reach the link assumes. The developer-diagnostic
+/// variable `ROC_ARM64_BRANCH_REACH` lowers it so that programs of any size
+/// link through veneers and landing stubs.
+fn assumedBranchReach() u64 {
+    const text = base.dev_diagnostics.get(.arm64_branch_reach) orelse return jump_window.branch_reach;
+    const bytes = std.fmt.parseInt(u64, text, 10) catch std.debug.panic("ROC_ARM64_BRANCH_REACH must be an unsigned integer, not {s}", .{text});
+    return @min(bytes, jump_window.branch_reach);
+}
+
+/// The landing stubs of a program that claims Branch Target Identification
+/// and is too large for every branch between its images to be direct: one
+/// beside the block of the image that defines it for each function without
+/// a landing pad that another image branches to, where that function's far
+/// callers' veneers land.
+const Landings = struct {
+    /// Each such function's stub among its image's.
+    slots: std.AutoArrayHashMapUnmanaged(SymbolRef, u32) = .empty,
+    /// How many each image has, by image; empty when the program needs none.
+    counts: []u32 = &.{},
+
+    fn plan(self: *Landings, gpa: Allocator, images: []const ImageInput, states: []const ?unit_walk.Walk.State, order: []const u32, branch_reach: u64) Allocator.Error!void {
+        // Each import adds at most one landing stub, to some image.
+        var span: u64 = 0;
+        for (order) |index| {
+            const view = images[index].view;
+            span += view.block().len + view.imports().len * (jump_window.veneer_size + jump_window.landing_stub_size) + 2 * page_size;
+        }
+        if (span < branch_reach) return;
+        self.counts = try gpa.alloc(u32, images.len);
+        @memset(self.counts, 0);
+        for (order) |index| {
+            const view = images[index].view;
+            const state = states[index].?;
+            for (state.targets, view.imports()) |target, import| {
+                const found = switch (target) {
+                    .app => |found| found,
+                    .host, .missing, .pool => continue,
+                };
+                if (!jump_window.importNeedsVeneer(view, import, state.atoms)) continue;
+                const target_view = images[found.image].view;
+                if (startsWithLandingPad(target_view, found.symbol)) continue;
+                // An image with this much code has functions a stub beside
+                // its block cannot reach.
+                if (target_view.textSize() >= jump_window.branch_reach / 2) continue;
+                const slot = try self.slots.getOrPut(gpa, found);
+                if (slot.found_existing) continue;
+                slot.value_ptr.* = self.counts[found.image];
+                self.counts[found.image] += 1;
+            }
+        }
+    }
+
+    fn deinit(self: *Landings, gpa: Allocator) void {
+        self.slots.deinit(gpa);
+        gpa.free(self.counts);
+    }
+
+    fn countOf(self: *const Landings, image: u32) u64 {
+        return if (self.counts.len == 0) 0 else self.counts[image];
+    }
+};
+
+/// Whether the function `symbol_index` of an image starts with a landing pad.
+fn startsWithLandingPad(view: UnitImage.View, symbol_index: u32) bool {
+    const symbol = view.symbols()[symbol_index];
+    std.debug.assert(@as(UnitImage.Region, @fromBackingInt(symbol.region)) == .block); // a branch's target is code
+    return jump_window.isLandingPad(view.block()[@intCast(symbol.value)..][0..4]);
+}
+
 const Place = struct {
     block: u64 = 0,
     /// The size of the image's compacted block: its reached atoms, in
@@ -597,11 +807,19 @@ const Place = struct {
     atoms: []collections.OptionalU32 = &.{},
     /// On AArch64, the image's veneers, one per import in import order.
     veneers: u64 = 0,
+    /// On AArch64, the landing stubs of the image's functions (`Landings`).
+    landings: u64 = 0,
     data: u64 = 0,
     bss: u64 = 0,
+    /// The address of the image's kept call frame records
+    /// (`eh_frame_link.ImageRecords`).
+    eh_frame: u64 = 0,
+    eh_frame_size: u32 = 0,
     /// Offsets of the image's fragments in the output debug sections:
     /// abbrev, info, line.
     debug: [3]u64 = .{ 0, 0, 0 },
+    /// What the link keeps of the image's debug information.
+    debug_kept: debug_link.ImageDebug = .{},
     first_symbol: u64 = 0,
     /// Offset of the image's names in the output string table.
     strings: u64 = 0,
@@ -611,7 +829,8 @@ const Place = struct {
             .block => self.block,
             .data => self.data,
             .bss => self.bss,
-            .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+            .eh_frame => self.eh_frame,
+            .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
             .debug_abbrev => self.debug[0],
             .debug_info => self.debug[1],
             .debug_line => self.debug[2],
@@ -622,6 +841,11 @@ const Place = struct {
     /// the compacted block.
     fn shift(self: Place, view: UnitImage.View, atom: u32) u64 {
         return view.atoms()[atom] - self.atoms[atom].get().?;
+    }
+
+    /// The address of the block's atom `atom`, which is reached.
+    pub fn atomAddress(self: Place, atom: u32) u64 {
+        return self.block + self.atoms[atom].get().?;
     }
 
     /// The address of symbol `symbol_index` of the image placed here; a
@@ -677,6 +901,13 @@ fn atomAlign(start: u64, block_align: u64) u64 {
 
 const Context = struct {
     out: []u8,
+    host: host_prelink.View,
+    states: []const ?unit_walk.Walk.State,
+    /// Whether the output claims Branch Target Identification.
+    guarded: bool,
+    landings: *const Landings,
+    /// The direct reach assumed of a `B` or `BL`.
+    branch_reach: u64,
     images: []const ImageInput,
     places: []const Place,
     resolved: []const []u64,
@@ -694,6 +925,31 @@ const Context = struct {
     /// entries in the output symbol table, absent for an omitted one.
     symbol_slots: []const []const collections.OptionalU32,
 
+    /// Where the veneer of import `import` of a placed image goes, and how
+    /// it enters there.
+    fn veneerTarget(self: *const Context, image: u32, import: usize) struct { address: u64, entry: jump_window.Entry } {
+        const address = self.resolved[image][import];
+        if (!self.guarded) return .{ .address = address, .entry = .checked };
+        const marked = switch (self.states[image].?.targets[import]) {
+            .app => |found| marked: {
+                if (self.landings.slots.get(found)) |slot| return .{
+                    .address = self.places[found.image].landings + @as(u64, slot) * jump_window.landing_stub_size,
+                    .entry = .checked,
+                };
+                break :marked startsWithLandingPad(self.images[found.image].view, found.symbol);
+            },
+            .host => |vaddr| jump_window.isLandingPad(self.host.instructionAt(vaddr)),
+            .missing => unreachable, // a missing host symbol failed the link before layout
+            .pool => unreachable, // a stored constant is never branched to
+        };
+        return .{ .address = address, .entry = if (marked) .checked else .unmarked };
+    }
+
+    /// Whether a branch at `site` takes a direct branch to `target`.
+    fn branchReaches(self: *const Context, site: u64, target: u64) bool {
+        return jump_window.branchReaches(site, target) and @max(site, target) - @min(site, target) < self.branch_reach;
+    }
+
     /// The file offset of an address in the app region's file-backed bytes.
     fn fileOffsetOf(self: *const Context, address: u64) u64 {
         if (address >= self.rw_base) return self.rw_offset + (address - self.rw_base);
@@ -702,13 +958,14 @@ const Context = struct {
 
     /// The output bytes of `region` of the image placed at `place`.
     fn regionOut(self: *const Context, place: Place, view: UnitImage.View, region: UnitImage.Region) []u8 {
-        const len = view.regionBytes(region).len;
+        const len = if (region.isAllocated()) view.regionBytes(region).len else place.debug_kept.sizes[debug_link.slotOf(region)];
         if (len == 0) return &.{};
         return switch (region) {
             .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..@intCast(place.block_size)],
             .data => self.out[@intCast(self.fileOffsetOf(place.data))..][0..len],
             .bss => &.{},
-            .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+            .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
+            .eh_frame => unreachable, // a link writes the call frame information with its records (`eh_frame_link.ImageRecords.write`)
             .debug_abbrev => self.out[@intCast(self.debug_offsets[0] + place.debug[0])..][0..len],
             .debug_info => self.out[@intCast(self.debug_offsets[1] + place.debug[1])..][0..len],
             .debug_line => self.out[@intCast(self.debug_offsets[2] + place.debug[2])..][0..len],
@@ -726,6 +983,8 @@ const Task = struct {
         sites: Range,
         /// The veneers of one placed image.
         veneers: u32,
+        /// The debug information of one placed image.
+        debug: u32,
         /// A range of atoms whose resolved references are fixed.
         refs: Range,
     },
@@ -740,6 +999,7 @@ const Task = struct {
             .symbols => |range| self.writeSymbols(range),
             .sites => |range| self.applySites(range),
             .veneers => |image| self.writeVeneers(image),
+            .debug => |image| self.writeDebug(image),
             .refs => |range| self.applyRefs(range),
         }
         return opaque_task;
@@ -750,15 +1010,28 @@ const Task = struct {
         const place = context.places[image];
         const view = context.images[image].view;
         const atoms_reached = context.reached_atoms[image];
-        for (context.resolved[image], view.imports(), 0..) |target, import, index| {
+        for (view.imports(), 0..) |import, index| {
             if (!jump_window.importNeedsVeneer(view, import, atoms_reached)) continue;
             const address = place.veneers + index * jump_window.veneer_size;
+            const target = context.veneerTarget(image, index);
             // The app region is within 4 GiB of the host.
-            if (!jump_window.writeVeneer(context.out[@intCast(context.fileOffsetOf(address))..][0..jump_window.veneer_size], address, target)) {
+            if (!jump_window.writeVeneer(context.out[@intCast(context.fileOffsetOf(address))..][0..jump_window.veneer_size], address, target.address, target.entry)) {
                 base.invariant("fast dev link invariant violated: the veneer for {s} cannot reach its target", .{view.name(import.name)});
             }
         }
         self.bytes = context.resolved[image].len * jump_window.veneer_size;
+    }
+
+    fn writeDebug(self: *Task, image: u32) void {
+        const context = self.context;
+        const place = context.places[image];
+        const view = context.images[image].view;
+        var out: [debug_link.regions.len][]u8 = undefined;
+        for (debug_link.regions, &out) |region, *bytes| {
+            bytes.* = context.regionOut(place, view, region);
+            self.bytes += bytes.len;
+        }
+        place.debug_kept.write(view, context.reached_atoms[image], out, place);
     }
 
     fn writeSymbols(self: *Task, range: Range) void {
@@ -787,8 +1060,8 @@ const Task = struct {
                     .block => 0,
                     .data => 1,
                     .bss => 2,
-                    .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
-                    .pdata, .xdata => unreachable, // an ELF image carries no unwind regions
+                    .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
+                    .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
                 }
             ]), .little);
             std.mem.writeInt(u64, entry[8..16], place.symbolAddress(view, @intCast(range.first + at)), .little);
@@ -803,9 +1076,10 @@ const Task = struct {
         const place = context.places[range.image];
         const addresses = context.resolved[range.image];
         const atoms_reached = context.reached_atoms[range.image];
-        for (view.sites()[range.first..][0..range.count]) |site| {
+        for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
+            if (!region.isAllocated() and place.debug_kept.isEmpty()) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             // A field in the block sits where its atom moved to.
             const offset: u64 = if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else site.offset;
@@ -816,14 +1090,7 @@ const Task = struct {
             const target: i64 = if (imported)
                 @intCast(addresses[site.target])
             else if (site.target_region == @backingInt(UnitImage.Region.block)) block: {
-                // Only a debug field can name an atom the link left out (a
-                // reached atom's edges reach every atom its fields name, and
-                // writable data's are roots): it gets the DWARF tombstone.
-                if (!atoms_reached[site.target]) {
-                    std.debug.assert(!region.isAllocated());
-                    @memset(field, 0);
-                    continue;
-                }
+                std.debug.assert(atoms_reached[site.target]); // a reached atom's edges reach every atom its fields name, and debug pieces name their own
                 break :block @as(i64, @intCast(place.block)) - @as(i64, @intCast(place.shift(view, site.target)));
             } else @intCast(place.base(@fromBackingInt(site.target_region)));
             var value = target + site.addend;
@@ -831,7 +1098,7 @@ const Task = struct {
             // veneer; the app region is within reach of the host and of
             // itself for every other kind, and debug sections within 32-bit
             // offsets.
-            if (kind == .branch26 and imported and !jump_window.branchReaches(site_address, @intCast(value))) {
+            if (kind == .branch26 and imported and !context.branchReaches(site_address, @intCast(value))) {
                 if (site.addend != 0) base.invariant("fast dev link invariant violated: a veneered branch has an addend", .{});
                 value = @intCast(place.veneers + site.target * jump_window.veneer_size);
             }
@@ -886,7 +1153,7 @@ fn valueRange(view: UnitImage.View, found: SymbolRef, window: host_prelink.Windo
     return switch (@as(UnitImage.Region, @fromBackingInt(symbol.region))) {
         .data => .{ symbol.value, symbol.value + @min(symbol.size, window.size) },
         .block, .bss => null,
-        .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => unreachable, // image symbols live only in the block, the data and the zero-fill
+        .debug_line, .debug_info, .debug_abbrev, .eh_frame, .pdata, .xdata => unreachable, // image symbols live only in the block, the data and the zero-fill
     };
 }
 
@@ -901,7 +1168,8 @@ fn relativeSite(view: UnitImage.View, site: UnitImage.Site, atoms_reached: []con
         .block => base.invariant("fast dev link invariant violated: position-independent code holds an absolute word", .{}),
         // Debug words are not loaded.
         .debug_line, .debug_info, .debug_abbrev => return false,
-        .bss, .pdata, .xdata => unreachable, // a site is a field in an ELF image's block, data or debug sections
+        .eh_frame => unreachable, // call frame information holds only PC-relative fields
+        .bss, .pdata, .xdata => unreachable, // a site is a field in an ELF image's block, data, call frame information or debug sections
     }
     if (range) |bounds| return site.offset >= bounds[0] and site.offset + 8 <= bounds[1];
     return true;
@@ -909,7 +1177,7 @@ fn relativeSite(view: UnitImage.View, site: UnitImage.Site, atoms_reached: []con
 
 fn relativeSiteCount(view: UnitImage.View, atoms_reached: []const bool, range: ?[2]u64) u64 {
     var count: u64 = 0;
-    for (view.sites()) |site| count += @intFromBool(relativeSite(view, site, atoms_reached, range));
+    for (view.sitesOutsideEhFrame()) |site| count += @intFromBool(relativeSite(view, site, atoms_reached, range));
     return count;
 }
 
@@ -919,7 +1187,7 @@ fn relativeSiteCount(view: UnitImage.View, atoms_reached: []const bool, range: ?
 /// end of the entries written.
 fn writeRelatives(table: []u8, at_start: usize, r_type: u64, view: UnitImage.View, place: Place, resolved: []const u64, atoms_reached: []const bool, range: ?[2]u64, window_address: u64) usize {
     var at = at_start;
-    for (view.sites()) |site| {
+    for (view.sitesOutsideEhFrame()) |site| {
         if (!relativeSite(view, site, atoms_reached, range)) continue;
         // A block target names its atom, which sits where the compaction
         // moved it; a word in writable data names a reached atom.

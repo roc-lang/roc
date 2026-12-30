@@ -18,7 +18,7 @@ by_operator = ranked < ranked
 
 Duration := { millis : I64 }.{
 	times : Duration, I64 -> Duration
-	times = |duration, scale| { millis: duration.millis * scale }
+	times = |span, scale| { millis: span.millis * scale }
 }
 
 duration : Duration

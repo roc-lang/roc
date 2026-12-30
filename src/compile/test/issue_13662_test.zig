@@ -58,7 +58,6 @@ fn buildImporting(
     threads: usize,
     strategy: base.SpecializationStrategy,
 ) BuildTestError!void {
-    const gpa = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -104,9 +103,22 @@ fn buildImporting(
             "main! = |_args| Ok(List.len(List.concat(First." ++ first ++ ", Second." ++ second ++ ")) + List.len(List.concat(First." ++ first ++ "_computed, Second." ++ second ++ "_computed)))\n",
     });
 
-    const app_main = try tmp_dir.dir.realPathFileAlloc(io, "app/main.roc", gpa);
+    try checkSharedModules(tmp_dir.dir, .{ "one", "two" }, mode, threads, strategy);
+}
+
+fn checkSharedModules(
+    dir: std.Io.Dir,
+    // A null shorthand names the app itself.
+    packages: [2]?[]const u8,
+    mode: compile_package.Mode,
+    threads: usize,
+    strategy: base.SpecializationStrategy,
+) BuildTestError!void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const app_main = try dir.realPathFileAlloc(io, "app/main.roc", gpa);
     defer gpa.free(app_main);
-    const cwd = try tmp_dir.dir.realPathFileAlloc(io, ".", gpa);
+    const cwd = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cwd);
 
     var build_env = try BuildEnv.init(gpa, mode, threads, roc_target.RocTarget.detectNative(), cwd, io, strategy);
@@ -121,20 +133,27 @@ fn buildImporting(
     }
     try std.testing.expect(build_env.executable_artifacts_finalized);
 
-    // Regardless of import order or worker scheduling, `checked_artifact_index`
-    // maps each shared checked identity to the lowest-ordered package ("one").
+    // Check the fixture really produced two stores for each checked identity,
+    // and both are complete, not just the one selected for lowering.
     const coord = build_env.coordinator orelse return error.TestUnexpectedResult;
     const root_pkg_name = build_env.discovered_pkg_name orelse return error.TestUnexpectedResult;
     const root_pkg = build_env.packages.getPtr(root_pkg_name) orelse return error.TestUnexpectedResult;
-    const one_pkg_name = (root_pkg.shorthands.get("one") orelse return error.TestUnexpectedResult).name;
-    const one_coord_pkg = coord.packages.get(one_pkg_name) orelse return error.TestUnexpectedResult;
+    var names: [2][]const u8 = undefined;
+    for (packages, &names) |shorthand, *name| {
+        name.* = if (shorthand) |s| (root_pkg.shorthands.get(s) orelse return error.TestUnexpectedResult).name else root_pkg_name;
+    }
+    if (std.mem.lessThan(u8, names[1], names[0])) std.mem.swap([]const u8, &names[0], &names[1]);
+    const first = coord.packages.get(names[0]) orelse return error.TestUnexpectedResult;
+    const second = coord.packages.get(names[1]) orelse return error.TestUnexpectedResult;
     for ([_][]const u8{ "Tables", "Reader" }) |shared_name| {
-        const mod_id = one_coord_pkg.module_names.get(shared_name) orelse return error.TestUnexpectedResult;
-        const mod = one_coord_pkg.getModule(mod_id) orelse return error.TestUnexpectedResult;
-        const artifact = mod.checkedArtifact() orelse return error.TestUnexpectedResult;
-        const indexed = coord.checked_artifact_index.get(artifact.key.bytes) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings(one_pkg_name, indexed.pkg.name);
-        try std.testing.expectEqual(mod_id, indexed.module_id);
+        const left = build_env.findModuleByNameInPackage(first, shared_name) orelse return error.TestUnexpectedResult;
+        const right = build_env.findModuleByNameInPackage(second, shared_name) orelse return error.TestUnexpectedResult;
+        const a = left.checkedArtifact() orelse return error.TestUnexpectedResult;
+        const b = right.checkedArtifact() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(a != b and a.key.eql(b.key));
+        try std.testing.expect(!a.hasUnevaluatedRequests(strategy));
+        try std.testing.expect(!b.hasUnevaluatedRequests(strategy));
+        try std.testing.expectEqual(a, coord.checkedArtifactByKey(a.key.digest()).?);
     }
 }
 
@@ -155,4 +174,37 @@ test "issue 13662: constants read across byte-identical modules of two packages,
 
 test "issue 13662: constants read across byte-identical modules under multi-threaded boxy check" {
     try buildImporting("two", "one", .multi_threaded, 2, .boxy);
+}
+
+test "issue 13662: an app and platform import the same files from their shared directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app");
+    inline for (shared_modules) |module| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "app/" ++ module.name, .data = module.source });
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/main.roc",
+        .data =
+        \\app [main] { pf: platform "./platform.roc" }
+        \\import Reader
+        \\main : U64 -> U64
+        \\main = |n| n + List.len(Reader.copy)
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/platform.roc",
+        .data =
+        \\platform ""
+        \\    requires { main : U64 -> U64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_main": main_for_host }
+        \\import Reader
+        \\main_for_host : U64 -> U64
+        \\main_for_host = |n| main(n) + List.len(Reader.computed)
+        ,
+    });
+    try checkSharedModules(tmp.dir, .{ null, "pf" }, .multi_threaded, 2, .boxy);
 }

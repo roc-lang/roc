@@ -31,13 +31,23 @@ TYPE MISMATCH - interpolation_try_target.md:9:11:9:34
 		(document
 			(source-region (file "interpolation_try_target.md") (start 9 11) (end 9 34) (annotation error) (line-text "    url = \"https://${domain}.com\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Try(Url, [InvalidInterpolation(Str)])")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_interpolation")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -153,9 +163,9 @@ main = {
 		(e-lambda
 			(args
 				(p-assign (ident "segments")))
-			(e-dispatch-call (method "map_ok") (constraint-fn-var 307)
+			(e-dispatch-call (method "map_ok") (constraint-fn-var 287)
 				(receiver
-					(e-call (constraint-fn-var 305)
+					(e-call (constraint-fn-var 285)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -173,7 +183,7 @@ main = {
 								(e-nominal (nominal "Url")
 									(e-tag (name "Url")
 										(args
-											(e-call (constraint-fn-var 320)
+											(e-call (constraint-fn-var 298)
 												(e-lookup-local
 													(p-assign (ident "assemble")))
 												(e-lookup-local

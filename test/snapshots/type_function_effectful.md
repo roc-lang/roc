@@ -30,6 +30,7 @@ UNEXPECTED STATEMENT - type_function_effectful.md:3:34:3:36
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "a -> (b -> c)")
@@ -52,15 +53,11 @@ UNEXPECTED STATEMENT - type_function_effectful.md:3:34:3:36
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "_b")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "type_function_effectful.md") (start 3 34) (end 3 36) (annotation error) (line-text "runEffect! : (_a => _b) -> _a => _b")))))
@@ -131,7 +128,7 @@ main! = |_| {}
 			(args
 				(p-assign (ident "fn!"))
 				(p-assign (ident "x")))
-			(e-call (constraint-fn-var 229)
+			(e-call (constraint-fn-var 226)
 				(e-lookup-local
 					(p-assign (ident "fn!")))
 				(e-lookup-local

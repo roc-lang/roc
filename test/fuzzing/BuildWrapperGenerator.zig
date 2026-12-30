@@ -418,6 +418,14 @@ fn emitScoreBinding(self: *Self, sym: Symbol, typ: TypeId, depth: u8) std.mem.Al
             try self.writeAppText("    }\n");
         },
         .nominal => |n| {
+            if (!types.canLiftNominal(n.def, null)) {
+                try self.writeAppText("    ");
+                try self.writeAppSymbol(out);
+                try self.writeAppText(" = Str.count_utf8_bytes(Str.inspect(");
+                try self.writeAppSymbol(sym);
+                try self.writeAppText("))\n");
+                return out;
+            }
             const def = types.nominalDef(n.def);
             const subst = Substitution.fromArgs(types.typesOf(n.type_args));
             switch (def.kind) {

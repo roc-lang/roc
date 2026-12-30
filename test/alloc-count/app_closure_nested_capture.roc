@@ -35,8 +35,8 @@ flat = |cols0| {
 	)
 }
 
-placeholder : {} -> Step
-placeholder = |_| Step.Step(|_| placeholder({}))
+placeholder : () -> Step
+placeholder = || Step.Step(|_| placeholder())
 
 allocations! : Step => U64
 allocations! = |start| {
@@ -44,7 +44,7 @@ allocations! = |start| {
 	before = Host.alloc_count!()
 	var $i = 0
 	while $i < 100 {
-		{ list, prev } = $kids.replace(0, placeholder({})) ?? crash "kid"
+		{ list, prev } = $kids.replace(0, placeholder()) ?? crash "kid"
 		Step.Step(call) = prev
 		$kids = list.set(0, call($i)) ?? crash "kid"
 		$i = $i + 1
@@ -55,6 +55,6 @@ allocations! = |start| {
 run! : Str => Str
 run! = |input| {
 	n = 10_000 + input.count_utf8_bytes()
-	cols = |_| { items: List.repeat(0, n), other: List.repeat(0, n) }
-	"100 calls: nested ${allocations!(nested(cols({}))).to_str()} allocations, flat ${allocations!(flat(cols({}))).to_str()} allocations"
+	cols = || { items: List.repeat(0, n), other: List.repeat(0, n) }
+	"100 calls: nested ${allocations!(nested(cols())).to_str()} allocations, flat ${allocations!(flat(cols())).to_str()} allocations"
 }

@@ -24,6 +24,7 @@ INCOMPLETE IMPORT - fuzz_crash_078.md:2:1:2:1
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "import Json/Decode exposing [decode]")

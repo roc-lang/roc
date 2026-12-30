@@ -12,6 +12,56 @@ const Allocator = std.mem.Allocator;
 
 const stack_probe_page_size: u32 = 0x1000;
 
+const eh_frame = @import("object/eh_frame.zig");
+const FrameState = eh_frame.FrameState;
+
+/// The frame states a function's prologue, epilogue and frame-replacing
+/// exits leave at each instruction boundary where the state changes, at
+/// offsets into the emit buffer (`eh_frame.FrameMark`). Unwind tables are
+/// written from them.
+pub const FrameMarks = struct {
+    list: std.ArrayListUnmanaged(eh_frame.FrameMark) = .empty,
+
+    pub fn deinit(self: *FrameMarks, gpa: Allocator) void {
+        self.list.deinit(gpa);
+    }
+
+    /// From `offset` on, the frame is in `state`.
+    pub fn note(self: *FrameMarks, gpa: Allocator, offset: usize, state: FrameState) Allocator.Error!void {
+        try self.list.append(gpa, .{ .offset = @intCast(offset), .state = state });
+    }
+};
+
+/// The frame state of a function's body once its prologue has run: the
+/// CFA is the frame pointer plus `cfa_offset`, the caller's frame pointer
+/// and the return address sit at the frame's base, and the callee-saved
+/// registers are in their slots. On x86_64 the CFA is always 16 bytes above
+/// the frame pointer; on AArch64 the frame pointer is the frame's bottom, so
+/// it is the frame's size below the CFA.
+pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
+    return switch (isa) {
+        .x86_64 => .{ .cfa_base = .fp, .cfa_offset = 16, .fp = .{ .at_cfa = -16 }, .ra = .{ .at_cfa = -8 }, .callee_saved = true },
+        .aarch64 => .{
+            .cfa_base = .fp,
+            .cfa_offset = @intCast(frame_size),
+            .fp = .{ .at_cfa = -@as(i32, @intCast(frame_size)) },
+            .ra = .{ .at_cfa = 8 - @as(i32, @intCast(frame_size)) },
+            .callee_saved = true,
+        },
+    };
+}
+
+/// The frame state once the frame is gone and the CFA is the stack pointer
+/// plus `cfa_offset`: the frame pointer and the callee-saved registers hold
+/// the caller's values again, and the return address is where the call
+/// left it (above the stack pointer on x86_64, in the link register on
+/// AArch64) unless `ra` says otherwise.
+pub fn unframedState(isa: eh_frame.Isa, cfa_offset: i32) FrameState {
+    var state = FrameState.entry(isa);
+    state.cfa_offset = cfa_offset;
+    return state;
+}
+
 /// Policy for whether a function frame should establish a dedicated frame pointer.
 pub const FramePointerPolicy = enum {
     /// Always establish a frame pointer in prologue/epilogue.
@@ -100,8 +150,33 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// replace that block with the next callee's.
         callee_pop: u32 = 0,
 
+        /// Whether code outside this function can enter it by an indirect
+        /// branch (design.md "Branch Target Identification"). On a target
+        /// that uses BTI the prologue then starts with a landing pad.
+        indirect_entry: bool = false,
+
         /// Computed values (set by emitPrologue, used by emitEpilogue)
         actual_stack_alloc: u32 = 0,
+
+        /// Where to record the frame states this builder's sequences leave;
+        /// none for code no unwind table describes.
+        marks: ?struct { list: *FrameMarks, gpa: Allocator } = null,
+
+        const eh_isa: eh_frame.Isa = switch (isa) {
+            .x86_64 => .x86_64,
+            .aarch64 => .aarch64,
+        };
+
+        /// Record each frame state this builder's sequences leave in `list`.
+        pub fn setMarks(self: *Self, list: *FrameMarks, gpa: Allocator) void {
+            self.marks = .{ .list = list, .gpa = gpa };
+        }
+
+        /// From the current end of `emit`'s code on, the frame is in `state`.
+        fn mark(self: *const Self, emit: *const EmitType, state: FrameState) Allocator.Error!void {
+            const sink = self.marks orelse return;
+            try sink.list.note(sink.gpa, emit.buf.items.len, state);
+        }
 
         /// Initialize a new frame builder with default settings.
         pub fn init() Self {
@@ -117,6 +192,12 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// The mask is a bitmask where bit N indicates register N should be saved.
         pub fn setCalleeSavedMask(self: *Self, mask: u32) void {
             self.callee_saved_mask = mask;
+        }
+
+        /// Declare that code outside this function can enter it by an
+        /// indirect branch.
+        pub fn setIndirectEntry(self: *Self, indirect_entry: bool) void {
+            self.indirect_entry = indirect_entry;
         }
 
         /// Set the stack space needed for local variables.
@@ -155,6 +236,12 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// Emit function prologue.
         /// Returns the initial stack_offset for use with stack slot allocation.
         pub fn emitPrologue(self: *Self, emit: *EmitType) Allocator.Error!i32 {
+            if (self.indirect_entry and machine_abi.usesBranchTargetIdentification()) {
+                switch (isa) {
+                    .aarch64 => try emit.btiC(),
+                    .x86_64 => unreachable, // no x86_64 ABI uses BTI
+                }
+            }
             if (!self.usesFramePointer()) {
                 self.actual_stack_alloc = 0;
                 return 0;
@@ -188,15 +275,24 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         }
 
         /// Return to the caller, removing this function's argument block.
+        /// The frame is already gone: the return address is where the call
+        /// left it.
         fn emitReturn(self: *const Self, emit: *EmitType) Allocator.Error!void {
             if (self.callee_pop == 0) return emit.ret();
+            const pop: i32 = @intCast(self.callee_pop);
             switch (isa) {
                 .x86_64 => {
                     if (std.math.cast(u16, self.callee_pop)) |pop_bytes| {
                         try emit.retImm16(pop_bytes);
                     } else {
+                        // r11 (DWARF 11) holds the return address from here.
                         try emit.pop(.R11);
-                        try emit.addRegImm32(.w64, .RSP, @intCast(self.callee_pop));
+                        var popped = unframedState(eh_isa, 0);
+                        popped.ra = .{ .reg = 11 };
+                        try self.mark(emit, popped);
+                        try emit.addRegImm32(.w64, .RSP, pop);
+                        popped.cfa_offset = -pop;
+                        try self.mark(emit, popped);
                         try emit.jmpReg(.R11);
                     }
                 },
@@ -207,6 +303,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
                         try emit.movRegImm64(.IP0, self.callee_pop);
                         try emit.addRegRegReg(.w64, .ZRSP, .ZRSP, .IP0);
                     }
+                    try self.mark(emit, unframedState(eh_isa, -pop));
                     try emit.ret();
                 },
             }
@@ -231,7 +328,13 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
         }
 
-        pub fn emitTailCallExitAarch64(self: *Self, emit: *EmitType, delta_reg: GeneralReg, target_reg: GeneralReg) Allocator.Error!void {
+        /// Tear down this frame for a frame-replacing call whose callee's
+        /// stack-argument block is `delta` bytes smaller than this
+        /// procedure's: restore the callee-saved registers, the frame pointer
+        /// and the link register, and move the stack pointer to the callee's
+        /// entry value. The caller then emits the direct branch to the callee
+        /// and `markTailCallExitAarch64Done`.
+        pub fn emitTailCallExitAarch64(self: *Self, emit: *EmitType, delta: i32) Allocator.Error!void {
             switch (isa) {
                 .x86_64 => @compileError("emitTailCallExitAarch64 is only meaningful on aarch64"),
                 .aarch64 => {},
@@ -242,11 +345,21 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
                 self.actual_stack_alloc = CC.alignStackSize(total_frame);
             }
             try self.emitRestoreCalleeSavedAarch64(emit);
-            try emit.movRegImm64(.IP0, self.actual_stack_alloc);
-            try emit.addRegRegReg(.w64, .IP0, .IP0, delta_reg);
+            const adjust: i64 = @as(i64, self.actual_stack_alloc) + delta;
+            try emit.movRegImm64(.IP0, @bitCast(adjust));
             try emit.ldpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
+            try self.mark(emit, unframedState(eh_isa, @intCast(self.actual_stack_alloc)));
+            // The stack pointer is now the callee's entry value: the frame
+            // the branch enters is the callee's.
             try emit.addRegRegReg(.w64, .ZRSP, .ZRSP, .IP0);
-            try emit.brReg(target_reg);
+            try self.mark(emit, unframedState(eh_isa, 0));
+        }
+
+        /// Close a teardown `emitTailCallExitAarch64` began, once the caller
+        /// has emitted the branch to the callee: code after it belongs to the
+        /// frame again.
+        pub fn markTailCallExitAarch64Done(self: *Self, emit: *EmitType) Allocator.Error!void {
+            try self.mark(emit, framedState(eh_isa, self.actual_stack_alloc));
         }
 
         // ==================== x86_64 Implementation ====================
@@ -285,9 +398,14 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         fn emitPrologueX86_64(self: *Self, emit: *EmitType) Allocator.Error!i32 {
             // 1. push rbp
             try emit.pushReg(.RBP);
+            var state = unframedState(eh_isa, 16);
+            state.fp = .{ .at_cfa = -16 };
+            try self.mark(emit, state);
 
             // 2. mov rbp, rsp
             try emit.movRegReg(.w64, .RBP, .RSP);
+            state.cfa_base = .fp;
+            try self.mark(emit, state);
 
             // 3. Calculate and allocate stack space
             // CRITICAL: On Windows x64, there's no red zone. We must allocate
@@ -308,6 +426,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
             // 4. Save callee-saved registers at fixed RBP offsets
             try self.emitSaveCalleeSavedX86_64(emit);
+            try self.mark(emit, framedState(eh_isa, 0));
 
             // Return initial stack offset (0 for x86_64 since we use negative RBP offsets)
             // Callers use negative offsets from RBP for locals
@@ -365,9 +484,11 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
             // 3. pop rbp
             try emit.popReg(.RBP);
+            try self.mark(emit, unframedState(eh_isa, 8));
 
             // 4. ret
             try self.emitReturn(emit);
+            try self.mark(emit, framedState(eh_isa, 0));
         }
 
         fn emitSaveCalleeSavedX86_64(self: *const Self, emit: *EmitType) Allocator.Error!void {
@@ -398,14 +519,15 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
         }
 
-        fn emitStackProbeAarch64(emit: *EmitType, alloc_size: u32) Allocator.Error!void {
+        fn emitStackProbeAarch64(self: *const Self, emit: *EmitType, alloc_size: u32) Allocator.Error!void {
             std.debug.assert(alloc_size >= stack_probe_page_size);
             var remaining = alloc_size;
             while (remaining > 0) {
                 const chunk = @min(remaining, stack_probe_page_size);
                 try emitStackSubAarch64(emit, chunk);
-                try emit.strRegMemUoff(.w64, .ZRSP, .ZRSP, 0);
                 remaining -= chunk;
+                try self.mark(emit, unframedState(eh_isa, @intCast(alloc_size - remaining)));
+                try emit.strRegMemUoff(.w64, .ZRSP, .ZRSP, 0);
             }
         }
 
@@ -428,6 +550,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             const aligned_frame = CC.alignStackSize(total_frame);
 
             // 1. Allocate frame and save FP/LR
+            const frame_offset: i32 = @intCast(aligned_frame);
             if (aligned_frame <= 504) {
                 // Small frame: stp pre-index (scaled offset fits in i7).
                 // No probe needed—frame is smaller than one page.
@@ -435,24 +558,33 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
                 try emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, scaled_offset);
             } else if (self.needsStackProbe(aligned_frame)) {
                 // Probe each guard page before committing the large frame.
-                try emitStackProbeAarch64(emit, aligned_frame);
+                try self.emitStackProbeAarch64(emit, aligned_frame);
                 try emit.stpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
             } else if (aligned_frame <= 4095) {
                 // Medium frame (non-Windows, or Windows < one page is impossible here).
                 try emit.subRegRegImm12(.w64, .ZRSP, .ZRSP, @intCast(aligned_frame));
+                try self.mark(emit, unframedState(eh_isa, frame_offset));
                 try emit.stpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
             } else {
                 // Large frame (non-Windows): load size into scratch register, sub from sp.
                 try emit.movRegImm64(.IP0, aligned_frame);
                 try emit.subRegRegReg(.w64, .ZRSP, .ZRSP, .IP0);
+                try self.mark(emit, unframedState(eh_isa, frame_offset));
                 try emit.stpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
             }
+            var state = framedState(eh_isa, aligned_frame);
+            state.cfa_base = .sp;
+            state.callee_saved = false;
+            try self.mark(emit, state);
 
             // 2. mov x29, sp (set frame pointer)
             try emit.movRegReg(.w64, .FP, .ZRSP);
+            state.cfa_base = .fp;
+            try self.mark(emit, state);
 
             // 3. Save callee-saved register pairs at fixed FP offsets
             try self.emitSaveCalleeSavedAarch64(emit);
+            try self.mark(emit, framedState(eh_isa, aligned_frame));
 
             // 4. The caller's outgoing stack arguments are above this frame.
             // Materialize their base after saving callee-saved registers so the
@@ -485,16 +617,20 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             } else if (self.actual_stack_alloc <= 4095) {
                 // Medium frame: ldp without writeback, then add sp with imm12
                 try emit.ldpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
+                try self.mark(emit, unframedState(eh_isa, @intCast(self.actual_stack_alloc)));
                 try emit.addRegRegImm12(.w64, .ZRSP, .ZRSP, @intCast(self.actual_stack_alloc));
             } else {
                 // Large frame: ldp without writeback, then add sp via scratch register
                 try emit.ldpSignedOffset(.w64, .FP, .LR, .ZRSP, 0);
+                try self.mark(emit, unframedState(eh_isa, @intCast(self.actual_stack_alloc)));
                 try emit.movRegImm64(.IP0, self.actual_stack_alloc);
                 try emit.addRegRegReg(.w64, .ZRSP, .ZRSP, .IP0);
             }
+            try self.mark(emit, unframedState(eh_isa, 0));
 
             // 3. ret
             try self.emitReturn(emit);
+            try self.mark(emit, framedState(eh_isa, self.actual_stack_alloc));
         }
 
         fn emitSaveCalleeSavedAarch64(self: *const Self, emit: *EmitType) Allocator.Error!void {

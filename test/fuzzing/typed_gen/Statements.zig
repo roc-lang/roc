@@ -96,7 +96,7 @@ fn emitStatement(
             return emitAnnotatedLocal(gen, ctx, fuel, visible_methods, reader, syms);
         },
         6 => {
-            if (!gen.eval_safe) {
+            if (!gen.eval_safe or reader.intRangeAtMost(u8, 0, 3) == 1) {
                 try emitDbgStmt(gen, ctx, fuel, visible_methods, reader, syms);
                 return ctx;
             }
@@ -490,7 +490,11 @@ fn emitEarlyReturn(
     }
 }
 
-/// Emit `dbg <typed_expr>` (only called when `!eval_safe`).
+/// Emit `dbg` statement:
+/// - In `!eval_safe`: concrete typed value, uncalled polymorphic lambda, or
+///   closure capturing an in-scope local.
+/// - In `eval_safe`: deterministic closure only (prints `<function>` across
+///   all backends and strategies).
 fn emitDbgStmt(
     gen: anytype,
     ctx: ExprContext,
@@ -499,11 +503,85 @@ fn emitDbgStmt(
     reader: *FuzzReader,
     syms: *SymbolGen,
 ) std.mem.Allocator.Error!void {
-    const dbg_type = gen.pickConcreteLocalType(reader);
-    try gen.writeIndent(2);
-    try gen.write("dbg ");
-    try gen.writeTypedExpr(dbg_type, ctx, fuel, visible_methods, reader, syms);
-    try gen.write("\n");
+    if (gen.eval_safe) {
+        const p_sym = syms.fresh(.value);
+        try gen.writeIndent(2);
+        try gen.write("dbg (|");
+        try gen.writeSymbol(p_sym);
+        try gen.write("| ");
+        if (ctx.arity > 0 and reader.boolean()) {
+            const idx = reader.intRangeLessThan(usize, 0, ctx.arity);
+            const cap_sym = ctx.args[idx];
+            const cap_typ = ctx.arg_types[idx];
+            try gen.write("(");
+            try Patterns.writeBindingSymbol(&gen.types, gen.currentOutput(), gen.allocator, cap_sym, cap_typ);
+            try gen.write(", U64.plus_wrap(");
+            try gen.writeSymbol(p_sym);
+            try gen.write(", 1.U64))");
+        } else {
+            try gen.writeSymbol(p_sym);
+        }
+        try gen.write(")\n");
+        return;
+    }
+
+    switch (reader.intRangeAtMost(u8, 0, 2)) {
+        0 => {
+            const dbg_type = gen.pickConcreteLocalType(reader);
+            try gen.writeIndent(2);
+            try gen.write("dbg ");
+            try gen.writeTypedExpr(dbg_type, ctx, fuel, visible_methods, reader, syms);
+            try gen.write("\n");
+        },
+        1 => {
+            try gen.writeIndent(2);
+            if (reader.boolean()) {
+                const v_sym = syms.fresh(.value);
+                try gen.write("dbg (|");
+                try gen.writeSymbol(v_sym);
+                try gen.write("| ");
+                try gen.writeSymbol(v_sym);
+                try gen.write(")\n");
+            } else {
+                const a_sym = syms.fresh(.value);
+                const b_sym = syms.fresh(.value);
+                try gen.write("dbg (|");
+                try gen.writeSymbol(a_sym);
+                try gen.write(", ");
+                try gen.writeSymbol(b_sym);
+                try gen.write("| (");
+                try gen.writeSymbol(a_sym);
+                try gen.write(", ");
+                try gen.writeSymbol(b_sym);
+                try gen.write("))\n");
+            }
+        },
+        2 => {
+            if (ctx.arity > 0) {
+                const idx = reader.intRangeLessThan(usize, 0, ctx.arity);
+                const cap_sym = ctx.args[idx];
+                const cap_typ = ctx.arg_types[idx];
+                const p_sym = syms.fresh(.value);
+                try gen.writeIndent(2);
+                try gen.write("dbg (|");
+                try gen.writeSymbol(p_sym);
+                try gen.write("| (");
+                try Patterns.writeBindingSymbol(&gen.types, gen.currentOutput(), gen.allocator, cap_sym, cap_typ);
+                try gen.write(", ");
+                try gen.writeSymbol(p_sym);
+                try gen.write("))\n");
+            } else {
+                const v_sym = syms.fresh(.value);
+                try gen.writeIndent(2);
+                try gen.write("dbg (|");
+                try gen.writeSymbol(v_sym);
+                try gen.write("| ");
+                try gen.writeSymbol(v_sym);
+                try gen.write(")\n");
+            }
+        },
+        else => unreachable,
+    }
 }
 
 /// Inside a function returning `Try(ok, err)`, emit `?` propagation statements.
@@ -624,20 +702,63 @@ fn writeTagVariantExpr(
     }
 }
 
-/// Emit a guaranteed-passing top-level `expect` statement (reflexive equality
-/// or deterministic list length check) at module top level.
+/// Emit a guaranteed-passing top-level `expect` (or `expect!` when
+/// `allow_effectful_expects` is enabled) statement at module top level.
 pub fn writeTopLevelExpect(
     gen: anytype,
     visible_methods: usize,
     reader: *FuzzReader,
     syms: *SymbolGen,
 ) std.mem.Allocator.Error!void {
+    const use_bang = gen.allow_effectful_expects and !gen.eval_safe and reader.boolean();
+    if (use_bang) {
+        if (gen.chooseEffectfulMethod(visible_methods, reader)) |method| {
+            if (reader.boolean()) {
+                const inst = try gen.instantiateForDirectCall(method, reader);
+                const tmp = syms.fresh(.value);
+                try gen.write("expect! {\n");
+                if (!gen.types.containsOpenRow(inst.result_type)) {
+                    try gen.writeIndent(1);
+                    try Patterns.writeBindingSymbol(&gen.types, gen.currentOutput(), gen.allocator, tmp, inst.result_type);
+                    try gen.write(" : ");
+                    try gen.writeType(inst.result_type);
+                    try gen.write("\n");
+                }
+                try gen.writeIndent(1);
+                try Patterns.writeBindingSymbol(&gen.types, gen.currentOutput(), gen.allocator, tmp, inst.result_type);
+                try gen.write(" = ");
+                try gen.writeAssociatedCallWithTypes(
+                    method,
+                    inst.param_types[0..method.arity],
+                    gen.module_values.withEffectful(true),
+                    1,
+                    visible_methods,
+                    reader,
+                    syms,
+                );
+                try gen.write("\n");
+                try gen.writeIndent(1);
+                if (gen.types.isEq(inst.result_type)) {
+                    try Patterns.writeBindingSymbol(&gen.types, gen.currentOutput(), gen.allocator, tmp, inst.result_type);
+                    try gen.write(" == ");
+                    try Patterns.writeBindingSymbol(&gen.types, gen.currentOutput(), gen.allocator, tmp, inst.result_type);
+                } else {
+                    try gen.write("True");
+                }
+                try gen.write("\n}\n");
+                return;
+            }
+        }
+    }
+
+    const kw = if (use_bang) "expect! " else "expect ";
     switch (reader.intRangeAtMost(u8, 0, 2)) {
         0 => {
             // Reflexive equality on an arbitrary concrete `isEq` type from the module pool!
             const eq_type = gen.pickEqPoolType(gen.current_module, reader);
             const tmp = syms.fresh(.value);
-            try gen.write("expect {\n");
+            try gen.write(kw);
+            try gen.write("{\n");
             try gen.writeIndent(1);
             try gen.writeSymbol(tmp);
             try gen.write(" : ");
@@ -657,14 +778,16 @@ pub fn writeTopLevelExpect(
         1 => {
             // List length check on a small constructed list.
             const elem_type = gen.pickConcreteLocalType(reader);
-            try gen.write("expect List.len([");
+            try gen.write(kw);
+            try gen.write("List.len([");
             try gen.writeTypedExpr(elem_type, gen.module_values.pure(), 0, visible_methods, reader, syms);
             try gen.write(", ");
             try gen.writeTypedExpr(elem_type, gen.module_values.pure(), 0, visible_methods, reader, syms);
             try gen.write("]) == 2.U64\n");
         },
         2 => {
-            try gen.write("expect True\n");
+            try gen.write(kw);
+            try gen.write("True\n");
         },
         else => unreachable,
     }

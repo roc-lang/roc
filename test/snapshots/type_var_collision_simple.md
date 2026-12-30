@@ -43,9 +43,9 @@ UNUSED VARIABLE - type_var_collision_simple.md:20:5:20:12
 			(annotated symbol-unqualified "result3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_collision_simple.md") (start 20 5) (end 20 12) (annotation error) (line-text "    result3 = pair(result1, result2)")))))
 ~~~
@@ -215,29 +215,29 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-assign (ident "result1"))
-					(e-call (constraint-fn-var 265)
+					(e-call (constraint-fn-var 262)
 						(e-lookup-local
 							(p-assign (ident "identity")))
 						(e-num (value "42"))))
 				(s-let
 					(p-assign (ident "result2"))
-					(e-call (constraint-fn-var 268)
+					(e-call (constraint-fn-var 265)
 						(e-lookup-local
 							(p-assign (ident "identity2")))
 						(e-string
 							(e-literal (string "hello")))))
 				(s-let
 					(p-assign (ident "result3"))
-					(e-call (constraint-fn-var 273)
+					(e-call (constraint-fn-var 270)
 						(e-lookup-local
 							(p-assign (ident "pair")))
 						(e-lookup-local
 							(p-assign (ident "result1")))
 						(e-lookup-local
 							(p-assign (ident "result2")))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 275)
+				(e-dispatch-call (method "plus") (constraint-fn-var 272)
 					(receiver
-						(e-dispatch-call (method "plus") (constraint-fn-var 274)
+						(e-dispatch-call (method "plus") (constraint-fn-var 271)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))

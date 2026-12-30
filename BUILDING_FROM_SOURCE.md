@@ -2,6 +2,8 @@
 
 If you run into any problems getting Roc built from source, please ask for help in the `#beginners` channel on [Roc Zulip](https://roc.zulipchat.com) (the fastest way), or create an issue in this repo!
 
+See [Supported Systems](docs/supported-systems.md#building-the-compiler) for the systems you can build on, and the memory and disk space a build needs.
+
 ## Recommended way
 
 [Download Zig 0.17.1](https://ziglang.org/download/) and add it to your PATH.
@@ -12,6 +14,39 @@ Do a test run with
 zig build roc
 ./zig-out/bin/roc version
 ```
+
+For fast local compiler edit/rebuild/test loops, build a host-only compiler instead:
+```
+zig build roc-debug
+./zig-out/bin/roc version
+```
+
+For an even faster live edit/rebuild loop, keep Zig's incremental compiler alive under `--watch` (note: `-Dincremental` is only faster with `--watch`; omit it for one-shot builds):
+```
+zig build roc-debug -Dhost-only -Dincremental --watch
+```
+
+`zig build roc-debug` embeds only the host OS and architecture target objects
+(including the baseline `v1` twins and host libc variants), skips all
+cross-compilation targets (`wasm32`, Binaryen, other operating systems, other
+architectures), symlinks `zig-out/bin/roc` directly to the cached artifact on
+POSIX hosts without byte-copying, and on Linux glibc hosts links bundled
+LLVM/LLD once into a cached `libroc_llvm_deps.so`. Pass `-Dstrip=true` when you
+do not need DWARF line info for a debugger or panic stack traces. Host programs
+behave identically under `--opt=interpreter`, `--opt=dev`, and `--opt=speed`;
+requesting a non-host target reports an explicit error telling you to use
+`zig build roc`.
+
+To run existing test or check steps against the host-only compiler and host-only
+test platforms without building cross-targets, pass `-Dhost-only`:
+```
+zig build run-test-cli -Dhost-only -- --suite echo --filter "hello"
+zig build minici -- --minici-fast
+```
+`--minici-fast` skips `build-ci` and `-Dembed-builtin-unit=true`, passes
+`-Dhost-only=true`, and skips cross-target, wasm, ReleaseSafe, and heavy
+full-CI jobs. Reserve full `zig build roc` and `zig build minici` for
+cross-compilation/release work and final pre-PR verification.
 
 ## Using Nix
 
@@ -101,15 +136,13 @@ python3 ci/test_build_cache.py /path/to/zig
 python3 ci/test_compiler_artifact_identity.py /path/to/zig
 ```
 
-The last check builds the Debug builtin compiler in a private source snapshot.
+The third check builds the Debug builtin compiler in a private source snapshot.
 It compares three independently executed bakes, verifies reuse after version,
-documentation and dedicated test changes, and verifies invalidation after a
-production edit while reusing the Zig library and dependency copies and digests.
-A controlled dependency header edit rebuilds only its input stage and invalidates
-the compiler and bakes; restoration reuses the original results. The check also
-changes the surrounding build mode and target, including a native ABI, while
-preserving the Debug host bake graph. Pass `--work-dir /new/path` to preserve its
-graph logs and artifact identities for review.
+documentation, dedicated test, unrelated CLI, and dependency header changes,
+and verifies invalidation after a builtin-compiler edit while restoring reuses
+the original results. The check also changes the surrounding build mode and
+target, including a native ABI, while preserving the Debug host bake graph. Pass
+`--work-dir /new/path` to preserve its graph logs and results for review.
 
 The artifact identity check imports the actual generated compiler options into
 small objects. It verifies mode, target, CPU features and complete OS version
@@ -117,9 +150,11 @@ ranges, including kernel bounds, glibc versions and Android API levels.
 
 ## CPU requirements
 
-Builds target the baseline instruction set for their architecture, so the `roc`
-binary you build runs on any CPU of that architecture: baseline x86-64 (2003) or
-armv8.0-a. You do not need to pick a build for your specific CPU.
+Builds target the oldest CPUs the compiler supports, so the `roc` binary you
+build runs on the same CPUs as a released one: any x86-64 CPU, or any arm64 CPU
+with the SHA-256 instructions. You do not need to pick a build for your specific
+CPU. [Supported Systems](docs/supported-systems.md#running-the-compiler) says
+which machines those are.
 
 To trade that portability for speed on a machine you know, pass `-Dcpu`:
 
@@ -135,7 +170,8 @@ A binary built for a CPU level above the one it runs on dies with `Illegal
 instruction` (SIGILL) at startup, before printing anything.
 
 This is the CPU level of the `roc` binary itself. The CPU level that compiled
-Roc *programs* target is a separate setting with its own floor.
+Roc *programs* target is a separate setting with its own floor, described in
+[CPU Levels](docs/supported-systems.md#cpu-levels).
 
 ## Windows Notes
 

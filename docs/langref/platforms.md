@@ -109,6 +109,70 @@ This is essentially what happens behind the scenes when you run `roc build`. Spe
 
 This process works for small platforms and large applications (for example, a very large web server application) as well as for large platforms and small applications (for example, a very large C++ game which serves as a platform for a small amount of Roc application code that the game uses for scripting).
 
+### Glue {#glue}
+
+The host and the compiled application pass Roc values back and forth. The host receives them as arguments to its implementations of [hosted functions](modules#hosted-type-modules) like `Stdout.line!`, and gets them back as return values when it calls the Roc functions listed in the platform's [`provides`](modules#provides) section. For this to work, the host has to agree with the compiler on exactly how each of those values is laid out in memory:
+
+- The order of a record's fields, and how much padding goes between them. (The compiler [reorders fields](records#performance) to minimize padding.)
+- The number that identifies each tag in a tag union, and where its payload goes. (Tags are [numbered alphabetically](tag-unions#at-the-host-boundary).)
+- How a `Str`, `List`, or `Box` points to its heap allocation, and when the host must increment or decrement a [reference count](https://en.wikipedia.org/wiki/Reference_counting) because it received or handed off a value.
+- How sizes differ between targets, such as pointers being 8 bytes on 64-bit targets and 4 bytes on 32-bit targets.
+
+_Glue_ is code in the host's language that spells all of this out: type declarations matching each Roc type that crosses the boundary, declarations for the hosted functions and provided functions, and helpers for operations like reference counting. Rather than writing glue by hand, platform authors generate it with `roc glue`:
+
+```sh
+roc glue ZigGlue.roc platform/glue platform/main.roc
+```
+
+The arguments are:
+
+1. The _glue spec_, which is a Roc program that decides what to generate. Here it's `ZigGlue.roc`, which generates Zig.
+2. The directory to write the generated files into. Here it's `platform/glue`.
+3. The [platform module](modules#platform-modules) to generate glue for. This is optional and defaults to `main.roc`.
+
+Generating glue means the host always matches the layout the compiler actually uses for each target. Hand-written glue would have to reproduce every one of those decisions exactly, and nothing would warn you if it got one wrong; the program would just read the wrong bytes at runtime. It also means that if a future version of Roc changes how some values are represented, a platform can follow along by regenerating its glue instead of rewriting host code.
+
+The Roc repository includes glue specs for three languages in [`src/glue/src/`](https://github.com/roc-lang/roc/tree/main/src/glue/src):
+
+- `RustGlue.roc` generates `roc_platform_abi.rs`.
+- `ZigGlue.roc` generates `roc_platform_abi.zig`.
+- `CGlue.roc` generates `roc_platform_abi.h`, which works for C and for any language that can use C headers.
+
+#### Writing a glue spec
+
+A glue spec is a Roc application whose platform is `glue`, a platform built into the Roc compiler. It provides a `make_glue` function, which receives a description of the platform's types and functions and returns the files to write. For example, this glue spec writes a text file listing the platform's hosted functions:
+
+```roc
+app [make_glue] { pf: platform glue }
+
+import pf.Types
+import pf.File
+import pf.GlueInput
+
+make_glue : List(Types) -> Try(List(File), Str)
+make_glue = |types_list| {
+	input = GlueInput.from_types(types_list)
+	lines = input.hosted_functions.map(|func| "${func.ffi_symbol}: ${func.name} : ${func.type_str}")
+
+	Ok([{ name: "hosted.txt", content: Str.join_with(lines, "\n") }])
+}
+```
+
+Each `File` has a `name`, which is the name of the file to create in the output directory, and a `content`. If `make_glue` returns an `Err`, `roc glue` prints its message and writes no files.
+
+Besides the hosted functions, the input includes the platform's provided functions and a table describing every type that crosses the boundary: its structure (record fields, tag union variants, and so on), its exact size, alignment, and field offsets on the target, and how to increment and decrement its reference counts. The modules the `glue` platform exposes are in [`src/glue/platform/`](https://github.com/roc-lang/roc/tree/main/src/glue/platform), and the three included glue specs show how to use them. `DebugGlue.roc` in the same directory as those specs prints its whole input with [`dbg`](statements#dbg) and writes nothing, which is a quick way to see what a glue spec receives.
+
+#### Installing a glue spec
+
+By default, `roc glue` compiles the glue spec before running it. (Like `roc run`, it caches the compiled modules, so running an unchanged glue spec again skips the compile.) Alternatively, you can install a glue spec that has been published as a [bundle](packages#url-packages) under a short name of your choice:
+
+```sh
+roc install rust_glue https://example.com/7xkPZQ3dRKw4nNMBbsHA8JgTUWYqfVLe2MKxvSuGJcdi.tar.zst
+roc glue rust_glue platform/glue platform/main.roc
+```
+
+`roc install` compiles the glue spec once, with full optimizations, so later `roc glue` runs that use the short name don't compile anything.
+
 ## Summary
 
 Every Roc application has exactly one platform. Packages in its dependency graph may use that platform when they declare the identical platform version and content hash. The platform provides all the I/O primitives the application and those packages can use; Roc's standard library provides no I/O operations, and the only way for Roc code to execute functions in other languages is if the selected platform offers a way to do that.
