@@ -510,7 +510,11 @@ fn nameRecords(self: *ParamRecords, store: *const LirStore) void {
             if (name.isRecord()) {
                 name.record = target;
             } else {
-                const read = store.getCFStmtImmediate(stmt_id).assign_ref.op;
+                // A name built here and given a constant elsewhere names no
+                // record.
+                const defining = store.getCFStmtImmediate(stmt_id);
+                if (defining.* != .assign_ref) continue;
+                const read = defining.assign_ref.op;
                 const value = if (read.kind == .local) read.source else self.partRead(store, read, target) orelse continue;
                 if (value == target) continue;
                 name.record = (self.names.get(value) orelse continue).record orelse continue;

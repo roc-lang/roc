@@ -22,7 +22,11 @@
 //! outcome needs the longer-lived record after then makes that read itself, so
 //! that each branch takes the part, and gets it back, on its own.
 //!
-//! A read moves only where the place it reads holds one value from the call to
+//! The record may also be given to the call inside another built for it, as in
+//! `push({ pair: s.pair, limit }, x)`. The statement that stores it there is the
+//! one that takes it, so its other parts are read in front of that.
+//!
+//! A read moves only where the place it reads holds one value from there to
 //! the read. Where paths that do not pass the call join the way to the read, as
 //! when two calls' results lead to the same arm, those paths make the read
 //! themselves just before they join it.
@@ -49,6 +53,9 @@ const ProductFields = arc_dismantle.ProductFields;
 pub const Call = struct {
     proc: LIR.LirProcSpecId,
     call: CFStmtId,
+    /// The statement that takes the record: the call, or the one that stores it
+    /// in the record the call is given.
+    taker: CFStmtId,
     record: LocalId,
     /// The record's ownership slots whose value the callee can consume.
     taken: u64,
@@ -57,8 +64,8 @@ pub const Call = struct {
 };
 
 /// Move reads in front of each of `calls` that gains from it. The calls of one
-/// procedure lie together.
-pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store, calls: []const Call) Allocator.Error!void {
+/// procedure lie together. Each procedure that gained is appended to `changed`.
+pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Store, calls: []const Call, changed: *std.ArrayList(LIR.LirProcSpecId)) Allocator.Error!void {
     var pass: ?Pass = null;
     defer if (pass) |*current| current.deinit();
     for (calls) |call| {
@@ -80,6 +87,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         }
         // A rewritten procedure is ordered again for its next call.
         if (try pass.?.moveReads(call, result_switch)) {
+            if (changed.getLastOrNull() != call.proc) try changed.append(allocator, call.proc);
             pass.?.deinit();
             pass = null;
         }
@@ -445,13 +453,15 @@ const Pass = struct {
     fn moveReads(self: *Pass, call: Call, result_switch: CFStmtId) Allocator.Error!bool {
         const store = self.store;
         const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .changed = call.changed, .holds_root = self.holdsRoot(call.record) };
-        if (self.order.defines(@backingInt(call.call), record.place.root)) return false;
-        // Only the call may lead to the switch.
+        // Only the call may lead to the switch, and only the taker to the call.
         var between = result_switch;
-        while (between != call.call) {
+        var is_taken = false;
+        while (between != call.taker) {
             const preds = self.order.topology.preds.rowAt(@backingInt(between));
             if (preds.len != 1) return false;
             between = @fromBackingInt(preds[0]);
+            is_taken = is_taken or between == call.call;
+            if (is_taken and self.order.defines(@backingInt(between), record.place.root)) return false;
         }
 
         var region = Region{ .members = .init(self.allocator), .arm = .init(self.allocator), .entries = .init(self.allocator) };
@@ -473,7 +483,7 @@ const Pass = struct {
         } else false;
         if (!gains and !uses_record) return false;
         // A dynamic view holds no unit a call could take.
-        const reads_record = store.getLocal(call.record).dyn == null and try self.sharesRecord(record, call.call);
+        const reads_record = call.taker == call.call and store.getLocal(call.record).dyn == null and try self.sharesRecord(record, call.call);
         if (!gains and !reads_record) return false;
 
         var moving = std.ArrayList(u32).empty;
@@ -487,7 +497,7 @@ const Pass = struct {
             }
         };
         for (moving.items) |read| {
-            if (try self.targetIsFree(&region, call.call, read)) continue;
+            if (try self.targetIsFree(&region, call.taker, read)) continue;
             moving.clearRetainingCapacity();
             break;
         }
@@ -503,7 +513,7 @@ const Pass = struct {
         }
         if (moved.next.count() == 0 and !reads_record) return false;
         if (moving.items.len == 0) region.entry_order.clearRetainingCapacity();
-        try moved.commit(call.call, region.entry_order.items, reads_record);
+        try moved.commit(call.taker, region.entry_order.items, reads_record);
         return true;
     }
 
@@ -729,17 +739,17 @@ const Pass = struct {
         return true;
     }
 
-    /// Whether the local the read `stmt` defines can take its value at the call
+    /// Whether the local the read `stmt` defines can take its value at `taker`
     /// and at every entry instead: nothing reads an earlier value of it from
     /// there on, and nothing between there and the read gives it another.
-    fn targetIsFree(self: *Pass, region: *const Region, call: CFStmtId, stmt: u32) Allocator.Error!bool {
+    fn targetIsFree(self: *Pass, region: *const Region, taker: CFStmtId, stmt: u32) Allocator.Error!bool {
         const target = self.store.getCFStmtImmediate(@fromBackingInt(stmt)).assign_ref.target;
         const definitions = self.order.topology.defs_of.row(target);
         if (definitions.len == 1 and region.entry_order.items.len == 0) return true;
         for (definitions) |definition| {
             if (definition != stmt and region.members.contains(@fromBackingInt(definition))) return false;
         }
-        if (try self.order.usesAfter(@backingInt(call), target)) return false;
+        if (try self.order.usesAfter(@backingInt(taker), target)) return false;
         for (region.entry_order.items) |entry| {
             if (try self.order.usesAfter(@backingInt(entry), target)) return false;
         }
@@ -959,11 +969,11 @@ const Moved = struct {
         try self.next.put(stmt, head);
     }
 
-    fn commit(self: *Moved, call: CFStmtId, entries: []const CFStmtId, reads_record: bool) Allocator.Error!void {
+    fn commit(self: *Moved, taker: CFStmtId, entries: []const CFStmtId, reads_record: bool) Allocator.Error!void {
         const store = self.pass.store;
         for (entries) |entry| try self.readAtEntry(entry);
-        if (reads_record) try self.readRecord(call);
-        try self.insert(call, &self.before);
+        if (reads_record) try self.readRecord(taker);
+        try self.insert(taker, &self.before);
         for (self.pass.stmts.items) |stmt_id| BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
         const proc_id = self.pass.proc;
         const bodies = store.getJoinPointSpanMut(store.getProcSpecImmediate(proc_id).join_points);

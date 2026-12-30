@@ -2612,7 +2612,9 @@ const OperandReads = struct {
     /// The other reads of refcounted locals, by statements that only look at
     /// them: a call that borrows the local, or a low-level that neither keeps
     /// nor consumes it, with a result that holds nothing of it, or a read of a
-    /// field of it.
+    /// field of it. A read that needs nothing past the bytes the local itself
+    /// holds, such as a list's length, is in neither: those stay as they were
+    /// whatever becomes of the value.
     looks: std.ArrayList(Look) = .empty,
     /// Whether `looks` is in order.
     sorted: bool = false,
@@ -2652,7 +2654,7 @@ const OperandReads = struct {
     }
 
     /// Move the reads by which `stmt` only looks at a local out of `holding`.
-    fn noteLooks(self: *OperandReads, gpa: Allocator, store: *const LirStore, solution: *const arc_solve.Solution, rc_local: []const bool, stmt_id: LIR.CFStmtId) Error!void {
+    fn noteLooks(self: *OperandReads, gpa: Allocator, store: *const LirStore, layouts: *const layout_mod.Store, solution: *const arc_solve.Solution, rc_local: []const bool, stmt_id: LIR.CFStmtId) Error!void {
         switch (store.getCFStmtImmediate(stmt_id).*) {
             .assign_call => |call| {
                 const sig = solution.sigOf(call.proc);
@@ -2667,12 +2669,23 @@ const OperandReads = struct {
                 const effect = store.stmtRow(op.rc_effect);
                 const holds = effect.consume_args | effect.retain_args;
                 const args = store.getLocalSpan(op.args);
+                const representation = op.op.representationArgs();
                 for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
-                    if ((holds >> @intCast(position)) & 1 == 0) try self.look(gpa, rc_local, GuardedList.at(args, position), stmt_id);
+                    if ((holds >> @intCast(position)) & 1 != 0) continue;
+                    const arg = GuardedList.at(args, position);
+                    if ((representation >> @intCast(position)) & 1 == 0 or !isClosedList(store, layouts, arg)) {
+                        try self.look(gpa, rc_local, arg, stmt_id);
+                    } else if (rc_local[@backingInt(arg)]) {
+                        self.holding[@backingInt(arg)] -= 1;
+                    }
                 }
             },
             .assign_ref => |assign| {
                 if (assign.op.kind == .local) return;
+                if (arc_solve.readsOnlyInlineRepresentation(store, layouts, assign.op, assign.target)) {
+                    if (rc_local[@backingInt(assign.op.source)]) self.holding[@backingInt(assign.op.source)] -= 1;
+                    return;
+                }
                 if (!rc_local[@backingInt(assign.target)]) return self.look(gpa, rc_local, assign.op.source, stmt_id);
                 if (assign.op.kind != .field or !rc_local[@backingInt(assign.op.source)]) return;
                 if (solution.isJoinParam(assign.target)) return;
@@ -2722,6 +2735,13 @@ const OperandReads = struct {
         try self.looks.append(gpa, .{ .local = local, .stmt = stmt });
     }
 };
+
+/// Whether `local` holds a list by its address, length and capacity. A dynamic
+/// list is read through its address instead.
+fn isClosedList(store: *const LirStore, layouts: *const layout_mod.Store, local: LIR.LocalId) bool {
+    const tag = layouts.getLayout(store.getLocal(local).layout_idx).tag;
+    return tag == .list or tag == .list_of_zst;
+}
 
 /// The binding whose one holding read takes the unit `local` was bound with:
 /// `local` itself, or the last of the pure aliases that carry the unit on, each
@@ -3531,7 +3551,7 @@ fn classifyStatement(
 ) Error!void {
     const current_stmt = store.getCFStmtImmediate(current);
     body_clone.countStmtReads(store, operand_reads.holding, current_stmt.*);
-    try operand_reads.noteLooks(analysis.gpa, store, analysis.solution, analysis.rc_local, current);
+    try operand_reads.noteLooks(analysis.gpa, store, analysis.layouts, analysis.solution, analysis.rc_local, current);
     switch (current_stmt.*) {
         .init_uninitialized => |stmt| {
             try analysis.useWhole(current, stmt.target);

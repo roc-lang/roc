@@ -198,10 +198,12 @@ pub fn run(
     try pass.collect();
     try pass.solve();
     try pass.decideReturns();
-    try pass.rereadOutcomes();
     try pass.keepGathered();
     try pass.rewrite();
     try pass.readPartsEarly();
+    // What is read back out of a record has to be in it, so this comes after
+    // the rewrite left out what the callee does not read.
+    try pass.rereadOutcomes();
 }
 
 const Pass = struct {
@@ -215,7 +217,7 @@ const Pass = struct {
     index: []u32 = &.{},
     entries: std.ArrayList(Entry) = .empty,
     edges: std.ArrayList(Edge) = .empty,
-    /// Each followed local's single definition.
+    /// Each local's single definition.
     defs: []u32 = &.{},
     /// Results of the direct calls of each procedure only direct calls enter,
     /// chained by callee, and what each such procedure returns.
@@ -240,6 +242,9 @@ const Pass = struct {
     /// operands.
     before: std.ArrayList(LIR.CFStmt) = .empty,
     operands: std.ArrayList(LocalId) = .empty,
+    /// Whether statements of the procedure being rewritten were added or
+    /// replaced.
+    is_spliced: bool = false,
     /// Locals added to the procedure being rewritten.
     added: std.ArrayList(LocalId) = .empty,
 
@@ -451,13 +456,35 @@ const Pass = struct {
         return !self.entered.isSet(proc) and PruneProcParams.mayChangeParams(self.store.getProcSpecImmediate(@fromBackingInt(proc)));
     }
 
+    fn noteDefinition(self: *Pass, stmt: CFStmtId) void {
+        const target = BodyClone.definedTarget(self.store.getCFStmtImmediate(stmt).*) orelse return;
+        const def = &self.defs[@backingInt(target)];
+        def.* = if (def.* == no_def) @backingInt(stmt) else many_defs;
+    }
+
+    /// Find the definitions of the locals of `proc` again, whose statements
+    /// changed.
+    fn redefine(self: *Pass, proc: LIR.LirProcSpecId) Allocator.Error!void {
+        const known = self.defs.len;
+        if (known < self.store.localCount()) {
+            self.defs = try self.allocator.realloc(self.defs, self.store.localCount());
+            @memset(self.defs[known..], no_def);
+        }
+        var stmts = std.ArrayList(CFStmtId).empty;
+        defer stmts.deinit(self.allocator);
+        var walk = try BodyClone.ReachableStmts.initWithAllocator(self.store, self.store.getProcSpecImmediate(proc).body.get().?, self.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt| {
+            try stmts.append(self.allocator, stmt);
+            if (BodyClone.definedTarget(self.store.getCFStmtImmediate(stmt).*)) |target| self.defs[@backingInt(target)] = no_def;
+        }
+        for (stmts.items) |stmt| self.noteDefinition(stmt);
+    }
+
     fn note(self: *Pass, proc: u32, stmt_id: CFStmtId) Allocator.Error!void {
         const store = self.store;
         const stmt = store.getCFStmtImmediate(stmt_id);
-        if (BodyClone.definedTarget(stmt.*)) |target| {
-            const def = &self.defs[@backingInt(target)];
-            def.* = if (def.* == no_def) @backingInt(stmt_id) else many_defs;
-        }
+        self.noteDefinition(stmt_id);
         switch (stmt.*) {
             .assign_ref => |assign| {
                 const source = try self.entryOf(assign.op.source) orelse return;
@@ -793,14 +820,22 @@ const Pass = struct {
         // Both lists hold the calls of one procedure together, in the order the
         // procedures were walked.
         var tags: usize = 0;
-        for (self.calls.items) |call| {
+        for (self.calls.items) |noted| {
+            const call = self.asRewritten(noted);
             while (tags < self.tag_calls.items.len and self.tag_calls.items[tags].proc < call.proc) : (tags += 1) {
-                try self.addBuild(&builds, self.tag_calls.items[tags]);
+                try self.addBuild(&builds, self.asRewritten(self.tag_calls.items[tags]));
             }
             try self.addBuild(&builds, call);
         }
-        for (self.tag_calls.items[tags..]) |call| try self.addBuild(&builds, call);
+        for (self.tag_calls.items[tags..]) |call| try self.addBuild(&builds, self.asRewritten(call));
         try outcome_rereads.run(self.allocator, self.store, self.layouts, builds.items, .{ .by_local = self.defs, .none = no_def, .many = many_defs });
+    }
+
+    /// `call` with the statement that holds it now.
+    fn asRewritten(self: *const Pass, call: Call) Call {
+        var moved = call;
+        if (self.moved_calls.get(call.stmt)) |stmt| moved.stmt = stmt;
+        return moved;
     }
 
     fn addBuild(self: *const Pass, builds: *std.ArrayList(outcome_rereads.Build), call: Call) Allocator.Error!void {
@@ -823,18 +858,44 @@ const Pass = struct {
         var calls = std.ArrayList(early_part_reads.Call).empty;
         defer calls.deinit(self.allocator);
         for (self.calls.items) |noted| {
-            var call = noted;
-            if (self.moved_calls.get(call.stmt)) |stmt| call.stmt = stmt;
+            const call = self.asRewritten(noted);
             const taken = self.takenBy(call);
-            try calls.append(self.allocator, .{
+            try self.addGiven(&calls, .{
                 .proc = @fromBackingInt(call.proc),
                 .call = call.stmt,
+                .taker = call.stmt,
                 .record = GuardedList.at(self.store.getLocalSpan(self.store.getCFStmtImmediate(call.stmt).assign_call.args), call.position),
                 .taken = taken.taken,
                 .changed = taken.changed,
             });
         }
-        try early_part_reads.run(self.allocator, self.store, self.layouts, calls.items);
+        var changed = std.ArrayList(LIR.LirProcSpecId).empty;
+        defer changed.deinit(self.allocator);
+        try early_part_reads.run(self.allocator, self.store, self.layouts, calls.items, &changed);
+        for (changed.items) |proc| try self.redefine(proc);
+    }
+
+    /// Add the record `given` gives a call to `calls`, and before it each record
+    /// stored in it.
+    fn addGiven(self: *Pass, calls: *std.ArrayList(early_part_reads.Call), given: early_part_reads.Call) Allocator.Error!void {
+        if (given.taken == 0) return;
+        if (self.definition(given.record)) |build| if (build.* == .assign_struct) {
+            const product = ProductFields.of(self.store, self.layouts, given.record).?;
+            const fields = self.store.getLocalSpan(build.assign_struct.fields);
+            for (0..fields.len) |index| {
+                const field = GuardedList.at(fields, index);
+                if (self.localKind(field) != .product) continue;
+                const first = product.slotBase(@intCast(index));
+                const slots = arc_read_slots.allSlots(ProductFields.of(self.store, self.layouts, field).?.slotCount());
+                var part = given;
+                part.taker = @fromBackingInt(self.defs[@backingInt(given.record)]);
+                part.record = field;
+                part.taken = (given.taken >> @intCast(first)) & slots;
+                part.changed = (given.changed >> @intCast(first)) & slots;
+                try self.addGiven(calls, part);
+            }
+        };
+        try calls.append(self.allocator, given);
     }
 
     /// What the callee does with the slots of a call's product argument.
@@ -898,6 +959,9 @@ const Pass = struct {
             // The walk collected each procedure's sites together.
             if (site_index + 1 < self.sites.items.len and self.sites.items[site_index + 1].proc == site.proc) continue;
             try self.addFrameLocals(@fromBackingInt(site.proc));
+            if (!self.is_spliced) continue;
+            try self.redefine(@fromBackingInt(site.proc));
+            self.is_spliced = false;
         }
     }
 
@@ -1101,6 +1165,7 @@ const Pass = struct {
     /// Put the statements in `before`, then `stmt`, in the place of `stmt_id`.
     fn splice(self: *Pass, stmt_id: u32, stmt: LIR.CFStmt) Allocator.Error!void {
         const place: CFStmtId = @fromBackingInt(stmt_id);
+        self.is_spliced = true;
         const origin = self.store.stmtOrigin(place);
         if (self.before.items.len == 0) return self.store.replaceCFStmt(place, stmt, origin);
         var next = try self.store.addCFStmt(stmt, origin);
@@ -1152,7 +1217,7 @@ const Pass = struct {
     /// hold nothing, defined in `before`. Null when every slot is read.
     fn stripped(self: *Pass, local: LocalId, uses: Use) Allocator.Error!?LocalId {
         const store = self.store;
-        if (@backingInt(local) < self.defs.len) try self.emptyDefinition(local);
+        if (@backingInt(local) < self.index.len) try self.emptyDefinition(local);
         const value = store.getLocal(local);
         switch (self.localKind(local)) {
             .list => {
@@ -1210,7 +1275,7 @@ const Pass = struct {
     /// The uses of `local` when its one definition is a statement here that
     /// builds it, else null.
     fn builtHere(self: *const Pass, local: LocalId) ?Use {
-        if (@backingInt(local) >= self.defs.len or self.defs[@backingInt(local)] == many_defs) return null;
+        if (@backingInt(local) >= self.index.len or self.defs[@backingInt(local)] == many_defs) return null;
         const entry = &self.entries.items[self.index[@backingInt(local)]];
         return if (entry.built) entry.use else null;
     }
