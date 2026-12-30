@@ -4,7 +4,7 @@ const std = @import("std");
 const common = @import("common.zig");
 const FloatStream = @import("FloatStream.zig");
 const isEightDigits = common.isEightDigits;
-const Number = common.Number;
+const Number = common.NumberWithMantissa;
 
 /// Parse 8 digits, loaded as bytes in little-endian order.
 ///
@@ -111,9 +111,8 @@ const ParseInfo = struct {
     exp_char_lower: u8,
 };
 
-fn parsePartialNumberBase(comptime T: type, stream: *FloatStream, negative: bool, n: *usize, comptime info: ParseInfo) ?Number(T) {
+fn parsePartialNumberBase(comptime MantissaT: type, stream: *FloatStream, negative: bool, n: *usize, comptime info: ParseInfo) ?Number(MantissaT) {
     std.debug.assert(info.base == 10 or info.base == 16);
-    const MantissaT = common.mantissaType(T);
 
     // parse initial digits before dot
     var mantissa: MantissaT = 0;
@@ -158,7 +157,7 @@ fn parsePartialNumberBase(comptime T: type, stream: *FloatStream, negative: bool
 
     // common case with not many digits
     if (n_digits <= info.max_mantissa_digits) {
-        return Number(T){
+        return Number(MantissaT){
             .exponent = exponent,
             .mantissa = mantissa,
             .negative = negative,
@@ -217,7 +216,7 @@ fn parsePartialNumberBase(comptime T: type, stream: *FloatStream, negative: bool
         exponent += exp_number;
     }
 
-    return Number(T){
+    return Number(MantissaT){
         .exponent = exponent,
         .mantissa = mantissa,
         .negative = negative,
@@ -230,22 +229,21 @@ fn parsePartialNumberBase(comptime T: type, stream: *FloatStream, negative: bool
 ///
 /// This creates a representation of the float as the
 /// significant digits and the decimal exponent.
-fn parsePartialNumber(comptime T: type, s: []const u8, negative: bool, n: *usize) ?Number(T) {
+fn parsePartialNumber(comptime MantissaT: type, s: []const u8, negative: bool, n: *usize) ?Number(MantissaT) {
     std.debug.assert(s.len != 0);
-    const MantissaT = common.mantissaType(T);
     n.* = 0;
 
     if (s.len >= 2 and s[0] == '0' and std.ascii.toLower(s[1]) == 'x') {
         var stream = FloatStream.init(s[2..]);
         n.* += 2;
-        return parsePartialNumberBase(T, &stream, negative, n, .{
+        return parsePartialNumberBase(MantissaT, &stream, negative, n, .{
             .base = 16,
             .max_mantissa_digits = if (MantissaT == u64) 16 else 32,
             .exp_char_lower = 'p',
         });
     } else {
         var stream = FloatStream.init(s);
-        return parsePartialNumberBase(T, &stream, negative, n, .{
+        return parsePartialNumberBase(MantissaT, &stream, negative, n, .{
             .base = 10,
             .max_mantissa_digits = if (MantissaT == u64) 19 else 38,
             .exp_char_lower = 'e',
@@ -254,9 +252,9 @@ fn parsePartialNumber(comptime T: type, s: []const u8, negative: bool, n: *usize
 }
 
 /// Parse a complete finite float literal into components.
-pub fn parseNumber(comptime T: type, s: []const u8, negative: bool) ?Number(T) {
+pub fn parseNumber(comptime MantissaT: type, s: []const u8, negative: bool) ?Number(MantissaT) {
     var consumed: usize = 0;
-    if (parsePartialNumber(T, s, negative, &consumed)) |number| {
+    if (parsePartialNumber(MantissaT, s, negative, &consumed)) |number| {
         // must consume entire float (no trailing data)
         if (s.len == consumed) {
             return number;

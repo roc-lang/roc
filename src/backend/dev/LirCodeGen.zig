@@ -10620,35 +10620,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.zeroStackArea(result_offset, tu_size);
             const disc_offset: u32 = tu_data.discriminant_offset.get(ls.targetUsize());
 
-            switch (parse_spec) {
-                .dec => {
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
-                    try builder.addImmArg(@intCast(disc_offset));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(.dec));
-                },
-                .float => |float| {
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
-                    try builder.addImmArg(@intCast(float.width_bytes));
-                    try builder.addImmArg(@intCast(disc_offset));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(.float));
-                },
-                .int => |int| {
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
-                    try builder.addImmArg(@intCast(int.width_bytes));
-                    try builder.addImmArg(if (int.signed) @as(i64, 1) else @as(i64, 0));
-                    try builder.addImmArg(@intCast(disc_offset));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(.int));
-                },
-            }
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try builder.addLeaArg(frame_ptr, result_offset);
+            try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
+            try builder.addImmArg(@intCast(disc_offset));
+            try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(parse_spec));
 
             return .{ .stack = .{ .offset = result_offset } };
         }
@@ -10704,20 +10681,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addListBytesLenCapMemArgs(frame_ptr, src_off);
                 },
             }
-            const class: LowLevelBuiltins.NumericClass = switch (spec.parse) {
-                .int => |int| blk: {
-                    try builder.addImmArg(@intCast(int.width_bytes));
-                    try builder.addImmArg(if (int.signed) @as(i64, 1) else @as(i64, 0));
-                    break :blk .int;
-                },
-                .float => |float| blk: {
-                    try builder.addImmArg(@intCast(float.width_bytes));
-                    break :blk .float;
-                },
-                .dec => .dec,
-            };
             try builder.addLeaArg(frame_ptr, layout_slot);
-            try self.callBuiltin(&builder, LowLevelBuiltins.numFromStrPrefix(class, spec.source));
+            try self.callBuiltin(&builder, LowLevelBuiltins.numFromStrPrefix(spec));
 
             return self.stackLocationForLayout(ll.ret_layout, result_offset);
         }

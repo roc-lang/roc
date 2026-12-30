@@ -34,7 +34,7 @@ pub fn parseFloat(comptime T: type, s: []const u8) ParseFloatError!T {
         return error.InvalidCharacter;
     }
 
-    const n = parse.parseNumber(T, s[i..], negative) orelse {
+    const n = parse.parseNumber(@import("common.zig").mantissaType(T), s[i..], negative) orelse {
         return parse.parseInfOrNan(T, s[i..], negative) orelse error.InvalidCharacter;
     };
 

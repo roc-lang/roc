@@ -6728,19 +6728,20 @@ pub const MonoLlvmCodeGen = struct {
             .crypto_blake3_hasher_finish,
             => try self.emitCryptoLowLevel(target, op, arg_locals),
             .crypto_digest_is_eq => try self.emitCryptoDigestIsEq(target, arg_locals),
-            .u8_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 1, false),
-            .i8_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 1, true),
-            .u16_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 2, false),
-            .i16_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 2, true),
-            .u32_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 4, false),
-            .i32_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 4, true),
-            .u64_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 8, false),
-            .i64_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 8, true),
-            .u128_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 16, false),
-            .i128_from_str => try self.emitIntFromStr(target, GuardedList.at(arg_locals, 0), 16, true),
-            .dec_from_str => try self.emitDecFromStr(target, GuardedList.at(arg_locals, 0)),
-            .f32_from_str => try self.emitFloatFromStr(target, GuardedList.at(arg_locals, 0), 4),
-            .f64_from_str => try self.emitFloatFromStr(target, GuardedList.at(arg_locals, 0), 8),
+            .u8_from_str,
+            .i8_from_str,
+            .u16_from_str,
+            .i16_from_str,
+            .u32_from_str,
+            .i32_from_str,
+            .u64_from_str,
+            .i64_from_str,
+            .u128_from_str,
+            .i128_from_str,
+            .dec_from_str,
+            .f32_from_str,
+            .f64_from_str,
+            => try self.emitNumFromStr(target, op, GuardedList.at(arg_locals, 0)),
             .u8_from_str_prefix,
             .u8_from_utf8_prefix,
             .i8_from_str_prefix,
@@ -11931,44 +11932,19 @@ pub const MonoLlvmCodeGen = struct {
         try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_from_utf8), call_args.types.items, call_args.values.items);
     }
 
-    fn emitIntFromStr(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId, width: u8, signed: bool) Error!void {
+    fn emitNumFromStr(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, arg: LocalId) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
-        const allocated = try self.allocAggregateTarget(target);
-        const disc_offset = try self.tagDiscriminantOffset(allocated.layout_idx);
-        var call_args = try self.rocStrArgs1(arg);
-        defer call_args.deinit(self.allocator);
-        try call_args.prepend(self.allocator, try self.ptrType(), allocated.ptr);
-        try call_args.append(self.allocator, .i8, builder.intValue(.i8, width) catch return error.OutOfMemory);
-        try call_args.append(self.allocator, .i1, builder.intValue(.i1, @intFromBool(signed)) catch return error.OutOfMemory);
-        try call_args.append(self.allocator, .i32, builder.intValue(.i32, disc_offset) catch return error.OutOfMemory);
-        try self.callBuiltinVoid(LowLevelBuiltins.numFromStr(.int), call_args.types.items, call_args.values.items);
-    }
-
-    fn emitDecFromStr(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
+        const num = numeric_conversion.getNumericParseSpec(op) orelse unreachable; // emitLowLevel only passes typed *_from_str ops
         const allocated = try self.allocAggregateTarget(target);
         const disc_offset = try self.tagDiscriminantOffset(allocated.layout_idx);
         var call_args = try self.rocStrArgs1(arg);
         defer call_args.deinit(self.allocator);
         try call_args.prepend(self.allocator, try self.ptrType(), allocated.ptr);
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, disc_offset) catch return error.OutOfMemory);
-        try self.callBuiltinVoid(LowLevelBuiltins.numFromStr(.dec), call_args.types.items, call_args.values.items);
-    }
-
-    fn emitFloatFromStr(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId, width: u8) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        const allocated = try self.allocAggregateTarget(target);
-        const disc_offset = try self.tagDiscriminantOffset(allocated.layout_idx);
-        var call_args = try self.rocStrArgs1(arg);
-        defer call_args.deinit(self.allocator);
-        try call_args.prepend(self.allocator, try self.ptrType(), allocated.ptr);
-        try call_args.append(self.allocator, .i8, builder.intValue(.i8, width) catch return error.OutOfMemory);
-        try call_args.append(self.allocator, .i32, builder.intValue(.i32, disc_offset) catch return error.OutOfMemory);
-        try self.callBuiltinVoid(LowLevelBuiltins.numFromStr(.float), call_args.types.items, call_args.values.items);
+        try self.callBuiltinVoid(LowLevelBuiltins.numFromStr(num), call_args.types.items, call_args.values.items);
     }
 
     fn emitNumFromStrPrefix(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, arg: LocalId) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
         const spec = numeric_conversion.getNumericPrefixParseSpec(op) orelse unreachable; // emitLowLevel calls this only for *_from_str_prefix and *_from_utf8_prefix ops, which all have prefix parse specs
         const target_slot = self.slot(target);
         const info = try self.resolveNumPrefixParseLayout(target_slot.layout_idx);
@@ -11990,25 +11966,8 @@ pub const MonoLlvmCodeGen = struct {
         };
         defer call_args.deinit(self.allocator);
         try call_args.prepend(self.allocator, try self.ptrType(), target_slot.ptr);
-        const class: LowLevelBuiltins.NumericClass = switch (spec.parse) {
-            .int => |int| blk: {
-                try call_args.append(self.allocator, .i8, builder.intValue(.i8, int.width_bytes) catch return error.OutOfMemory);
-                try call_args.append(self.allocator, .i1, builder.intValue(.i1, @intFromBool(int.signed)) catch return error.OutOfMemory);
-                break :blk .int;
-            },
-            .float => |float| blk: {
-                try call_args.append(self.allocator, .i8, builder.intValue(.i8, float.width_bytes) catch return error.OutOfMemory);
-                break :blk .float;
-            },
-            .dec => .dec,
-        };
         try call_args.append(self.allocator, try self.ptrType(), layout_ptr);
-        const symbol = switch (class) {
-            inline .int, .float, .dec => |c| switch (spec.source) {
-                inline .str, .utf8 => |src| comptime LowLevelBuiltins.numFromStrPrefix(c, src),
-            },
-        };
-        try self.callBuiltinVoid(symbol, call_args.types.items, call_args.values.items);
+        try self.callBuiltinVoid(LowLevelBuiltins.numFromStrPrefix(spec), call_args.types.items, call_args.values.items);
     }
 
     fn emitIntToStr(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {

@@ -12,7 +12,6 @@ const ParsedDecimal = struct {
     token_len: usize,
     coefficient_digits: usize,
     fractional_digits: usize,
-    leading_zero_digits: usize,
     trailing_zero_digits: usize,
     coefficient: u128,
     coefficient_overflow: bool,
@@ -21,7 +20,8 @@ const ParsedDecimal = struct {
     exponent_overflow: bool,
 
     fn isZero(self: ParsedDecimal) bool {
-        return self.leading_zero_digits == self.coefficient_digits;
+        // Overflow stops accumulation before it can wrap back to zero.
+        return self.coefficient == 0;
     }
 };
 
@@ -47,9 +47,7 @@ fn scanPrefix(bytes: []const u8, comptime grammar: Grammar) ?ParsedDecimal {
     var saw_digit = false;
     var coefficient_digits: usize = 0;
     var fractional_digits: usize = 0;
-    var leading_zero_digits: usize = 0;
     var trailing_zero_digits: usize = 0;
-    var saw_nonzero = false;
     var coefficient: u128 = 0;
     var coefficient_overflow = false;
 
@@ -62,11 +60,6 @@ fn scanPrefix(bytes: []const u8, comptime grammar: Grammar) ?ParsedDecimal {
                 coefficient_digits += 1;
                 if (had_decimal_point) fractional_digits += 1;
 
-                if (!saw_nonzero and digit == 0) {
-                    leading_zero_digits += 1;
-                } else {
-                    saw_nonzero = true;
-                }
                 trailing_zero_digits = if (digit == 0) trailing_zero_digits + 1 else 0;
 
                 if (!coefficient_overflow) {
@@ -140,7 +133,6 @@ fn scanPrefix(bytes: []const u8, comptime grammar: Grammar) ?ParsedDecimal {
         .token_len = index,
         .coefficient_digits = coefficient_digits,
         .fractional_digits = fractional_digits,
-        .leading_zero_digits = leading_zero_digits,
         .trailing_zero_digits = trailing_zero_digits,
         .coefficient = coefficient,
         .coefficient_overflow = coefficient_overflow,
@@ -207,50 +199,43 @@ fn positiveExponent(parsed: ParsedDecimal) ?usize {
     return @intCast(parsed.exponent_magnitude);
 }
 
-/// The longest `.int` token at the start of some bytes: its length
-/// (`consumed`, 0 when no prefix matches) and the exact integer it denotes in
-/// `T` (null when it denotes none).
-pub fn IntPrefix(comptime T: type) type {
-    return struct {
-        consumed: usize,
-        value: ?T,
-    };
-}
+/// The token length is independent of overflow. Keep the sign separate so
+/// both the magnitude of minInt(i128) and all of u128 are representable.
+pub const IntPrefix = struct {
+    consumed: usize,
+    negative: bool,
+    magnitude: ?u128,
+
+    /// Only this final range check depends on the destination type.
+    pub fn value(self: IntPrefix, comptime T: type) ?T {
+        const magnitude = self.magnitude orelse return null;
+        const signed = @typeInfo(T).int.signedness == .signed;
+        if (signed and self.negative and magnitude == std.math.maxInt(T) + 1) return std.math.minInt(T);
+        if (magnitude > std.math.maxInt(T)) return null;
+        if (!signed and self.negative and magnitude != 0) return null;
+        const result: T = @intCast(magnitude);
+        return if (signed and self.negative) -result else result;
+    }
+};
 
 /// Scan the longest `.int` token at the start of `bytes` and convert it in the
 /// same pass.
-pub fn parseIntPrefix(comptime T: type, bytes: []const u8) IntPrefix(T) {
-    const parsed = scanPrefix(bytes, .int) orelse return .{ .consumed = 0, .value = null };
-    return .{ .consumed = parsed.token_len, .value = intValue(T, parsed) };
+pub fn parseIntPrefix(bytes: []const u8) IntPrefix {
+    const parsed = scanPrefix(bytes, .int) orelse return .{ .consumed = 0, .negative = false, .magnitude = null };
+    return .{ .consumed = parsed.token_len, .negative = parsed.negative, .magnitude = intMagnitude(parsed) };
 }
 
-/// The exact integer an `.int` token denotes in `T`. Decimal points are not
+/// The exact magnitude an `.int` token denotes. Decimal points are not
 /// part of the grammar; a negative exponent is accepted only when the value
 /// stays an exact integer (`1e-0`), matching Roc integer conversion.
-fn intValue(comptime T: type, parsed: ParsedDecimal) ?T {
-    const info = @typeInfo(T).int;
-
+fn intMagnitude(parsed: ParsedDecimal) ?u128 {
     const zeros = positiveExponent(parsed) orelse {
         if (!parsed.exponent_negative and parsed.isZero()) return 0;
         return null;
     };
     if (parsed.coefficient_overflow) return null;
 
-    const positive_limit: u128 = @intCast(std.math.maxInt(T));
-    const magnitude = if (info.signedness == .signed and parsed.negative)
-        appendDecimalZeros(positive_limit + 1, parsed.coefficient, zeros) orelse return null
-    else
-        appendDecimalZeros(positive_limit, parsed.coefficient, zeros) orelse return null;
-
-    if (info.signedness == .unsigned) {
-        if (parsed.negative and magnitude != 0) return null;
-        return @intCast(magnitude);
-    }
-    if (!parsed.negative) return @intCast(magnitude);
-
-    const negative_limit = positive_limit + 1;
-    if (magnitude == negative_limit) return std.math.minInt(T);
-    return -@as(T, @intCast(magnitude));
+    return appendDecimalZeros(std.math.maxInt(u128), parsed.coefficient, zeros);
 }
 
 fn scaledMagnitude(comptime limit: u128, bytes: []const u8, parsed: ParsedDecimal, decimal_places: u8) ?u128 {
