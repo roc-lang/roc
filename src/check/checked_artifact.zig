@@ -45140,8 +45140,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x61, 0xC7, 0xE9, 0x94, 0x29, 0x79, 0xDE, 0x6E, 0xCA, 0x49, 0xC3, 0xF2, 0x2C, 0xEE, 0xCE, 0xA1,
-        0x8B, 0xA6, 0x82, 0x13, 0x14, 0xB3, 0x60, 0xCA, 0x37, 0x9F, 0xD2, 0x36, 0x53, 0xFA, 0xE0, 0xEC,
+        0x90, 0xCC, 0x0C, 0x9C, 0x2E, 0x83, 0xF1, 0xA4, 0x8C, 0xBC, 0x4C, 0x22, 0x48, 0x1F, 0x1B, 0x7C,
+        0x35, 0x7A, 0xE1, 0x48, 0x77, 0x17, 0xD0, 0x31, 0x44, 0xE1, 0x60, 0x2B, 0x81, 0x78, 0x9D, 0xC8,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
@@ -45153,6 +45153,8 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
     const evidence_3 = testIndexId(static_dispatch.EvidenceNodeId, 3);
     const evidence_4 = testIndexId(static_dispatch.EvidenceNodeId, 4);
     const evidence_5 = testIndexId(static_dispatch.EvidenceNodeId, 5);
+    const evidence_6 = testIndexId(static_dispatch.EvidenceNodeId, 6);
+    const evidence_7 = testIndexId(static_dispatch.EvidenceNodeId, 7);
     const def_0 = testIndexId(CIR.Def.Idx, 0);
     const def_1 = testIndexId(CIR.Def.Idx, 1);
     const callable_ty = testIndexId(CheckedTypeId, 0);
@@ -45160,6 +45162,9 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
     const local_expr = testIndexId(CIR.Expr.Idx, 0);
     const context_anchor = testIndexId(CIR.Statement.Idx, 0);
 
+    var aliases = [_]static_dispatch.MethodAlias{
+        .{ .module = .{}, .binding = .{ .top_level = local_binder } },
+    };
     var refs = [_]static_dispatch.CheckedEvidence{
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .constraint = .{ .index = .{ .depth = 0, .index = 0 } } } },
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_0 } },
@@ -45180,6 +45185,8 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         } },
         .callable_ty = callable_ty,
     };
+    var alias_target = procedure_target;
+    alias_target.alias = .some(testIndexId(static_dispatch.MethodAliasId, 0));
     var nodes = [_]static_dispatch.StoredEvidenceNode{
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{} } },
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .from_callable },
@@ -45187,19 +45194,32 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{ .start = 1, .len = 1 } } },
         .{ .target = procedure_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{ .start = 2, .len = 1 } } },
         .{ .target = local_target, .instantiation = .monomorphic, .nested = .{ .resolved = .{} } },
+        // Through a top-level alias, the evidence for the alias's scope decides.
+        .{ .target = alias_target, .instantiation = .{ .alias = callable_ty }, .nested = .{ .through_alias = .{ .start = 1, .len = 1 } } },
+        .{ .target = alias_target, .instantiation = .{ .alias = callable_ty }, .nested = .{ .through_alias = .{ .start = 0, .len = 1 } } },
     };
     const plans = static_dispatch.StaticDispatchPlanTable{
         .evidence_nodes = .fromBorrowedSlice(&nodes),
         .evidence_refs = .fromBorrowedSlice(&refs),
+        .method_aliases = .fromBorrowedSlice(&aliases),
     };
+    const resolved_value_refs: ResolvedValueRefTable = .{};
+    const views: DependencyViewIndex = .empty;
     var states = @as([nodes.len]DirectEvidenceClosure, @splat(.unknown));
+    var closures: DirectEvidenceClosures = .{
+        .nodes = &states,
+        .own = .{ .module = .{}, .plans = &plans, .refs = &resolved_value_refs },
+        .views = &views,
+    };
 
-    try std.testing.expect(try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_0, &states));
-    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_1, &states));
-    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_2, &states));
-    try std.testing.expect(try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_3, &states));
-    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_4, &states));
-    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_5, &states));
+    try std.testing.expect(try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_0, &closures));
+    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_1, &closures));
+    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_2, &closures));
+    try std.testing.expect(try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_3, &closures));
+    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_4, &closures));
+    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_5, &closures));
+    try std.testing.expect(try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_6, &closures));
+    try std.testing.expect(!try directEvidenceIsClosed(std.testing.allocator, &plans, evidence_7, &closures));
 }
 
 test "template dispatch classification separates direct calls from graph relations" {
