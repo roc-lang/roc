@@ -12,9 +12,10 @@
 //! the call is then building the record, and ARC moves it in.
 //!
 //! A value can also be used again through what it was read out of:
-//! `match step({ a: s.a, b: s.b }) { Ok(r) => ..., Err(_) => s }`. There the
-//! arm builds `s` again from the parts the record held and from what `s` still
-//! holds, so the reads in front of the call are the last uses of those parts.
+//! `match step({ a: s.a, b: s.b }) { Ok(r) => ..., Err(_) => s }`. There each
+//! use of `s` on the arm builds it again from the parts the record held and from
+//! what `s` still holds, and each read of `s.a` reads it out of the record, so the
+//! reads in front of the call are the last uses of those parts.
 //!
 //! Every definition added here gives a local the value it already has.
 
@@ -145,6 +146,7 @@ fn runProc(
         .definitions = definitions,
         .is_between = .init(allocator),
         .place = .{ .allocator = allocator },
+        .edit_arena = .init(allocator),
         .order = try UseOrder.initFromStore(allocator, store, builds[0].proc),
     };
     defer pass.deinit();
@@ -154,24 +156,57 @@ fn runProc(
     try BodyClone.addFrameLocals(allocator, store, builds[0].proc, pass.added.items);
 }
 
-/// A part of a record or tag union that an arm puts back.
+/// A part to put back into a record or tag union.
 const Refill = struct {
-    container: LocalId,
-    part: LIR.RefOp,
-    /// The local holding the part on that arm.
-    value: LocalId,
-    /// How many containers around this one the arm needs built again.
-    outer: u32,
+    /// The reads that lead to the part, outermost first.
+    path: []const LIR.RefOp,
+    /// Where the arm finds the part.
+    read: LIR.RefOp,
 };
 
-/// The read of `from` in `stmt` reads `to` instead.
+/// A use on the current arm of something the value being read back lies in.
+const Use = struct {
+    stmt: u32,
+    kind: enum {
+        /// It reads that value, and can read it out of the record instead.
+        value,
+        /// It reads `local`, which holds the container at `position`, out of
+        /// what that lies in.
+        container,
+        /// It uses `local`, which names the container at `position`.
+        whole,
+    },
+    local: LocalId,
+    position: u32,
+};
+
+/// A statement that gets a container built again in front of it.
+const Edit = struct {
+    stmt: u32,
+    /// What names the container in the statement.
+    local: LocalId,
+    /// Whether the statement is what reads the container into `local`.
+    defines: bool,
+    refills: std.ArrayList(Refill) = .empty,
+};
+
+/// The read of `from` in a statement reads `to` instead.
 const RenamedRead = struct {
-    stmt: CFStmtId,
     from: LocalId,
     to: LocalId,
 
     fn name(self: RenamedRead, local: LocalId) LocalId {
         return if (local == self.from) self.to else local;
+    }
+};
+
+/// Follow `to` where a statement went on with `from`.
+const Redirect = struct {
+    from: CFStmtId,
+    to: CFStmtId,
+
+    fn resolve(self: Redirect, successor: CFStmtId) CFStmtId {
+        return if (successor == self.from) self.to else successor;
     }
 };
 
@@ -197,18 +232,21 @@ const Pass = struct {
     within: std.ArrayList(LocalId) = .empty,
     /// What that value was read out of.
     place: PlaceUses,
-    refills: std.ArrayList(Refill) = .empty,
-    /// The containers of the refills being put back together.
-    refilled: std.ArrayList(LocalId) = .empty,
-    /// Whether arms put parts back into what they were read out of.
-    refills_containers: bool = true,
-    /// The statements reached from an arm that still read a local named there.
+    /// The uses of the containers of the current value on the current arm.
+    uses: std.ArrayList(Use) = .empty,
+    /// What the current arm changes: the reads that read a part out of the
+    /// record, and the statements that get a container built again.
+    value_reads: std.ArrayList(struct { stmt: u32, read: LIR.RefOp }) = .empty,
+    edits: std.ArrayList(Edit) = .empty,
+    /// How many parts were put back so far.
+    refill_count: usize = 0,
+    /// Owns the refills of `edits`.
+    edit_arena: std.heap.ArenaAllocator,
+    /// The statements reached from an arm that a use of a container follows.
     region: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
-    /// The reads of a container that read the one the arm built instead.
-    renamed_reads: std.ArrayList(RenamedRead) = .empty,
     /// The switch on the current call's result.
     result_switch: CFStmtId = undefined, // set for each site
-    /// Whether reads were renamed since `order` was built.
+    /// Whether uses were changed since `order` was built.
     is_stale: bool = false,
     /// Locals added to the procedure.
     added: std.ArrayList(LocalId) = .empty,
@@ -222,10 +260,11 @@ const Pass = struct {
         self.before.deinit(self.allocator);
         self.within.deinit(self.allocator);
         self.place.deinit();
-        self.refills.deinit(self.allocator);
-        self.refilled.deinit(self.allocator);
+        self.uses.deinit(self.allocator);
+        self.value_reads.deinit(self.allocator);
+        self.edits.deinit(self.allocator);
+        self.edit_arena.deinit();
         self.region.deinit(self.allocator);
-        self.renamed_reads.deinit(self.allocator);
         self.added.deinit(self.allocator);
     }
 
@@ -303,33 +342,10 @@ const Pass = struct {
             if (try self.usedFrom(arm, site.build.record)) return;
         }
         for (arms.items) |arm| {
-            const added_before = self.added.items.len;
             try self.readBack(arms.items, arm, site.build);
-            if (!try self.refillContainers(arm)) {
-                self.added.shrinkRetainingCapacity(added_before);
-                self.refills_containers = false;
-                defer self.refills_containers = true;
-                try self.readBack(arms.items, arm, site.build);
-            }
-            if (self.before.items.len == 0) continue;
-            for (self.renamed_reads.items) |read| {
-                try BodyClone.renameReads(self.allocator, self.store, read.stmt, read, RenamedRead.name);
-                self.is_stale = true;
-            }
-            const origin = self.store.stmtOrigin(site.build.call);
-            var head = arm;
-            while (self.before.pop()) |added| {
-                var stmt = added;
-                BodyClone.linearNextPtr(&stmt).?.* = head;
-                head = try self.store.addCFStmt(stmt, origin);
-            }
-            const Redirect = struct {
-                from: CFStmtId,
-                to: CFStmtId,
-                fn resolve(ctx: @This(), successor: CFStmtId) CFStmtId {
-                    return if (successor == ctx.from) ctx.to else successor;
-                }
-            };
+            if (!self.changesArm()) continue;
+            try self.applyEdits(site.build.proc, arm);
+            const head = try self.chainStmts(self.before.items, arm, self.store.stmtOrigin(site.build.call));
             BodyClone.redirectSuccessors(self.store, site.result_switch, Redirect{ .from = arm, .to = head }, Redirect.resolve);
         }
     }
@@ -343,7 +359,7 @@ const Pass = struct {
         self.clearArm();
         self.slots = build.changed;
         try self.rereadFields(arms, arm, build.record, fields, 0);
-        if (self.before.items.len == 0 or build.taken == build.changed) return;
+        if (!self.changesArm() or build.taken == build.changed) return;
         self.added.shrinkRetainingCapacity(added_before);
         self.clearArm();
         self.slots = build.taken;
@@ -351,10 +367,20 @@ const Pass = struct {
     }
 
     fn clearArm(self: *Pass) void {
-        self.renamed_reads.clearRetainingCapacity();
         self.reread.clearRetainingCapacity();
         self.before.clearRetainingCapacity();
-        self.refills.clearRetainingCapacity();
+        self.value_reads.clearRetainingCapacity();
+        self.edits.clearRetainingCapacity();
+        _ = self.edit_arena.reset(.retain_capacity);
+    }
+
+    /// Whether the current arm reads anything back.
+    fn changesArm(self: *const Pass) bool {
+        return self.before.items.len != 0 or self.changesUses();
+    }
+
+    fn changesUses(self: *const Pass) bool {
+        return self.value_reads.items.len != 0 or self.edits.items.len != 0;
     }
 
     /// Collect an arm that goes on with the program, once.
@@ -424,17 +450,7 @@ const Pass = struct {
     ) Allocator.Error!void {
         const root = self.definitions.rootOf(self.store, operand);
         const reread = try self.rereadValue(arms, arm, root, operand, read);
-        const needed = if (self.refills_containers) try self.neededAround(arms, arm, root, operand) else null;
-        if (needed) |outer| {
-            const value = if (reread) root else value: {
-                const part = try self.addLocal(self.store.getLocal(root));
-                try self.before.append(self.allocator, .{ .assign_ref = .{ .target = part, .op = read, .next = undefined } });
-                break :value part;
-            };
-            const link = self.place.chain.items[0];
-            try self.refills.append(self.allocator, .{ .container = link.container, .part = link.part, .value = value, .outer = outer });
-            return;
-        }
+        if (try self.isNeededAround(arms, arm, root, operand)) try self.refill(arm, if (reread) .local(root) else read);
         if (reread) return;
         const definition = (self.definitions.of(self.store, root) orelse return).*;
         if (definition != .assign_struct and definition != .assign_tag) return;
@@ -442,6 +458,7 @@ const Pass = struct {
         // again.
         const added_before = self.before.items.len;
         const added_locals = self.added.items.len;
+        const refills_before = self.refill_count;
         const part = try self.addLocal(self.store.getLocal(root));
         try self.before.append(self.allocator, .{ .assign_ref = .{ .target = part, .op = read, .next = undefined } });
         try self.within.append(self.allocator, root);
@@ -453,7 +470,7 @@ const Pass = struct {
             // callee can update it with them.
             try self.rereadPart(arms, arm, definition.assign_tag.payload.?, payload_read, null);
         }
-        if (self.before.items.len == added_before + 1) {
+        if (self.before.items.len == added_before + 1 and self.refill_count == refills_before) {
             self.before.shrinkRetainingCapacity(added_before);
             self.added.shrinkRetainingCapacity(added_locals);
         }
@@ -476,11 +493,10 @@ const Pass = struct {
             LIR.RefOp.tagPayload(value, 0, variant, discriminant);
     }
 
-    /// How many containers around the innermost one that `root` was read out of
-    /// must be built again on `arm`, because it uses the part of them that holds
-    /// `root`'s value. Null when it uses none of them so, or when each arm does:
-    /// the caller then keeps the value whatever the call does.
-    fn neededAround(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, root: LocalId, operand: LocalId) Allocator.Error!?u32 {
+    /// Collect, in `place`, what `root` was read out of. Whether `arm` uses its
+    /// value through one of those, and some other arm does not: the caller keeps
+    /// what every arm uses whatever the call does.
+    fn isNeededAround(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, root: LocalId, operand: LocalId) Allocator.Error!bool {
         self.place.chain.clearRetainingCapacity();
         var part = root;
         while (self.linkOf(part)) |link| {
@@ -488,11 +504,11 @@ const Pass = struct {
             try self.place.chain.append(self.allocator, link);
             part = link.container;
         }
-        const outer = try self.outermostUsed(arm) orelse return null;
+        if (!try self.usesContainer(arm)) return false;
         for (arms) |other| {
-            if (try self.outermostUsed(other) == null) return outer;
+            if (!try self.usesContainer(other)) return true;
         }
-        return null;
+        return false;
     }
 
     /// What `part` was read out of, where that can be built again.
@@ -505,20 +521,19 @@ const Pass = struct {
         const holder = self.store.getLocal(container);
         const value = self.store.getLocal(part);
         if (holder.dyn != null or holder.product != .none or value.dyn != null or value.product != .none) return null;
-        const layout = self.layouts.getLayout(holder.layout_idx);
-        const stored = switch (op.kind) {
-            .field => stored: {
-                if (layout.tag != .struct_) return null;
-                break :stored self.layouts.getStructFieldLayoutByOriginalIndex(layout.getStruct().idx, op.index);
-            },
-            .tag_payload_struct => stored: {
-                if (layout.tag != .tag_union) return null;
-                break :stored self.layouts.getTagUnionInfo(layout).variants.get(op.variant_index).payload_layout;
-            },
-            .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => return null,
+        const read = op.withSource(container);
+        if ((self.partLayout(read) orelse return null) != value.layout_idx) return null;
+        return .{ .container = container, .part = read };
+    }
+
+    /// The layout of what `read` reads, where that can be put back.
+    fn partLayout(self: *const Pass, read: LIR.RefOp) ?layout_mod.Idx {
+        const layout = self.layouts.getLayout(self.store.getLocal(read.source).layout_idx);
+        return switch (read.kind) {
+            .field => if (layout.tag == .struct_) self.layouts.getStructFieldLayoutByOriginalIndex(layout.getStruct().idx, read.index) else null,
+            .tag_payload_struct => if (layout.tag == .tag_union) self.layouts.getTagUnionInfo(layout).variants.get(read.variant_index).payload_layout else null,
+            .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => null,
         };
-        if (stored != value.layout_idx) return null;
-        return .{ .container = container, .part = op.withSource(container) };
     }
 
     /// Whether `container` holds the same value from the read of `part` out of
@@ -538,96 +553,62 @@ const Pass = struct {
         return true;
     }
 
-    /// The position in `chain` of the outermost container whose link `arm` uses.
-    fn outermostUsed(self: *Pass, arm: CFStmtId) Allocator.Error!?u32 {
-        var position = self.place.chain.items.len;
-        while (position > 0) {
-            position -= 1;
+    /// Whether `arm` uses the current value through what it was read out of.
+    fn usesContainer(self: *Pass, arm: CFStmtId) Allocator.Error!bool {
+        for (self.place.chain.items, 0..) |link, position| {
+            if (try self.place.usedFrom(self.store, &self.order, @backingInt(arm), link.container, position)) return true;
+            for (self.aliasesOf(link.container)) |entry| {
+                if (try self.namesRoot(link.container, entry.alias) and
+                    try self.place.usedFrom(self.store, &self.order, @backingInt(arm), entry.alias, position)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Have every use on `arm` of what the current value was read out of find
+    /// the value at `read`. Changes nothing where such a use can also be
+    /// reached without `arm`.
+    fn refill(self: *Pass, arm: CFStmtId, read: LIR.RefOp) Allocator.Error!void {
+        self.uses.clearRetainingCapacity();
+        for (0..self.place.chain.items.len) |position| {
             const container = self.place.chain.items[position].container;
-            if (try self.place.usedFrom(self.store, &self.order, @backingInt(arm), container, position)) return @intCast(position);
+            if (!try self.collectUses(arm, container, @intCast(position))) return;
             for (self.aliasesOf(container)) |entry| {
-                if (try self.namesRoot(container, entry.alias) and try self.place.usedFrom(self.store, &self.order, @backingInt(arm), entry.alias, position)) return @intCast(position);
+                if (try self.namesRoot(container, entry.alias) and !try self.collectUses(arm, entry.alias, @intCast(position))) return;
             }
         }
-        return null;
-    }
-
-    /// Build the containers in `refills` again, each from the parts put back
-    /// into it and what it still holds of the others.
-    fn refillContainers(self: *Pass, arm: CFStmtId) Allocator.Error!bool {
-        while (self.refills.items.len != 0) {
-            // A container that lies in another one is built before it.
-            var container = self.refills.items[0].container;
-            var depth = self.depthOf(container);
-            for (self.refills.items[1..]) |refill| {
-                if (refill.container == container) continue;
-                const other = self.depthOf(refill.container);
-                if (other > depth) {
-                    container = refill.container;
-                    depth = other;
-                }
+        const arena = self.edit_arena.allocator();
+        for (self.uses.items) |use| {
+            if (use.kind == .value) {
+                try self.value_reads.append(self.allocator, .{ .stmt = use.stmt, .read = read });
+                continue;
             }
-            const held = self.store.getLocal(container);
-            const layout = self.layouts.getLayout(held.layout_idx);
-            self.refilled.clearRetainingCapacity();
-            var outer: u32 = 0;
-            const target = try self.addLocal(held);
-            if (layout.tag == .struct_) {
-                const struct_idx = layout.getStruct().idx;
-                const product = ProductFields.of(self.store, self.layouts, container).?;
-                var count: u32 = 0;
-                for (0..product.len()) |position| {
-                    if (!product.at(@intCast(position)).is_padding) count += 1;
-                }
-                const fields = try self.allocator.alloc(LocalId, count);
-                defer self.allocator.free(fields);
-                for (fields, 0..) |*field, index| {
-                    if (try self.takeRefill(container, @intCast(index), &outer)) |value| {
-                        field.* = value;
-                        continue;
-                    }
-                    const field_layout = self.layouts.getStructFieldLayoutByOriginalIndex(struct_idx, @intCast(index));
-                    field.* = try self.addLocal(.{ .layout_idx = field_layout });
-                    try self.before.append(self.allocator, .{ .assign_ref = .{ .target = field.*, .op = .field(container, @intCast(index)), .next = undefined } });
-                }
-                try self.before.append(self.allocator, .{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = undefined } });
-            } else {
-                const part = for (self.refills.items) |refill| {
-                    if (refill.container == container) break refill.part;
-                } else unreachable; // `container` came from `refills`
-                const payload = (try self.takeRefill(container, 0, &outer)).?;
-                try self.before.append(self.allocator, .{ .assign_tag = .{
-                    .target = target,
-                    .variant_index = part.variant_index,
-                    .discriminant = part.tag_discriminant,
-                    .payload = payload,
-                    .next = undefined,
-                } });
-            }
-            for (self.refilled.items) |rebuilt| {
-                if (!try self.rename(arm, rebuilt, target)) return false;
-                for (self.aliasesOf(rebuilt)) |entry| {
-                    if (try self.namesRoot(rebuilt, entry.alias) and !try self.rename(arm, entry.alias, target)) return false;
-                }
-            }
-            if (outer != 0) {
-                const link = self.linkOf(container).?;
-                try self.refills.append(self.allocator, .{ .container = link.container, .part = link.part, .value = target, .outer = outer - 1 });
-            }
+            const path = try arena.alloc(LIR.RefOp, use.position + 1);
+            for (path, 0..) |*step, index| step.* = self.place.chain.items[use.position - index].part;
+            const edit = for (self.edits.items) |*edit| {
+                if (edit.stmt == use.stmt and edit.local == use.local) break edit;
+            } else edit: {
+                try self.edits.append(self.allocator, .{ .stmt = use.stmt, .local = use.local, .defines = use.kind == .container });
+                break :edit &self.edits.items[self.edits.items.len - 1];
+            };
+            try edit.refills.append(arena, .{ .path = path, .read = read });
         }
-        return true;
+        self.refill_count += 1;
     }
 
-    /// Note that `arm` reads `target` where it reads `local`. False where some
-    /// such read can also be reached without `arm`.
-    fn rename(self: *Pass, arm: CFStmtId, local: LocalId, target: LocalId) Allocator.Error!bool {
-        if (!try self.usedFrom(arm, local)) return true;
+    /// Collect, in `uses`, what `arm` does with the current value through
+    /// `local`, which names the container at `position`. False where some such
+    /// use can also be reached without `arm`.
+    fn collectUses(self: *Pass, arm: CFStmtId, local: LocalId, position: u32) Allocator.Error!bool {
+        if (!try self.place.usedFrom(self.store, &self.order, @backingInt(arm), local, position)) return true;
+        // `usedFrom` left the uses that touch the value marked.
         self.region.clearRetainingCapacity();
         try self.region.put(self.allocator, @backingInt(arm), {});
+        const found_before = self.uses.items.len;
         var index: usize = 0;
         while (index < self.region.count()) : (index += 1) {
             const stmt = self.region.keys()[index];
-            if (self.order.reads(stmt, local)) try self.renamed_reads.append(self.allocator, .{ .stmt = @fromBackingInt(stmt), .from = local, .to = target });
+            if (self.place.isTouching(stmt)) try self.uses.append(self.allocator, .{ .stmt = stmt, .kind = .whole, .local = local, .position = position });
             if (self.order.defines(stmt, local)) continue;
             const Successors = struct {
                 pass: *Pass,
@@ -636,13 +617,12 @@ const Pass = struct {
 
                 fn note(successors: *@This(), successor: u32) void {
                     if (successors.failure != null) return;
-                    successors.add(successor) catch |err| {
+                    const pass = successors.pass;
+                    if (!pass.place.isTouching(successor) and
+                        (pass.order.defines(successor, successors.local) or !pass.order.after(successor, successors.local))) return;
+                    pass.region.put(pass.allocator, successor, {}) catch |err| {
                         successors.failure = err;
                     };
-                }
-
-                fn add(successors: *@This(), successor: u32) Allocator.Error!void {
-                    if (try successors.pass.usedFrom(@fromBackingInt(successor), successors.local)) try successors.pass.region.put(successors.pass.allocator, successor, {});
                 }
             };
             var successors = Successors{ .pass = self, .local = local };
@@ -656,46 +636,158 @@ const Pass = struct {
                 } else if (!self.region.contains(pred) or self.order.defines(pred, local)) return false;
             }
         }
+        const found_end = self.uses.items.len;
+        for (found_before..found_end) |found| try self.narrow(found);
         return true;
     }
 
-    /// Take the part at `index` of `container` out of `refills`, raising
-    /// `outer` to what the arm needs around the container.
-    fn takeRefill(self: *Pass, container: LocalId, index: u32, outer: *u32) Allocator.Error!?LocalId {
-        var value: ?LocalId = null;
-        var position: usize = 0;
-        while (position < self.refills.items.len) {
-            const refill = self.refills.items[position];
-            if (refill.part.index != index or !self.samePlace(refill.container, container)) {
-                position += 1;
+    /// Turn a whole use of a container that only reads a part of it into uses
+    /// of that part, as far as only parts are used.
+    fn narrow(self: *Pass, index: usize) Allocator.Error!void {
+        const use = self.uses.items[index];
+        const stmt = self.store.getCFStmtImmediate(@fromBackingInt(use.stmt));
+        const part = self.place.chain.items[use.position].part;
+        if (stmt.* != .assign_ref or stmt.assign_ref.op != part.withSource(use.local)) return;
+        const target = stmt.assign_ref.target;
+        if (use.position == 0) {
+            self.uses.items[index].kind = .value;
+            return;
+        }
+        const definition = self.definitions.of(self.store, target);
+        const inner = use.position - 1;
+        self.uses.items[index] = .{ .stmt = use.stmt, .kind = .container, .local = target, .position = inner };
+        if (definition != stmt) return;
+        const inner_part = self.place.chain.items[inner].part;
+        try self.place.collectTouching(self.store, &self.order, target, inner);
+        for (self.place.touching.items) |touching| {
+            const reader = self.store.getCFStmtImmediate(@fromBackingInt(touching));
+            if (reader.* != .assign_ref or reader.assign_ref.op != inner_part.withSource(target)) return;
+        }
+        // Nothing uses `target` itself.
+        const reads = try self.allocator.dupe(u32, self.place.touching.items);
+        defer self.allocator.free(reads);
+        for (reads, 0..) |read, position| {
+            const narrowed = Use{ .stmt = read, .kind = .whole, .local = target, .position = inner };
+            if (position == 0) self.uses.items[index] = narrowed else try self.uses.append(self.allocator, narrowed);
+            try self.narrow(if (position == 0) index else self.uses.items.len - 1);
+        }
+    }
+
+    /// Change the uses in `value_reads` and `edits`. What goes in front of
+    /// `arm` itself ends up in `before`.
+    fn applyEdits(self: *Pass, proc: LIR.LirProcSpecId, arm: CFStmtId) Allocator.Error!void {
+        if (!self.changesUses()) return;
+        self.is_stale = true;
+        for (self.value_reads.items) |use| self.store.getCFStmtPtr(@fromBackingInt(use.stmt)).assign_ref.op = use.read;
+        var inserted = std.ArrayList(LIR.CFStmt).empty;
+        defer inserted.deinit(self.allocator);
+        for (self.edits.items, 0..) |first, index| {
+            const is_first = for (self.edits.items[0..index]) |earlier| {
+                if (earlier.stmt == first.stmt) break false;
+            } else true;
+            if (!is_first) continue;
+            const stmt: CFStmtId = @fromBackingInt(first.stmt);
+            inserted.clearRetainingCapacity();
+            const out = if (stmt == arm) &self.before else &inserted;
+            for (self.edits.items[index..]) |edit| {
+                if (edit.stmt != first.stmt) continue;
+                if (edit.defines) {
+                    const read = &self.store.getCFStmtPtr(stmt).assign_ref;
+                    const op = read.op;
+                    const held = try self.addLocal(self.store.getLocal(edit.local));
+                    try out.append(self.allocator, .{ .assign_ref = .{ .target = held, .op = op, .next = undefined } });
+                    const built = try self.rebuild(out, held, edit.refills.items, 0);
+                    self.store.getCFStmtPtr(stmt).assign_ref.op = .local(built);
+                } else {
+                    const built = try self.rebuild(out, edit.local, edit.refills.items, 0);
+                    try BodyClone.renameReads(self.allocator, self.store, stmt, RenamedRead{ .from = edit.local, .to = built }, RenamedRead.name);
+                }
+            }
+            if (stmt != arm) try self.insertBefore(proc, stmt, inserted.items);
+        }
+    }
+
+    /// Build what `container` held again, in a new local, from `refills` and
+    /// from what it still holds. Their paths lead from it after `depth` steps.
+    fn rebuild(self: *Pass, out: *std.ArrayList(LIR.CFStmt), container: LocalId, refills: []const Refill, depth: usize) Allocator.Error!LocalId {
+        const held = self.store.getLocal(container);
+        const layout = self.layouts.getLayout(held.layout_idx);
+        if (layout.tag == .tag_union) {
+            const part = refills[0].path[depth];
+            const payload = try self.rebuildPart(out, part.withSource(container), refills, depth);
+            const target = try self.addLocal(held);
+            try out.append(self.allocator, .{ .assign_tag = .{
+                .target = target,
+                .variant_index = part.variant_index,
+                .discriminant = part.tag_discriminant,
+                .payload = payload,
+                .next = undefined,
+            } });
+            return target;
+        }
+        const product = ProductFields.of(self.store, self.layouts, container).?;
+        var count: u32 = 0;
+        for (0..product.len()) |position| {
+            if (!product.at(@intCast(position)).is_padding) count += 1;
+        }
+        const fields = try self.allocator.alloc(LocalId, count);
+        defer self.allocator.free(fields);
+        for (fields, 0..) |*field, index| field.* = try self.rebuildPart(out, .field(container, @intCast(index)), refills, depth);
+        const target = try self.addLocal(held);
+        try out.append(self.allocator, .{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = undefined } });
+        return target;
+    }
+
+    /// A new local holding what `read` reads out of its container, with those
+    /// of `refills` that lie in it put back.
+    fn rebuildPart(self: *Pass, out: *std.ArrayList(LIR.CFStmt), read: LIR.RefOp, refills: []const Refill, depth: usize) Allocator.Error!LocalId {
+        var within = std.ArrayList(Refill).empty;
+        defer within.deinit(self.allocator);
+        var op = read;
+        for (refills) |part| {
+            if (part.path[depth].index != read.index) continue;
+            if (part.path.len == depth + 1) {
+                op = part.read;
+                within.clearRetainingCapacity();
+                break;
+            }
+            try within.append(self.allocator, part);
+        }
+        const target = try self.addLocal(.{ .layout_idx = self.partLayout(read).? });
+        try out.append(self.allocator, .{ .assign_ref = .{ .target = target, .op = op, .next = undefined } });
+        return if (within.items.len == 0) target else self.rebuild(out, target, within.items, depth + 1);
+    }
+
+    /// Add `stmts` in a row in front of `next`. The first of them, or `next`.
+    fn chainStmts(self: *Pass, stmts: []const LIR.CFStmt, next: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+        var head = next;
+        var remaining = stmts.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            var stmt = stmts[remaining];
+            BodyClone.linearNextPtr(&stmt).?.* = head;
+            head = try self.store.addCFStmt(stmt, origin);
+        }
+        return head;
+    }
+
+    /// Have everything that goes on to `stmt` go through `stmts` first.
+    fn insertBefore(self: *Pass, proc: LIR.LirProcSpecId, stmt: CFStmtId, stmts: []const LIR.CFStmt) Allocator.Error!void {
+        const redirect = Redirect{ .from = stmt, .to = try self.chainStmts(stmts, stmt, self.store.stmtOrigin(stmt)) };
+        const tables = self.order.topology.tables;
+        for (self.order.topology.preds.rowAt(@backingInt(stmt))) |pred| {
+            const pred_stmt: CFStmtId = @fromBackingInt(pred);
+            if (self.store.getCFStmtImmediate(pred_stmt).* != .jump) {
+                BodyClone.redirectSuccessors(self.store, pred_stmt, redirect, Redirect.resolve);
                 continue;
             }
-            value = refill.value;
-            outer.* = @max(outer.*, refill.outer);
-            if (std.mem.findScalar(LocalId, self.refilled.items, refill.container) == null) try self.refilled.append(self.allocator, refill.container);
-            _ = self.refills.swapRemove(position);
+            self.store.getCFStmtPtr(tables.jump_join.get(tables.stmtIndex(pred)).?).join.body = redirect.to;
+            const bodies = self.store.getJoinPointSpanMut(self.store.getProcSpecImmediate(proc).join_points);
+            for (0..bodies.len) |index| {
+                const join_point = GuardedList.atPtr(bodies, index);
+                join_point.body = redirect.resolve(join_point.body);
+            }
         }
-        return value;
-    }
-
-    /// Whether two containers of refills are one, read out of the same place.
-    fn samePlace(self: *const Pass, a: LocalId, b: LocalId) bool {
-        if (a == b) return true;
-        const left = self.linkOf(a) orelse return false;
-        const right = self.linkOf(b) orelse return false;
-        return left.part.kind == right.part.kind and left.part.index == right.part.index and
-            left.part.variant_index == right.part.variant_index and self.samePlace(left.container, right.container);
-    }
-
-    /// How many containers `local` lies in.
-    fn depthOf(self: *const Pass, local: LocalId) u32 {
-        var depth: u32 = 0;
-        var part = local;
-        while (self.linkOf(part)) |link| {
-            depth += 1;
-            part = link.container;
-        }
-        return depth;
     }
 
     fn wantsWithin(self: *const Pass, first: u32, count: u32) bool {

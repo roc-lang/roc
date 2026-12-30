@@ -34,13 +34,13 @@ pub const PlaceUses = struct {
     }
 
     /// Whether `stmt` or something after it touches the value through `local`,
-    /// which names the container of the link at `position`.
+    /// which names the container of the link at `position`. Leaves those uses in
+    /// `touching`, and marked in `order` where they follow `stmt`.
     pub fn usedFrom(self: *PlaceUses, store: *const LirStore, order: *UseOrder, stmt: u32, local: LocalId, position: usize) Allocator.Error!bool {
         try self.collectTouching(store, order, local, position);
-        if (std.mem.findScalar(u32, self.touching.items, stmt) != null) return true;
-        if (self.touching.items.len == 0 or order.defines(stmt, local)) return false;
+        if (self.touching.items.len == 0) return false;
         try order.markAmong(local, self.touching.items);
-        return order.after(stmt, local);
+        return self.isTouching(stmt) or (!order.defines(stmt, local) and order.after(stmt, local));
     }
 
     /// Whether something after `stmt` touches the value through any container
@@ -55,7 +55,14 @@ pub const PlaceUses = struct {
         return false;
     }
 
-    fn collectTouching(self: *PlaceUses, store: *const LirStore, order: *const UseOrder, local: LocalId, position: usize) Allocator.Error!void {
+    /// Whether `stmt` is one of the uses collected last.
+    pub fn isTouching(self: *const PlaceUses, stmt: u32) bool {
+        return std.mem.findScalar(u32, self.touching.items, stmt) != null;
+    }
+
+    /// Collect, in `touching`, the uses of `local`, which names the container
+    /// of the link at `position`, that touch the value.
+    pub fn collectTouching(self: *PlaceUses, store: *const LirStore, order: *const UseOrder, local: LocalId, position: usize) Allocator.Error!void {
         self.touching.clearRetainingCapacity();
         for (order.topology.reads_of.row(local)) |use| {
             if (self.touches(store, order, use, position)) try self.touching.append(self.allocator, use);

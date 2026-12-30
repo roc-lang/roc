@@ -217,7 +217,8 @@ pub const UseOrder = struct {
             return initTablesInDomain(allocator, store, marks, null);
         }
 
-        fn stmtIndex(self: *const Scratch, raw: u32) u32 {
+        /// Where the tables hold what they know of the statement `raw`.
+        pub fn stmtIndex(self: *const Scratch, raw: u32) u32 {
             return if (self.domain) |domain| domain.stmts.get(@fromBackingInt(@intCast(raw))).? else raw;
         }
 
