@@ -31,6 +31,7 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
+const ForwardAliases = @import("forward_aliases.zig");
 const SinkPure = @import("sink_pure.zig");
 const UnreadStores = @import("unread_stores.zig");
 const ReachableProcs = @import("reachable_procs.zig");
@@ -961,6 +962,8 @@ pub const PassStep = enum {
     prune_proc_params,
     /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
     scoped_gvn,
+    /// Reading each refcounted value through one name.
+    forward_aliases,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
     unread_stores,
@@ -2431,6 +2434,12 @@ fn finishLoweredOutput(
         scoped_gvn_scope.end();
         PassDump.program(&lowered.lir_result, "after_scoped_gvn");
     }
+    // Every mode: ARC decides ownership per local, so a value with two names
+    // can look shared where it is not (design.md "Alias Forwarding").
+    var forward_aliases_scope = PassStepScope.begin(target.timing, .forward_aliases);
+    try ForwardAliases.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+    forward_aliases_scope.end();
+    PassDump.program(&lowered.lir_result, "after_forward_aliases");
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
         _ = try SinkPure.run(allocator, &lowered.lir_result.store, compact_guarded);

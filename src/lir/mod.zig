@@ -56,6 +56,8 @@ pub const BranchExpectation = @import("branch_expectation.zig");
 pub const TagReachability = @import("tag_reachability.zig");
 /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
 pub const ScopedGvn = @import("scoped_gvn.zig");
+/// Pre-ARC forwarding of refcounted aliases, in every mode.
+pub const ForwardAliases = @import("forward_aliases.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
 /// Whole-program summary of the procedures that can reach the host.
@@ -209,6 +211,7 @@ test "lir tests" {
     std.testing.refAllDecls(RangeProve);
     std.testing.refAllDecls(TagReachability);
     std.testing.refAllDecls(ScopedGvn);
+    std.testing.refAllDecls(ForwardAliases);
     std.testing.refAllDecls(PureTotal);
     std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
