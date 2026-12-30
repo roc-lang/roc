@@ -150,6 +150,8 @@ const Entry = struct {
     queued: bool = false,
     /// Some statement here builds the product.
     built: bool = false,
+    /// Some record built here holds the local.
+    is_stored: bool = false,
     /// The local's one definition was replaced by one that holds nothing.
     emptied: bool = false,
     /// The flows into this local.
@@ -487,6 +489,7 @@ const Pass = struct {
                         continue;
                     }
                     follows = true;
+                    self.entries.items[entry].is_stored = true;
                     try self.flow(target, entry, .{ .stored_in = range });
                 }
                 if (follows) try self.sites.append(self.allocator, .{ .proc = proc, .stmt = stmt_id });
@@ -629,65 +632,109 @@ const Pass = struct {
         }
     }
 
-    /// Where a returned call may change a part of a parameter, switch on its
-    /// result before returning it (`decided_returns.zig`).
+    /// Where a returned call may change something the procedure was given while
+    /// the procedure still holds the rest, switch on its result before returning
+    /// it (`decided_returns.zig`).
     fn decideReturns(self: *Pass) Allocator.Error!void {
         var calls = std.ArrayList(decided_returns.Call).empty;
         defer calls.deinit(self.allocator);
         for (self.returned_calls.items) |site| {
             const proc: LIR.LirProcSpecId = @fromBackingInt(site.proc);
-            if (BodyClone.editableProcBody(self.store, proc) == null or !self.changesParamPart(proc, site.stmt)) continue;
+            if (BodyClone.editableProcBody(self.store, proc) == null or !self.changesSomeOfParams(proc, site.stmt)) continue;
             try calls.append(self.allocator, .{ .proc = proc, .stmt = site.stmt });
         }
         try decided_returns.run(self.allocator, self.store, self.layouts, calls.items);
     }
 
-    /// Whether the callee of `call` may change a part of a parameter of
-    /// `proc`, which holds the call.
-    fn changesParamPart(self: *const Pass, proc: LIR.LirProcSpecId, call: CFStmtId) bool {
+    /// Whether the callee of `call` may change a part of a parameter of `proc`,
+    /// which holds the call, or a whole one while `proc` keeps another.
+    fn changesSomeOfParams(self: *const Pass, proc: LIR.LirProcSpecId, call: CFStmtId) bool {
         const assign = &self.store.getCFStmtImmediate(call).assign_call;
         const callee = self.store.getProcSpecImmediate(assign.proc);
         const callee_params = self.store.getLocalSpan(callee.args);
         const args = self.store.getLocalSpan(assign.args);
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
+        var changes_param = false;
         for (0..@min(args.len, callee_params.len)) |position| {
             const arg = GuardedList.at(args, position);
-            if (self.index[@backingInt(arg)] == no_entry or !self.isParamPart(proc, arg)) continue;
-            const changed = if (callee.body.get() == null)
-                arc_read_slots.publishedReads(self.store, callee, position) != @as(?u64, 0)
-            else changed: {
-                const param = self.index[@backingInt(GuardedList.at(callee_params, position))];
-                break :changed param == no_entry or self.entries.items[param].use.changed != 0;
-            };
-            if (changed) return true;
+            if (self.index[@backingInt(arg)] == no_entry) continue;
+            if (self.paramUse(callee, position).changed == 0) continue;
+            const origin = self.originOf(arg) orelse continue;
+            for (0..params.len) |index| {
+                const param = GuardedList.at(params, index);
+                if (!self.holds(arg, param)) continue;
+                if (origin.is_part) return true;
+                changes_param = true;
+            }
+        }
+        if (!changes_param) return false;
+        for (0..params.len) |index| {
+            const param = GuardedList.at(params, index);
+            const entry = self.index[@backingInt(param)];
+            if (entry == no_entry) continue;
+            const item = &self.entries.items[entry];
+            // A parameter that is only looked at belongs to the caller
+            // throughout.
+            if (item.use.taken == 0 and !item.is_stored) continue;
+            for (0..args.len) |position| {
+                const is_taken = position >= callee_params.len or self.paramUse(callee, position).taken != 0;
+                if (is_taken and self.holds(GuardedList.at(args, position), param)) break;
+            } else return true;
         }
         return false;
     }
 
-    /// Whether `local` was read out of a parameter of `proc` that nothing else
-    /// writes.
-    fn isParamPart(self: *const Pass, proc: LIR.LirProcSpecId, local: LocalId) bool {
-        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc).args);
-        var value = local;
-        var is_part = false;
-        var trail = Trail{ .remembered = local };
-        while (self.definition(value)) |stmt| {
-            const source = BodyClone.copiedLocal(stmt.*) orelse source: {
-                if (stmt.* != .assign_ref) return false;
-                switch (stmt.assign_ref.op.kind) {
-                    .field, .tag_payload, .tag_payload_struct => {},
-                    .local, .discriminant, .list_reinterpret, .nominal => return false,
-                }
-                is_part = true;
-                break :source stmt.assign_ref.op.source;
-            };
-            value = source;
-            if (trail.isCycle(value)) return false;
-        }
-        if (!is_part or self.defs[@backingInt(value)] != no_def) return false;
-        for (0..params.len) |index| {
-            if (GuardedList.at(params, index) == value) return true;
+    /// What `callee` does with the slots of its parameter at `position`.
+    fn paramUse(self: *const Pass, callee: *const LIR.LirProcSpec, position: usize) Use {
+        const all = ~@as(u64, 0);
+        if (callee.body.get() == null) return .whole(arc_read_slots.publishedReads(self.store, callee, position) orelse all);
+        const param = self.index[@backingInt(GuardedList.at(self.store.getLocalSpan(callee.args), position))];
+        return if (param == no_entry) .whole(all) else self.entries.items[param].use;
+    }
+
+    /// Whether `local` is `param`, was read out of it, or is a record built of
+    /// a value that is.
+    fn holds(self: *const Pass, local: LocalId, param: LocalId) bool {
+        const origin = self.originOf(local) orelse return false;
+        if (origin.value == param) return self.defs[@backingInt(param)] == no_def;
+        const build = self.definition(origin.value) orelse return false;
+        if (build.* != .assign_struct) return false;
+        const fields = self.store.getLocalSpan(build.assign_struct.fields);
+        for (0..fields.len) |index| {
+            if (self.holds(GuardedList.at(fields, index), param)) return true;
         }
         return false;
+    }
+
+    const Origin = struct {
+        value: LocalId,
+        /// The followed local is only a part of `value`.
+        is_part: bool = false,
+    };
+
+    /// What `local` names, or was read out of: the first value on the way that
+    /// is neither a copy of another nor read out of one. Null when a loop hands
+    /// the value on to itself.
+    fn originOf(self: *const Pass, local: LocalId) ?Origin {
+        var origin = Origin{ .value = local };
+        var trail = Trail{ .remembered = local };
+        while (self.definition(origin.value)) |stmt| {
+            origin.value = BodyClone.copiedLocal(stmt.*) orelse source: {
+                if (stmt.* != .assign_ref) return origin;
+                const op = stmt.assign_ref.op;
+                switch (op.kind) {
+                    .field => if (self.definition(op.source)) |build| if (build.* == .assign_struct) {
+                        break :source GuardedList.at(self.store.getLocalSpan(build.assign_struct.fields), op.index);
+                    },
+                    .tag_payload, .tag_payload_struct => {},
+                    .local, .discriminant, .list_reinterpret, .nominal => return origin,
+                }
+                origin.is_part = true;
+                break :source op.source;
+            };
+            if (trail.isCycle(origin.value)) return null;
+        }
+        return origin;
     }
 
     /// Where a call consumes a record built for it, let the arms of its
@@ -738,14 +785,7 @@ const Pass = struct {
         const assign = &self.store.getCFStmtImmediate(call.stmt).assign_call;
         const all = self.slotsOf(self.index[@backingInt(call.arg)]);
         const slots = ParamSlots.of(self.store, self.layouts, assign, call.position) orelse return .whole(all);
-        const callee = self.store.getProcSpecImmediate(assign.proc);
-        if (callee.body.get() == null) {
-            const reads = arc_read_slots.publishedReads(self.store, callee, call.position) orelse return .whole(all);
-            return .whole(slots.read(self.store, reads).? & all);
-        }
-        const param = self.index[@backingInt(GuardedList.at(self.store.getLocalSpan(callee.args), call.position))];
-        if (param == no_entry) return .whole(all);
-        const used = self.entries.items[param].use;
+        const used = self.paramUse(self.store.getProcSpecImmediate(assign.proc), call.position);
         return .{ .taken = slots.read(self.store, used.taken).? & all, .changed = slots.read(self.store, used.changed).? & all };
     }
 
