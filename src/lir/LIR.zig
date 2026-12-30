@@ -2216,8 +2216,8 @@ pub const LirProcSpec = struct {
     /// them back, so callers of a cached proc compile as they would against
     /// its body.
     rc_read_only_params: u16 = 0,
-    /// The owned parameter positions whose unit may reach a runtime
-    /// uniqueness check in the body (`arc_sig.RcSig.checked_params`). A
+    /// The owned parameter positions whose unit, or a value read out of it,
+    /// may reach a runtime uniqueness check in the body (`arc_sig.RcSig.checked_params`). A
     /// caller holding a borrow of such an argument across the call detaches
     /// the borrow so the argument arrives unshared; an object-cache entry
     /// carries the mask so callers of a cached proc detach as they would

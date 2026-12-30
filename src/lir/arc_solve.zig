@@ -687,12 +687,14 @@ pub const Solution = struct {
     /// positions taken totally, or beneficial positions committed owned by
     /// the producer of an exported worker. Callers retain any argument they
     /// keep under the resulting ABI. The binding stays solved borrowed; emission
-    /// overrides it to owned exactly as a demanded variant does.
+    /// overrides it to owned exactly as a demanded variant does. A position
+    /// whose contents the body updates in place is checked from then on.
     pub fn ownParams(self: *Solution, proc: LIR.LirProcSpecId, mask: arc_sig.ParamMask) void {
         const index = @backingInt(proc);
         if (index >= self.sigs.len) solveInvariant("ARC owned a parameter of a procedure without a solved signature");
         self.sigs[index].borrowed_params &= ~mask;
         self.sigs[index].read_only_params &= ~mask;
+        self.sigs[index].checked_params |= mask & self.early_releases.updated[index];
     }
 
     /// Re-resolves the leader of every member of the groups in `left_groups`

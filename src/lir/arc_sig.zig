@@ -182,7 +182,8 @@ pub const RcSig = struct {
     /// and may check at runtime to mutate in place
     /// (`RcEffect.may_runtime_uniqueness_check_args`) or at an
     /// owned argument position of a direct callee whose signature sets that
-    /// position's bit. A caller holding a borrow of the argument across the
+    /// position's bit; or a value read out of the argument reaches such an
+    /// operand (`arc_solve.EarlyReleaseSites.updated`). A caller holding a borrow of the argument across the
     /// call keeps the argument's count above 1 there, and the check copies.
     checked_params: ParamMask = 0,
     /// For an owned return, bit i set means the returned value may hold a
