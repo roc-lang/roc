@@ -10163,8 +10163,9 @@ test "binding: a parameter two separate loops share owns the lists either loop's
 
 /// Solves a procedure that chooses, by a flag, between a list it made and its
 /// parameter, each inside `depth` nested one-field aggregates, then reverses
-/// the list it made and reads the choice. `rereads` also reads the reversed
-/// list's operand after the reversal. Returns whether the choice borrows.
+/// the list it made and reads the choice and then the parameter, which so
+/// outlives the choice. `rereads` also reads the reversed list's operand after
+/// the reversal. Returns whether the choice borrows.
 fn choiceBorrowsAcrossMutation(depth: usize, rereads: bool) (SolveError || error{TestUnexpectedResult})!bool {
     var f = try UniquenessTest.init();
     defer f.deinit();
@@ -10177,6 +10178,7 @@ fn choiceBorrowsAcrossMutation(depth: usize, rereads: bool) (SolveError || error
     const join_id: LIR.JoinPointId = @fromBackingInt(0);
 
     var body = try f.ret(flag);
+    body = try f.store.addCFStmt(.{ .expect = .{ .condition = param, .next = body } }, .test_fixture);
     if (rereads) body = try f.store.addCFStmt(.{ .expect = .{ .condition = made, .next = body } }, .test_fixture);
     body = try f.store.addCFStmt(.{ .expect = .{ .condition = choice, .next = body } }, .test_fixture);
     body = try f.store.addCFStmt(.{ .assign_low_level = .{

@@ -14,6 +14,8 @@ step_one_capture = |xs, i, every|
 	(if i % every == every - 1 { |l| l.append(xs.len()) } else { |l| l })(xs.append(i))
 
 # Each closure captures a list of its own.
+# Under `--specialize=no` a closure chosen by a branch is a heap allocation, so
+# there each step allocates the one closure it chose, and nothing for the list.
 step_two_captures : List(U64), List(U64), U64, U64 -> List(U64)
 step_two_captures = |xs, other, i, every|
 	(if i % every == every - 1 { |l| l.append(xs.len()) } else { |l| if other.len() > 100 l.append(0) else l })(xs.append(i))
