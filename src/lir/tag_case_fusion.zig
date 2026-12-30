@@ -4611,7 +4611,7 @@ const WorkBeforeMatch = enum {
 /// `match t { Has(h) => h, None => y }`. Returns how many matches and how many
 /// copies of the operation fusion leaves. Where a join takes a parameter, no
 /// other join does, and only its own body reads it.
-fn matchAfterWork(work: WorkBeforeMatch) (Allocator.Error || error{TestUnexpectedResult})!struct { matches: usize, operations: usize } {
+fn matchAfterWork(work: WorkBeforeMatch) TestProgram.Error!struct { matches: usize, operations: usize } {
     var program = try TestProgram.init();
     defer program.deinit();
     const tag_layout = try program.result(program.list);

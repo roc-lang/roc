@@ -6248,11 +6248,11 @@ fn computeInto(
     defer rc_slots.deinit(gpa);
     var bounds = std.ArrayList(u32).empty;
     defer bounds.deinit(gpa);
-    // What each whole use of the current candidate reads (`wholeUseReads`).
     // The bindings that name the value of the read being cut: its target and
     // the pure aliases of it.
     var named = std.ArrayList(LIR.LocalId).empty;
     defer named.deinit(gpa);
+    // What each whole use of the current candidate reads (`wholeUseReads`).
     var whole_use_reads = std.ArrayList(?u64).empty;
     defer whole_use_reads.deinit(gpa);
     var pieces = std.ArrayList(SlotRange).empty;

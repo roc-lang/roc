@@ -436,7 +436,7 @@ const Pass = struct {
         if (union_layout.tag != .tag_union) return null;
         const held = self.layouts.getTagUnionInfo(union_layout).variants.get(variant_index).payload_layout;
         if (held == self.store.getLocal(payload).layout_idx) return 0;
-        if (self.layouts.getLayout(held).tag != .struct_) return null;
+        if (self.layouts.getLayout(held).tag != .struct_ or self.layouts.ownershipSlotCount(held) > 64) return null;
         return std.math.cast(u6, self.layouts.ownershipSlotBase(held, index orelse return null));
     }
 
@@ -1851,6 +1851,25 @@ test "what a procedure entered from outside returns stays in its record" {
         try std.testing.expectEqual(first, try program.storedAt(make, built, 0));
         const stored = try program.storedAt(make, built, 1);
         if (entered) try std.testing.expectEqual(second, stored) else try program.expectEmptyList(make, stored);
+    }
+}
+
+test "a payload is placed among a tag's slots only where a mask can hold them all" {
+    // `Tag(List, rest)`, where `rest` alone fills a mask in the wide one.
+    for ([_]bool{ false, true }) |wide| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const eight = try program.record(&@as([8]layout_mod.Idx, @splat(program.list)));
+        const rest = if (wide) try program.record(&@as([8]layout_mod.Idx, @splat(eight))) else eight;
+        const held = try program.record(&.{ program.list, rest });
+        const tag = try program.local(try program.result(held));
+        const entered = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(std.testing.allocator, 0);
+        const pass = Pass{ .allocator = std.testing.allocator, .store = &program.store, .layouts = &program.layouts, .entered = &entered };
+        for ([_]layout_mod.Idx{ program.list, rest }, 0..) |layout_idx, index| {
+            const payload = try program.local(layout_idx);
+            const base = program.layouts.ownershipSlotBase(held, @intCast(index));
+            try std.testing.expectEqual(if (wide) null else @as(?u6, @intCast(base)), pass.payloadSlot(tag, payload, 1, @intCast(index)));
+        }
     }
 }
 

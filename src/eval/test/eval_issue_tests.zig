@@ -293,11 +293,11 @@ pub const tests = [_]TestCase{
         .name = "issue 11992: local value holding a function that refers to it is rejected",
         .source_kind = .module,
         .source =
-        \\Thing := { call : {} -> [Again(Thing), Done] }
+        \\Thing := { call : () -> [Again(Thing), Done] }
         \\main = {
         \\    thing : Thing
-        \\    thing = { call: |{}| Again(thing) }
-        \\    match (thing.call)({}) {
+        \\    thing = { call: || Again(thing) }
+        \\    match (thing.call)() {
         \\        Again(_) => "again"
         \\        Done => "done"
         \\    }
@@ -310,7 +310,7 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\main = {
-        \\    t = { call: |{}| Again(t), n: 3 }
+        \\    t = { call: || Again(t), n: 3 }
         \\    t.n
         \\}
         ,
@@ -321,10 +321,10 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Runner :: {}.{
-        \\    run = |_, body| body({}).repeat(3)
+        \\    run = |_, body| body().repeat(3)
         \\}
         \\demo : Runner -> (Str, List(List(U64)))
-        \\demo = |runner| (runner.run(|{}| "a"), runner.run(|{}| [1.U64]))
+        \\demo = |runner| (runner.run(|| "a"), runner.run(|| [1.U64]))
         \\main = demo(Runner.{})
         ,
         .expected = .{ .inspect_str = "(\"aaa\", [[1], [1], [1]])" },
@@ -336,14 +336,14 @@ pub const tests = [_]TestCase{
         \\Db(deps) :: { deps : deps }.{
         \\    run = |db, body| {
         \\        fetch = db.deps.fetch
-        \\        repeated = fetch({}).repeat(3)
-        \\        (repeated, body({}))
+        \\        repeated = fetch().repeat(3)
+        \\        (repeated, body())
         \\    }
         \\}
-        \\demo : Db({ fetch : {} -> Str }) -> ((Str, Str), (Str, U64))
-        \\demo = |db| (db.run(|{}| "a"), db.run(|{}| 42.U64))
+        \\demo : Db({ fetch : () -> Str }) -> ((Str, Str), (Str, U64))
+        \\demo = |db| (db.run(|| "a"), db.run(|| 42.U64))
         \\forward = |db| demo(db)
-        \\main = forward(Db.{ deps: { fetch: |{}| "x" } })
+        \\main = forward(Db.{ deps: { fetch: || "x" } })
         ,
         .expected = .{ .inspect_str = "((\"xxx\", \"a\"), (\"xxx\", 42))" },
     },
@@ -354,14 +354,14 @@ pub const tests = [_]TestCase{
         \\Db(deps) :: { deps : deps }.{
         \\    run = |db, body| {
         \\        fetch = db.deps.fetch
-        \\        (fetch({}).concat("y"), body({}))
+        \\        (fetch().concat("y"), body())
         \\    }
         \\}
-        \\demo = |db| (db.run(|{}| "a"), db.run(|{}| "b"))
+        \\demo = |db| (db.run(|| "a"), db.run(|| "b"))
         \\saved = { invoke: demo }
         \\main = {
         \\    invoke = saved.invoke
-        \\    invoke(Db.{ deps: { fetch: |{}| "x" } })
+        \\    invoke(Db.{ deps: { fetch: || "x" } })
         \\}
         ,
         .expected = .{ .inspect_str = "((\"xy\", \"a\"), (\"xy\", \"b\"))" },
@@ -622,7 +622,7 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\find = |text, what| if text == "" Err(NotFound(what)) else Ok(text)
-        \\respond = |text| Ok(|{}| text)
+        \\respond = |text| Ok(|| text)
         \\stats_page = |text| {
         \\    _ = find(text, IndexStats)?
         \\    respond(text)
@@ -632,7 +632,7 @@ pub const tests = [_]TestCase{
         \\    respond(text)
         \\}
         \\call = |result| match result {
-        \\    Ok(f) => f({})
+        \\    Ok(f) => f()
         \\    Err(_) => "missing"
         \\}
         \\main = (call(stats_page("owned stats response longer than an inline string")), call(lead_page("owned lead response longer than an inline string")))
@@ -714,10 +714,10 @@ pub const tests = [_]TestCase{
         \\}
         \\A : First
         \\B : Second
-        \\capture : A, B -> ({} -> U64)
-        \\capture = |a, b| |{}| a.score() + b.score()
+        \\capture : A, B -> (() -> U64)
+        \\capture = |a, b| || a.score() + b.score()
         \\saved = capture(First.{ value: 10 }, Second.{ value: 10 })
-        \\main = saved({})
+        \\main = saved()
         ,
         .expected = .{ .inspect_str = "23" },
     },
@@ -882,11 +882,11 @@ pub const tests = [_]TestCase{
         .name = "issue 11317: returned closure preserves reordered or-pattern captures",
         .source_kind = .module,
         .source =
-        \\make : [A(U64, U64), B(U64, U64)] -> ({} -> (U64, U64))
+        \\make : [A(U64, U64), B(U64, U64)] -> (() -> (U64, U64))
         \\make = |v| match v {
-        \\    A(x, y) | B(y, x) => |{}| (x, y)
+        \\    A(x, y) | B(y, x) => || (x, y)
         \\}
-        \\main = (make(A(1, 2))({}), make(B(3, 4))({}))
+        \\main = (make(A(1, 2))(), make(B(3, 4))())
         ,
         .expected = .{ .inspect_str = "((1, 2), (4, 3))" },
     },
@@ -895,15 +895,15 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\make = |v| match v {
-        \\    A(n) | B(n) => |{}| {
-        \\        inner = |{}| n
-        \\        inner({})
+        \\    A(n) | B(n) => || {
+        \\        inner = || n
+        \\        inner()
         \\    }
         \\}
         \\first = make(A("first"))
         \\second = make(B("second"))
         \\third = make(B(["third"]))
-        \\main = (first({}), second({}), third({}))
+        \\main = (first(), second(), third())
         ,
         .expected = .{ .inspect_str = "(\"first\", \"second\", [\"third\"])" },
     },
@@ -1091,11 +1091,11 @@ pub const tests = [_]TestCase{
         \\make = |captured| {
         \\    pair = |x| (captured, x)
         \\    alias = pair
-        \\    |{}| (alias(1), alias("a"))
+        \\    || (alias(1), alias("a"))
         \\}
         \\first = make("capture")
         \\second = make(42)
-        \\main = (first({}), second({}))
+        \\main = (first(), second())
         ,
         .expected = .{ .inspect_str = "(((\"capture\", 1.0), (\"capture\", \"a\")), ((42.0, 1.0), (42.0, \"a\")))" },
     },
@@ -2588,24 +2588,24 @@ pub const tests = [_]TestCase{
         .source =
         \\Factory := {}.{
         \\    ordered = |a, b| a.min(b) < a.max(b)
-        \\    make = |a, b| |{}| Factory.ordered(a, b)
+        \\    make = |a, b| || Factory.ordered(a, b)
         \\}
         \\
-        \\p : {} -> Bool
+        \\p : () -> Bool
         \\p = {
         \\    a : F64
         \\    a = 1
         \\    Factory.make(a, 2)
         \\}
         \\
-        \\q : {} -> Bool
+        \\q : () -> Bool
         \\q = {
         \\    a : I64
         \\    a = 3
         \\    Factory.make(a, 3)
         \\}
         \\
-        \\main = (p({}), q({}))
+        \\main = (p(), q())
         ,
         .expected = .{ .inspect_str = "(True, False)" },
     },
