@@ -899,6 +899,63 @@ test "unify - a record row naming a field never ends in itself" {
     }
 }
 
+test "unify - tag rows ending in one open tail give it the tags of both" {
+    for ([_]enum { distinct, one_shared }{ .distinct, .one_shared }) |case| {
+        var env = try TestEnv.init(std.testing.allocator);
+        defer env.deinit();
+        const store = &env.module_env.types;
+        const tail = try store.fresh();
+        const shared = try env.mkTag("Shared", &.{});
+        const a_tags = [_]types_mod.Tag{ try env.mkTag("First", &.{}), shared };
+        const b_tags = [_]types_mod.Tag{ try env.mkTag("Second", &.{}), shared };
+        const kept: usize = if (case == .one_shared) 2 else 1;
+        const a = try store.freshFromContent((try env.mkTagUnion(a_tags[0..kept], tail)).content);
+        const b = try store.freshFromContent((try env.mkTagUnion(b_tags[0..kept], tail)).content);
+        try std.testing.expectEqual(.unified, try env.unify(a, b));
+        try std.testing.expectEqual(store.resolveVar(a).var_, store.resolveVar(b).var_);
+
+        // The tail holds both tags and no other, and stays open.
+        const one_tag = try store.freshFromContent((try env.mkTagUnionClosed(&.{try env.mkTag("First", &.{})})).content);
+        try std.testing.expect((try env.unify(tail, one_tag)).isProblem());
+    }
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const tail = try store.fresh();
+    const a = try store.freshFromContent((try env.mkTagUnion(&.{try env.mkTag("First", &.{})}, tail)).content);
+    const b = try store.freshFromContent((try env.mkTagUnion(&.{try env.mkTag("Second", &.{})}, tail)).content);
+    try std.testing.expectEqual(.unified, try env.unify(a, b));
+    const three_tags = try store.freshFromContent((try env.mkTagUnionClosed(&.{
+        try env.mkTag("First", &.{}), try env.mkTag("Second", &.{}), try env.mkTag("Third", &.{}),
+    })).content);
+    try std.testing.expectEqual(.unified, try env.unify(tail, three_tags));
+}
+
+test "unify - rows ending in one tail that takes no entry are a mismatch" {
+    for ([_]enum { rigid_tag_tail, record_tail }{ .rigid_tag_tail, .record_tail }) |case| {
+        var env = try TestEnv.init(std.testing.allocator);
+        defer env.deinit();
+        const store = &env.module_env.types;
+        const a, const b = switch (case) {
+            .rigid_tag_tail => blk: {
+                const tail = try store.freshFromContent(try env.mkRigidVar("e"));
+                break :blk .{
+                    try store.freshFromContent((try env.mkTagUnion(&.{try env.mkTag("First", &.{})}, tail)).content),
+                    try store.freshFromContent((try env.mkTagUnion(&.{try env.mkTag("Second", &.{})}, tail)).content),
+                };
+            },
+            .record_tail => blk: {
+                const tail = try store.fresh();
+                break :blk .{
+                    try store.freshFromContent((try env.mkRecord(&.{try env.mkRecordField("first", try store.fresh())}, tail)).content),
+                    try store.freshFromContent((try env.mkRecord(&.{try env.mkRecordField("second", try store.fresh())}, tail)).content),
+                };
+            },
+        };
+        try std.testing.expect((try env.unify(a, b)).isProblem());
+    }
+}
+
 test "unify - a repeated label whose occurrences conflict is the repeating row's conflict" {
     for ([_]enum { tag_payload, tag_arity, field }{ .tag_payload, .tag_arity, .field }) |case| {
         for ([_]bool{ false, true }) |row_is_actual| {

@@ -4240,6 +4240,13 @@ const Unifier = struct {
                 try self.unifyGuarded(a_gathered_ext, only_in_b_var);
             },
             .both_extend => {
+                // One tail would have to hold the fields of both rows, and so
+                // repeat a field each of them names.
+                const a_tail = self.types_store.resolveVar(a_gathered_ext);
+                if (a_tail.desc.content == .flex and a_tail.sameClassAs(self.types_store.resolveVar(b_gathered_ext))) {
+                    return error.TypeMismatch;
+                }
+
                 // Create a new ext var
                 const new_ext_var = try self.fresh(vars, .{ .flex = Flex.init() });
 
@@ -5158,13 +5165,23 @@ const Unifier = struct {
                 // shared extension to avoid creating circular type references
                 const new_ext_var = try self.fresh(vars, .{ .flex = Flex.init() });
 
-                // Create a new variable of a tag_union with only a's uniq tags
-                // Uses new_ext_var (not a_gathered_tags.ext) to prevent cycles
-                const only_in_a_var = try self.freshRow(.tag_union, vars, self.scratch.only_in_a_tags.sliceRange(partitioned.only_in_a), new_ext_var);
+                // Two rows that end in one tail name together what that tail
+                // holds (design.md "Row Union Normalization"): it takes the
+                // tags of both, as one chain of a's and then b's.
+                const one_tail = a_ext_resolved.sameClassAs(b_ext_resolved);
 
                 // Create a new variable of a tag_union with only b's uniq tags
                 // Uses new_ext_var (not b_gathered_tags.ext) to prevent cycles
                 const only_in_b_var = try self.freshRow(.tag_union, vars, self.scratch.only_in_b_tags.sliceRange(partitioned.only_in_b), new_ext_var);
+
+                // Create a new variable of a tag_union with only a's uniq tags
+                // Uses new_ext_var (not a_gathered_tags.ext) to prevent cycles
+                const only_in_a_var = try self.freshRow(
+                    .tag_union,
+                    vars,
+                    self.scratch.only_in_a_tags.sliceRange(partitioned.only_in_a),
+                    if (one_tail) only_in_b_var else new_ext_var,
+                );
 
                 // Unify shared tags
                 // Include all tags in the merged type - both shared and unique
@@ -5191,8 +5208,12 @@ const Unifier = struct {
                 );
 
                 // Unify the sub tag_unions with exts
-                try self.unifyGuarded(only_in_a_var, b_gathered_tags.ext);
-                try self.unifyGuardedNext(a_gathered_tags.ext, only_in_b_var);
+                if (one_tail) {
+                    try self.unifyGuardedNext(only_in_a_var, b_gathered_tags.ext);
+                } else {
+                    try self.unifyGuarded(only_in_a_var, b_gathered_tags.ext);
+                    try self.unifyGuardedNext(a_gathered_tags.ext, only_in_b_var);
+                }
             },
         }
 

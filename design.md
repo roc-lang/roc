@@ -17776,9 +17776,16 @@ A chain can repeat a label only when a row's tail is shared with a type that
 is not unified with the row itself; `?` composition's residual tails are one
 producer, a nominal backing opened with a row argument that its declaration
 extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and a record
-pattern's rest, or a row variable an annotation names twice, is a third. Ordinary
-unification never introduces a repeat, because relating two rows partitions
-their labels.
+pattern's rest, or a row variable an annotation names twice, is a third.
+Relating two rows with different tails never introduces a repeat, because it
+partitions their labels.
+
+Relating two tag rows that end in one open tail gives the tail every tag that
+only one of them names, over a fresh rest: `[A, ..e]` and `[B, ..e]` relate by
+`e` becoming `[A, B, ..f]`, so each row's tail repeats the tag the row names. A
+tail that is closed or rigid takes no tag, so such rows are a mismatch. Two
+record rows that end in one tail and each name a field the other does not are a
+mismatch, because the tail would repeat a field.
 
 Five consumers keep the rule exact, and instances keep it after checking:
 
