@@ -360,7 +360,36 @@ fn readByParts(store: *const LirStore, noted: []const CFStmtId, allocator: Alloc
                 continue;
             },
             .set_local => |set| .{ set.target, set.value },
-            else => continue,
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => continue,
         };
         const entry = try first_edge.getOrPut(target);
         try edges.append(allocator, .{ .source = source, .next = if (entry.found_existing) entry.value_ptr.* else null });
@@ -512,7 +541,36 @@ const Pass = struct {
                     .local, .discriminant, .field, .list_reinterpret, .nominal => null,
                 };
             },
-            else => unreachable, // `noteDefinition` records only struct and tag builds
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => unreachable, // `noteDefinition` records only struct and tag builds
         }
     }
 
@@ -578,7 +636,36 @@ const Pass = struct {
                         for (0..fields.len) |index| try pending.append(allocator, GuardedList.at(fields, index));
                     },
                     .assign_tag => |assign| if (assign.payload) |payload| try pending.append(allocator, payload),
-                    else => unreachable, // `noteDefinition` records only struct and tag builds
+                    .init_uninitialized,
+                    .assign_ref,
+                    .assign_literal,
+                    .assign_call,
+                    .assign_call_erased,
+                    .assign_packed_erased_fn,
+                    .assign_low_level,
+                    .assign_list,
+                    .store_struct,
+                    .store_tag,
+                    .set_local,
+                    .dyn,
+                    .debug,
+                    .expect,
+                    .expect_err,
+                    .runtime_error,
+                    .comptime_exhaustiveness_failed,
+                    .incref,
+                    .decref,
+                    .decref_if_initialized,
+                    .free,
+                    .switch_stmt,
+                    .switch_initialized_payload,
+                    .str_match,
+                    .str_match_set,
+                    .join,
+                    .jump,
+                    .ret,
+                    .crash,
+                    => unreachable, // `noteDefinition` records only struct and tag builds
                 }
             },
             .static => {
@@ -688,7 +775,36 @@ const Pass = struct {
         switch (stmt) {
             .assign_literal => |*assign| assign.target = local,
             .assign_ref => |*assign| assign.target = local,
-            else => unreachable, // static data is read by these two statements only
+            .init_uninitialized,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => unreachable, // static data is read by these two statements only
         }
         try reads.append(allocator, stmt);
         return local;
@@ -777,7 +893,7 @@ fn testStaticMatch(read: TestRead) Allocator.Error!TestResult {
     } else {
         next = try store.addCFStmt(.{ .assign_ref = .{ .target = limit, .op = .field(config, 0), .next = next } }, .test_fixture);
     }
-    const slot: LIR.StaticDataId = @fromBackingInt(0);
+    const slot: LIR.StaticDataId = @fromBackingInt(1);
     next = try store.addCFStmt(.{ .assign_literal = .{ .target = config, .value = .{ .static_data = .{ .id = slot } }, .next = next } }, .test_fixture);
     const proc = try store.addProcSpec(.{
         .name = store.freshSyntheticSymbol(),
@@ -787,16 +903,19 @@ fn testStaticMatch(read: TestRead) Allocator.Error!TestResult {
         .ret_layout = .u64,
     }, .none);
 
-    var shapes = try Shapes.compute(allocator, &store, &layouts, &.{.{
-        .initializer = .some(initializer),
-        .layout_idx = config_layout,
-        .compile_time_root = if (read == .evaluated_root) .{
-            .module = .{ .bytes = @splat(0) },
-            .root = undefined,
-            .const_locator = null,
-            .role = .{ .value = .{ .failure_slot = slot, .plan = undefined } },
-        } else null,
-    }});
+    var shapes = try Shapes.compute(allocator, &store, &layouts, &.{
+        .{ .initializer = .none, .layout_idx = .str },
+        .{
+            .initializer = .some(initializer),
+            .layout_idx = config_layout,
+            .compile_time_root = if (read == .evaluated_root) .{
+                .module = .{ .bytes = @splat(0) },
+                .root = undefined,
+                .const_locator = null,
+                .role = .{ .value = .{ .failure_slot = slot, .plan = undefined } },
+            } else null,
+        },
+    });
     defer shapes.deinit(allocator);
     try runProc(&store, &layouts, &shapes, proc, allocator);
 
@@ -808,7 +927,36 @@ fn testStaticMatch(read: TestRead) Allocator.Error!TestResult {
         .assign_literal => |assign| if (assign.target == number) {
             result.returned = assign.value.i64_literal.value;
         },
-        else => {},
+        .init_uninitialized,
+        .assign_ref,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .dyn,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => {},
     };
     return result;
 }
@@ -869,13 +1017,13 @@ fn testStaticJoinState(use: TestParamUse) Allocator.Error!TestStateCounts {
     const datum = try store.addLocal(.{ .layout_idx = state_layout });
     const param = try store.addLocal(.{ .layout_idx = state_layout });
     const read = try store.addLocal(.{ .layout_idx = items_layout });
-    const join: LIR.JoinPointId = @fromBackingInt(0);
+    const join: LIR.JoinPointId = @fromBackingInt(1);
     const result = if (use == .by_parts) read else param;
     var body = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
     if (use == .by_parts) body = try store.addCFStmt(.{ .assign_ref = .{ .target = read, .op = .field(param, 0), .next = body } }, .test_fixture);
     var entry = try store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
     entry = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = datum, .mode = .initialize_join_param, .next = entry } }, .test_fixture);
-    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = datum, .value = .{ .static_data = .{ .id = @fromBackingInt(0) } }, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = datum, .value = .{ .static_data = .{ .id = @fromBackingInt(1) } }, .next = entry } }, .test_fixture);
     const proc = try store.addProcSpec(.{
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
@@ -886,8 +1034,8 @@ fn testStaticJoinState(use: TestParamUse) Allocator.Error!TestStateCounts {
     }, .none);
 
     var shapes = try Shapes.compute(allocator, &store, &layouts, &.{
-        .{ .initializer = .some(initializer), .layout_idx = state_layout },
         .{ .initializer = .none, .layout_idx = .str },
+        .{ .initializer = .some(initializer), .layout_idx = state_layout },
     });
     defer shapes.deinit(allocator);
     try runProc(&store, &layouts, &shapes, proc, allocator);
@@ -901,7 +1049,33 @@ fn testStaticJoinState(use: TestParamUse) Allocator.Error!TestStateCounts {
         .assign_list => counts.empty_lists += 1,
         .assign_literal => |assign| counts.numbers += @intFromBool(assign.value == .i64_literal),
         .assign_ref => |assign| counts.field_reads += @intFromBool(assign.target != read),
-        else => {},
+        .init_uninitialized,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .store_struct,
+        .store_tag,
+        .set_local,
+        .dyn,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => {},
     };
     return counts;
 }

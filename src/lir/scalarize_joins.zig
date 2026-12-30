@@ -429,7 +429,36 @@ const Flow = struct {
                     try self.note(allocator, &self.last_into, self.bodies.get(jump.target).?, stmt_id);
                     if (open.contains(jump.target)) try self.note(allocator, &self.last_repeat, jump.target, stmt_id);
                 },
-                else => {
+                .init_uninitialized,
+                .assign_ref,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .dyn,
+                .debug,
+                .expect,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .ret,
+                .crash,
+                => {
                     successors.clearRetainingCapacity();
                     try body_clone.appendSuccessors(pass.store, &successors, stmt_id, allocator);
                     for (successors.items) |next| {

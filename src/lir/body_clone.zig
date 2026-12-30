@@ -186,7 +186,9 @@ pub fn syncJoinPoints(store: *LirStore, proc: LIR.LirProcSpecId, allocator: Allo
             return @backingInt(a.id) < @backingInt(b.id);
         }
     }.lessThan);
-    store.getProcSpecPtr(proc).join_points = try store.addJoinPointSpan(declared.items);
+    const body = spec.body;
+    const join_points = try store.addJoinPointSpan(declared.items);
+    store.setProcSpecBodyAndJoinPoints(proc, body.get(), join_points);
 }
 
 /// Runtime parameters associated with every join identity in the current LIR.
