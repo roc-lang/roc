@@ -3281,6 +3281,64 @@ test "capture recomputation excludes replaced bodies from the active invariant" 
     );
 }
 
+test "capture recomputation adds no rows for functions whose captures did not change" {
+    const allocator = std.testing.allocator;
+    var program = initCaptureTestProgram(allocator);
+    defer program.deinit();
+
+    const ty = try program.types.add(.zst);
+    const binder: BinderId = @fromBackingInt(@intCast(1));
+    const captured = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
+    const captured_slots = try program.addTypedLocalSpan(&.{.{ .local = captured, .ty = ty }});
+
+    const kept = try program.reserveFnSlot();
+    const dropped = try program.reserveFnSlot();
+    const caller = try program.reserveFnSlot();
+    program.setFn(kept, .{
+        .symbol = @fromBackingInt(@intCast(1)),
+        .args = .empty(),
+        .captures = captured_slots,
+        .body = .{ .roc = try program.addExpr(.{ .ty = ty, .data = .{ .local = captured } }) },
+        .ret = ty,
+    });
+    program.setFn(dropped, .{
+        .symbol = @fromBackingInt(@intCast(2)),
+        .args = .empty(),
+        .captures = captured_slots,
+        .body = .{ .roc = try program.addExpr(.{ .ty = ty, .data = .unit }) },
+        .ret = ty,
+    });
+    const outer_shapes = program.beginFnShapes(caller);
+    var references: [2]Ast.ExprId = undefined;
+    for (&references, [_]Ast.FnId{ kept, dropped }) |*reference, target| {
+        const value = try program.addExpr(.{ .ty = ty, .data = .{ .local = captured } });
+        reference.* = try program.addExpr(.{ .ty = ty, .data = .{ .fn_ref = .{
+            .fn_id = target,
+            .captures = try program.addCaptureOperandSpan(&.{.{ .id = checked.CaptureId.fromBinder(binder), .value = value }}),
+        } } });
+    }
+    program.setFn(caller, .{
+        .symbol = @fromBackingInt(@intCast(3)),
+        .args = captured_slots,
+        .captures = .empty(),
+        .body = .{ .roc = try program.addExpr(.{ .ty = ty, .data = .{ .tuple = try program.addExprSpan(&references) } }) },
+        .ret = ty,
+        .shapes = program.finishFnShapes(outer_shapes),
+    });
+
+    const exprs = program.exprCount();
+    const typed_locals = program.view().typed_locals.len;
+    const kept_operands = program.getExpr(references[0]).data.fn_ref.captures;
+    try recomputeCaptures(allocator, &program);
+
+    try std.testing.expectEqual(exprs, program.exprCount());
+    try std.testing.expectEqual(typed_locals, program.view().typed_locals.len);
+    try std.testing.expectEqual(captured_slots, program.getFn(kept).captures);
+    try std.testing.expectEqual(kept_operands, program.getExpr(references[0]).data.fn_ref.captures);
+    try std.testing.expectEqual(@as(usize, 0), program.typedLocalSpan(program.getFn(dropped).captures).len);
+    try std.testing.expectEqual(@as(usize, 0), program.captureOperandSpan(program.getExpr(references[1]).data.fn_ref.captures).len);
+}
+
 test "capture graph propagates recursive captures with a worklist" {
     const allocator = std.testing.allocator;
     var program = initCaptureTestProgram(allocator);

@@ -2176,6 +2176,7 @@ const Pass = struct {
         };
         var program_usage = try ProgramProcedureUsage.collectRecordingCalls(self.allocator, self.program, recording);
         defer program_usage.deinit();
+        self.verifyReachedBodiesRewritten(&program_usage);
         switch (self.call_pattern_copies) {
             .beside_original => {},
             .replacing_original => try self.callOriginalsInsteadOfWorkersBeside(&program_usage, worker_calls.items),
@@ -3909,6 +3910,21 @@ const Pass = struct {
         }
     }
 
+    /// Debug-only: every original function the program now reaches was
+    /// rewritten, so `rewriteReachedBodies` followed every reference a final
+    /// body makes.
+    fn verifyReachedBodiesRewritten(self: *const Pass, usage: *const ProgramProcedureUsage) void {
+        if (builtin.mode != .debug) return;
+        for (self.whole_body_cloned, 0..) |cloned, index| {
+            if (cloned or !usage.reached.isSet(index)) continue;
+            switch (self.program.getFnAt(index).body) {
+                .roc => invariant("function {d} is reached but SpecConstr did not rewrite it", .{index}),
+                .hosted => {},
+            }
+        }
+    }
+
+    /// Queue `fn_id` in `pending` the first time anything reaches it.
     fn reachFn(self: *Pass, fn_id: Ast.FnId, pending: *std.ArrayList(Ast.FnId)) Allocator.Error!void {
         const index = @backingInt(fn_id);
         if (index >= self.reached.bit_length) try self.reached.resize(self.allocator, self.program.fnCount(), false);

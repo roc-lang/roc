@@ -13639,7 +13639,12 @@ value. `.none` and `.procedures` run no SpecConstr, so Lambda Solved consumes
 those capture slots directly: the pipeline must not repeat capture analysis.
 SpecConstr can change free-variable use while cloning and rewriting function
 bodies, so SpecConstr owns one exact capture finalization before it returns its
-Monotype Lifted output. No later pipeline stage repeats that finalization. A
+Monotype Lifted output. A rewrite can only drop a body's captures, never add
+one, so the finalization walks exactly the functions that declare capture slots
+or supply capture operands (`FnShapes.supplies_captures`); no other function
+can hold a slot or an operand. It adds rows only for a slot span or operand
+span that changed. Debug builds solve the whole program's captures again and
+compare. No later pipeline stage repeats that finalization. A
 program that evaluates compile-time roots keeps every declared capture through
 it ("Stored Function Capture Contract").
 
@@ -14593,8 +14598,16 @@ source evaluation position before allowing the value skeleton to flow.
 
 SpecConstr collects call patterns from exact direct-call and callable
 identities, then performs one value-aware normalization clone of every original
-body. This complete traversal needs no routing scan to guess which bodies
-contain shape demand, recursive workers, or loops.
+body its output reaches. It starts at the roots and rewrites a body when a root
+or an already rewritten body names its function, writing requested workers
+before following the references their bodies make. A function whose every use
+was inlined or redirected to a worker is therefore never rewritten: it keeps
+its source body, the clones already read from it, and adds no expression,
+pattern, statement or local rows for Lambda Solved to size its columns by. A
+prefix split that changes an already rewritten body or worker makes it rewrite
+that body again and follow the new body's references. Debug builds check that
+every function the final program reaches was rewritten. No routing scan guesses
+which bodies contain shape demand, recursive workers, or loops.
 Known loop state is handled by the loop clone's explicit fixed-point shapes.
 The pass does not scan
 whole bodies to classify branch-chosen loops, count construction-call depth,
