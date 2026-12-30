@@ -10,7 +10,11 @@ Named := [One([Red, Blue, Green]), Two]
 
 wrap = |n| {
 	color : [Red, Blue]
-	color = if n == 1.U64 { Red } else { Blue }
+	color = if n == 1.U64 {
+		Red
+	} else {
+		Blue
+	}
 	One(color)
 }
 
@@ -38,9 +42,17 @@ Shown := [One([Red, Blue, Green]), Two].{
 
 inspected = |n| {
 	color : [Red, Blue]
-	color = if n == 1.U64 { Red } else { Blue }
+	color = if n == 1.U64 {
+		Red
+	} else {
+		Blue
+	}
 	made = One(color)
-	if Str.inspect(made) == "shown red" { made } else { Two }
+	if Str.inspect(made) == "shown red" {
+		made
+	} else {
+		Two
+	}
 }
 
 shown : U64 -> Shown
@@ -64,8 +76,16 @@ expect {
 ## Rows below other rows.
 deep = |n| {
 	color : [Red, Blue]
-	color = if n == 1.U64 { Red } else { Blue }
-	if n == 7 { Zed(color, "x") } else { One(Mid(n, Two(color))) }
+	color = if n == 1.U64 {
+		Red
+	} else {
+		Blue
+	}
+	if n == 7 {
+		Zed(color, "x")
+	} else {
+		One(Mid(n, Two(color)))
+	}
 }
 
 deep_wide : U64 -> [One([Alpha, Mid(U64, [Two([Red, Blue, Green]), Three])]), Zed([Red, Blue, Green], Str)]
@@ -76,7 +96,11 @@ expect Str.inspect(deep_wide(7)) == "Zed(Blue, \"x\")"
 
 ## The bounded row holds a value of the caller's type.
 generic : U64, a -> [One([Red(a), Blue]), ..others]
-generic = |n, a| if n == 1 { One(Red(a)) } else { One(Blue) }
+generic = |n, a| if n == 1 {
+	One(Red(a))
+} else {
+	One(Blue)
+}
 
 generic_wide : U64 -> [One([Red(Str), Blue, Green, Aqua]), Two]
 generic_wide = |n| generic(n, "s")
@@ -85,7 +109,11 @@ expect Str.inspect(generic_wide(1)) == "One(Red(\"s\"))"
 expect Str.inspect(generic_wide(2)) == "One(Blue)"
 
 ## A caller that leaves the wider row open itself.
-between = |n, x| if n == 5 { One(Green(x)) } else { wrap(n) }
+between = |n, x| if n == 5 {
+	One(Green(x))
+} else {
+	wrap(n)
+}
 
 between_wide : U64 -> [One([Red, Blue, Green(Str), Aqua]), Two]
 between_wide = |n| between(n, "hi")
@@ -97,8 +125,16 @@ expect Str.inspect(between(1, 1.U8)) == "One(Red)"
 ## An outer row a match closed, which a use can still make a nominal type.
 matched = |n| {
 	color : [Red, Blue]
-	color = if n == 1.U64 { Red } else { Blue }
-	made = if n < 5 { One(color) } else { Two }
+	color = if n == 1.U64 {
+		Red
+	} else {
+		Blue
+	}
+	made = if n < 5 {
+		One(color)
+	} else {
+		Two
+	}
 	match made {
 		One(_) => made
 		Two => made
@@ -117,8 +153,16 @@ expect Str.inspect(matched_wide(1)) == "One(Red)"
 ## The error of a `Try`, returned early into a wider error.
 check = |n| {
 	color : [Red, Blue]
-	color = if n == 1.U64 { Red } else { Blue }
-	if n == 9 { Ok(n) } else { Err(Bad(color)) }
+	color = if n == 1.U64 {
+		Red
+	} else {
+		Blue
+	}
+	if n == 9 {
+		Ok(n)
+	} else {
+		Err(Bad(color))
+	}
 }
 
 run : U64 -> Try(U64, [Bad([Red, Blue, Green]), Worse(Str)])
@@ -135,7 +179,11 @@ local : U64 -> ([One([Red, Blue, Green])], [One([Red, Blue, Aqua]), Two])
 local = |n| {
 	inner = |m| {
 		color : [Red, Blue]
-		color = if m == 1.U64 { Red } else { Blue }
+		color = if m == 1.U64 {
+			Red
+		} else {
+			Blue
+		}
 		One(color)
 	}
 	(inner(n), inner(n))
@@ -148,7 +196,11 @@ capturing : U64, Str -> ([One([Red(Str), Blue, Green])], [One([Red(Str), Blue, A
 capturing = |n, text| {
 	inner = |m| {
 		color : [Red(Str), Blue]
-		color = if m == n { Red(text) } else { Blue }
+		color = if m == n {
+			Red(text)
+		} else {
+			Blue
+		}
 		One(color)
 	}
 	(inner(n), inner(n + 1))
