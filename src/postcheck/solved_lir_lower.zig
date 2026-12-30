@@ -16851,8 +16851,8 @@ test "a lexical parameter read converts from the argument's bound encoding" {
     const a = try solved.lifted.names.internTagLabel("A");
     const b = try solved.lifted.names.internTagLabel("B");
     const declared = try solved.types.add(.{ .tag_union = try solved.types.addTags(&.{
-        .{ .name = a, .checked_name = a, .payloads = .empty() },
-        .{ .name = b, .checked_name = b, .payloads = .empty() },
+        .{ .name = a, .checked_name = a, .payloads = .empty(), .static_payloads = .empty() },
+        .{ .name = b, .checked_name = b, .payloads = .empty(), .static_payloads = .empty() },
     }) });
     const lifted_declared = try solved.lifted.types.add(.{ .tag_union = try solved.lifted.types.addTags(&.{
         .{ .name = a, .checked_name = a, .payloads = .empty() },
