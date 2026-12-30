@@ -40,6 +40,9 @@ pub const Build = struct {
     /// The record's ownership slots whose value the callee can consume. A
     /// callee that only reads a slot borrows it, and shares nothing.
     taken: u64,
+    /// Those of them the callee can update in place. Sharing any other with it
+    /// copies nothing.
+    changed: u64,
 };
 
 /// Read back what each of `builds` holds on the arms that use it again.
@@ -154,6 +157,8 @@ const Pass = struct {
     /// The statements between the current site's build and its switch.
     between: std.ArrayList(u32) = .empty,
     is_between: collections.DenseMap(CFStmtId, void),
+    /// The ownership slots of the current record to read back.
+    slots: u64 = 0,
     /// The locals read back on the current arm.
     reread: std.ArrayList(LocalId) = .empty,
     /// The definitions going before the current arm.
@@ -237,8 +242,20 @@ const Pass = struct {
         for (arms.items) |arm| {
             self.reread.clearRetainingCapacity();
             self.before.clearRetainingCapacity();
-            try self.rereadFields(site, arms.items, arm, site.build.record, self.store.getCFStmt(site.build.build).assign_struct.fields, 0);
+            const fields = self.store.getCFStmt(site.build.build).assign_struct.fields;
+            // An arm that uses none of what the callee changes can share the
+            // rest with it. One that does gets its values back whole.
+            const added_before = self.added.items.len;
+            self.slots = site.build.changed;
+            try self.rereadFields(arms.items, arm, site.build.record, fields, 0);
             if (self.before.items.len == 0) continue;
+            if (site.build.taken != site.build.changed) {
+                self.added.shrinkRetainingCapacity(added_before);
+                self.reread.clearRetainingCapacity();
+                self.before.clearRetainingCapacity();
+                self.slots = site.build.taken;
+                try self.rereadFields(arms.items, arm, site.build.record, fields, 0);
+            }
             const origin = self.store.stmtOrigin(site.build.call);
             var head = arm;
             while (self.before.pop()) |added| {
@@ -292,7 +309,6 @@ const Pass = struct {
     /// lies inside a tag.
     fn rereadFields(
         self: *Pass,
-        site: Site,
         arms: []const CFStmtId,
         arm: CFStmtId,
         record: LocalId,
@@ -307,9 +323,9 @@ const Pass = struct {
             const slot = if (first_slot) |first| first + product.slotBase(@intCast(position)) else null;
             if (slot) |first| {
                 const count = self.layouts.ownershipSlotCount(self.store.getLocal(operand).layout_idx);
-                if (self.takenWithin(site, first, count) == 0) continue;
+                if (!self.wantsWithin(first, count)) continue;
             }
-            try self.rereadPart(site, arms, arm, operand, LIR.RefOp.field(record, @intCast(position)), slot);
+            try self.rereadPart(arms, arm, operand, LIR.RefOp.field(record, @intCast(position)), slot);
         }
     }
 
@@ -317,7 +333,6 @@ const Pass = struct {
     /// out of the record the call was given, which `operand` was built into.
     fn rereadPart(
         self: *Pass,
-        site: Site,
         arms: []const CFStmtId,
         arm: CFStmtId,
         operand: LocalId,
@@ -335,11 +350,11 @@ const Pass = struct {
         const part = try self.addLocal(self.store.getLocal(root));
         try self.before.append(self.allocator, .{ .assign_ref = .{ .target = part, .op = read, .next = undefined } });
         if (definition == .assign_struct) {
-            try self.rereadFields(site, arms, arm, part, definition.assign_struct.fields, slot);
+            try self.rereadFields(arms, arm, part, definition.assign_struct.fields, slot);
         } else if (self.payloadRead(part, definition.assign_tag)) |payload_read| {
-            // A tag's payload lies behind the slots of the union, all of which
-            // the callee can consume with it.
-            try self.rereadPart(site, arms, arm, definition.assign_tag.payload.?, payload_read, null);
+            // A tag's payload lies behind the slots of the union, and the
+            // callee can update it with them.
+            try self.rereadPart(arms, arm, definition.assign_tag.payload.?, payload_read, null);
         }
         if (self.before.items.len == added_before + 1) {
             self.before.shrinkRetainingCapacity(added_before);
@@ -364,8 +379,8 @@ const Pass = struct {
             LIR.RefOp.tagPayload(value, 0, variant, discriminant);
     }
 
-    fn takenWithin(_: *const Pass, site: Site, first: u32, count: u32) u64 {
-        return (site.build.taken >> @intCast(first)) & arc_read_slots.allSlots(count);
+    fn wantsWithin(self: *const Pass, first: u32, count: u32) bool {
+        return (self.slots >> @intCast(first)) & arc_read_slots.allSlots(count) != 0;
     }
 
     /// Read `root`'s value back through `read` into the locals naming it that

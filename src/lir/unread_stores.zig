@@ -698,7 +698,7 @@ const Pass = struct {
         defer builds.deinit(self.allocator);
         for (self.calls.items) |call| {
             const entry = self.entries.items[self.index[@backingInt(call.arg)]];
-            if (!entry.built or entry.use.taken == 0) continue;
+            if (!entry.built or entry.use.changed == 0) continue;
             const definition_stmt = self.definition(call.arg) orelse continue;
             if (definition_stmt.* != .assign_struct) continue;
             try builds.append(self.allocator, .{
@@ -707,6 +707,7 @@ const Pass = struct {
                 .build = @fromBackingInt(self.defs[@backingInt(call.arg)]),
                 .call = call.stmt,
                 .taken = entry.use.taken,
+                .changed = entry.use.changed,
             });
         }
         try outcome_rereads.run(self.allocator, self.store, self.layouts, builds.items, .{ .by_local = self.defs, .none = no_def, .many = many_defs });
