@@ -944,6 +944,9 @@ const FnSource = struct {
 
 const FnPlan = struct {
     used_args: []bool,
+    /// Whether every call the source body makes to its own function can jump
+    /// back to the body's start instead (`canRepeatInPlace`).
+    repeats_in_place: bool,
     source: FnSource,
     specs: std.ArrayList(Spec),
 
@@ -1240,6 +1243,22 @@ const LoopPattern = struct {
     /// attempt's owner reads this after cloning the body, discards the clone,
     /// and retries with the demoted leaves carried as runtime scalars.
     any_demoted: bool,
+};
+
+/// A function whose body is being cloned in place of a call, and which calls
+/// itself only where it returns (`FnPlan.repeats_in_place`).
+const InPlaceRepeat = struct {
+    fn_id: Ast.FnId,
+    /// The height of the inline stack in the function's own body.
+    depth: usize,
+    /// The shape of each argument the body starts from. Empty while `target`
+    /// is null.
+    pattern: LoopPattern,
+    /// The join a self call jumps to, or null while the body is cloned
+    /// against the call's own argument values.
+    target: ?Ast.JoinPointId,
+    /// Whether a self call stayed a call.
+    calls_itself: bool = false,
 };
 
 /// The result of supplying one loop slot's leaves from a back edge: the
@@ -1794,6 +1813,10 @@ const Pass = struct {
             @memset(used_args, false);
             plan.* = .{
                 .used_args = used_args,
+                .repeats_in_place = fn_.shapes.self_call and switch (fn_.body) {
+                    .roc => |body| try canRepeatInPlace(allocator, program, @fromBackingInt(@as(u32, @intCast(index))), body),
+                    .hosted => false,
+                },
                 .source = .{
                     .body = fn_.body,
                     .size = try fnBodySizeWithin(allocator, program, fn_.body, spec_constr_body_expr_threshold),
@@ -5079,6 +5102,7 @@ const ClonerScratch = struct {
     subst: Subst,
     inline_stack: std.ArrayList(InlineFrame),
     loop_stack: std.ArrayList(LoopPattern),
+    in_place_repeats: std.ArrayList(InPlaceRepeat),
     loop_exit_stack: std.ArrayList(?LoopExitSelection),
     exit_tuple_items: collections.DenseMap(Ast.LocalId, []OptionalExprId),
     join_stack: std.ArrayList(ActiveJoinClone),
@@ -5103,6 +5127,7 @@ const ClonerScratch = struct {
             .subst = Subst.init(allocator),
             .inline_stack = .empty,
             .loop_stack = .empty,
+            .in_place_repeats = .empty,
             .loop_exit_stack = .empty,
             .exit_tuple_items = .init(allocator),
             .join_stack = .empty,
@@ -5128,6 +5153,7 @@ const ClonerScratch = struct {
         self.subst.clearRetainingCapacity();
         self.inline_stack.clearRetainingCapacity();
         self.loop_stack.clearRetainingCapacity();
+        self.in_place_repeats.clearRetainingCapacity();
         self.loop_exit_stack.clearRetainingCapacity();
         self.exit_tuple_items.clearRetainingCapacity();
         self.join_stack.clearRetainingCapacity();
@@ -5145,6 +5171,7 @@ const ClonerScratch = struct {
     fn deinit(self: *ClonerScratch, allocator: Allocator) void {
         self.inline_stack.deinit(allocator);
         self.loop_stack.deinit(allocator);
+        self.in_place_repeats.deinit(allocator);
         self.loop_exit_stack.deinit(allocator);
         self.exit_tuple_items.deinit();
         self.join_stack.deinit(allocator);
@@ -5179,6 +5206,7 @@ const Cloner = struct {
     subst: Subst,
     inline_stack: std.ArrayList(InlineFrame),
     loop_stack: std.ArrayList(LoopPattern),
+    in_place_repeats: std.ArrayList(InPlaceRepeat),
     /// Exit-ABI selection for each loop body currently being cloned,
     /// innermost last. A null frame preserves that loop's source exit ABI and
     /// shadows any selection owned by an enclosing loop.
@@ -5324,6 +5352,7 @@ const Cloner = struct {
             .subst = scratch.subst,
             .inline_stack = scratch.inline_stack,
             .loop_stack = scratch.loop_stack,
+            .in_place_repeats = scratch.in_place_repeats,
             .loop_exit_stack = scratch.loop_exit_stack,
             .exit_tuple_items = scratch.exit_tuple_items,
             .join_stack = scratch.join_stack,
@@ -5383,6 +5412,7 @@ const Cloner = struct {
             .subst = self.subst,
             .inline_stack = self.inline_stack,
             .loop_stack = self.loop_stack,
+            .in_place_repeats = self.in_place_repeats,
             .loop_exit_stack = self.loop_exit_stack,
             .exit_tuple_items = self.exit_tuple_items,
             .join_stack = self.join_stack,
@@ -5611,6 +5641,11 @@ const Cloner = struct {
                 self.spare_lists.exprs.give(allocator, task.new_initials);
                 task.attempt_lists_owned = false;
             },
+            .repeated_body => |task| if (task.lists_owned) {
+                self.spare_lists.typed_locals.give(allocator, task.new_params);
+                self.spare_lists.exprs.give(allocator, task.new_initials);
+                task.lists_owned = false;
+            },
             .call_proc => |*task| if (task.out_owned) {
                 self.spare_lists.exprs.give(allocator, task.out);
                 task.out_owned = false;
@@ -5759,6 +5794,8 @@ const Cloner = struct {
         /// Stored in the cloner's arena: a loop's state is far larger than
         /// any other task's, and frames copy their task.
         loop_value: *LoopValueTask,
+        /// Stored in the cloner's arena, like `loop_value`.
+        repeated_body: *RepeatedBodyTask,
         block_value: BlockValueTask,
         exit_block_value: ExitBlockValueTask,
         emit_block_with_tail: EmitBlockWithTailTask,
@@ -5829,6 +5866,7 @@ const Cloner = struct {
             .inline_let_case_join => |*task| self.stepInlineLetCaseJoin(frame, task, input),
             .finalize_let_case_join => |*task| self.stepFinalizeLetCaseJoin(frame, task, input),
             .rebuild_let_case_join_value => |*task| self.stepRebuildLetCaseJoinValue(frame, task, input),
+            .repeated_body => |task| self.stepRepeatedBody(frame, task, input),
             .loop_value => |task| self.stepLoopValue(frame, task, input),
             .block_value => |*task| self.stepBlockValue(frame, task, input),
             .exit_block_value => |*task| self.stepExitBlockValue(frame, task, input),
@@ -9592,6 +9630,9 @@ const Cloner = struct {
     const ContinueTask = struct {
         ty: Type.TypeId,
         values: Ast.Span(Ast.ExprId),
+        /// The entry of `in_place_repeats` a self call repeats, or null for a
+        /// `continue` of the innermost loop.
+        repeat: ?usize = null,
         frame_count: usize = 0,
         source_values: []const Ast.ExprId = &.{},
         new_values: *std.ArrayList(Ast.ExprId) = undefined,
@@ -9599,16 +9640,22 @@ const Cloner = struct {
         chain: *BindingChain = undefined,
     };
 
+    /// What the loop a back edge returns to carries.
+    fn backEdgePattern(self: *Cloner, task: *const ContinueTask) *LoopPattern {
+        if (task.repeat) |index| return &self.in_place_repeats.items[index].pattern;
+        return &self.loop_stack.items[task.frame_count - 1];
+    }
+
     fn stepContinue(self: *Cloner, frame: *CloneFrame, task: *ContinueTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const arena = self.arena.allocator();
         switch (frame.cursor) {
             0 => {
                 task.frame_count = self.loop_stack.items.len;
-                if (task.frame_count == 0) {
+                if (task.frame_count == 0 and task.repeat == null) {
                     frame.cursor = 10;
                     return .{ .call = .{ .expr_span = .{ .span = task.values } } };
                 }
-                const loop = self.loop_stack.items[task.frame_count - 1];
+                const loop = self.backEdgePattern(task);
                 task.source_values = try walkRows(self.pass.program, arena, Ast.ExprId, task.values);
                 if (task.source_values.len != loop.values.len) {
                     Common.invariantFmt("continue value count differed from specialized loop pattern: continue has {d} values, {d} frames with innermost expecting {d}", .{ task.source_values.len, task.frame_count, loop.values.len });
@@ -9621,7 +9668,7 @@ const Cloner = struct {
             },
             // A slot's back-edge value.
             1 => {
-                const shape = self.loop_stack.items[task.frame_count - 1].values[frame.index];
+                const shape = self.backEdgePattern(task).values[frame.index];
                 frame.cursor = 2;
                 return .{ .call = .{ .supply_loop_slot = .{ .shape = shape, .value = input.?.get(.value), .out = task.new_values } } };
             },
@@ -9634,8 +9681,9 @@ const Cloner = struct {
                     // carries those leaves as runtime scalars while their siblings
                     // stay split; the values emitted here belong to a clone the
                     // attempt discards and retries.
-                    self.loop_stack.items[task.frame_count - 1].values[frame.index] = supplied.shape;
-                    self.loop_stack.items[task.frame_count - 1].any_demoted = true;
+                    const loop = self.backEdgePattern(task);
+                    loop.values[frame.index] = supplied.shape;
+                    loop.any_demoted = true;
                 }
                 frame.index += 1;
                 frame.cursor = 1;
@@ -9647,12 +9695,21 @@ const Cloner = struct {
         if (frame.index < task.source_values.len) {
             return .{ .call = .{ .expr_value = .{ .expr = task.source_values[frame.index], .bindings = task.chain } } };
         }
-        const continued = try self.addExpr(.{ .ty = task.ty, .data = .{ .continue_ = .{
-            .values = try self.pass.program.addExprSpan(task.new_values.items),
-        } } });
+        const values = try self.pass.program.addExprSpan(task.new_values.items);
         self.spare_lists.exprs.give(self.pass.allocator, task.new_values);
         task.new_values_owned = false;
-        return retExpr(try self.wrapBindings(task.chain.*, continued));
+        const index = task.repeat orelse {
+            const continued = try self.addExpr(.{ .ty = task.ty, .data = .{ .continue_ = .{ .values = values } } });
+            return retExpr(try self.wrapBindings(task.chain.*, continued));
+        };
+        const jump = try self.addExpr(.{ .ty = task.ty, .data = .{ .jump = .{
+            .target = self.in_place_repeats.items[index].target.?,
+            .args = values,
+        } } });
+        const wrapped = try self.wrapBindings(task.chain.*, jump);
+        // A distribution over this body's arms crosses the jump.
+        try self.recordLeafValue(wrapped, .{ .expr = jump });
+        return retExpr(wrapped);
     }
 
     const CallProcTask = struct {
@@ -9697,6 +9754,16 @@ const Cloner = struct {
         const arena = self.arena.allocator();
         switch (@as(CallProcCursor, @fromBackingInt(frame.cursor))) {
             CallProcCursor.start => {
+                if (Ast.localDirectCallee(call)) |callee| {
+                    if (self.repeatOf(callee)) |repeat| {
+                        if (repeat.target != null) return .{ .tail = .{ .continue_ = .{
+                            .ty = task.ty,
+                            .values = call.args,
+                            .repeat = self.in_place_repeats.items.len - 1,
+                        } } };
+                        repeat.calls_itself = true;
+                    }
+                }
                 const rewrites = if (Ast.localDirectCallee(call)) |callee|
                     !call.is_cold and !call.demand_shaped and self.rewrite_call_patterns and @backingInt(callee) < self.pass.plans.len
                 else
@@ -11252,6 +11319,191 @@ const Cloner = struct {
         return retValue(value);
     }
 
+    /// Clone the body of an inlined function against its argument values.
+    fn inlinedBodyTask(
+        self: *Cloner,
+        fn_id: Ast.FnId,
+        body: Ast.ExprId,
+        params: []const Ast.TypedLocal,
+        values: []const Value,
+        bindings: *BindingChain,
+    ) Common.LowerError!CloneTask {
+        const raw = @backingInt(fn_id);
+        if (raw < self.pass.plans.len and self.pass.plans[raw].repeats_in_place) {
+            return self.withoutReuseTask(.{ .repeated_body = try self.storedTask(RepeatedBodyTask, .{
+                .fn_id = fn_id,
+                .body = body,
+                .params = params,
+                .values = values,
+                .bindings = bindings,
+            }) });
+        }
+        for (params, values) |param, value| try self.subst.put(self.pass.program, param.local, value);
+        return self.withoutReuseTask(.{ .expr_value = .{ .expr = body, .bindings = bindings } });
+    }
+
+    /// The function whose own body this clone is directly in, if that is
+    /// `callee` and its self calls can repeat the body in place. A callable
+    /// worker's body starts a context of its own, so none is found there.
+    fn repeatOf(self: *Cloner, callee: Ast.FnId) ?*InPlaceRepeat {
+        if (self.in_place_repeats.items.len == 0) return null;
+        const innermost = &self.in_place_repeats.items[self.in_place_repeats.items.len - 1];
+        const depth = self.inline_stack.items.len;
+        if (innermost.fn_id != callee or innermost.depth != depth or self.result_boundary == depth) return null;
+        return innermost;
+    }
+
+    /// Whether this clone is in a body that self calls repeat.
+    fn isRepeating(self: *const Cloner) bool {
+        for (self.in_place_repeats.items) |repeat| {
+            if (repeat.target != null) return true;
+        }
+        return false;
+    }
+
+    /// Inline a function that calls itself only where it returns.
+    ///
+    /// The body is first cloned against the call's own values. A self call
+    /// that takes a known constructor off an argument inlines again there, so
+    /// a recursion over a known finite structure unrolls and leaves no loop.
+    ///
+    /// When some self call stays, that clone is discarded and the body becomes
+    /// a join point whose parameters are the leaves of the arguments' shapes.
+    /// The call is the first jump to it and each self call is another. The
+    /// function's state stays split into those leaves, and each value the body
+    /// returns stays known in the arm that returns it, where a self call would
+    /// pass the state whole and return a value nothing is known about. As for
+    /// a loop, a leaf some self call cannot supply is demoted and the clone
+    /// repeated.
+    const RepeatedBodyTask = struct {
+        fn_id: Ast.FnId,
+        body: Ast.ExprId,
+        params: []const Ast.TypedLocal,
+        values: []const Value,
+        bindings: *BindingChain,
+        shapes: []Shape = &.{},
+        change_start: usize = 0,
+        mark: LoopAttemptMark = undefined,
+        chain: *BindingChain = undefined,
+        new_params: *std.ArrayList(Ast.TypedLocal) = undefined,
+        new_initials: *std.ArrayList(Ast.ExprId) = undefined,
+        lists_owned: bool = false,
+    };
+
+    const RepeatedBodyCursor = enum(u8) {
+        start,
+        once,
+        initial,
+        repeated,
+    };
+
+    fn stepRepeatedBody(self: *Cloner, frame: *CloneFrame, task: *RepeatedBodyTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        const arena = self.arena.allocator();
+        switch (@as(RepeatedBodyCursor, @fromBackingInt(frame.cursor))) {
+            RepeatedBodyCursor.start => {
+                task.change_start = self.subst.watermark();
+                task.shapes = try arena.alloc(Shape, task.params.len);
+                var any_known = false;
+                for (task.shapes, task.values, task.params) |*shape, value, param| switch (try self.pass.shapeFromValue(value)) {
+                    .proven => |known| {
+                        shape.* = known;
+                        any_known = true;
+                    },
+                    .disproven, .unknown_budget_exhausted => shape.* = .{ .any = param.ty },
+                };
+                if (!any_known) return try self.startRepeatedAttempt(frame, task);
+                task.mark = try self.markLoopAttempt();
+                task.chain = try self.newChain();
+                for (task.params, task.values) |param, value| try self.subst.put(self.pass.program, param.local, value);
+                try self.in_place_repeats.append(self.pass.allocator, .{
+                    .fn_id = task.fn_id,
+                    .depth = self.inline_stack.items.len,
+                    .pattern = .{ .values = &.{}, .any_demoted = false },
+                    .target = null,
+                });
+                frame.cursor = @backingInt(RepeatedBodyCursor.once);
+                return .{ .call = .{ .expr_value = .{ .expr = task.body, .bindings = task.chain } } };
+            },
+            RepeatedBodyCursor.once => {
+                const repeat = self.in_place_repeats.pop() orelse Common.invariant("in-place repeat stack underflow");
+                if (!repeat.calls_itself) {
+                    task.bindings.appendChain(task.chain.*);
+                    return .{ .ret = input.? };
+                }
+                self.subst.restore(task.change_start);
+                try self.rewindLoopAttempt(task.mark, task.shapes);
+                return try self.startRepeatedAttempt(frame, task);
+            },
+            RepeatedBodyCursor.initial => {
+                frame.index += 1;
+                return try self.nextRepeatedParam(frame, task);
+            },
+            RepeatedBodyCursor.repeated => {
+                const arm = input.?.get(.arm);
+                const repeat = self.in_place_repeats.pop() orelse Common.invariant("in-place repeat stack underflow");
+                if (repeat.pattern.any_demoted) {
+                    self.giveRepeatedLists(task);
+                    self.subst.restore(task.change_start);
+                    try self.rewindLoopAttempt(task.mark, task.shapes);
+                    return try self.startRepeatedAttempt(frame, task);
+                }
+                const ty = self.pass.program.getFn(task.fn_id).ret;
+                const entry = try self.addExpr(.{ .ty = ty, .data = .{ .jump = .{
+                    .target = repeat.target.?,
+                    .args = try self.pass.program.addExprSpan(task.new_initials.items),
+                } } });
+                const join = try self.addExpr(.{ .ty = ty, .data = .{ .join_point = .{
+                    .id = repeat.target.?,
+                    .params = try self.pass.program.addTypedLocalSpan(task.new_params.items),
+                    .body = arm.body,
+                    .remainder = entry,
+                } } });
+                self.giveRepeatedLists(task);
+                const values = try arena.alloc(Value, 2);
+                values[join_arm_body] = arm.value;
+                values[join_arm_remainder] = .{ .expr = entry };
+                try self.recordArmValues(join, values);
+                return retValue(.{ .expr = join });
+            },
+        }
+    }
+
+    fn giveRepeatedLists(self: *Cloner, task: *RepeatedBodyTask) void {
+        self.spare_lists.typed_locals.give(self.pass.allocator, task.new_params);
+        self.spare_lists.exprs.give(self.pass.allocator, task.new_initials);
+        task.lists_owned = false;
+    }
+
+    fn startRepeatedAttempt(self: *Cloner, frame: *CloneFrame, task: *RepeatedBodyTask) Common.LowerError!CloneStep {
+        const arena = self.arena.allocator();
+        task.mark = try self.markLoopAttempt();
+        task.new_params = try arena.create(std.ArrayList(Ast.TypedLocal));
+        task.new_params.* = self.spare_lists.typed_locals.take();
+        task.new_initials = try arena.create(std.ArrayList(Ast.ExprId));
+        task.new_initials.* = self.spare_lists.exprs.take();
+        task.lists_owned = true;
+        frame.index = 0;
+        return try self.nextRepeatedParam(frame, task);
+    }
+
+    fn nextRepeatedParam(self: *Cloner, frame: *CloneFrame, task: *RepeatedBodyTask) Common.LowerError!CloneStep {
+        if (frame.index < task.params.len) {
+            const shape = task.shapes[frame.index];
+            const value = try self.valueFromShape(shape, .{ .fresh_args = task.new_params });
+            try self.subst.put(self.pass.program, task.params[frame.index].local, value);
+            frame.cursor = @backingInt(RepeatedBodyCursor.initial);
+            return .{ .call = .{ .append_exprs_from_value = .{ .shape = shape, .value = task.values[frame.index], .out = task.new_initials } } };
+        }
+        try self.in_place_repeats.append(self.pass.allocator, .{
+            .fn_id = task.fn_id,
+            .depth = self.inline_stack.items.len,
+            .pattern = .{ .values = task.shapes, .any_demoted = false },
+            .target = self.pass.freshJoinPoint(),
+        });
+        frame.cursor = @backingInt(RepeatedBodyCursor.repeated);
+        return .{ .call = .{ .keeping = .{ .expr = task.body } } };
+    }
+
     fn stepInlineCallable(self: *Cloner, frame: *CloneFrame, task: *InlineCallableTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const arena = self.arena.allocator();
         const callable = task.callable;
@@ -11378,13 +11630,10 @@ const Cloner = struct {
         for (task.source_captures, task.prepared_captures) |capture, capture_value| {
             try self.subst.put(self.pass.program, capture.local, capture_value);
         }
-        for (task.source_args, task.prepared_args) |source_arg, arg_value| {
-            try self.subst.put(self.pass.program, source_arg.local, arg_value);
-        }
         task.saved_inline_scope = self.current_inline_scope;
         try self.enterInlineScope(callable.fn_id, self.pass.program.exprLoc(task.original_expr));
         frame.cursor = @backingInt(InlineCallableCursor.body);
-        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = task.bindings } }) };
+        return .{ .call = try self.inlinedBodyTask(callable.fn_id, task.source_expr, task.source_args, task.prepared_args, task.bindings) };
     }
 
     /// Whether the argument at `index` of the source call `call_expr` makes is
@@ -11561,6 +11810,9 @@ const Cloner = struct {
                 // representatives, not at this call's types, so it stays a
                 // call (design.md "Specialization By Demand").
                 if (original.data == .call_proc and original.data.call_proc.demand_shaped) return plainDirectCall(frame, task);
+                if (self.repeatOf(callee)) |repeat| {
+                    if (repeat.target != null) return plainDirectCall(frame, task);
+                }
                 task.result_ty = original.ty;
                 const source = try self.pass.inlineSourceBody(callee) orelse return plainDirectCall(frame, task);
                 if (!source.size.admits()) return plainDirectCall(frame, task);
@@ -11681,13 +11933,10 @@ const Cloner = struct {
         for (task.captures, task.prepared_captures) |capture, capture_value| {
             try self.subst.put(self.pass.program, capture.local, capture_value);
         }
-        for (task.source_args, task.prepared_args) |source_arg, arg_value| {
-            try self.subst.put(self.pass.program, source_arg.local, arg_value);
-        }
         task.saved_inline_scope = self.current_inline_scope;
         try self.enterInlineScope(callee, self.pass.program.exprLoc(task.original_expr));
         frame.cursor = @backingInt(InlineDirectCursor.body);
-        return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = task.bindings } }) };
+        return .{ .call = try self.inlinedBodyTask(callee, task.source_expr, task.source_args, task.prepared_args, task.bindings) };
     }
 
     const WrapTypedBoundaryTask = struct { target_ty: Type.TypeId, structure: Value };
@@ -12986,6 +13235,7 @@ const Cloner = struct {
             // call-pattern worker (`stepCallProc`) without merging the
             // callee's body and loops into the caller.
             .argument_specializable => if (self.loop_stack.items.len != 0 or
+                self.isRepeating() or
                 self.worker_source_fn != null or
                 !self.canSpecializeCallPattern(callee, call))
                 .productive
@@ -16490,6 +16740,43 @@ const TailSelfCallSummary = struct {
 /// localization. Tail positions are visited on a work stack; the summary is
 /// a count plus a validity flag, so their order does not matter.
 fn tailSelfCallSummary(allocator: Allocator, program: *const Ast.Program, root: Ast.ExprId, target: Ast.FnId) Allocator.Error!TailSelfCallSummary {
+    return collectTailSelfCalls(allocator, program, root, target, null);
+}
+
+/// Whether every call `fn_id` makes to itself can become a jump to the start
+/// of its body: each is where the function returns, has the function's own
+/// argument and result types, and passes the function's captures unchanged.
+fn canRepeatInPlace(allocator: Allocator, program: *Ast.Program, fn_id: Ast.FnId, body: Ast.ExprId) Allocator.Error!bool {
+    var calls: std.ArrayList(Ast.ExprId) = .empty;
+    defer calls.deinit(allocator);
+    const summary = try collectTailSelfCalls(allocator, program, body, fn_id, &calls);
+    if (!summary.valid or summary.count == 0) return false;
+    const fn_ = program.getFn(fn_id);
+    for (calls.items) |call_expr| {
+        const expr = program.getExpr(call_expr);
+        const call = expr.data.call_proc;
+        if (call.demand_shaped or !sameType(program, expr.ty, fn_.ret)) return false;
+        for (0..call.args.len) |index| {
+            const arg_ty = program.getExpr(GuardedList.at(program.exprSpan(call.args), index)).ty;
+            if (!sameType(program, arg_ty, GuardedList.at(program.typedLocalSpan(fn_.args), index).ty)) return false;
+        }
+        for (0..call.captures.len) |index| {
+            const operand = GuardedList.at(program.captureOperandSpan(call.captures), index);
+            const local = localExpr(program, operand.value) orelse return false;
+            const slot = InlineCrossing.captureSlot(program, fn_id, operand.id);
+            if (GuardedList.at(program.typedLocalSpan(fn_.captures), slot).local != local) return false;
+        }
+    }
+    return true;
+}
+
+fn collectTailSelfCalls(
+    allocator: Allocator,
+    program: *const Ast.Program,
+    root: Ast.ExprId,
+    target: Ast.FnId,
+    calls: ?*std.ArrayList(Ast.ExprId),
+) Allocator.Error!TailSelfCallSummary {
     const invalid: TailSelfCallSummary = .{ .valid = false };
     var summary: TailSelfCallSummary = .{};
     var tails: std.ArrayList(Ast.ExprId) = .empty;
@@ -16502,7 +16789,10 @@ fn tailSelfCallSummary(allocator: Allocator, program: *const Ast.Program, root: 
             {
                 return invalid;
             }
-            if (Ast.localDirectCallee(call) == target) summary.count += 1;
+            if (Ast.localDirectCallee(call) == target) {
+                summary.count += 1;
+                if (calls) |list| try list.append(allocator, expr_id);
+            }
         },
         .let_ => |let_| {
             if (try exprCallsFn(allocator, program, let_.value, target)) return invalid;
