@@ -50,6 +50,24 @@ expect {
 fns = { f: |c| show(c) }
 expect ((fns.f)(light), (fns.f)(Red), (fns.f)(lamp)) == ("a light", "Red", "a lamp")
 
+# a lambda that prints its argument itself, for an override with no annotation
+Token := [Key(U64), Blank].{
+	to_inspect = |_| "hidden"
+}
+
+token : Token
+token = Key(77)
+
+labels = {
+	describe: |t| match t {
+		Key(1.U64) => "one"
+		Key(_) => Str.inspect(t)
+		Blank => "blank"
+	},
+}
+expect ((labels.describe)(token), (labels.describe)(Key(1))) == ("hidden", "one")
+expect (labels.describe)(Key(77)) == "Key(77)"
+
 # through other constants
 aliased = fns
 
