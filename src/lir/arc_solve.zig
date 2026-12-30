@@ -5580,7 +5580,7 @@ fn holdsSourceUnit(solver: *const Solver, local: u32) bool {
     const stmt = solver.def_stmt[local].get() orelse return false;
     return switch (solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*) {
         .assign_struct, .assign_tag => true,
-        else => false,
+        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => false,
     };
 }
 
@@ -10175,7 +10175,9 @@ fn choiceBorrowsAcrossMutation(depth: usize, rereads: bool) (SolveError || error
     const reversed = try f.local(f.list);
     const wrapper = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
     const choice = try f.local(wrapper);
-    const join_id: LIR.JoinPointId = @fromBackingInt(0);
+    var join_ids = body_clone.JoinParamIndex.init(std.testing.allocator);
+    defer join_ids.deinit();
+    const join_id = join_ids.freshJoinPoint();
 
     var body = try f.ret(flag);
     body = try f.store.addCFStmt(.{ .expect = .{ .condition = param, .next = body } }, .test_fixture);
