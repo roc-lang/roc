@@ -76,7 +76,7 @@ pub const Snapshot = struct {
     /// caches and all output tables belong to the lane's private workspace.
     pub fn workerProgram(self: *const Snapshot, allocator: Allocator) Ast.Program {
         var program = Ast.Program.init(allocator);
-        inline for (.{ "types", "named_nodes", "erased_digests", "constructing", "spans", "fields", "tags", "declared_fields" }) |field| {
+        inline for (Type.Store.captured_columns) |field| {
             @field(program.types, field) = @field(self.types, field);
         }
         program.types.freeze();
@@ -96,6 +96,7 @@ pub const Snapshot = struct {
 /// never enter a worker snapshot. Snapshots borrow this owner's allocations.
 pub const ProgramInputs = struct {
     types: Prefix(Type.StoredNode) = .{},
+    type_digests: Prefix(names.TypeDigest) = .{},
     named_nodes: Prefix(Type.NamedContent) = .{},
     erased_digests: Prefix(names.TypeDigest) = .{},
     constructing: Prefix(bool) = .{},
@@ -117,8 +118,9 @@ pub const ProgramInputs = struct {
     const_fn_evidence_structurals: Prefix(checked.ConstStore.ConstFnStructuralEvidence) = .{},
     const_fn_evidence_frames: Prefix(checked.ConstStore.ConstFnEvidenceFrame) = .{},
 
-    pub fn capture(self: *ProgramInputs, allocator: Allocator, source: *const Ast.Program) Allocator.Error!Snapshot {
+    pub fn capture(self: *ProgramInputs, allocator: Allocator, source: *Ast.Program) Allocator.Error!Snapshot {
         std.debug.assert(!source.types.hasSpeculativeConstruction());
+        try source.types.completeFullDigests(&source.names, self.types.items.len);
         var view = Snapshot{
             .types = Type.Store.init(allocator),
             .names = names.NameStore.init(allocator),
@@ -129,7 +131,7 @@ pub const ProgramInputs = struct {
             .current_loc = source.current_loc,
             .current_region = source.current_region,
         };
-        inline for (.{ "types", "named_nodes", "erased_digests", "constructing", "spans", "fields", "tags", "declared_fields" }) |field| {
+        inline for (Type.Store.captured_columns) |field| {
             const values = try @field(self, field).capture(allocator, @field(source.types, field).unsafeRawItemsForView());
             @field(view.types, field) = @TypeOf(@field(view.types, field)).fromOwnedSlice(values);
         }

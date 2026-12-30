@@ -24944,8 +24944,12 @@ moves or rewrites a row below a captured boundary: its stores grow into fresh
 backings, and each replaced backing stays alive until the coordinator has
 absorbed a later epoch of that lane, after which no view reaches it. The
 coordinator's view of a lane is its latest absorbed epoch's views plus the
-cumulative relocation into the program. Digest caches are not part of a view,
-since the lane keeps filling them; the program computes its own. Ordinary bodies
+cumulative relocation into the program. A view carries the full digest of every
+row it holds: the lane computes any that are missing before the capture, and
+never writes a captured row's digest again. The other digest caches are not part
+of a view, since the lane keeps filling them. A captured worker input carries
+the program's full digests the same way, so neither side hashes a type the
+other already has. Ordinary bodies
 stream through a bounded executor session: the coordinator accepts completed
 shards strictly in request order and immediately makes discovered requests
 available to free lanes. Accepting a shard commits everything about it except
@@ -41784,8 +41788,11 @@ No choice of callable representation changes; this records completed work only.
 Cross-store immutable Monotype import resolves each newly reached source node's
 producer-cached full structural digest against the destination's committed
 interner before allocating speculative rows. A matching committed representative
-is reused directly; only absent content is copied and sealed. The full reached
-closure still receives relocation entries, including recursive members and
-children of reused roots. This shares immutable type content, never mutable
-instantiation cells or ownership scopes. All fallible work precedes relocation
-commit, and allocation failure preserves the original store and mapping.
+is reused directly, and the walk stops there: a type the destination holds
+brings its children with it, so only absent content is visited, copied and
+sealed. A relocation therefore has entries for the types an import reached, not
+for the children of a reused type; a later import that asks for such a child
+finds it by its own digest. This shares immutable type content, never mutable
+instantiation cells or ownership scopes. An allocation failure leaves the
+destination's types as they were, and the relocation mapping only types the
+destination holds.

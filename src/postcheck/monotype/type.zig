@@ -635,7 +635,8 @@ pub const Store = struct {
             self.named_nodes.restoreLen(named_nodes_len);
             self.erased_digests.restoreLen(erased_digests_len);
         }
-        try self.type_digests.append(self.allocator, absent_digest);
+        try self.reservePrefixList(&self.type_digests, 1);
+        self.type_digests.appendAssumeCapacity(absent_digest);
         errdefer _ = self.type_digests.pop();
         const specialization_digests_len = self.specialization_digests.len();
         if (specialization_digests_len != 0) try self.specialization_digests.append(self.allocator, absent_digest);
@@ -957,9 +958,12 @@ pub const Store = struct {
     /// another thread. A store that retains superseded backings never moves
     /// or rewrites these rows, so a view stays valid while its writer appends
     /// past it, until the writer releases the backings it was captured from.
-    /// Digest caches are mutable acceleration state and are not part of it.
+    /// Every row's full digest is computed before the capture and never
+    /// written again, so a store importing from the view reuses it. The other
+    /// digest caches keep filling and are not part of the view.
     pub const PrefixView = struct {
         types: []const StoredNode,
+        type_digests: []const names.TypeDigest,
         named_nodes: []const NamedContent,
         erased_digests: []const names.TypeDigest,
         constructing: []const bool,
@@ -970,6 +974,7 @@ pub const Store = struct {
 
         pub const empty: PrefixView = .{
             .types = &.{},
+            .type_digests = &.{},
             .named_nodes = &.{},
             .erased_digests = &.{},
             .constructing = &.{},
@@ -990,14 +995,28 @@ pub const Store = struct {
         }
     };
 
+    /// Every durable row's reader-visible columns, one per `PrefixView` field.
+    pub const captured_columns = .{ "types", "type_digests", "named_nodes", "erased_digests", "constructing", "spans", "fields", "tags", "declared_fields" };
+
+    /// Compute the full digest of every row from `first` on that has none.
+    /// Interned rows already have theirs.
+    pub fn completeFullDigests(self: *Store, name_store: *const names.NameStore, first: usize) std.mem.Allocator.Error!void {
+        for (first..self.types.len()) |index| {
+            if (self.digestPresent(index, .full)) continue;
+            _ = try self.computeDigest(name_store, @fromBackingInt(@intCast(index)), .full, null);
+        }
+    }
+
     /// Capture every durable row, checking that the rows added since `since`
     /// reference only rows inside the prefix.
-    pub fn capturePrefix(self: *Store, since: EpochBoundary) PrefixView {
+    pub fn capturePrefix(self: *Store, name_store: *const names.NameStore, since: EpochBoundary) std.mem.Allocator.Error!PrefixView {
         const end = self.epochBoundary();
         requireEpochRange(self, since, end);
+        try self.completeFullDigests(name_store, since.types);
         self.captured_floor = end;
         return .{
             .types = self.types.unsafeRawItemsForView(),
+            .type_digests = self.type_digests.unsafeRawItemsForView(),
             .named_nodes = self.named_nodes.unsafeRawItemsForView(),
             .erased_digests = self.erased_digests.unsafeRawItemsForView(),
             .constructing = self.constructing.unsafeRawItemsForView(),
@@ -1008,11 +1027,11 @@ pub const Store = struct {
         };
     }
 
-    /// A read-only store over a captured prefix. It owns nothing, carries no
-    /// digest caches, and is valid exactly as long as the view.
+    /// A read-only store over a captured prefix. It owns nothing, carries only
+    /// the full digests, and is valid exactly as long as the view.
     pub fn borrowPrefix(allocator: std.mem.Allocator, prefix: PrefixView) Store {
         var store = Store.init(allocator);
-        inline for (.{ "types", "named_nodes", "erased_digests", "constructing", "spans", "fields", "tags", "declared_fields" }) |field| {
+        inline for (captured_columns) |field| {
             @field(store, field) = @TypeOf(@field(store, field)).fromOwnedSlice(@constCast(@field(prefix, field)));
         }
         store.freeze();
@@ -1339,14 +1358,12 @@ pub const Store = struct {
         }
     };
 
-    /// The ordered roots and newly mapped source ids from one cumulative import.
+    /// The ordered roots from one cumulative import.
     pub const ImportResult = struct {
         allocator: std.mem.Allocator,
         roots: []TypeId,
-        new_source_types: []TypeId,
 
         pub fn deinit(self: *ImportResult) void {
-            self.allocator.free(self.new_source_types);
             self.allocator.free(self.roots);
             self.* = undefined;
         }
@@ -1564,13 +1581,15 @@ pub const Store = struct {
 
     /// Extend a store-qualified relocation with the roots' reachable closure.
     ///
-    /// Previously mapped nodes terminate discovery, so retaining one relocation
-    /// per worker avoids repeatedly importing shared global subgraphs. Ordered
+    /// Discovery stops at a node the relocation already maps and at a node
+    /// whose full digest the destination has interned, which is mapped to that
+    /// interned type without visiting its children. Ordered
     /// roots and child spans determine the order assigned to new destination ids.
     /// Mappings stay stable for this relocation's lifetime, but equivalent
     /// workers with different import histories need not receive identical ids.
-    /// Name interning is intentionally monotonic: an OOM rolls back type and
-    /// relocation state but may retain names interned earlier.
+    /// An OOM rolls back the destination's types and leaves the relocation
+    /// mapping only types the destination holds, but may retain names interned
+    /// earlier.
     ///
     /// Neither store may contain speculative construction. An import owns its
     /// destination transaction rather than participating in an existing one.
@@ -1597,44 +1616,39 @@ pub const Store = struct {
         }
         relocation.requireOwners(source, source_names, self, destination_names);
 
+        // The absent types in discovery order, which is also the queue of types
+        // whose children are still to be visited.
         var source_offsets = collections.DenseMap(TypeId, u32).init(self.allocator);
         defer source_offsets.deinit();
         var closure = std.ArrayList(TypeId).empty;
         defer closure.deinit(self.allocator);
-        var pending = std.ArrayList(TypeId).empty;
-        defer pending.deinit(self.allocator);
-        for (source_roots) |source_root| {
-            try enqueueImportType(
-                source,
-                relocation,
-                &source_offsets,
-                &closure,
-                &pending,
-                self.allocator,
-                source_root,
-            );
-        }
-
-        var pending_head: usize = 0;
-        while (pending_head < pending.items.len) : (pending_head += 1) {
-            const ty = pending.items[pending_head];
-            try appendImportChildren(
-                source,
-                relocation,
-                &source_offsets,
-                &closure,
-                ty,
-                &pending,
-                self.allocator,
-            );
+        const discovery: ImportDiscovery = .{
+            .destination = self,
+            .source = source,
+            .relocation = relocation,
+            .source_offsets = &source_offsets,
+            .closure = &closure,
+        };
+        for (source_roots) |source_root| try discovery.reach(source_root);
+        var visited: usize = 0;
+        while (visited < closure.items.len) : (visited += 1) {
+            try discovery.reachChildren(closure.items[visited]);
         }
 
         // The public result is fully allocated before commit. Once commit
         // succeeds, populating it and translating roots cannot fail.
         const imported_roots = try self.allocator.alloc(TypeId, source_roots.len);
         errdefer self.allocator.free(imported_roots);
-        const new_source_types = try self.allocator.dupe(TypeId, closure.items);
-        errdefer self.allocator.free(new_source_types);
+
+        if (closure.items.len == 0) {
+            for (source_roots, imported_roots) |source_root, *destination_root| {
+                destination_root.* = relocation.remapType(source, source_root);
+            }
+            return .{
+                .allocator = self.allocator,
+                .roots = imported_roots,
+            };
+        }
 
         // Materialize sparse slots before the destination transaction commits.
         // DenseMap capacity alone does not allocate its paged index, while every
@@ -1657,40 +1671,15 @@ pub const Store = struct {
             inserted_count += 1;
         }
 
-        if (closure.items.len == 0) {
-            for (source_roots, imported_roots) |source_root, *destination_root| {
-                destination_root.* = relocation.remapType(source, source_root);
-            }
-            return .{
-                .allocator = self.allocator,
-                .roots = imported_roots,
-                .new_source_types = new_source_types,
-            };
-        }
-
         const transaction = self.beginTransaction();
         errdefer transaction.abort(self);
         const reserved = try self.allocator.alloc(TypeId, closure.items.len);
         defer self.allocator.free(reserved);
-        var first_new: ?TypeId = null;
-        for (closure.items, reserved) |source_ty, *slot| {
-            // Both stores use the same full structural digest domain. Reuse
-            // an already committed destination type before allocating its
-            // rows, rather than materializing a copy for commit to discard.
-            if (source.cachedDigest(source_ty, .full)) |digest| {
-                if (self.full_digest_interned.get(DigestBucketKey.from(digest))) |existing| {
-                    slot.* = existing;
-                    continue;
-                }
-            }
-            slot.* = try transaction.reserve(self);
-            if (first_new == null) first_new = slot.*;
-        }
+        for (reserved) |*slot| slot.* = try transaction.reserve(self);
         var scratch: ImportScratch = .{};
         defer scratch.deinit(self.allocator);
 
         for (closure.items, reserved) |source_ty, destination_ty| {
-            if (@backingInt(destination_ty) < transaction.mark_.types_len) continue;
             const imported = try self.importContent(
                 source,
                 source_names,
@@ -1708,21 +1697,15 @@ pub const Store = struct {
         // digest its source already computed. Seeding the copies lets the
         // commit intern them by lookup instead of hashing each one again.
         for (closure.items, reserved) |source_ty, destination_ty| {
-            if (@backingInt(destination_ty) < transaction.mark_.types_len) continue;
             inline for (.{ NamedDigestMode.full, NamedDigestMode.identity_only, NamedDigestMode.equality, NamedDigestMode.representation }) |mode| {
                 if (source.cachedDigest(source_ty, mode)) |digest| try self.setCachedDigest(destination_ty, mode, digest);
             }
         }
 
-        if (first_new) |root| {
-            var committed = try self.commitTransaction(destination_names, transaction, root);
-            defer committed.deinit();
-            for (closure.items, reserved) |source_ty, speculative| {
-                relocation.map.getPtr(source_ty).?.* = committed.remapType(speculative);
-            }
-        } else {
-            transaction.abort(self);
-            for (closure.items, reserved) |source_ty, existing| relocation.map.getPtr(source_ty).?.* = existing;
+        var committed = try self.commitTransaction(destination_names, transaction, reserved[0]);
+        defer committed.deinit();
+        for (closure.items, reserved) |source_ty, speculative| {
+            relocation.map.getPtr(source_ty).?.* = committed.remapType(speculative);
         }
         for (source_roots, imported_roots) |source_root, *destination_root| {
             destination_root.* = relocation.remapType(source, source_root);
@@ -1730,7 +1713,6 @@ pub const Store = struct {
         return .{
             .allocator = self.allocator,
             .roots = imported_roots,
-            .new_source_types = new_source_types,
         };
     }
 
@@ -1745,172 +1727,80 @@ pub const Store = struct {
             Common.compilerBug("Monotype import found an edge outside its cumulative closure");
     }
 
-    fn enqueueImportType(
+    /// The walk that finds which source types an import has to copy.
+    const ImportDiscovery = struct {
+        destination: *const Store,
         source: *const Store,
-        relocation: *const TypeRelocation,
+        relocation: *TypeRelocation,
+        /// Each closure type's position in `closure`.
         source_offsets: *collections.DenseMap(TypeId, u32),
+        /// The types to copy, in discovery order.
         closure: *std.ArrayList(TypeId),
-        pending: *std.ArrayList(TypeId),
-        allocator: std.mem.Allocator,
-        ty: TypeId,
-    ) std.mem.Allocator.Error!void {
-        const index = @backingInt(ty);
-        if (index >= source.types.len()) {
-            Common.compilerBug("Monotype import source id does not belong to the source store");
-        }
-        if (source.constructing.unsafeRawItemsForView()[index]) {
-            Common.compilerBug("Monotype import reached an unfinished source type");
-        }
-        if (relocation.map.contains(ty)) return;
-        const entry = try source_offsets.getOrPut(ty);
-        if (entry.found_existing) return;
-        entry.value_ptr.* = @intCast(closure.items.len);
-        try closure.append(allocator, ty);
-        try pending.append(allocator, ty);
-    }
 
-    fn appendImportChildren(
-        source: *const Store,
-        relocation: *const TypeRelocation,
-        source_offsets: *collections.DenseMap(TypeId, u32),
-        closure: *std.ArrayList(TypeId),
-        ty: TypeId,
-        pending: *std.ArrayList(TypeId),
-        allocator: std.mem.Allocator,
-    ) std.mem.Allocator.Error!void {
-        switch (source.get(ty)) {
-            .primitive, .erased, .zst, .hole => {},
-            .list, .box => |child| try enqueueImportType(
-                source,
-                relocation,
-                source_offsets,
-                closure,
-                pending,
-                allocator,
-                child,
-            ),
-            .tuple => |span_| {
-                const children = source.span(span_);
-                for (0..GuardedList.borrowLen(children)) |index| {
-                    try enqueueImportType(
-                        source,
-                        relocation,
-                        source_offsets,
-                        closure,
-                        pending,
-                        allocator,
-                        GuardedList.at(children, index),
-                    );
+        /// Add `ty` to the closure unless the destination already holds it.
+        fn reach(self: ImportDiscovery, ty: TypeId) std.mem.Allocator.Error!void {
+            const index = @backingInt(ty);
+            if (index >= self.source.types.len()) {
+                Common.compilerBug("Monotype import source id does not belong to the source store");
+            }
+            if (self.source.constructing.unsafeRawItemsForView()[index]) {
+                Common.compilerBug("Monotype import reached an unfinished source type");
+            }
+            if (self.relocation.map.contains(ty)) return;
+            if (self.source_offsets.contains(ty)) return;
+            // Both stores use the same full structural digest domain, and a
+            // type the destination has interned already has its children there,
+            // so nothing below it needs copying.
+            if (self.source.cachedDigest(ty, .full)) |digest| {
+                if (self.destination.full_digest_interned.get(DigestBucketKey.from(digest))) |existing| {
+                    try self.relocation.map.put(ty, existing);
+                    return;
                 }
-            },
-            .func => |func| {
-                const args = source.span(func.args);
-                for (0..GuardedList.borrowLen(args)) |index| {
-                    try enqueueImportType(
-                        source,
-                        relocation,
-                        source_offsets,
-                        closure,
-                        pending,
-                        allocator,
-                        GuardedList.at(args, index),
-                    );
-                }
-                try enqueueImportType(
-                    source,
-                    relocation,
-                    source_offsets,
-                    closure,
-                    pending,
-                    allocator,
-                    func.ret,
-                );
-            },
-            .record => |span_| {
-                const fields_ = source.fieldSpan(span_);
-                for (0..GuardedList.borrowLen(fields_)) |index| {
-                    const field = GuardedList.at(fields_, index);
-                    try enqueueImportType(
-                        source,
-                        relocation,
-                        source_offsets,
-                        closure,
-                        pending,
-                        allocator,
-                        field.ty,
-                    );
-                    if (field.value_ty.get()) |value_ty| {
-                        try enqueueImportType(
-                            source,
-                            relocation,
-                            source_offsets,
-                            closure,
-                            pending,
-                            allocator,
-                            value_ty,
-                        );
-                    }
-                }
-            },
-            .tag_union => |span_| {
-                const tags_ = source.tagSpan(span_);
-                for (0..GuardedList.borrowLen(tags_)) |index| {
-                    const payloads = source.span(GuardedList.at(tags_, index).payloads);
-                    for (0..GuardedList.borrowLen(payloads)) |payload_index| {
-                        try enqueueImportType(
-                            source,
-                            relocation,
-                            source_offsets,
-                            closure,
-                            pending,
-                            allocator,
-                            GuardedList.at(payloads, payload_index),
-                        );
-                    }
-                }
-            },
-            .named => |named| {
-                const args = source.span(named.args);
-                for (0..GuardedList.borrowLen(args)) |index| {
-                    try enqueueImportType(
-                        source,
-                        relocation,
-                        source_offsets,
-                        closure,
-                        pending,
-                        allocator,
-                        GuardedList.at(args, index),
-                    );
-                }
-                if (named.backing.get()) |backing| {
-                    try enqueueImportType(
-                        source,
-                        relocation,
-                        source_offsets,
-                        closure,
-                        pending,
-                        allocator,
-                        backing.ty,
-                    );
-                }
-                const declared = source.declaredFieldSpan(named.declared_order);
-                for (0..GuardedList.borrowLen(declared)) |index| {
-                    switch (GuardedList.at(declared, index)) {
-                        .named => {},
-                        .padding => |padding| try enqueueImportType(
-                            source,
-                            relocation,
-                            source_offsets,
-                            closure,
-                            pending,
-                            allocator,
-                            padding,
-                        ),
-                    }
-                }
-            },
+            }
+            try self.closure.ensureUnusedCapacity(self.destination.allocator, 1);
+            try self.source_offsets.put(ty, @intCast(self.closure.items.len));
+            self.closure.appendAssumeCapacity(ty);
         }
-    }
+
+        fn reachSpan(self: ImportDiscovery, span_: Span) std.mem.Allocator.Error!void {
+            const children = self.source.span(span_);
+            for (0..GuardedList.borrowLen(children)) |index| try self.reach(GuardedList.at(children, index));
+        }
+
+        fn reachChildren(self: ImportDiscovery, ty: TypeId) std.mem.Allocator.Error!void {
+            const source = self.source;
+            switch (source.get(ty)) {
+                .primitive, .erased, .zst, .hole => {},
+                .list, .box => |child| try self.reach(child),
+                .tuple => |span_| try self.reachSpan(span_),
+                .func => |func| {
+                    try self.reachSpan(func.args);
+                    try self.reach(func.ret);
+                },
+                .record => |span_| {
+                    const fields_ = source.fieldSpan(span_);
+                    for (0..GuardedList.borrowLen(fields_)) |index| {
+                        const field = GuardedList.at(fields_, index);
+                        try self.reach(field.ty);
+                        if (field.value_ty.get()) |value_ty| try self.reach(value_ty);
+                    }
+                },
+                .tag_union => |span_| {
+                    const tags_ = source.tagSpan(span_);
+                    for (0..GuardedList.borrowLen(tags_)) |index| try self.reachSpan(GuardedList.at(tags_, index).payloads);
+                },
+                .named => |named| {
+                    try self.reachSpan(named.args);
+                    if (named.backing.get()) |backing| try self.reach(backing.ty);
+                    const declared = source.declaredFieldSpan(named.declared_order);
+                    for (0..GuardedList.borrowLen(declared)) |index| switch (GuardedList.at(declared, index)) {
+                        .named => {},
+                        .padding => |padding| try self.reach(padding),
+                    };
+                },
+            }
+        }
+    };
 
     const ImportScratch = struct {
         types: std.ArrayList(TypeId) = .empty,
@@ -2886,7 +2776,7 @@ pub const Store = struct {
     fn cachedDigest(self: *const Store, ty: TypeId, mode: NamedDigestMode) ?names.TypeDigest {
         const index = @backingInt(ty);
         const slots = self.digestSlots(mode);
-        // A captured input snapshot carries type rows without digest slots.
+        // A captured prefix has no slots for the digests it does not carry.
         // A presence bit is meaningful only while its column has the row: a
         // rollback can empty the specialization column without clearing them.
         if (index >= slots.len) return null;
@@ -2904,7 +2794,10 @@ pub const Store = struct {
     }
 
     fn digestPresent(self: *const Store, index: usize, mode: NamedDigestMode) bool {
-        const presence = self.type_cache.unsafeRawItemsForView()[index].digests;
+        const cache = self.type_cache.unsafeRawItemsForView();
+        // A captured prefix carries a digest for every row, and no cache.
+        if (index >= cache.len) return true;
+        const presence = cache[index].digests;
         return switch (mode) {
             inline .full, .identity_only, .equality, .representation => |comptime_mode| @field(presence, @tagName(comptime_mode)),
         };
@@ -2919,11 +2812,13 @@ pub const Store = struct {
     }
 
     /// Sole writer of the digest caches. Digests are content-addressed, so a
-    /// re-write must agree with the existing entry.
+    /// repeated digest must agree with the existing entry, which stays
+    /// unwritten: a captured prefix's reader may be reading it.
     fn setCachedDigest(self: *Store, ty: TypeId, mode: NamedDigestMode, digest: names.TypeDigest) std.mem.Allocator.Error!void {
         if (self.borrowed_read_only) Common.invariant("borrowed Monotype digest cache cannot be mutated");
         if (self.cachedDigest(ty, mode)) |existing| {
             std.debug.assert(std.mem.eql(u8, &existing.bytes, &digest.bytes));
+            return;
         }
         const index = @backingInt(ty);
         switch (mode) {
@@ -3895,7 +3790,7 @@ test "monotype type prefix views stay readable while their store grows" {
     defer source.deinit();
     source.superseded = &superseded;
     const start = source.epochBoundary();
-    const empty = source.capturePrefix(start);
+    const empty = try source.capturePrefix(&name_store, start);
     try std.testing.expectEqual(@as(usize, 0), empty.types.len);
     try std.testing.expectEqual(@as(usize, 0), empty.spans.len);
 
@@ -3924,14 +3819,14 @@ test "monotype type prefix views stay readable while their store grows" {
         .backing = .{ .ty = record, .use = .runtime_layout_only },
         .declared_order = &.{ .{ .named = field_name }, .{ .padding = unit } },
     });
-    const first = source.capturePrefix(start);
+    const first = try source.capturePrefix(&name_store, start);
 
     const list = try source.internList(&name_store, named);
     const tuple = try source.internTuple(&name_store, &.{ record, tag_union, list });
     const func = try source.internFunc(&name_store, &.{ tuple, primitive }, named);
     const expected_type_digest = source.typeDigest(&name_store, func);
     const expected_equality_digest = source.equalityDigest(&name_store, func);
-    const second = source.capturePrefix(first.boundary());
+    const second = try source.capturePrefix(&name_store, first.boundary());
     try std.testing.expect(std.meta.eql(second.boundary(), source.epochBoundary()));
 
     // Force every list a view reads to grow after capture. Each view keeps
@@ -4148,7 +4043,6 @@ test "monotype cross-store import preserves named metadata and deduplicates repe
     defer second.deinit();
     try std.testing.expectEqual(first.roots[0], second.roots[0]);
     try std.testing.expectEqual(types_len, destination.types.len());
-    try std.testing.expectEqual(@as(usize, 0), second.new_source_types.len);
 
     const imported = destination.get(first.roots[0]).named;
     try std.testing.expectEqualStrings("Iterator", destination_names.typeNameText(imported.def.type_name));
@@ -4304,9 +4198,13 @@ test "monotype cross-store import reuses every member of a preexisting recursive
     try std.testing.expectEqual(destination_committed.root, imported.roots[1]);
     try std.testing.expectEqual(destination_a_final, imported.roots[2]);
     try std.testing.expectEqual(destination_a_final, relocation.remapType(&source, source_a_final));
-    try std.testing.expectEqual(destination_b_final, relocation.remapType(&source, source_b_final));
     try std.testing.expectEqual(destination_c_final, relocation.remapType(&source, source_c_final));
-    try std.testing.expectEqual(destination_leaf, relocation.remapType(&source, source_leaf));
+    // Nothing below a reused type is visited until an import asks for it.
+    try std.testing.expectEqual(@as(?TypeId, null), relocation.get(&source, source_b_final));
+    try std.testing.expectEqual(@as(?TypeId, null), relocation.get(&source, source_leaf));
+    var members = try destination.importTypes(&destination_names, &source, &source_names, &relocation, &.{ source_b_final, source_leaf });
+    defer members.deinit();
+    try std.testing.expectEqualSlices(TypeId, &.{ destination_b_final, destination_leaf }, members.roots);
     try std.testing.expectEqual(initial_types, destination.types.len());
     try std.testing.expectEqual(initial_spans, destination.spans.len());
     try std.testing.expectEqual(@as(u64, 0), digest_stats.commit_root_requests);
@@ -4321,7 +4219,6 @@ test "monotype cross-store import reuses every member of a preexisting recursive
     try std.testing.expectEqual(initial_types + 1, destination.types.len());
     try std.testing.expectEqual(@as(u64, 1), digest_stats.commit_root_requests);
     try std.testing.expectEqual(destination_a_final, fresh.remapType(&source, source_a_final));
-    try std.testing.expectEqual(destination_b_final, fresh.remapType(&source, source_b_final));
     try std.testing.expectEqual(destination_c_final, fresh.remapType(&source, source_c_final));
     const function = destination.get(with_parent.roots[0]).func;
     try std.testing.expectEqual(destination_a_final, function.ret);

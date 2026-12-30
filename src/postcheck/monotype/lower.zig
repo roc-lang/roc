@@ -5715,7 +5715,7 @@ const SpecJobWorkspace = struct {
             .previous = self.captured_epoch,
             .begin_types = self.captured_types,
             .begin_names = self.captured_names,
-            .types = self.types.capturePrefix(self.captured_types),
+            .types = try self.types.capturePrefix(&self.name_store, self.captured_types),
             .names = self.name_store.capturePrefix(),
         };
         self.captured_types = captured.types.boundary();
