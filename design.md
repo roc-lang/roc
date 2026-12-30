@@ -35987,6 +35987,14 @@ any other argument of a dynamic parameter reads every slot there. A pass that
 moves or drops a call's arguments moves or drops their records with them
 (`LirStore.movePositionGroups`).
 
+A field of a dynamic product can itself hold a record with slots of its own,
+read out as another dynamic product or as a struct, while the outer shape
+counts one slot for it. That slot stands for the whole value: a use of any slot
+of the value uses it, and it says nothing about which of the value's slots is
+meant (`arc_read_slots.sharesSlots`). Whatever maps slots between a record and
+a part of it, dismantling, the borrow solve, Unread Stores and Early Part Reads
+alike, asks that question first.
+
 Dismantling may still turn borrowed positions owned while it solves call-graph
 components, callees first (owned-only benefits of exported procedures and module
 workers, and parameters every return forwards whole), and it commits their field
