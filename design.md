@@ -17866,15 +17866,22 @@ settled `e` from this one relation would disagree with a later one.
 
 When a row related to a closed row closes, its tail becomes the tags the closed
 row adds, ending in a variable that records the tags the tail can still repeat
-(`InstVariable.repeats`): the tags the row names, as a closed row. Such a tail
-is closed to every other tag, and a tag it takes relates its payloads to the
-recorded occurrence's. A later relation of the tail narrows the recorded tags to
-those that both relations allow. A row whose own tags include every tag its
-tail can repeat gains nothing from the tail, so flattening it ends it in the
-empty tag union, and the row is as closed as the one it was related to. A
-recorded tail that no relation gives a repeated tag denotes the empty tag union.
-Two related rows reach the same solution in either order, because no relation
-decides a repeat that it does not determine.
+(`InstVariable.repeats`), which are the tags the row names. Such a tail is
+closed to every other tag, and a tag it takes relates its payloads to the
+recorded occurrence's. A row whose own tags include every tag its tail can
+repeat gains nothing from the tail, so flattening it ends it in the empty tag
+union, and the row is as closed as the one it was related to. A recorded tag no
+relation decides is one the tail does not hold.
+
+A relation of two rows decides each tag on its own. Where a row names a tag, the
+relation says nothing about whether that row's own tail repeats it. Where only
+the other row names it, the tail holds it. Where neither does, either both tails
+hold it or neither does, so a tag only one of them could hold is in neither, and
+a tag both could hold is one they hold together. Those two tails list one cell
+for the tag (`TagRepeats.cells`), and the relation that decides the tag for one
+tail settles every tail that lists the cell. So related rows reach the same
+solution in every order, because no relation decides a tag that it does not
+determine.
 
 Two rows that end in one tail name together what that tail holds: relating
 `[A, ..e]` to `[B, ..e]` gives `e` both tags and an open rest. A tail related to
