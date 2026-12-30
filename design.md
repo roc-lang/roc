@@ -14295,7 +14295,14 @@ before it that leave the value alone, a loop or another match among them. Where
 some arm reads counted data that another arm does not, those statements are copied
 to the start of each arm, and the match is taken first. Every path then runs the
 same statements in the same order. A name one of them gives the value stays in front
-of the match, and so does a join only the arms jump to. A statement is copied for one match
+of the match, and so does a join only the arms jump to. What only the copied
+statements read gets a local of its own in each copy, and what anything after them
+reads keeps its local. A join parameter is read only in its join's body, so a join
+declared among them takes a new parameter in each copy, and where something after the
+match reads the original, the copied join's body starts by giving it that value.
+Nothing but the match and its arms may read the value, because fusion would leave any
+other reader without a tag to read, whether it stands in the join's body or in a join
+the body jumps out to. A statement is copied for one match
 only, and never again once it is itself a copy or was made by a fusion, so a procedure
 grows by at most its own size for each arm of its widest match.
 A producer edge may release
@@ -31348,16 +31355,20 @@ return of its own. In a procedure that passes a value it built to a direct call,
 finds the joins whose body is a straight line of reads, literals, records and tags
 ending in a return. Every jump to one takes a copy of the body, except one jump,
 which keeps the join. The writes of the exit's parameters that lead to a jump
-define the copy's own locals instead. An exit that is a lone return stays shared,
-because each jump to one already says what it hands back, and so does one that
-runs an operation or a call. Procedures that pass on nothing they built keep
-their shared exits.
+define the copy's own locals instead. An exit that runs an operation or a call stays
+shared.
 
 Paths can also share an exit without a jump, where the arms of a branch, or a
 branch and the body of a join, go on to one statement. What is left from there is
 an exit too when it is such a straight line, and it may end in a jump to another
 exit instead of a return. Each path that comes to it takes a copy of it, except
 one.
+
+A procedure that passes on nothing it built keeps those exits shared, since each
+parameter is then either still its own or used up. But one outcome may hand back
+what another used up, and the paths of both can come to one lone return, or to one
+jump to a return. If the procedure returns more than one outcome, each of those paths
+gets its own return or jump. Neither holds anything but the value that is returned.
 
 ### Unread Stores
 
@@ -34547,6 +34558,12 @@ matching switch edge places that same unit back in the must-owned state. On
 the variant's callee side, a return carrying the signature's bit omits the
 parameter's terminal release; the base procedure and all other outcomes
 consume or release it normally.
+
+Paths with different outcomes can come to one return, or to one jump to a return,
+where nothing says which was taken. All of them hand back the same parameters
+there: those that every outcome coming to it can hand back, and that no path holds in
+a record instead. Own Exits leaves few such places. A return that a call's result is
+returned at does not forward the callee's outcomes when another path comes to it too.
 
 A return carrying the bit hands back the parameter's exact entry unit, every
 field place included, so field-take analysis records each such restitution
