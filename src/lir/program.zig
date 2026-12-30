@@ -186,8 +186,14 @@ pub const CaptureSlot = struct {
     /// recursive binding, carried from the captured Monotype local.
     kind: const_store.ConstCaptureKind,
     slot: u32,
+    /// The type the capture is stored at: its own static type in the function
+    /// that captures it.
     ty: const_store.ConstTypeId,
     plan: ConstPlanId,
+    /// The shape of `ty` where the program evaluates the capture at another
+    /// type, its joins having widened or lifted it (`ConstRootPlan.stored`).
+    /// Null where the slot's own plan and layout are `ty`'s.
+    stored: ?RootShape = null,
     storage: CaptureSlotStorage,
 };
 

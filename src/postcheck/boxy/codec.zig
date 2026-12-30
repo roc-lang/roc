@@ -898,8 +898,20 @@ const NodeParamInfo = struct {
     module: ModuleIndex,
     params: []const static_dispatch.EvidenceParamRecord,
     env: types.Env,
+    /// The scheme's row nodes whose positions `env` binds
+    /// (`Program.typeAtUse`).
+    row_nodes: []const lower.RowNode = &.{},
     bound: []TypeId,
 };
+
+/// The function type evidence `node` instantiates its target at: the one
+/// checking recorded, or `call_fn` where it recorded none.
+fn nodeCallable(program: *Program, env: types.Env, node: static_dispatch.EvidenceNode, call_fn: ?TypeId) Allocator.Error!?TypeId {
+    return switch (node.instantiation) {
+        .monomorphic => call_fn,
+        .callable, .alias, .derived_from_callable => |ty| try convertIn(program, env, ty),
+    };
+}
 
 fn nodeParamInfo(
     program: *Program,
@@ -917,11 +929,7 @@ fn nodeParamInfo(
                 const callee = try program.templateRefWorker(procedure.template);
                 const target = program.worker(callee).*;
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                const node_fn = switch (node.instantiation) {
-                    .monomorphic => null,
-                    .callable, .alias, .derived_from_callable => |ty| try convertIn(program, env, ty),
-                } orelse call_fn;
-                const bound = try program.boundTypesIn(module, env, callee, subst, node_fn);
+                const bound = try program.boundTypesIn(module, env, callee, subst, try nodeCallable(program, env, node, call_fn));
                 const key = target.key.template;
                 const templates = program.module(key.module).view.checked_procedure_templates;
                 const params = lower.poolSlice(
@@ -933,6 +941,7 @@ fn nodeParamInfo(
                     .module = key.module,
                     .params = params,
                     .env = .{ .module = key.module, .vars = target.scheme_vars, .bound = bound },
+                    .row_nodes = target.generic_row_nodes,
                     .bound = bound,
                 };
             },
@@ -948,10 +957,13 @@ fn nodeParamInfo(
                 const bound = try allocator.alloc(TypeId, subst.len);
                 errdefer allocator.free(bound);
                 for (subst, bound) |checked_ty, *ty| ty.* = try convertIn(program, env, checked_ty);
+                const root = program.module(local_module).bodies().exprType(local.expr);
+                const at = try program.schemeAtUse(local_module, vars, templates.scopeNamedRowNodes(&scope), root, params, bound, try nodeCallable(program, env, node, call_fn));
                 return .{
                     .module = local_module,
                     .params = params,
-                    .env = .{ .module = local_module, .vars = vars, .bound = bound },
+                    .env = at.env,
+                    .row_nodes = at.row_nodes,
                     .bound = bound,
                 };
             },
@@ -962,6 +974,8 @@ fn nodeParamInfo(
             const alias_module = program.moduleByKey(alias.module).index;
             const alias_scope: struct {
                 vars: []const checked.CheckedTypeId,
+                named_row_nodes: []const checked.CheckedTypeId,
+                root: checked.CheckedTypeId,
                 params: []const static_dispatch.EvidenceParamRecord,
             } = switch (alias.binding) {
                 .top_level => |pattern| blk: {
@@ -976,6 +990,8 @@ fn nodeParamInfo(
                     const wrapper_template = templates.templates.items()[@backingInt(wrapper.template)];
                     break :blk .{
                         .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
+                        .named_row_nodes = templates.templateNamedRowNodes(&wrapper_template),
+                        .root = template.checked_fn_root,
                         .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
                     };
                 },
@@ -985,6 +1001,8 @@ fn nodeParamInfo(
                     const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
                     break :blk .{
                         .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
+                        .named_row_nodes = templates.scopeNamedRowNodes(&scope),
+                        .root = program.module(alias_module).bodies().exprType(local.lookup),
                         .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
                     };
                 },
@@ -994,10 +1012,12 @@ fn nodeParamInfo(
             const bound = try allocator.alloc(TypeId, subst.len);
             errdefer allocator.free(bound);
             for (subst, bound) |checked_ty, *ty| ty.* = try convertIn(program, env, checked_ty);
+            const at = try program.schemeAtUse(alias_module, alias_scope.vars, alias_scope.named_row_nodes, alias_scope.root, alias_scope.params, bound, try nodeCallable(program, env, node, call_fn));
             return .{
                 .module = alias_module,
                 .params = alias_scope.params,
-                .env = .{ .module = alias_module, .vars = alias_scope.vars, .bound = bound },
+                .env = at.env,
+                .row_nodes = at.row_nodes,
                 .bound = bound,
             };
         },
@@ -1057,7 +1077,7 @@ fn collectNodeDictSlots(
                 const ref_index: u32 = entry.span.start + @as(u32, @intCast(offset));
                 const param_fn: ?TypeId = if (entry.param_info) |info| blk: {
                     if (offset < info.params.len) {
-                        break :blk try program.converter().convert(info.module, info.params[offset].callable_ty, info.env);
+                        break :blk try program.typeAtUse(info.module, info.params[offset].callable_ty, info.env, info.row_nodes);
                     }
                     break :blk null;
                 } else null;

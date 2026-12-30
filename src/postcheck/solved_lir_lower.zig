@@ -940,6 +940,8 @@ const Lowerer = struct {
     /// node was local to its graph. A layout graph reuses a cached child only
     /// through this digest, so the child stays visible to recursion analysis.
     type_layout_digests: collections.DenseMap(Type.TypeId, layout.GraphDigest),
+    /// The answers `storesCaptures` has found.
+    types_storing_captures: collections.DenseMap(Type.TypeId, bool),
     named_layout_index: std.HashMap(NamedLayoutBucket, std.ArrayList(Type.TypeId), NamedLayoutBucketContext, std.hash_map.default_max_load_percentage),
     /// Each laid-out type's `RepresentationShape`, so a named layout lookup
     /// compares only candidates whose shapes can be equivalent.
@@ -1413,6 +1415,7 @@ const Lowerer = struct {
             .type_layouts = collections.DenseMap(Type.TypeId, layout.Idx).init(allocator),
             .frozen_capture_layouts = collections.DenseMap(layout.Idx, layout.Idx).init(allocator),
             .type_layout_digests = collections.DenseMap(Type.TypeId, layout.GraphDigest).init(allocator),
+            .types_storing_captures = collections.DenseMap(Type.TypeId, bool).init(allocator),
             .named_layout_index = std.HashMap(NamedLayoutBucket, std.ArrayList(Type.TypeId), NamedLayoutBucketContext, std.hash_map.default_max_load_percentage).initContext(allocator, .{}),
             .representation_shapes = collections.DenseMap(Type.TypeId, RepresentationShape).init(allocator),
             .layout_owner_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(allocator),
@@ -1579,6 +1582,7 @@ const Lowerer = struct {
         self.type_layouts.deinit();
         self.frozen_capture_layouts.deinit();
         self.type_layout_digests.deinit();
+        self.types_storing_captures.deinit();
         self.runtime_schema_requests.deinit(self.allocator);
         self.layout_requests.deinit(self.allocator);
         self.roots.deinit(self.allocator);
@@ -4658,14 +4662,16 @@ const Lowerer = struct {
 
     /// The type a compile-time root is stored at: `program_ty`, the root's
     /// return in this program, with every tag union brought back to the row
-    /// `declared_ty`, the root's lifted Monotype return, declares. The type a
-    /// root is stored and cached at is a function of its declaring module
-    /// alone (design.md "Row Joins"), while this program's joins may have
-    /// widened the root's rows, even to one label at two payload types. A
-    /// value of the declared row inhabits only its tags, so the stored value
-    /// is unchanged, and a program restoring it widens it to its own row.
-    /// Only the parts a join widened are copied. Each walk keeps its own
-    /// explicit stack, so type nesting never becomes native call depth.
+    /// `declared_ty`, the root's lifted Monotype return, declares, and every
+    /// named type a join lifted a bare type into brought back to that bare
+    /// type. The type a root is stored and cached at is a function of its
+    /// declaring module alone (design.md "Row Joins"), while this program's
+    /// joins may have widened the root's rows, even to one label at two
+    /// payload types, or lifted a record or tag union in them. A value of
+    /// the declared row inhabits only its tags, so the stored value is
+    /// unchanged, and a program restoring it widens and lifts it to its own
+    /// type. Only the parts a join changed are copied. Each walk keeps its
+    /// own explicit stack, so type nesting never becomes native call depth.
     fn declaredRootType(self: *Lowerer, program_ty: Type.TypeId, declared_ty: MonoType.TypeId) Common.LowerError!Type.TypeId {
         var walk = DeclaredWalk.init(self.allocator);
         defer walk.deinit();
@@ -4674,7 +4680,8 @@ const Lowerer = struct {
 
     /// The state of one `declaredRootType` walk.
     const DeclaredWalk = struct {
-        /// Whether each pair analyzed reaches a row the program widened.
+        /// Whether each pair analyzed reaches a row the program widened or a
+        /// bare type it lifted.
         widened: std.AutoHashMap(DeclaredTypePair, bool),
         /// Each pair's type at the declared rows, once built. A named
         /// type's entry is its copy from the moment the copy begins, so a
@@ -4728,12 +4735,36 @@ const Lowerer = struct {
         results_start: u32,
         /// Where a tag union's chosen variants start in `DeclaredWalk.frame_tags`.
         tags_start: u32,
-        /// A named type's copy.
+        /// A named type's copy; null for a named type a join lifted a bare
+        /// declared type into, whose one child is its backing.
         copy: ?Type.TypeId = null,
     };
 
+    /// The backing through which a join related the program's `named` to a
+    /// declared type that is not named, by the rule of the Lambda Solved
+    /// relation that lifted it (`Solver.liftedPairBacking`). Null when the
+    /// declared type is named itself, or no lift relates the two.
+    fn liftedBacking(named: Type.NamedContent, declared: MonoType.Content) ?Type.TypeId {
+        const backing = named.backing.get() orelse return null;
+        return switch (declared) {
+            .named, .hole => null,
+            .record, .tag_union, .zst => switch (backing.use) {
+                .inspectable => backing.ty,
+                .runtime_layout_only => switch (backing.authority) {
+                    .checked_public => backing.ty,
+                    .generated_private => null,
+                },
+            },
+            .primitive, .tuple, .list, .box, .func, .erased => switch (backing.use) {
+                .inspectable => backing.ty,
+                .runtime_layout_only => null,
+            },
+        };
+    }
+
     /// Whether a pair reaches a tag union whose program row lists a tag its
-    /// declaration does not, or a label twice.
+    /// declaration does not, or a label twice, or a named type its
+    /// declaration holds bare.
     fn widenedBeyondDeclared(self: *Lowerer, walk: *DeclaredWalk, start: DeclaredTypePair) Common.LowerError!bool {
         if (walk.widened.get(start)) |known| return known;
         const allocator = self.allocator;
@@ -4766,8 +4797,8 @@ const Lowerer = struct {
         return false;
     }
 
-    /// Whether `pair`'s own row is widened beyond its declaration; appends
-    /// the pairs beneath it to `children` otherwise.
+    /// Whether `pair`'s own row is widened beyond its declaration, or its
+    /// own type lifted; appends the pairs beneath it to `children` otherwise.
     fn widenedHere(self: *Lowerer, pair: DeclaredTypePair, children: *std.ArrayList(DeclaredTypePair)) Common.LowerError!bool {
         const allocator = self.allocator;
         const declared_types = self.solved.lifted.types.view();
@@ -4815,7 +4846,7 @@ const Lowerer = struct {
                 return false;
             },
             .named => |named| {
-                if (declared != .named) return false;
+                if (declared != .named) return liftedBacking(named, declared) != null;
                 const declared_args = declared_types.span(declared.named.args);
                 if (declared_args.len != named.args.len) return false;
                 for (declared_args, 0..) |declared_arg, index| {
@@ -4830,8 +4861,8 @@ const Lowerer = struct {
         }
     }
 
-    /// `pair.program` with every widened row brought back to its
-    /// declaration.
+    /// `pair.program` with every widened row and lifted type brought back to
+    /// its declaration.
     fn narrowToDeclared(self: *Lowerer, walk: *DeclaredWalk, root: DeclaredTypePair) Common.LowerError!Type.TypeId {
         if (try self.enterNarrow(walk, root)) |done| return done;
         while (walk.frames.items.len != 0) {
@@ -4924,7 +4955,9 @@ const Lowerer = struct {
                 };
                 try walk.frame_pairs.append(allocator, .{ .program = elem, .declared = declared_elem });
             },
-            .named => |named| {
+            .named => |named| if (liftedBacking(named, declared)) |backing| {
+                try walk.frame_pairs.append(allocator, .{ .program = backing, .declared = pair.declared });
+            } else {
                 const declared_named = switch (declared) {
                     .named => |declared_named| declared_named,
                     .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("a compile-time root's named type was declared as another kind of type"),
@@ -4995,7 +5028,8 @@ const Lowerer = struct {
             .list => return if (changed) try self.types.add(.{ .list = results[0] }) else frame.pair.program,
             .box => return if (changed) try self.types.add(.{ .box = results[0] }) else frame.pair.program,
             .named => |named| {
-                const copy = frame.copy orelse Common.invariant("a narrowed named type had no copy");
+                // A lifted type is stored as its backing at the declared type.
+                const copy = frame.copy orelse return results[0];
                 var narrowed = named;
                 narrowed.args = try self.types.addSpan(results[0..named.args.len]);
                 if (narrowed.backing.get()) |backing| {
@@ -5188,11 +5222,16 @@ const Lowerer = struct {
                 try Single.add(walk, allocator, .{ .program = elem, .declared = declared.box });
             },
             .named => |named| {
-                if (declared != .named or !std.meta.eql(named.def, declared.named.def)) return false;
-                const declared_args = declared_types.span(declared.named.args);
-                if (declared_args.len != named.args.len) return false;
-                for (declared_args, 0..) |declared_arg, index| {
-                    try Single.add(walk, allocator, .{ .program = self.types.typeAt(named.args, index), .declared = declared_arg });
+                if (declared != .named) {
+                    const backing = liftedBacking(named, declared) orelse return false;
+                    try Single.add(walk, allocator, .{ .program = backing, .declared = pair.declared });
+                } else {
+                    if (!std.meta.eql(named.def, declared.named.def)) return false;
+                    const declared_args = declared_types.span(declared.named.args);
+                    if (declared_args.len != named.args.len) return false;
+                    for (declared_args, 0..) |declared_arg, index| {
+                        try Single.add(walk, allocator, .{ .program = self.types.typeAt(named.args, index), .declared = declared_arg });
+                    }
                 }
             },
             .callable, .erased_fn => return declared == .func or declared == .erased,
@@ -5873,6 +5912,9 @@ const Lowerer = struct {
         /// Owned until returned.
         slots: []LirProgram.CaptureSlot = &.{},
         index: usize = 0,
+        /// The current slot's stored type, once its own plan is built and the
+        /// stored type's is next.
+        storing: ?Type.TypeId = null,
     };
 
     fn stepCaptureSlots(self: *Lowerer, task: *CaptureSlotsTask, input: ?ConstResult) Common.LowerError!ConstStep {
@@ -5885,7 +5927,20 @@ const Lowerer = struct {
         const captures = self.captureSpan(self.fn_specs.items[@backingInt(task.fn_id)].captures);
         if (captures.len != fields.len) Common.invariant("a function's capture record differed from its captures");
         if (input) |result| {
-            task.slots[task.index].plan = result.get(.plan);
+            const slot = &task.slots[task.index];
+            if (task.storing) |stored_ty| {
+                slot.stored = .{ .ret_layout = try self.layoutOfType(stored_ty), .plan = result.get(.plan) };
+                task.storing = null;
+            } else {
+                slot.plan = result.get(.plan);
+                const field_ty = GuardedList.at(fields, task.index).ty;
+                const declared_ty = self.solved.lifted.getLocal(captures[task.index].local).ty;
+                const stored_ty = try self.declaredRootType(field_ty, declared_ty);
+                if (stored_ty != field_ty) {
+                    task.storing = stored_ty;
+                    return .{ .call = .{ .plan = .{ .ty = stored_ty, .declared = declared_ty } } };
+                }
+            }
             task.index += 1;
         } else {
             task.slots = try self.allocator.alloc(LirProgram.CaptureSlot, fields.len);
@@ -15633,6 +15688,62 @@ const Lowerer = struct {
         return self.knownLayoutForType(ty) orelse commit.value_layouts[@backingInt(node)];
     }
 
+    /// Whether a value of type `root` stores a function's captures inside
+    /// itself, reached without following a box, a list or an erased callable.
+    fn storesCaptures(self: *Lowerer, root: Type.TypeId) Common.LowerError!bool {
+        var pending: std.ArrayList(Type.TypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        var visited: collections.DenseMap(Type.TypeId, void) = .init(self.allocator);
+        defer visited.deinit();
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |ty| {
+            if (self.types_storing_captures.get(ty)) |known| {
+                if (!known) continue;
+                try self.types_storing_captures.put(root, true);
+                return true;
+            }
+            const content = self.types.get(ty);
+            switch (content) {
+                .primitive, .list, .box, .erased_fn, .erased_capture_ptr, .zst, .hole => continue,
+                .named, .record, .capture_record, .tuple, .tag_union, .callable => {},
+            }
+            if ((try visited.getOrPut(ty)).found_existing) continue;
+            switch (content) {
+                .primitive, .list, .box, .erased_fn, .erased_capture_ptr, .zst, .hole => unreachable, // skipped above
+                .named => |named| {
+                    if (named.builtin_owner.get()) |owner| if (builtinOwnerLayout(owner) != null) continue;
+                    const backing = named.backing.get() orelse Common.invariant("named type without runtime backing reached layout selection");
+                    try pending.append(self.allocator, backing.ty);
+                },
+                .record => |fields| {
+                    const span = self.types.fieldSpan(fields);
+                    for (0..span.len) |index| try pending.append(self.allocator, GuardedList.at(span, index).ty);
+                },
+                .capture_record => |fields| {
+                    const span = self.types.captureFieldSpan(fields);
+                    for (0..span.len) |index| try pending.append(self.allocator, GuardedList.at(span, index).storage_ty);
+                },
+                .tuple => |items| try self.appendTypeSpan(&pending, items),
+                .tag_union => |tags| {
+                    const span = self.types.tagSpan(tags);
+                    for (0..span.len) |index| try self.appendTypeSpan(&pending, GuardedList.at(span, index).payloads);
+                },
+                .callable => |variants| {
+                    const span = self.types.fnVariantSpan(variants);
+                    for (0..span.len) |index| {
+                        if (GuardedList.at(span, index).capture_ty.get() == null) continue;
+                        try self.types_storing_captures.put(root, true);
+                        return true;
+                    }
+                },
+            }
+        }
+        // Nothing `root` reaches stores captures, so no type visited does.
+        var visited_types = visited.keyIterator();
+        while (visited_types.next()) |ty| try self.types_storing_captures.put(ty.*, false);
+        return false;
+    }
+
     const LayoutGraphBuilder = struct {
         lowerer: *Lowerer,
         graph: *layout.Graph,
@@ -15873,6 +15984,9 @@ const Lowerer = struct {
                     const field_span = types.captureFieldSpan(fields);
                     const frame = try self.fieldsFrame(field_span.len);
                     for (frame.kind.fields.tys, 0..) |*field_ty, index| field_ty.* = GuardedList.at(field_span, index).storage_ty;
+                    for (frame.kind.fields.items, frame.kind.fields.tys) |*item, field_ty| {
+                        item.captures_function = try self.lowerer.storesCaptures(field_ty);
+                    }
                     return .{ .push = frame };
                 },
                 .tuple => |items| {
