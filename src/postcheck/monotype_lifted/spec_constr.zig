@@ -947,6 +947,8 @@ const FnPlan = struct {
     /// Whether every call the source body makes to its own function can jump
     /// back to the body's start instead (`canRepeatInPlace`).
     repeats_in_place: bool,
+    /// Whether the source body holds a `return`.
+    returns_early: bool,
     source: FnSource,
     specs: std.ArrayList(Spec),
 
@@ -1834,6 +1836,7 @@ const Pass = struct {
                     .roc => |body| try canRepeatInPlace(allocator, program, @fromBackingInt(@as(u32, @intCast(index))), body),
                     .hosted => false,
                 },
+                .returns_early = fn_.shapes.contains_return,
                 .source = .{
                     .body = fn_.body,
                     .size = try fnBodySizeWithin(allocator, program, fn_.body, spec_constr_body_expr_threshold),
@@ -13420,19 +13423,32 @@ const Cloner = struct {
         if (self.callCapturesAreForeign(call.captures)) return .required;
         return switch (try self.crossingProductivity(expr_id, callee, call)) {
             .none => .residual,
-            .inline_required => .productive,
-            // Outside a loop or callable worker, an argument-only crossing
+            .lifetime_required => .productive,
+            // Inlining a body that returns early gives each `return` a join
+            // and an arm of the caller's continuation. In a loop that lets
+            // the loop's state stay split; anywhere else it saves building
+            // and testing one tag, which does not pay for the code.
+            .inline_required => if (self.clonesRepeatedCode() or !self.returnsEarly(callee)) .productive else .residual,
+            // Where the call does not repeat, an argument-only crossing
             // consumed inside the callee is specialized by an out-of-line
             // call-pattern worker (`stepCallProc`) without merging the
             // callee's body and loops into the caller.
-            .argument_specializable => if (self.loop_stack.items.len != 0 or
-                self.isRepeating() or
-                self.worker_source_fn != null or
-                !self.canSpecializeCallPattern(callee, call))
-                .productive
-            else
-                .residual,
+            .argument_specializable => if (self.clonesRepeatedCode() or !self.canSpecializeCallPattern(callee, call)) .productive else .residual,
         };
+    }
+
+    /// Whether the code being cloned is in a loop, in a body that self calls
+    /// repeat, or in a callable worker, which a loop such as an iterator's
+    /// consumer calls on each pass.
+    fn clonesRepeatedCode(self: *const Cloner) bool {
+        return self.loop_stack.items.len != 0 or self.isRepeating() or self.worker_source_fn != null;
+    }
+
+    /// Whether the body `Pass.sourceBody` gives for `callee` holds a `return`.
+    fn returnsEarly(self: *const Cloner, callee: Ast.FnId) bool {
+        const raw = @backingInt(callee);
+        if (raw < self.pass.plans.len) return self.pass.plans[raw].returns_early;
+        return self.pass.program.getFn(callee).shapes.contains_return;
     }
 
     fn canSpecializeCallPattern(self: *const Cloner, callee: Ast.FnId, call: Mono.CallProc) bool {
@@ -13455,7 +13471,10 @@ const Cloner = struct {
 
     const CrossingProductivity = enum {
         none,
+        /// A known value meets its consumer only once the call inlines.
         inline_required,
+        /// A call would keep alive an operand that inlining drops.
+        lifetime_required,
         argument_specializable,
     };
 
@@ -13536,13 +13555,13 @@ const Cloner = struct {
         const params = program.typedLocalSpan(callee_fn.args);
         for (crosses, 0..) |arg_crosses, index| {
             const slot: InlineCrossing.Slot = .{ .kind = .arg, .index = @intCast(index) };
-            if (try self.callExtendsLifetime(callee, slot, GuardedList.at(args, index), GuardedList.at(params, index).ty, arg_crosses)) return .inline_required;
+            if (try self.callExtendsLifetime(callee, slot, GuardedList.at(args, index), GuardedList.at(params, index).ty, arg_crosses)) return .lifetime_required;
         }
         const capture_params = program.typedLocalSpan(callee_fn.captures);
         for (0..operands.len) |index| {
             const operand = GuardedList.at(operands, index);
             const slot = InlineCrossing.captureSlot(program, callee, operand.id);
-            if (try self.callExtendsLifetime(callee, .{ .kind = .capture, .index = slot }, operand.value, GuardedList.at(capture_params, slot).ty, false)) return .inline_required;
+            if (try self.callExtendsLifetime(callee, .{ .kind = .capture, .index = slot }, operand.value, GuardedList.at(capture_params, slot).ty, false)) return .lifetime_required;
         }
         return .argument_specializable;
     }
@@ -22293,6 +22312,17 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
     callee_fn.ret = tag_ret_ty;
     program.setFn(callee, callee_fn);
     try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+
+    // A callee that returns early inlines only where the call repeats.
+    pass.plans[@backingInt(callee)].returns_early = true;
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.residual, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    try cloner.loop_stack.append(allocator, .{ .values = &.{}, .any_demoted = false });
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    _ = cloner.loop_stack.pop();
+    cloner.worker_source_fn = caller;
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    cloner.worker_source_fn = null;
+    pass.plans[@backingInt(callee)].returns_early = false;
     callee_fn.ret = ty;
     program.setFn(callee, callee_fn);
 

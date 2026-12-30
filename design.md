@@ -14391,6 +14391,16 @@ and meets a consumer that gains from it on the other side:
   callee already builds it where the caller receives it, and a result the
   caller returns is read by whatever reads the caller's result.
 
+A callee whose source body holds a `return` (`FnPlan.returns_early`) qualifies
+by a crossing only where the call repeats: in a loop, in a body that self calls
+repeat in place, or in a callable worker, which is what an iterator's step
+becomes. Inlining gives each of its `return`s a join and an arm of the caller's
+continuation. Where the call repeats, that keeps the state it advances split
+into loop variables. Anywhere else it saves building and testing one tag, and
+every `?` on a call of a function that itself uses `?` would copy that
+function's body. A call that would keep an operand alive past the paths that
+read it inlines either way.
+
 A known record or tuple entering a loop is not such a use by itself. Join
 scalarization (`scalarize_joins.zig`) splits a record- or tuple-typed join
 parameter of up to 64 fields that is only read field by field into one
