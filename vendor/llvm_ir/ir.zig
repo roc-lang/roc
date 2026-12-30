@@ -116,7 +116,7 @@ pub const FixedMetadataKind = enum(u6) {
     //memprof = 34,
     //callsite = 35,
     //kcfi_type = 36,
-    //pcsections = 37,
+    pcsections = 37,
     //DIAssignID = 38,
     //@"coro.outside.frame" = 39,
 };
@@ -1493,7 +1493,7 @@ pub const ModuleBlock = struct {
             pub const AttachmentGlobalSingle = struct {
                 pub const ops = [_]AbbrevOp{
                     .{ .literal = @backingInt(ModuleBlock.MetadataBlock.Code.ATTACHMENT) },
-                    .{ .fixed = 1 },
+                    .{ .fixed = 6 },
                     MetadataAbbrev,
                 };
                 kind: FixedMetadataKind,

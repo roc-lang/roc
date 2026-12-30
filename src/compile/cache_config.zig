@@ -473,7 +473,16 @@ pub const Constants = struct {
     /// imported type, and records where that type's import is written.
     /// 227: a read of a `var` from inside another function is a runtime error
     /// with its own diagnostic, so no closure captures a `var`.
-    pub const CACHE_VERSION = 227;
+    /// 228: each module records the component comparisons of its derived
+    /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
+    /// 229: a rejected reference to a local value from a function inside its own
+    /// definition has a diagnostic of its own.
+    /// 230: each codec requirement a binding scheme captured records whether
+    /// it is validation-only.
+    /// 231: CommonIdents carries the builtin Hasher's qualified ident.
+    /// 232: a module can record what each derived method it publishes needs
+    /// from its type's parameters.
+    pub const CACHE_VERSION = 232;
 };
 
 /// Configuration for the Roc cache system.
