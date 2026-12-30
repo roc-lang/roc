@@ -8175,7 +8175,9 @@ neither a variable nor such a tail. The tail itself instantiates to a variable t
 empty tag union by default, not to a finished empty tag union: a captured
 interface relation keeps an undecided type's cells apart, but copies a
 finished type as one shared cell, which two requirements could then lift into
-two nominal types. The tail is no identity variable of a
+two nominal types. A body can be lowered while a tail in it is still open, so
+Monotype types the match of a derived `map` with graph nodes, as it does a
+checked match (`lowerStructuralMapAtNode`). The tail is no identity variable of a
 scheme, so a worker takes no descriptor for it under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value
@@ -8395,6 +8397,26 @@ the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
 
+The same is true inside a recursive local function, which is a binding group of
+one. In
+
+```roc
+label = |n| {
+	is_big = |m| m > 1.U64 and label(m - 1) == "small"
+	if is_big(n) "big" else "small"
+}
+```
+
+declared in a function body, `is_big : U64 -> Bool` compares texts of the type
+each use of `label` chooses, and only `label`'s scheme states what that type
+must have. So a local function that refers to a function around it whose type
+was still being inferred is never promoted when that function's scheme has a
+requirement its own type does not carry, whether the requirement is attached to
+a type variable or is a relation the scheme states apart from its type, such as
+a structural codec's (`Check.markCandidatesNeedingEnclosingRequirements`). This
+is decided once every type is settled and every scheme is published, for a
+reference written as a name and for one a dispatch selects.
+
 A holder whose requirement is validation-only (Parked Codec Relations Validate
 A Private Instance) reads no evidence for it, so what its users take from it is
 validation-only too. A user can also reach the requirement through a member
@@ -8487,6 +8509,20 @@ is that of `show`'s own `{ v : a }`. The boundary records such references
 (`Check.scheme_supplied_references`), and an expression that evaluates one is
 never a compile-time root or a condition known at compile time
 (`finalizeContextualDispatches`).
+
+A function that refers only to itself needs no propagation, but its references
+take its own requirements the same way. In
+
+```roc
+show = |n| if n == 0.U64 7 else if Str.inspect(show(0)) == "7.0" 1 else 2
+```
+
+`show(0)` has the type each use of `show` chooses, so whether the condition
+holds is decided at each use. Every reference that shares the type of a
+function whose scheme has a requirement is therefore one that takes a
+requirement from the scheme around it, in a top-level function
+(`shareInFlightRequirements`) and in a local one
+(`Check.recursive_local_lookups`).
 
 Every definition of the group takes the requirements in the order the boundary
 collected them, so evidence parameters do not depend on which reference was
@@ -12263,14 +12299,45 @@ evidence, and no later stage selects its method again.
   payloads, through any nesting of such types. An application of a nominal with
   a derived marker (`is_eq : _`) whose backing dispatches its components
   (`derivedBackingDispatches`) is itself a relation, which holds the components
-  of its backing at the application's arguments. One comparison derives each
-  application once, and a repeat links to the relation the application already
-  has, so a recursive type's derivation is a cyclic graph as finite as the
-  type's applications.
-  A component whose type is a nominal without arguments is recorded only when
-  checking recorded an instantiation of its method, which it does for every
-  method of the module being checked and for an imported one whose scheme has
-  requirements. The type of such a component can leave its method's evidence
+  of its backing at the application's arguments. A backing dispatches when it,
+  or a derived-marker nominal's backing inside it, holds a nominal with a method
+  of its own other than `Str`, `Bool`, or a builtin number type, whose methods
+  have the derived type, no `where` clause, and no reference to the module being
+  checked. `{ handlers : List(U64 -> U64) }` is therefore no more comparable
+  inside a nominal than on its own. The components of any other application are
+  its arguments and structure.
+- **Repeats.** One comparison, named by the root of its derivation lineage
+  (`Check.dispatchDerivationRoot`), derives each application once. A later
+  occurrence with structurally identical arguments, such as a recursive type
+  reached again through the `where` clause of `List`'s method, links to the
+  relation the application already has, which is evaluated by the same root and
+  fails at the same site. A recursive type's derivation is thus a cyclic graph
+  as finite as the type's applications, and a comparison of a group of mutually
+  recursive types derives as many relations as the group has components, not one
+  for each path through it. Declarations whose applications grow without end are
+  invalid (`validateNominalDeclArgumentGrowth`).
+- **Settled applications.** A later comparison skips an application whose
+  arguments are all nominal types without arguments of their own once an earlier
+  root has derived it and every relation of that root has settled without
+  rejection, selecting only derived methods, builtin methods, and imported
+  methods without requirements, none performing effects
+  (`Check.shareSettledApplications`). Such an application's components are the
+  same relations at every site, so they succeed at each, and its type determines
+  their evidence, so sealing would drop every call the skipped relations would
+  have published. Any other application is derived by each root, because a
+  failure, an effect, a reference to a method of this module, and evidence a
+  type does not determine belong to the site of the comparison.
+- **Failures.** A component's failure is reported at its root's expression, a
+  component method of the wrong type included. One root reports a type that
+  lacks `is_eq` or `to_hash` once, however many of its components reach that
+  type; each call a component's own method makes to any other method the type
+  lacks is a mistake of its own. The rules above are pinned by
+  `src/check/test/derived_component_methods_test.zig` and
+  `src/check/test/derived_comparison_test.zig`.
+- **Recorded components.** A component whose type is a nominal without
+  arguments is recorded only when checking recorded an instantiation of its
+  method, which it does for every method of the module being checked and for an
+  imported one whose scheme has requirements. The type of such a component can leave its method's evidence
   open: a method in a recursive group shares the group's requirements, and one
   that is a local function or another name for a generic function has the
   evidence of its declaration.
@@ -18971,7 +19038,8 @@ yet, because whatever inference learns about one applies to the other. It closes
 when the target's evidence parameters are all determined by its callable. A parameter is determined when its receiver has a
 path over the callable, or over the callable of a requirement whose receiver is
 itself determined: at the concrete repeated state, selecting that requirement's
-target is deterministic and fixes its callable, and with it the receiver. So a
+target is deterministic, and the target's signature together with its own
+requirements fixes the callable, and with it the receiver. So a
 method that recurses by dispatching on another method's result
 (`x.pred().is_odd()`) closes, because `pred`'s selected target fixes the
 receiver of `is_odd`. The edge reuses the ancestor's selected method instance; it
@@ -18982,7 +19050,8 @@ the edge instantiates no alias scheme, naming the node whose evidence it
 repeats (Recursive Dispatch Evidence). Monotype derives the target's evidence
 from the concrete callable, relating each selected requirement target to its
 constraint callable to a fixpoint, which binds the receivers reached through
-those callables. The ancestor's other requirements must still check successfully. A
+those callables (Compiler-generated edges, under Static Dispatch In Monotype).
+The ancestor's other requirements must still check successfully. A
 state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
 on the deferred queue: once they resolve, it is a new state or a concrete
@@ -18997,7 +19066,10 @@ callable, remains a recursive-dispatch error: `settleDispatchRepeats` rejects
 each repeat still waiting and each closed state with a variable neither concrete
 nor quantified. A quantified variable needs no more inference, since each
 instantiation supplies it, so a method that never returns closes with its result
-quantified, as a plain `loop = |x| loop(x)` does. Target selection is also rejected when it re-enters an
+quantified, as a plain `loop = |x| loop(x)` does. Inspection's use of an override
+(Inspect Overrides) is a function `T -> Str` called at every instantiation of
+its owner, so every variable a requirement of that use exposes counts as
+quantified, as it would in the body of a function making the same call. Target selection is also rejected when it re-enters an
 ancestor edge's exact binding with a settled receiver that strictly structurally
 contains that ancestor's settled receiver. Every child constraint minted by
 selecting a target records its parent edge, so the parent graph is
@@ -19237,7 +19309,13 @@ constraints that happen to become concrete during the same unification do not
 acquire that lineage. A component relation of a structural comparison or hash
 selects its target under the nearest selected edge the comparison descends
 from, so a nominal method whose requirement reaches the same nominal again
-through a structural component stays on one chain. Before selecting a target for a derived child, the
+through a structural component stays on one chain.
+
+The component relations of a derived `is_eq` or `to_hash`, which are the
+comparisons its lowered body makes, are described in Derived Comparison
+Evidence.
+
+Before selecting a target for a derived child, the
 checker computes an alpha-normalized digest of the receiver plus callable
 relation and compares it with the child's ancestor chain. Reaching the same
 digest, method name, owner environment, and exact method binding is the same
@@ -28560,13 +28638,47 @@ owner selects its target through the exact registry lookup, and that target's
 callable is related to the constraint's callable type (recorded on every
 evidence parameter) instantiated over the substitution, which binds the
 quantified variables only that callable reaches—the receivers of later
-requirements. A receiver still open after the fixpoint forwards to the
-enclosing frame's requirement on the cell it shares with an enclosing quantified
-variable, derives on a detached literal-default cell, or resolves structurally
-or vacuously for an ownerless shape. Because target relations and literal
-defaults are deterministic, the substitution is a function of the request
-interface; the specialization identity of a checked callable and its request
-type therefore already names the substitution.
+requirements. The selected target's signature need not state all of that
+callable: `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns, so
+its result is fixed by its own requirement. What a target's signature leaves
+open, its own requirements therefore determine the same way
+(`TargetRequirementRelation`). They relate only once every selected signature
+has, and only where a requirement whose receiver is known, or can become
+known, names a variable of a position still open (`requirementsMayDetermine`):
+signatures decide most substitutions, and those consult no requirement. Where
+every such receiver is itself an open argument or result, as for
+`last = |_, x| x.stop()` called with what another method returns, the target
+waits, and relates once another relation has determined the receiver
+(`OpenTargetRelations`). That relation is over instances, each a target
+and the callable a requirement reached it at, solved once however many
+requirements reach it; an instance that determines more relates its readers
+again, and a recursion among methods is an instance that reads itself. A
+requirement that a generated equality or hash answers relates to that method's
+type: equality compares two operands of one type to a `Bool`, and a hash
+returns the hasher it is given (`relateGeneratedMethod`). The work is bounded
+by the instances, not by the paths between them, and it ends as soon as the
+requested callable is determined. An argument or result that is a variable of
+the scheme and the receiver of none of its requirements enters the relation as
+an unconstrained variable, whatever type the caller has there, so calls that
+differ only in such types share one relation, and what it determines unifies
+with the caller's type afterwards. That loses nothing unless a requirement's
+receiver is still open and reached from that variable, since only a receiver
+selects a method: a relation that comes to rest waiting for such a receiver is
+discarded before any literal takes its default, and the scheme's relations take
+the caller's type there from then on (`RequirementVariables.opaque_positions`).
+When nothing determines more, a literal that
+an instance's callable does not name takes checking's default, after those of
+the instances it reads (`instance_order.zig`); so does a literal of the
+requested scheme that neither its callable nor an enclosing scheme names
+(`defaultOwnLiteral`). A target whose callable is still open after
+its relation relates again once another requirement's target has determined
+more of the substitution. A receiver still open after the fixpoint forwards to
+the enclosing frame's requirement on the cell it shares with an enclosing
+quantified variable, derives on a detached literal-default cell, or resolves
+structurally or vacuously for an ownerless shape. Because target relations and
+literal defaults are deterministic, the substitution is a function of the
+request interface; the specialization identity of a checked callable and its
+request type therefore already names the substitution.
 
 Each checked evidence param also carries the label-addressed PATH from its
 scheme's callable to the dispatcher's first occurrence (argument positions,

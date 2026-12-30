@@ -481,6 +481,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14363_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14172_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13425_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14366_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14374_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13775_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14888_test.zig"));
@@ -502,6 +503,8 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14169_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14168_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14335_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14882_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14897_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14898_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14858_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14424_test.zig"));
@@ -509,6 +512,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14937_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14880_test.zig"));
     std.testing.refAllDecls(@import("test/issue_15056_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14340_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14394_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14398_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14338_test.zig"));

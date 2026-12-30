@@ -356,3 +356,23 @@ test "a use of a recursive definition validates a relation only another member h
     defer env.deinit();
     try env.assertOneTypeError("Type Mismatch");
 }
+
+test "a local function that calls the recursive one around it needs no context for a relation uses only validate" {
+    var env = try TestEnv.init("Test", prelude ++
+        \\host = |seed| {
+        \\    spin = |n, states| {
+        \\        _local = |_| match states {
+        \\            [state, ..] => Ok(U64.parser_for(Format.Default)(state))
+        \\            [] => Err(NoState)
+        \\        }
+        \\        again = |m| spin(m - 1, []) + 1
+        \\        if n == 0 0.U64 else again(n)
+        \\    }
+        \\    spin(3.U64, [seed])
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+    // `spin` and `again`. `_local` captures `states`.
+    try std.testing.expectEqual(@as(usize, 2), env.checker.promotedLocalProcedures().len);
+}
