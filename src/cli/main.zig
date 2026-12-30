@@ -21233,6 +21233,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .prune_proc_params => "Prune Proc Params",
         .scoped_gvn => "Scoped GVN",
         .forward_aliases => "Forward Aliases",
+        .own_exits => "Own Exits",
         .sink_pure => "Sink Pure",
         .unread_stores => "Unread Stores",
         .frame_callables => "Frame Callables",
@@ -21307,7 +21308,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .inline_builders, .return_slot, .str_append, .stable_signatures, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .prune_proc_params, .scoped_gvn, .forward_aliases, .sink_pure, .unread_stores => {
+            .erased_owner, .inline_builders, .return_slot, .str_append, .stable_signatures, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .prune_proc_params, .scoped_gvn, .forward_aliases, .own_exits, .sink_pure, .unread_stores => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },

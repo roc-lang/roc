@@ -2153,6 +2153,11 @@ const Certifier = struct {
     /// Result discriminants independently reached while certifying the
     /// current outcome-specialized proc.
     seen_outcomes: std.AutoHashMap(u32, void),
+    /// Whether some switch on a call's result has an arm for a variant the
+    /// callee never returns. The solve reads such an arm too, so it can publish
+    /// an outcome no call of the procedure yields, whose row is then about
+    /// nothing.
+    has_vacant_arm: bool = false,
     /// Lexical join regions of the current proc. Slot 0 is the proc body and
     /// every join body is one slot, with its parent slot and its preorder
     /// interval in the region tree: a region contains another exactly when
@@ -6350,6 +6355,7 @@ const Certifier = struct {
         self.memo.clearRetainingCapacity();
         self.join_bodies.clearRetainingCapacity();
         self.seen_outcomes.clearRetainingCapacity();
+        self.has_vacant_arm = false;
         self.clearReadsBeforeRebindCache();
         try self.collectProcLocals(proc, body);
         var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
@@ -6453,7 +6459,7 @@ const Certifier = struct {
             }
         }
         for (published_outcomes) |outcome| {
-            if (!self.seen_outcomes.contains(outcome.discriminant)) {
+            if (!self.has_vacant_arm and !self.seen_outcomes.contains(outcome.discriminant)) {
                 return self.fail("published outcome discriminant {d} was not reached by emitted control flow", .{outcome.discriminant});
             }
         }
@@ -7210,7 +7216,9 @@ const Certifier = struct {
                             known_is_listed = true;
                         }
                         if (refined) |decided| {
-                            if (!decided.reaches(arc_sig.outcomeMaskForValue(refined_outcomes, branch.value))) continue;
+                            const mask = arc_sig.outcomeMaskForValue(refined_outcomes, branch.value);
+                            if (mask == null) self.has_vacant_arm = true;
+                            if (!decided.reaches(mask)) continue;
                         }
                         var branch_state = try state.clone();
                         errdefer branch_state.deinit();
@@ -7224,8 +7232,11 @@ const Certifier = struct {
                         }
                         try self.appendBranch(work, segment, branch.body, branch_state);
                     }
-                    const default_is_open = !known_is_listed and
-                        (if (refined) |decided| decided.reaches(arc_sig.defaultOutcomeMask(refined_outcomes, branches)) else true);
+                    const default_is_open = !known_is_listed and (if (refined) |decided| reached: {
+                        const mask = arc_sig.defaultOutcomeMask(refined_outcomes, branches);
+                        if (mask == null) self.has_vacant_arm = true;
+                        break :reached decided.reaches(mask);
+                    } else true);
                     if (default_is_open) {
                         var default_state = try state.clone();
                         errdefer default_state.deinit();

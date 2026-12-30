@@ -27841,12 +27841,13 @@ test "ARC outcome refinement is found past every statement that leaves the resul
 
 test "ARC outcome refinement is found where every path from the call meets, and nowhere else" {
     // What the two arms of a switch between the call and its result do.
-    const Shape = enum { meet, crash, name_result, leave, decide_twice };
+    const Shape = enum { meet, crash, name_result, read_payload, leave, decide_twice };
     for (std.enums.values(Shape)) |shape| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const result = try f.local(try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_i64 }));
         const name = try f.local(f.store.getLocal(result).layout_idx);
+        const payload = try f.local(f.list_i64);
         const discriminant = try f.local(.u32);
         const cond = try f.local(.i64);
         const chosen = try f.local(.i64);
@@ -27861,6 +27862,7 @@ test "ARC outcome refinement is found where every path from the call meets, and 
             .meet => jump,
             .crash => try f.crash("stop"),
             .name_result => try f.assignRefLocal(name, result, jump),
+            .read_payload => try f.store.addCFStmt(.{ .assign_ref = .{ .target = payload, .op = LIR.RefOp.tagPayloadStruct(result, 1, 1), .next = jump } }, .test_fixture),
             .leave => try f.store.addCFStmt(.{ .jump = .{ .target = outer } }, .test_fixture),
             .decide_twice => try f.assignDiscriminant(discriminant, result, try f.switchStmt(discriminant, ret, ret, null)),
         };
@@ -27873,7 +27875,10 @@ test "ARC outcome refinement is found where every path from the call meets, and 
         var between = std.ArrayList(LIR.CFStmtId).empty;
         defer between.deinit(testing.allocator);
         const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, &between);
-        try testing.expectEqual(if (shape == .meet or shape == .crash) @as(?LIR.CFStmtId, refine) else null, found);
+        try testing.expectEqual(switch (shape) {
+            .meet, .crash, .name_result => @as(?LIR.CFStmtId, refine),
+            .read_payload, .leave, .decide_twice => null,
+        }, found);
         if (found == null) continue;
         // Everything up to the read of the discriminant, once each.
         for ([_]LIR.CFStmtId{ next, first, second, jump }) |stmt| {

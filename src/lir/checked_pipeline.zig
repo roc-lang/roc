@@ -32,6 +32,7 @@ pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
 const ForwardAliases = @import("forward_aliases.zig");
+const OwnExits = @import("own_exits.zig");
 const SinkPure = @import("sink_pure.zig");
 const UnreadStores = @import("unread_stores.zig");
 const ReachableProcs = @import("reachable_procs.zig");
@@ -967,6 +968,8 @@ pub const PassStep = enum {
     scoped_gvn,
     /// Reading each refcounted value through one name.
     forward_aliases,
+    /// Giving each failing path that passed on a value it built its own exit.
+    own_exits,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
     unread_stores,
@@ -2450,6 +2453,12 @@ fn finishLoweredOutput(
     try ForwardAliases.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
     forward_aliases_scope.end();
     PassDump.program(&lowered.lir_result, "after_forward_aliases");
+    // Every mode: what a failing path hands back can lie in a value it built,
+    // and each value needs a return of its own (design.md "Own Exits").
+    var own_exits_scope = PassStepScope.begin(target.timing, .own_exits);
+    try OwnExits.run(allocator, &lowered.lir_result.store);
+    own_exits_scope.end();
+    PassDump.program(&lowered.lir_result, "after_own_exits");
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
         _ = try SinkPure.run(allocator, &lowered.lir_result.store, compact_guarded);
