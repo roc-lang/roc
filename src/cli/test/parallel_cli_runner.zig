@@ -20084,20 +20084,10 @@ fn splitAppSource(allocator: Allocator, arg_count: usize) CliRunnerError!struct 
     }
     try source.appendSlice(allocator, "\tOk({})\n}\n");
     for (0..split_app_function_count) |index| {
-        try source.print(allocator,
-            \\
-            \\f{[index]d} : U64 -> Str
-            \\f{[index]d} = |n| {{
-            \\	var $out = "f{[index]d}"
-            \\	var $i = 0
-            \\	while $i < n {{
-            \\		$out = $out.concat(" ").concat(($i + {[index]d}).to_str()).concat(",").concat(($i * {[index]d}).to_str())
-            \\		$i = $i + 1
-            \\	}}
-            \\	$out
-            \\}}
-            \\
-        , .{ .index = index });
+        try source.print(allocator, "\nf{[index]d} : U64 -> Str\nf{[index]d} = |n| {{\n" ++
+            "\tvar $out = \"f{[index]d}\"\n\tvar $i = 0\n\twhile $i < n {{\n" ++
+            "\t\t$out = $out.concat(\" \").concat(($i + {[index]d}).to_str()).concat(\",\").concat(($i * {[index]d}).to_str())\n" ++
+            "\t\t$i = $i + 1\n\t}}\n\t$out\n}}\n", .{ .index = index });
         try stdout.print(allocator, "f{d}", .{index});
         for (0..arg_count) |i| try stdout.print(allocator, " {d},{d}", .{ i + index, i * index });
         try stdout.append(allocator, '\n');
