@@ -69,6 +69,28 @@ run_method = |r, (loaded, found)| r.run_with(loaded, found)
 
 first_of = |r, a, b| r.first_err(a, b)
 
+# A local function inside a local function, whose result shares the row of the
+# outermost function's argument.
+also = |loaded| {
+	_ = loaded.map_err(|_| Skipped("also"))?
+	_ = loaded?
+	loaded
+}
+
+nested = |loaded, prepared| {
+	_ = prepared?
+	outer = || {
+		_ = loaded.map_err(|_| Failed("outer"))?
+		inner = || {
+			_ = also(loaded)?
+			ctx = loaded?
+			if (ctx == "h") Err(NoHost(ctx)) else Ok({})
+		}
+		inner()
+	}
+	outer()
+}
+
 report! = |label, result| match result {
 	Ok({}) => echo!("${label}: ok\n")
 	Err(err) => echo!("${label}: ${Str.inspect(err)}\n")
@@ -85,6 +107,7 @@ main! = |args| {
 		report!("stored", stored(name))
 		report!("method", run_method(runner, both(name)))
 		report!("same row", first_of(runner, context(name), context(name)))
+		report!("nested", nested(context(name), context(name)))
 	}
 	Ok({})
 }

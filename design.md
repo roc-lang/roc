@@ -7357,18 +7357,23 @@ merge destination's content. Such a node can hold the younger operand's
 variables, so unification lowers each direct child of a node it creates to
 the node's rank (`Unifier.freshParent`); a younger variable nested deeper is
 reached through that child when the child's own generalization visits it at
-its lowered rank. Otherwise a younger variable beneath an older value's row,
-such as the tail of a top-level value's tag row widened by a generalized
-function's use, would be quantified by that function while the value still
-shares it. A node created at generalized rank lowers nothing: it is part of a
-scheme, which a pattern meets directly when it destructures a value alias
-(`{ c, .. } = rec`), and a child at an ordinary rank is a variable the scheme
-shares with every use of it, such as a weak constant's numeral. Generalized
-rank is not an outer rank, so making that child generalized would quantify a
-variable no generalization chose, and the numeral would then never default
-with the constant. Pinned by `src/compile/test/issue_13760_test.zig`. The
-younger-child rule is pinned by `src/check/test/issue_13011_test.zig`, the rank tests
-in `src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
+its lowered rank. A node a unification creates can itself be lowered, or join
+an older class, before that unification ends, while its children stay at the
+rank it was created at. The generalization of the rank it was created at
+therefore visits it (`unify.FreshVar`), whatever its class's rank is by then,
+as it visits every variable created before the unification. Otherwise a
+younger variable beneath an older value's row, such as the tail of a top-level
+value's tag row widened by a generalized function's use, would be quantified
+by that function while the value still shares it. A node created at generalized
+rank lowers nothing: it is part of a scheme, which a pattern meets directly
+when it destructures a value alias (`{ c, .. } = rec`), and a child at an
+ordinary rank is a variable the scheme shares with every use of it, such as a
+weak constant's numeral. Generalized rank is not an outer rank, so making that
+child generalized would quantify a variable no generalization chose, and the
+numeral would then never default with the constant. Pinned by `src/compile/test/issue_13760_test.zig`. The
+younger-child rule is pinned by `src/check/test/issue_13011_test.zig`,
+`src/check/test/issue_15073_test.zig`, the rank tests in
+`src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
 
 ### Type Store Pools
 

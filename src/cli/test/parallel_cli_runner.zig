@@ -2048,18 +2048,22 @@ const issue_15073_shared_error_rows_stdout =
     "stored: ok\n" ++
     "method: ok\n" ++
     "same row: ok\n" ++
+    "nested: ok\n" ++
     "call: NoContext\n" ++
     "stored: ok\n" ++
     "method: NoContext\n" ++
     "same row: NoContext\n" ++
+    "nested: NoContext\n" ++
     "call: BadSpec\n" ++
     "stored: ok\n" ++
     "method: BadSpec\n" ++
     "same row: ok\n" ++
+    "nested: ok\n" ++
     "call: Failed(\"h\")\n" ++
     "stored: Failed(\"h\")\n" ++
     "method: Failed(\"h\")\n" ++
-    "same row: NoContext\n";
+    "same row: NoContext\n" ++
+    "nested: NoHost(\"h\")\n";
 
 const issue_15303_recursive_method_errors_stdout = "Ok(1)\nOk(5)\nErr(Odd)\nErr(Odd)\nErr(Long)\n";
 

@@ -506,6 +506,53 @@ test "unify - a nested younger payload under a created row is reached through it
     }
 }
 
+test "unify - a created row that joins an older class keeps the rank it was created at" {
+    // Relating the two young rows creates a young row, which joins `tail`'s
+    // class. The next pair makes that class old while the created row's
+    // payload and extension stay young, so the young rank's generalization
+    // has to visit the created row (design.md "Def Checking Order").
+    for ([_]RowShape{ .tag_union, .record }) |shape| {
+        for ([_]bool{ false, true }) |swapped| {
+            var env = try TestEnv.init(std.testing.allocator);
+            defer env.deinit();
+            const store = &env.module_env.types;
+            const shared_value = try store.freshFromContentWithRank(.{ .structure = .empty_record }, old_rank);
+            const payload = try flexAt(&env, young_rank);
+            const young_ext = try flexAt(&env, young_rank);
+            const tail = try flexAt(&env, young_rank);
+            const outer = try flexAt(&env, old_rank);
+            const short_content, const long_content = switch (shape) {
+                .tag_union => blk: {
+                    const shared = try env.mkTag("Shared", &.{shared_value});
+                    break :blk .{
+                        (try env.mkTagUnion(&.{shared}, tail)).content,
+                        (try env.mkTagUnion(&.{ shared, try env.mkTag("Young", &.{payload}) }, young_ext)).content,
+                    };
+                },
+                .record => blk: {
+                    const shared = try env.mkRecordField("shared", shared_value);
+                    break :blk .{
+                        (try env.mkRecord(&.{shared}, tail)).content,
+                        (try env.mkRecord(&.{ shared, try env.mkRecordField("young", payload) }, young_ext)).content,
+                    };
+                },
+            };
+            const short = try store.freshFromContentWithRank(short_content, young_rank);
+            const long = try store.freshFromContentWithRank(long_content, young_rank);
+            const a = try store.freshFromContentWithRank(try env.mkTuple(&.{ short, tail }), young_rank);
+            const b = try store.freshFromContentWithRank(try env.mkTuple(&.{ long, outer }), young_rank);
+            try std.testing.expectEqual(.unified, if (swapped) try env.unify(b, a) else try env.unify(a, b));
+            try std.testing.expectEqual(old_rank, rankOf(&env, tail));
+            try std.testing.expectEqual(young_rank, rankOf(&env, payload));
+            var created_young = false;
+            for (env.scratch.fresh_vars.items()) |created| {
+                if (store.sameClass(created.var_, tail) and created.rank == young_rank) created_young = true;
+            }
+            try std.testing.expect(created_young);
+        }
+    }
+}
+
 test "unify - a tag repeated along one row's chain relates its payloads" {
     for ([_]enum { related, conflicting, arity }{ .related, .conflicting, .arity }) |case| {
         var env = try TestEnv.init(std.testing.allocator);
