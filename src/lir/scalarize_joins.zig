@@ -33,14 +33,16 @@
 //! call copies one parameter aside to swap it with another, reading the
 //! parameter again would see the other's value.
 //!
-//! A loop often hands its finished state on whole: to a call after the loop,
-//! or into the value it returns. Where the loop cannot be entered again after
-//! such a use, the fields are finished with too, so the parameter still splits
-//! and the use reads a struct rebuilt from the field parameters, which moves
-//! them. The rebuild happens once, and every iteration saves its own. A
-//! whole-value use inside the loop would rebuild on each iteration instead,
-//! and a join that is no loop has no iterations to save in, so both keep the
-//! parameter whole.
+//! A parameter can also be read whole, by a statement that names it as one
+//! value. Such a read copies every field. When no field is reference counted,
+//! a struct built from the field parameters is that same copy, so the
+//! parameter splits and the read becomes the build. When one is, building
+//! retains it, and only one case splits: a loop that hands its finished state
+//! on, to a call after the loop or into the value it returns. Where the loop
+//! cannot be entered again after the read, the fields are finished with too,
+//! so the build moves them. It happens once, and every iteration saves its
+//! own. A read inside the loop would retain on each iteration instead, and a
+//! join that is no loop has no iterations to save in.
 //!
 //! The pass iterates to a fixpoint so nested wrappers dissolve layer by
 //! layer. Parameters with any other whole-value use or a shared initializer
@@ -3588,4 +3590,122 @@ test "scalarize alias roots share resolved tails and identify cycles explicitly"
         try testing.expectEqual(.complete, def.root_state);
         try testing.expectEqual(null, def.root.get());
     }
+}
+
+const WholeRead = enum { inside_loop, after_loop };
+
+/// `join j [state] { if more { state := struct(state.0, state.1); jump j } else ret }`,
+/// where one of the two arms also reads `state` whole into a list. Returns how
+/// many parameters `j` has after the pass, and how many structs the procedure
+/// builds.
+fn testLoopWithWholeRead(pair: enum { counted, uncounted }, read: WholeRead) (Allocator.Error || error{TestUnexpectedResult})!struct { params: usize, builds: usize } {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const second: layout_mod.Idx = if (pair == .counted) .str else .i64;
+    const state_layout = if (pair == .counted) f.pair else try f.layouts.putStructFields(&.{ .{ .index = 0, .layout = .i64 }, .{ .index = 1, .layout = .i64 } });
+    const list = try f.layouts.insertList(state_layout);
+
+    const more = try store.addLocal(.{ .layout_idx = .bool });
+    const first_in = try store.addLocal(.{ .layout_idx = .i64 });
+    const second_in = try store.addLocal(.{ .layout_idx = second });
+    const initial = try store.addLocal(.{ .layout_idx = state_layout });
+    const state = try store.addLocal(.{ .layout_idx = state_layout });
+    const whole = try store.addLocal(.{ .layout_idx = state_layout });
+    const held = try store.addLocal(.{ .layout_idx = list });
+    const first = try store.addLocal(.{ .layout_idx = .i64 });
+    const rest = try store.addLocal(.{ .layout_idx = second });
+    const next_state = try store.addLocal(.{ .layout_idx = state_layout });
+    const join_id = f.freshJoinPointId();
+
+    const jump_back = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    var again = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = next_state, .mode = .initialize_join_param, .next = jump_back } }, .test_fixture);
+    again = try store.addCFStmt(.{ .assign_struct = .{ .target = next_state, .fields = try store.addLocalSpan(&.{ first, rest }), .next = again } }, .test_fixture);
+    again = try store.addCFStmt(.{ .assign_ref = .{ .target = rest, .op = .field(state, 1), .next = again } }, .test_fixture);
+    again = try store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(state, 0), .next = again } }, .test_fixture);
+    var done = try store.addCFStmt(.{ .ret = .{ .value = first_in } }, .test_fixture);
+    const reader = if (read == .inside_loop) &again else &done;
+    reader.* = try store.addCFStmt(.{ .assign_list = .{ .target = held, .elems = try store.addLocalSpan(&.{whole}), .next = reader.* } }, .test_fixture);
+    reader.* = try store.addCFStmt(.{ .assign_ref = .{ .target = whole, .op = .local(state), .next = reader.* } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = more,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = again }}),
+        .default_branch = done,
+    } }, .test_fixture);
+
+    var enter = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    enter = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = initial, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+    enter = try store.addCFStmt(.{ .assign_struct = .{ .target = initial, .fields = try store.addLocalSpan(&.{ first_in, second_in }), .next = enter } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{state}), .body = body, .remainder = enter } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(10),
+        .args = try store.addLocalSpan(&.{ more, first_in, second_in }),
+        .body = .some(join),
+        .ret_layout = .i64,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    var builds: usize = 0;
+    var walk = try body_clone.ReachableStmts.init(store, join);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        if (store.getCFStmtImmediate(stmt_id).* == .assign_struct) builds += 1;
+    }
+    return .{ .params = store.getLocalSpan(store.getCFStmtImmediate(join).join.params).len, .builds = builds };
+}
+
+test "scalarize splits loop state that is read whole only after the loop" {
+    const split = try testLoopWithWholeRead(.counted, .after_loop);
+    try testing.expectEqual(@as(usize, 2), split.params);
+    // The one build left is the finished state's.
+    try testing.expectEqual(@as(usize, 1), split.builds);
+}
+
+test "scalarize keeps counted loop state that is read whole inside the loop" {
+    const kept = try testLoopWithWholeRead(.counted, .inside_loop);
+    try testing.expectEqual(@as(usize, 1), kept.params);
+    try testing.expectEqual(@as(usize, 2), kept.builds);
+}
+
+test "scalarize splits uncounted loop state that is read whole inside the loop" {
+    const split = try testLoopWithWholeRead(.uncounted, .inside_loop);
+    try testing.expectEqual(@as(usize, 2), split.params);
+    try testing.expectEqual(@as(usize, 1), split.builds);
+}
+
+test "scalarize keeps a parameter that is only handed to a parameter kept whole" {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const list = try f.layouts.insertList(f.pair);
+    const source = try store.addLocal(.{ .layout_idx = f.pair });
+    const inner = try store.addLocal(.{ .layout_idx = f.pair });
+    const outer = try store.addLocal(.{ .layout_idx = f.pair });
+    const held = try store.addLocal(.{ .layout_idx = list });
+    const outer_id = f.freshJoinPointId();
+    const inner_id = f.freshJoinPointId();
+
+    var use = try store.addCFStmt(.{ .ret = .{ .value = held } }, .test_fixture);
+    use = try store.addCFStmt(.{ .assign_list = .{ .target = held, .elems = try store.addLocalSpan(&.{outer}), .next = use } }, .test_fixture);
+    var pass_on = try store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
+    pass_on = try store.addCFStmt(.{ .set_local = .{ .target = outer, .value = inner, .mode = .initialize_join_param, .next = pass_on } }, .test_fixture);
+    var enter = try store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture);
+    enter = try store.addCFStmt(.{ .set_local = .{ .target = inner, .value = source, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+    const inner_join = try store.addCFStmt(.{ .join = .{ .id = inner_id, .params = try store.addLocalSpan(&.{inner}), .body = pass_on, .remainder = enter } }, .test_fixture);
+    const outer_join = try store.addCFStmt(.{ .join = .{ .id = outer_id, .params = try store.addLocalSpan(&.{outer}), .body = use, .remainder = inner_join } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(10),
+        .args = try store.addLocalSpan(&.{source}),
+        .body = .some(outer_join),
+        .ret_layout = list,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    try testing.expectEqual(@as(usize, 1), store.getLocalSpan(store.getCFStmtImmediate(outer_join).join.params).len);
+    try testing.expectEqual(@as(usize, 1), store.getLocalSpan(store.getCFStmtImmediate(inner_join).join.params).len);
+    try testing.expectEqual(inner, store.getCFStmtImmediate(pass_on).set_local.value);
 }

@@ -14128,6 +14128,29 @@ change a SpecConstr decision. Backings remain part of the comparison: two equal 
 distinct representations, and a value that replaces a use site of the other
 representation keeps the site's type through an explicit `typed_boundary`.
 
+SpecConstr tracks a value's structure only where the structure can lead to a
+callable. A record, record update, tuple, tag, nominal value or static-data
+constant whose type holds no function anywhere, as the solved type graph says
+once per type, is an ordinary expression to it: it is built where the source
+builds it and named by one local, and reads and matches of that local are
+emitted as they stand. LIR folds them, on every path and in every mode, with
+the passes it already has: tag-case fusion and known-switch folding resolve
+matches, scoped value numbering forwards fields of known aggregates, and join
+scalarization splits loop state. A `Stream` or `Iter` record, or any other
+value on the path to a callable, is still taken apart, carried through loops
+in parts, and pushed into the arms that build it, because which function a
+later call reaches depends on it.
+
+Two exact uses still look through a callable-free constructor. A call pattern
+reads the constructors its arguments were built from, so a self-recursive
+worker takes a record's parts and `RangeProve` sees what the caller passes; the
+worker rebuilds the constructor at the head of its body, and LIR takes that one
+apart. And a match that can only be decided through such a constructor, or
+that yields a callable, reads the constructor that its scrutinee's local was
+bound to. Both read emitted expressions and compute nothing twice: every
+component is a value that can be read again, or the constructor is not looked
+through.
+
 A callee whose independently specialized Monotype result type differs from
 the call-site type stays a call: inlining it would erase the relation the call
 states between the two types.
@@ -14176,6 +14199,14 @@ the constant edges, and every literal edge is redirected around it. So in
 reaches its arm directly and `$list` is dead across the append on that path.
 An edge carrying a union the procedure computes, such as a call's result,
 keeps the join as lowered.
+The join's body may build, load or read other values before it matches, as
+comparing the union with a constant does: `bytes.get(i) == Ok(34)` builds the
+`Ok(34)` in the join's body and then matches both. Each fused arm that reads
+such a value runs copies of the statements that make it before its own, so
+nothing runs earlier or later than it did. A continuation the match jumps to
+comes to enclose the producers, so a value its body reads is instead made
+before them. That is done only for a value holding nothing reference counted,
+which no producer can observe; any other keeps the join as lowered.
 A producer edge may release
 values it has finished with between building the tag and jumping; those
 releases are carried onto the redirected edge. An arm may release the union
@@ -14334,7 +14365,7 @@ and ordinary value flow expose a known iterator constructor, SpecConstr can:
 - split known record, tuple, tag, nominal, and callable arguments into leaves;
 - redirect matching direct calls to specialized workers;
 - simplify field reads and matches from known values;
-- scalarize loop-carried constructor state;
+- scalarize loop-carried state that holds a callable;
 - supply each reachable `continue` edge with the scalar leaves required by the
   loop fixed point.
 
@@ -30680,9 +30711,23 @@ refcounted loop state: without it, every jump pays a retain on each refcounted
 field read whose wrapper dies at the jump, and ARC cannot turn that into a move
 because the wrapper's release covers all fields at once. After scalarization
 the state flows through pure alias chains that borrow inference resolves to
-moves. Parameters with any whole-value use remain unsplit, and the pass
-iterates so nested wrappers dissolve. A dynamic parameter is never a
-candidate: its fields have no static layout to split into.
+moves. The pass iterates so nested wrappers dissolve. A dynamic parameter is
+never a candidate: its fields have no static layout to split into.
+
+A statement can also read a parameter whole, through a local alias. The read
+copies every field, so when no field is reference counted the parameter still
+splits and the read becomes a struct built from the field parameters: the same
+copy. When a field is reference counted, the build retains it, and the
+parameter splits only if it belongs to a loop and no path from the read enters
+the loop again. That is a loop handing its finished state to a call or to its
+result: the build moves the fields, once, and every iteration keeps them
+separate. A read inside the loop, or in a join that is no loop, keeps the
+parameter whole, as does a whole-value use of the parameter itself.
+
+A parameter that is only handed on whole to another join's parameter is not
+split on its own account, since it would be rebuilt at once. If the parameter
+receiving it splits, the transfer becomes a read of each field, and the next
+iteration splits this one too.
 
 No rewrite moves a read across a write of what it reads: a join parameter is
 written again on every edge into its join, so a transparent alias of it is a
@@ -32145,9 +32190,11 @@ branches.
   merged borrow demands it too: `Err(Stopped)` returned by a procedure whose
   return is owned is owned from its definition and moved out, rather than
   borrowed and retained at the return.
-  `immortal_locals` still elides the RC statements an owned literal
-  receives; this rule only stops ARC from creating them for values nothing
-  consumes.
+  `immortal_locals` still elides the RC statements an owned one receives, in
+  every mode for static data and in optimized builds for the rest; this rule
+  only stops ARC from creating them for values nothing consumes. An aggregate
+  built from operands that are themselves immortal is immortal there too, and
+  so is an empty list, which has no allocation.
 - **Single-unit aggregates.** `assign_struct` and `assign_tag` build by-value
   aggregates: committed layouts give `struct_` and `tag_union` values no
   reference count of their own (every recursive occurrence sits behind a

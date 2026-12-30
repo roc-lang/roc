@@ -3743,3 +3743,89 @@ test "tag case fusion keeps a join that an edge carrying a computed union enters
         try fuseBesideOpaqueEdge(.computed),
     );
 }
+
+/// `join union [u] { wrapper; prefix; match u } ` with one producer per variant. The prefix
+/// builds `held = Some(three)`, which the first arm returns through a payload
+/// read. With `wrapper_reads`, a join declared after the prefix returns it
+/// instead and both arms jump there.
+fn testPrefixedMatch(wrapper_reads: bool, counted: bool) TestError!void {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var graph: TestGraph = .{ .store = &store };
+    defer graph.deinit();
+
+    const payload_layout: layout_mod.Idx = if (counted) .str else .u64;
+    const option = try layouts.putTagUnion(&.{ try layouts.ensureZstLayout(), payload_layout });
+    const selector = try graph.local(.u8);
+    const three = try graph.local(payload_layout);
+    const param = try graph.local(.bool);
+    const held = try graph.local(option);
+    const read = try graph.local(payload_layout);
+
+    const ret_read = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    const read_held = try store.addCFStmt(.{ .assign_ref = .{
+        .target = read,
+        .op = .tagPayload(held, 0, 1, 1),
+        .next = ret_read,
+    } }, .test_fixture);
+    const wrapper_id = graph.freshJoin();
+    const to_wrapper = try store.addCFStmt(.{ .jump = .{ .target = wrapper_id } }, .test_fixture);
+    const ret_three = try store.addCFStmt(.{ .ret = .{ .value = three } }, .test_fixture);
+    const arms: [2]LIR.CFStmtId = if (wrapper_reads) .{ to_wrapper, ret_three } else .{ read_held, ret_three };
+    const body = try graph.candidateOver(param, selector, arms, 2);
+    const join = store.getCFStmtPtr(body);
+    const match = join.join.body;
+    const enclosed = if (wrapper_reads) try store.addCFStmt(.{ .join = .{
+        .id = wrapper_id,
+        .params = .empty(),
+        .body = read_held,
+        .remainder = match,
+    } }, .test_fixture) else match;
+    const prefix = try store.addCFStmt(.{ .assign_tag = .{
+        .target = held,
+        .variant_index = 1,
+        .discriminant = 1,
+        .payload = three,
+        .next = enclosed,
+    } }, .test_fixture);
+    store.getCFStmtPtr(body).join.body = prefix;
+    const proc = try graph.proc(body);
+    const stats = try runWithStats(&store, &layouts);
+
+    var held_builds: usize = 0;
+    var union_builds: usize = 0;
+    var walk = try body_clone.ReachableStmts.init(&store, store.getProcSpecImmediate(proc).body.get().?);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        const stmt = store.getCFStmtImmediate(stmt_id);
+        if (stmt.* != .assign_tag) continue;
+        if (stmt.assign_tag.target == held) held_builds += 1;
+        if (stmt.assign_tag.target == param) union_builds += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), held_builds);
+    const start = store.getCFStmtImmediate(store.getProcSpecImmediate(proc).body.get().?);
+    if (wrapper_reads and counted) {
+        // Building the string's holder before the producers would keep the
+        // string referenced while they run.
+        try testing.expectEqual(@as(usize, 0), stats.fusions);
+        try testing.expect(union_builds != 0);
+        return;
+    }
+    try testing.expectEqual(@as(usize, 1), stats.fusions);
+    try testing.expectEqual(@as(usize, 0), union_builds);
+    // Only a value the wrapper's body reads is built before the producers.
+    try testing.expectEqual(wrapper_reads, start.* == .assign_tag);
+}
+
+test "tag case fusion builds what precedes the match in the arm that reads it" {
+    try testPrefixedMatch(false, false);
+    try testPrefixedMatch(false, true);
+}
+
+test "tag case fusion builds what a continuation reads before the producers when it holds no counts" {
+    try testPrefixedMatch(true, false);
+    try testPrefixedMatch(true, true);
+}

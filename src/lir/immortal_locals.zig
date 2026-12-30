@@ -507,8 +507,10 @@ fn loopCarriedFixture(store: *LirStore, also_copies_unwritten: bool) Allocator.E
 test "a join parameter that only copies of a static literal reach holds image data" {
     var store = LirStore.init(std.testing.allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(std.testing.allocator, .u64);
+    defer layouts.deinit();
     const fixture = try loopCarriedFixture(&store, false);
-    var immortal = try compute(std.testing.allocator, &store, .static_data);
+    var immortal = try compute(std.testing.allocator, &store, &layouts, .static_data);
     defer immortal.deinit(std.testing.allocator);
     try std.testing.expect(immortal.contains(fixture.static));
     try std.testing.expect(immortal.contains(fixture.carried));
@@ -518,8 +520,10 @@ test "a join parameter that only copies of a static literal reach holds image da
 test "a join parameter that also copies an unwritten local does not hold image data" {
     var store = LirStore.init(std.testing.allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(std.testing.allocator, .u64);
+    defer layouts.deinit();
     const fixture = try loopCarriedFixture(&store, true);
-    var immortal = try compute(std.testing.allocator, &store, .static_data);
+    var immortal = try compute(std.testing.allocator, &store, &layouts, .static_data);
     defer immortal.deinit(std.testing.allocator);
     try std.testing.expect(immortal.contains(fixture.static));
     try std.testing.expect(!immortal.contains(fixture.carried));
@@ -531,6 +535,8 @@ test "a join parameter that also copies an unwritten local does not hold image d
 test "a procedure argument that a loop also writes a static literal to does not hold image data" {
     var store = LirStore.init(std.testing.allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(std.testing.allocator, .u64);
+    defer layouts.deinit();
     const static = try store.addLocal(.{ .layout_idx = .str });
     const arg = try store.addLocal(.{ .layout_idx = .str });
     var joins = Body.JoinParamIndex.init(std.testing.allocator);
@@ -550,7 +556,7 @@ test "a procedure argument that a loop also writes a static literal to does not 
         .body = .some(body),
         .ret_layout = .str,
     }, .none);
-    var immortal = try compute(std.testing.allocator, &store, .static_data);
+    var immortal = try compute(std.testing.allocator, &store, &layouts, .static_data);
     defer immortal.deinit(std.testing.allocator);
     try std.testing.expect(immortal.contains(static));
     try std.testing.expect(!immortal.contains(arg));
@@ -577,13 +583,69 @@ test "copy targets are grouped by source" {
 test "locals that only copy each other hold no image data" {
     var store = LirStore.init(std.testing.allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(std.testing.allocator, .u64);
+    defer layouts.deinit();
     const first = try store.addLocal(.{ .layout_idx = .str });
     const second = try store.addLocal(.{ .layout_idx = .str });
     const ret = try store.addCFStmt(.{ .ret = .{ .value = second } }, .test_fixture);
     const back = try store.addCFStmt(.{ .set_local = .{ .target = first, .value = second, .mode = .replace_existing, .next = ret } }, .test_fixture);
     _ = try store.addCFStmt(.{ .set_local = .{ .target = second, .value = first, .mode = .replace_existing, .next = back } }, .test_fixture);
-    var immortal = try compute(std.testing.allocator, &store, .static_data);
+    var immortal = try compute(std.testing.allocator, &store, &layouts, .static_data);
     defer immortal.deinit(std.testing.allocator);
     try std.testing.expect(!immortal.contains(first));
     try std.testing.expect(!immortal.contains(second));
+}
+
+test "a constructor holds image data when each counted operand does" {
+    var store = LirStore.init(std.testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(std.testing.allocator, .u64);
+    defer layouts.deinit();
+    const option = try layouts.putTagUnion(&.{ try layouts.ensureZstLayout(), .str });
+    const pair = try layouts.putStructFields(&.{ .{ .index = 0, .layout = option }, .{ .index = 1, .layout = .u64 } });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    const counted = try store.addLocal(.{ .layout_idx = .str });
+    const number = try store.addLocal(.{ .layout_idx = .u64 });
+    const none = try store.addLocal(.{ .layout_idx = option });
+    const some_text = try store.addLocal(.{ .layout_idx = option });
+    const some_counted = try store.addLocal(.{ .layout_idx = option });
+    const held = try store.addLocal(.{ .layout_idx = pair });
+    const held_counted = try store.addLocal(.{ .layout_idx = pair });
+    const empty = try store.addLocal(.{ .layout_idx = try layouts.insertList(.str) });
+    const one = try store.addLocal(.{ .layout_idx = try layouts.insertList(.str) });
+
+    var next = try store.addCFStmt(.{ .ret = .{ .value = number } }, .test_fixture);
+    next = try store.addCFStmt(.{ .assign_list = .{ .target = one, .elems = try store.addLocalSpan(&.{text}), .next = next } }, .test_fixture);
+    next = try store.addCFStmt(.{ .assign_list = .{ .target = empty, .elems = .empty(), .next = next } }, .test_fixture);
+    next = try store.addCFStmt(.{ .assign_struct = .{ .target = held_counted, .fields = try store.addLocalSpan(&.{ some_counted, number }), .next = next } }, .test_fixture);
+    // A computed operand of a type that holds no counts does not matter.
+    next = try store.addCFStmt(.{ .assign_struct = .{ .target = held, .fields = try store.addLocalSpan(&.{ none, number }), .next = next } }, .test_fixture);
+    for ([_]LocalId{ none, some_text, some_counted }, [_]?LocalId{ null, text, counted }) |target, payload| {
+        next = try store.addCFStmt(.{ .assign_tag = .{
+            .target = target,
+            .variant_index = if (payload == null) 0 else 1,
+            .discriminant = if (payload == null) 0 else 1,
+            .payload = payload,
+            .next = next,
+        } }, .test_fixture);
+    }
+    // Only the literal's kind decides immortality, so its slot is never read.
+    next = try store.addCFStmt(.{ .assign_literal = .{ .target = text, .value = .{ .static_data = .{ .id = undefined } }, .next = next } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = try store.addLocalSpan(&.{ counted, number }),
+        .body = .some(next),
+        .ret_layout = .u64,
+    }, .none);
+
+    var uncounted = try compute(std.testing.allocator, &store, &layouts, .uncounted);
+    defer uncounted.deinit(std.testing.allocator);
+    for ([_]LocalId{ text, none, some_text, held, empty }) |local| try std.testing.expect(uncounted.contains(local));
+    for ([_]LocalId{ counted, some_counted, held_counted, one }) |local| try std.testing.expect(!uncounted.contains(local));
+
+    var static_only = try compute(std.testing.allocator, &store, &layouts, .static_data);
+    defer static_only.deinit(std.testing.allocator);
+    try std.testing.expect(static_only.contains(text));
+    for ([_]LocalId{ none, some_text, held, empty }) |local| try std.testing.expect(!static_only.contains(local));
 }
