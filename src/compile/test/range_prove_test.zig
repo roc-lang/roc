@@ -1260,7 +1260,8 @@ fn countSharedGetShape(store: *const lir.LirStore, layouts: *const layout.Store)
 
 // `List.get` on bytes serves two callers here, so it is not a single-use
 // body; it still has to reach the reader as a guard and an unchecked read for
-// the length guard to discharge that guard.
+// the length guard to discharge that guard. `read` is called twice so that it
+// stays a procedure of its own.
 test "a shared checked List.get inlines at every site so a guard proves the read" {
     try harness.expectLirInspectionWithOptions(
         \\read : List(U8), U64 -> U64
@@ -1278,7 +1279,7 @@ test "a shared checked List.get inlines at every site so a guard proves the read
         \\main! : List(Str) => Try({}, [Exit(I8), ..])
         \\main! = |args| {
         \\    bytes = Str.to_utf8(Str.join_with(args, ","))
-        \\    echo!(Str.inspect(read(bytes, args.len()) + other(bytes, 3)))
+        \\    echo!(Str.inspect(read(bytes, args.len()) + read(bytes, 7) + other(bytes, 3)))
         \\    Ok({})
         \\}
     ,
@@ -1377,7 +1378,8 @@ test "a guard on one sum bounds every read whose index is a sum sharing its oper
 // The read's index is the sum `a + b`, and `b`'s bound comes through
 // another sum, `b + k`: the first guard caps that sum, which states its
 // facts while `k` is unbounded, the second guard then bounds `k`, and the
-// read proves only if the sum's facts are restated with `k`'s bound.
+// read proves only if the sum's facts are restated with `k`'s bound. `read` is
+// called twice so that it stays a procedure of its own.
 test "a guard on a sum bounds the operand of another sum whose index it shares" {
     marked_op = "num_from_le_bytes_unchecked";
     try harness.expectLirInspectionWithOptions(
@@ -1402,7 +1404,7 @@ test "a guard on a sum bounds the operand of another sum whose index it shares" 
         \\main! : List(Str) => Try({}, [Exit(I8), ..])
         \\main! = |args| {
         \\    bytes = Str.to_utf8(Str.join_with(args, ","))
-        \\    echo!(Str.inspect(read(bytes, args.len(), 1, 7)))
+        \\    echo!(Str.inspect(read(bytes, args.len(), 1, 7) + read(bytes, 1, args.len(), 9)))
         \\    Ok({})
         \\}
     ,
@@ -2128,6 +2130,7 @@ test "a bit count is at most its operand's width and an absolute difference at m
     try std.testing.expectEqual(@as(usize, 1), diff_wide.add_crash);
 }
 
+/// `probe` is called twice so that it stays a procedure of its own.
 fn operandwiseSumApp(comptime len_guard: []const u8) []const u8 {
     return "probe : List(U8), U64, U64, U64, U64 -> U64\n" ++
         "probe = |input, cur, back, limit, len| {\n" ++
@@ -2142,7 +2145,7 @@ fn operandwiseSumApp(comptime len_guard: []const u8) []const u8 {
         "main! : List(Str) => Try({}, [Exit(I8), ..])\n" ++
         "main! = |args| {\n" ++
         "    bytes = Str.to_utf8(Str.join_with(args, \",\"))\n" ++
-        "    echo!(Str.inspect(probe(bytes, args.len(), 3, args.len() + 2, 7)))\n" ++
+        "    echo!(Str.inspect(probe(bytes, args.len(), 3, args.len() + 2, 7) + probe(bytes, 9, args.len(), 5, args.len())))\n" ++
         "    Ok({})\n" ++
         "}\n";
 }

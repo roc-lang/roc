@@ -13676,8 +13676,11 @@ a single procedure-body boundary. Each emitted inline body binds its own LIR
 locals; two specializations can read the same lifted binder at different
 callable representations. Only its explicit arguments and captures import
 values from the caller. A `return` in the body delivers the call's result, as
-it does for a source-single-use body (below). Bodies with loop control not
-owned by a loop inside the body remain procedures. A
+it does for a source-single-use body (below), unless it is inside a loop: a
+`return` that leaves a loop would give that loop an exit into the caller, and
+LLVM no longer reduces such a loop to one bounds check, so the body remains a
+procedure, which LLVM can inline once it has optimized the loop. Bodies with
+loop control not owned by a loop inside the body remain procedures. A
 cycle of direct calls among closed candidate bodies (a strongly connected
 component of that call graph, or a body that calls itself) is kept from
 inlining without bound, decided before lowering: leaving one member a

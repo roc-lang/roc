@@ -3814,18 +3814,52 @@ test "escaping single-call block helper is not inlined" {
     , "helper", false);
 }
 
-test "single-use block helper with return is not inlined" {
-    try expectInlinePlanDecision(
-        \\helper : U64 -> U64
-        \\helper = |x| {
-        \\    if x > 3 {
+test "single-use block helper with return is inlined" {
+    const source =
+        \\helper : U64, U64 -> U64
+        \\helper = |x, limit| {
+        \\    if x > limit {
         \\        return 0
+        \\    }
+        \\    if x == 1 {
+        \\        return 100
         \\    }
         \\    x + 1
         \\}
         \\
+        \\total : U64 -> U64
+        \\total = |limit| {
+        \\    var $sum = 0
+        \\    for x in 0..<6 {
+        \\        $sum = $sum + helper(x, limit) * 2
+        \\    }
+        \\    dbg $sum
+        \\    $sum + 1
+        \\}
+        \\
         \\main : U64
-        \\main = helper(41)
+        \\main = total(3) + total(9)
+    ;
+    try expectInlinePlanDecision(source, "helper", true);
+    // Each `return` delivers the call's result, so the caller's loop goes on.
+    try expectOptimizedDbgEvents(source, &.{ "216", "238" });
+    try expectSameObservationsAcrossInlineModes(source);
+}
+
+test "single-use block helper with a return inside a loop is not inlined" {
+    try expectInlinePlanDecision(
+        \\helper : List(U64), U64 -> U64
+        \\helper = |items, limit| {
+        \\    for item in items {
+        \\        if item > limit {
+        \\            return item
+        \\        }
+        \\    }
+        \\    0
+        \\}
+        \\
+        \\main : U64
+        \\main = helper([1, 5, 9], 3)
     , "helper", false);
 }
 

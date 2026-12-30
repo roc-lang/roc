@@ -407,18 +407,20 @@ const InlineAnalyzer = struct {
     }
 
     const BodyShape = enum {
-        /// No escaping break or continue. A `return` delivers the call's
-        /// result (`Plan.returns`), so it does not leave the inlined body.
+        /// No escaping break or continue, and no `return` inside a loop. Any
+        /// other `return` delivers the call's result (`Plan.returns`), so it
+        /// does not leave the inlined body.
         closed,
-        /// The body can transfer control out of itself.
+        /// The body can transfer control out of itself, or a `return` leaves
+        /// one of its loops, which inlining would give an exit into the caller.
         open,
     };
 
     const WalkItem = struct { child: Lifted.ExprChild, loop_depth: usize };
 
     /// Prove that every break and continue in `body`, read under instance
-    /// `env`, is owned by a loop inside it, appending each procedure it calls
-    /// directly to `callees`.
+    /// `env`, is owned by a loop inside it, and that no `return` is inside a
+    /// loop, appending each procedure it calls directly to `callees`.
     fn scanCandidateBody(self: *InlineAnalyzer, body: Lifted.ExprId, env: Instances.Env, callees: *std.ArrayList(SpecFnId)) std.mem.Allocator.Error!BodyShape {
         var walk: std.ArrayList(WalkItem) = .empty;
         defer walk.deinit(self.allocator);
@@ -430,9 +432,11 @@ const InlineAnalyzer = struct {
             children.clearRetainingCapacity();
             switch (item.child) {
                 .stmt => |stmt_id| switch (self.solved.lifted.getStmt(stmt_id)) {
-                    .return_, .let_, .expr, .expect, .dbg, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
+                    .return_ => if (depth != 0) return .open else try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
+                    .let_, .expr, .expect, .dbg, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
                 },
                 .expr => |expr_id| switch (self.solved.lifted.getExpr(expr_id).data) {
+                    .return_ => if (depth != 0) return .open else try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
                     .break_, .continue_ => if (depth == 0) return .open else try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
                     .loop_ => |loop| {
                         const initial_values = self.solved.lifted.exprSpan(loop.initial_values);
@@ -491,7 +495,6 @@ const InlineAnalyzer = struct {
                     .block,
                     .join_point,
                     .jump,
-                    .return_,
                     .if_initialized_payload,
                     .try_sequence,
                     .try_record_sequence,

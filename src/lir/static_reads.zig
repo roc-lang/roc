@@ -1155,7 +1155,7 @@ test "a static tag handed to a join parameter that is matched is built in the pa
     body = try store.addCFStmt(.{ .assign_ref = .{ .target = read, .op = .discriminant(param), .next = body } }, .test_fixture);
     const jump = try store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
     var entry = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = datum, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
-    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = datum, .value = .{ .static_data = .{ .id = @fromBackingInt(0) } }, .next = entry } }, .test_fixture);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = datum, .value = .{ .static_data = .{ .id = @fromBackingInt(1) } }, .next = entry } }, .test_fixture);
     const proc = try store.addProcSpec(.{
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
@@ -1165,7 +1165,10 @@ test "a static tag handed to a join parameter that is matched is built in the pa
         .ret_layout = .u32,
     }, .none);
 
-    var shapes = try Shapes.compute(allocator, &store, &layouts, &.{.{ .initializer = .some(initializer), .layout_idx = option }});
+    var shapes = try Shapes.compute(allocator, &store, &layouts, &.{
+        .{ .initializer = .none, .layout_idx = .str },
+        .{ .initializer = .some(initializer), .layout_idx = option },
+    });
     defer shapes.deinit(allocator);
     try runProc(&store, &layouts, &shapes, proc, allocator);
 
