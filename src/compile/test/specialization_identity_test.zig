@@ -307,8 +307,10 @@ fn jsonParsingApp(comptime declarations: []const u8, comptime types: []const []c
     }
 }
 
-/// The template specializations each program after the first reserves beyond
-/// the program before it, where program `n` parses the first `n` types.
+/// Checks how many template specializations each program after the first lowers
+/// beyond the program before it, where program `n` parses the first `n` types.
+/// `deferred_template_bodies_lowered` counts a request only when no
+/// specialization with its identity exists.
 fn expectEachParsedTypeAddsAtMost(
     comptime declarations: []const u8,
     comptime types: []const []const u8,
@@ -316,15 +318,15 @@ fn expectEachParsedTypeAddsAtMost(
 ) !void {
     var previous: ?u64 = null;
     inline for (1..types.len + 1) |count| {
-        const misses = (try monotypeCounters(comptime jsonParsingApp(declarations, types, count))).specialization.template_misses;
+        const lowered = (try monotypeCounters(comptime jsonParsingApp(declarations, types, count))).body.deferred_template_bodies_lowered;
         if (previous) |before| {
-            try std.testing.expect(misses > before);
-            if (misses - before > limit) {
-                std.debug.print("parsing type {d} added {d} specializations ({d} to {d}); the limit is {d}\n", .{ count, misses - before, before, misses, limit });
+            try std.testing.expect(lowered > before);
+            if (lowered - before > limit) {
+                std.debug.print("parsing type {d} added {d} specializations ({d} to {d}); the limit is {d}\n", .{ count, lowered - before, before, lowered, limit });
                 return error.FormatHelpersSpecializedPerParsedType;
             }
         }
-        previous = misses;
+        previous = lowered;
     }
 }
 
@@ -332,7 +334,7 @@ test "closed specialization identity: parsing another tag union reuses the forma
     // Each type adds its own `Json.parse`, `parse_tag_union` and the few
     // procedures whose types mention it. The format's string and whitespace
     // helpers have the same types whichever tag union is parsed.
-    try expectEachParsedTypeAddsAtMost("", &.{ "[Red, Green(U64)]", "[Up, Down(U64)]", "[Cat, Dog(U64)]" }, 12);
+    try expectEachParsedTypeAddsAtMost("", &.{ "[Red, Green(U64)]", "[Up, Down(U64)]", "[Cat, Dog(U64)]" }, 8);
 }
 
 test "closed specialization identity: parsing another hand-written codec's type reuses the format's helpers" {
@@ -351,5 +353,5 @@ test "closed specialization identity: parsing another hand-written codec's type 
         \\}
         \\
         \\
-    , &.{ "{ item : First }", "{ item : Second }" }, 12);
+    , &.{ "{ item : First }", "{ item : Second }" }, 8);
 }
