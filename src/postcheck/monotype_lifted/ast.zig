@@ -165,7 +165,9 @@ pub const FnShapes = packed struct(u8) {
     self_call: bool = false,
     /// A `return` expression.
     contains_return: bool = false,
-    _: u2 = 0,
+    /// A function reference or direct call carrying capture operands.
+    capture_operands: bool = false,
+    _: u1 = 0,
 
     pub fn merged(self: FnShapes, other: FnShapes) FnShapes {
         return @bitCast(@as(u8, @bitCast(self)) | @as(u8, @bitCast(other)));
@@ -1123,6 +1125,7 @@ pub const Program = struct {
         switch (expr.data) {
             .call_proc => |call| {
                 self.shapes.direct_call = true;
+                if (call.captures.len != 0) self.shapes.capture_operands = true;
                 // The lifter records a call before and after it rewrites the
                 // callee to a lifted function; only the lifted form can name
                 // the owner.
@@ -1138,7 +1141,11 @@ pub const Program = struct {
                 self.shapes.direct_call = true;
                 self.shapes.constructs_value = true;
             },
-            .tag, .record, .record_update, .tuple, .nominal, .list, .fn_ref, .lambda, .fn_def, .static_data_candidate, .comptime_value => self.shapes.constructs_value = true,
+            .fn_ref => |fn_ref| {
+                self.shapes.constructs_value = true;
+                if (fn_ref.captures.len != 0) self.shapes.capture_operands = true;
+            },
+            .tag, .record, .record_update, .tuple, .nominal, .list, .lambda, .fn_def, .static_data_candidate, .comptime_value => self.shapes.constructs_value = true,
             .loop_ => {
                 self.shapes.loop = true;
                 const result_ty = self.types.get(expr.ty);

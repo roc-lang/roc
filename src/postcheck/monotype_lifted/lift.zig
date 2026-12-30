@@ -460,6 +460,8 @@ const Lifter = struct {
     def_map: DefMap,
     nested_def_map: NestedDefMap,
     fn_map: FnMap,
+    /// How many functions are top-level definitions, which take the first ids.
+    top_level_fns: usize,
     fn_bodies: std.ArrayList(?MonoFnBody),
     nested_fn_ids: collections.DenseMap(Ast.FnId, void),
     initialized_fns: collections.DenseMap(Ast.FnId, void),
@@ -493,6 +495,7 @@ const Lifter = struct {
             .def_map = .empty,
             .nested_def_map = .empty,
             .fn_map = &.{},
+            .top_level_fns = 0,
             .fn_bodies = .empty,
             .nested_fn_ids = collections.DenseMap(Ast.FnId, void).init(allocator),
             .initialized_fns = collections.DenseMap(Ast.FnId, void).init(allocator),
@@ -529,6 +532,7 @@ const Lifter = struct {
             self.def_map.set(index, fn_id);
             if (def.fn_id.get()) |source_fn_id| self.registerFn(source_fn_id, fn_id);
         }
+        self.top_level_fns = self.output.fnCount();
 
         self.nested_def_map = try NestedDefMap.init(self.allocator, self.source.nested_defs.len);
         for (self.source.nested_defs, 0..) |def, index| {
@@ -713,6 +717,9 @@ const Lifter = struct {
     /// names one restored constant from every place that reads it.
     fn noteSharedExpr(self: *Lifter, holder: Holder, expr: Mono.ExprId) Allocator.Error!void {
         if (self.output.getExpr(expr).data.isLeaf()) return;
+        // This body reads the capture operands inside `expr` too, though it
+        // did not rewrite them.
+        self.output.shapes.capture_operands = true;
         try self.shared_exprs.append(self.allocator, .{
             .holder = holder,
             .expr = expr,
@@ -1185,6 +1192,10 @@ const Lifter = struct {
         self.fn_map[raw] = .of(fn_id);
     }
 
+    fn isTopLevel(self: *const Lifter, fn_id: Ast.FnId) bool {
+        return @backingInt(fn_id) < self.top_level_fns;
+    }
+
     fn liftedFn(self: *Lifter, mono_fn_id: Mono.FnId) Ast.FnId {
         const raw = @backingInt(mono_fn_id);
         if (raw >= self.fn_map.len) Common.invariant("Monotype expression referenced a missing function specialization");
@@ -1317,9 +1328,10 @@ fn rebuildCaptureOperandSpan(
     return try program.addCaptureOperandSpan(operands);
 }
 
-/// Recompute every function reference / direct call's capture operand span to
-/// match the recomputed capture slots in `fn_captures`. Used after a Lifted-IR
-/// mutation (spec_constr, inlining) reshapes capture sets.
+/// Rebuild every function reference / direct call's capture operand span to
+/// match the solved capture slots in `fn_captures`, reading the locals bound at
+/// the reference. Only a body recorded as carrying capture operands
+/// (`Ast.FnShapes.capture_operands`) has a span to rebuild.
 fn finalizeProgramFunctionReferenceCaptures(
     program: *Ast.Program,
     fn_captures: []const []const Ast.TypedLocal,
@@ -1331,10 +1343,11 @@ fn finalizeProgramFunctionReferenceCaptures(
     defer bound.deinit();
 
     for (0..program.fnCount()) |raw| {
-        walker.clear();
-        bound.clear();
         const fn_: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
         const body = program.getFn(fn_);
+        if (!body.shapes.capture_operands) continue;
+        walker.clear();
+        bound.clear();
         try bindTypedLocals(program, &bound, program.typedLocalSpan(body.args));
         switch (body.body) {
             .roc => |expr| try walker.collectExpr(expr, &bound),
@@ -2152,12 +2165,16 @@ const CaptureDependencyGraph = struct {
         return null;
     }
 
+    /// A top-level definition captures nothing, so its body can contribute
+    /// nothing to any function's capture set. Debug builds collect it anyway,
+    /// which is what lets `Lifter.lowerTopLevelDef` verify that.
     fn buildPreLift(self: *CaptureDependencyGraph, bodies: []const ?MonoFnBody) Allocator.Error!void {
-        if (self.lifter == null) Common.invariant("pre-lift capture graph had no lifter");
+        const lifter = self.lifter orelse Common.invariant("pre-lift capture graph had no lifter");
         if (bodies.len != self.states.len) Common.invariant("pre-lift capture body count differed from reserved function count");
         var builder = CaptureGraphBuilder.init(self);
         defer builder.deinit();
-        for (bodies, 0..) |maybe_body, raw| {
+        const first: usize = if (@import("builtin").mode == .debug) 0 else lifter.top_level_fns;
+        for (bodies[first..], first..) |maybe_body, raw| {
             const body = maybe_body orelse continue;
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
             const root = try self.addNode(fn_id);
@@ -2537,7 +2554,9 @@ const CaptureGraphBuilder = struct {
 
         fn fnDef(self: Visitor, walk: *Walk, _: Ast.ExprId, fn_def: Mono.MonotypeFunctionValue, node: CaptureNodeId) Allocator.Error!void {
             const lifter = self.builder.graph.lifter orelse Common.invariant("post-lift capture graph saw a function definition");
-            try walk.pushVisitor(.{ .begin_edge = .{ .parent = node, .target = lifter.liftedFn(fn_def.fn_id), .site = .pre_lift, .values = .{ .fn_def = fn_def.captures } } });
+            const target = lifter.liftedFn(fn_def.fn_id);
+            if (lifter.isTopLevel(target)) return;
+            try walk.pushVisitor(.{ .begin_edge = .{ .parent = node, .target = target, .site = .pre_lift, .values = .{ .fn_def = fn_def.captures } } });
         }
 
         fn callProc(self: Visitor, walk: *Walk, expr_id: Ast.ExprId, call: Mono.CallProc, node: CaptureNodeId) Allocator.Error!void {
@@ -2548,6 +2567,7 @@ const CaptureGraphBuilder = struct {
                 },
                 .lifted => |fn_id| fn_id,
             };
+            if (lifter) |pre_lift| if (pre_lift.isTopLevel(target)) return;
             try walk.pushVisitor(.{ .begin_edge = .{
                 .parent = node,
                 .target = target,
