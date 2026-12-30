@@ -11489,7 +11489,9 @@ const Cloner = struct {
                         return retExpr(try self.wrapBindings(task.chain.*, leaving));
                     }
                 }
-                task.values[0] = structuralValue(value);
+                // Without a structure to read, a constant stays the constant.
+                const structure = structuralValue(value);
+                task.values[0] = if (structure == .expr) value else structure;
                 frame.cursor = 2;
                 return .{ .call = .{ .rebuild_let_case_join_value = .{
                     .values = &task.values,
