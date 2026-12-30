@@ -10699,7 +10699,8 @@ local procedure, and so does any method whose signature names its own type.
 A codec dispatched inside one is built in that function's lexical scope: a
 stored codec runtime's evidence chain ends at the scope its chain names, which
 restoring checks frame by frame against the owner's checked scope tree, not at
-the root. A format method that is a local procedure reaches a Boxy codec
+the root. A method that a local procedure implements, or whose evidence reaches
+one, reaches a Boxy codec
 family as a captured function value; the constructor calls `rename_field`
 through the value it captures, since the names tuple that holds the values for
 every other piece is what the constructor builds.
@@ -12136,7 +12137,15 @@ that is a local procedure (a method of a type declared in a function body that
 stays a procedure of that body) is a function value of its declaring body,
 built in the entry chain as an immortal composition; the constructor captures
 it and hands it to the runtime worker after the renamed names, where every
-call of it is an erased call. Its value is built only where the declaring
+call of it is an erased call. So is a method whose evidence reaches a local
+procedure (`EvidenceNode.reaches_local_procedure`), such as the codec of a
+generic type that requires a method a local type supplies: the generated
+workers stand in no declaring body, so they could not build the dictionary it
+takes, and the use captures the method with its dictionaries applied. The use
+builds each captured method from the evidence of its own contract, whose calls
+pair in order with those of the contract the family was built from
+(`codec.useNodes`), since contracts of one content name different types and
+evidence. A local procedure's value is built only where the declaring
 body's hidden words are explicit: in a worker chain containing the declaring
 body, or from a *declaration context*, the declaring procedure's worker with
 the descriptors, dictionaries, and literal arguments of one instance of it.
@@ -12355,7 +12364,12 @@ evidence, and no later stage selects its method again.
   other variables its scheme quantifies. `sealDerivations` drops every comparison call, and every
   contract left with none, whose evidence its type determines, in one pass
   over the graph of contracts and evidence nodes once every edge is final. An
-  evidence node records the same fact (`EvidenceNode.determined_by_type`). A
+  evidence node records the same fact (`EvidenceNode.determined_by_type`). The
+  same pass records which nodes and contracts, of every kind, reach a method a
+  local procedure implements (`EvidenceNode.reaches_local_procedure`,
+  `GeneratedCodecDerivation.reaches_local_procedure`), also through the lookup
+  a block-local method alias forwards to, whose evidence is read in the module
+  that declares the alias. A
   structural equality or hash resolution with no contract means precisely that
   its operand's type determines every method it calls. An ordinary program
   publishes no contract.
@@ -12656,8 +12670,8 @@ it would build the codec. Boxy's generated codec family expands each forwarded
 subject and `.callable` `.constraint` dispatcher through aliases and open rows to
 its variable leaves (`forwardedSubjects`), treats those subjects as type
 variables of the family, captures one dictionary per forwarded call after its
-local procedure values, and additionally collects one `DictSlot` (mapped into
-`inputLayout.dicts`) per `.constraint` ref inside its `.callable` targets and
+captured methods, and additionally collects one `DictSlot` (mapped into
+`inputLayout.dicts`) per `.constraint` ref inside its other `.callable` targets and
 their nested `.structural` derivations (`collectNodeDictSlots`, reading
 `dictionaryOfRef` -> `dictInputWord` inside `.codec` workers and adapting via
 the param's callable type for both direct `.resolved` procedures and
@@ -18826,7 +18840,7 @@ descriptor slots, none of which hold that context, so such a method is not an
 inspect override, and neither is one that requires such a method: a
 `to_inspect` bound to a top-level function that calls the owner's `label`, where
 `label` is a local procedure (`EvidencePass.retireBodyBoundInspectOverrides`
-decides this from the use's evidence). A top-level method bound to a computed
+reads it from the use's sealed evidence node). A top-level method bound to a computed
 callable (see "Procedure Aliases") has no such context: its stored value is
 restored wherever inspection calls it, so it is an override when its instance
 qualifies. `Wrap(a) -> Str` qualifies, and so do an unconstrained `a -> Str`, whose

@@ -746,8 +746,8 @@ const UnenteredScopes = collections.DenseMapUnmanaged(checked.DispatchScopeId, *
 const EnclosingLocal = collections.OptionalId(checked.DispatchScopeId);
 
 /// A generated codec constructor being composed: its family at the types
-/// `bound` of the family's variables, and the declaration context each local
-/// procedure it captures is built from (`localMethodDeclaration`), in
+/// `bound` of the family's variables, and the declaration context each method
+/// it captures is built from (`methodDeclaration`), in
 /// `Family.locals` order.
 pub const CodecComposition = struct { family: u32, bound: []const TypeId, declarations: []const ?*Declaration, recipe: Tables.RecipeId };
 
@@ -7439,7 +7439,7 @@ pub const Builder = struct {
     }
 
     /// `localMethodValue` as an immortal callable, which a dictionary holds.
-    pub fn localMethodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
+    fn localMethodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
         const method = try self.localMethod(node_id);
         const site = self.view;
         const declaring = self.program.moduleByKey(method.module);
@@ -7448,9 +7448,22 @@ pub const Builder = struct {
         return try self.localProcWord(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
-    /// The declaration context the local procedure dispatch edge `node_id`
-    /// selected is built from here (`localProcDeclaration`).
-    pub fn localMethodDeclaration(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!?*Declaration {
+    /// The method evidence node `node_id` selects, as an immortal callable at
+    /// the function type `fn_ty` a generated codec calls it at.
+    pub fn methodWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, fn_ty: TypeId) Allocator.Error!Word {
+        return switch (self.view.view.static_dispatch_plans.evidenceNode(node_id).target.kind) {
+            .local_proc => try self.localMethodWord(node_id, fn_ty),
+            .procedure, .callable_binding => try self.nodeDictionary(node_id, fn_ty),
+            .structural => invariant("a generated codec call's callable evidence names a structural target"),
+        };
+    }
+
+    /// The declaration context the method evidence node `node_id` selects,
+    /// which reaches a local procedure, is built from here: a local
+    /// procedure's own (`localProcDeclaration`), or the innermost one, which
+    /// every local procedure another method's evidence reaches is found from.
+    pub fn methodDeclaration(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!?*Declaration {
+        if (self.view.view.static_dispatch_plans.evidenceNode(node_id).target.kind != .local_proc) return self.declaration;
         const method = try self.localMethod(node_id);
         const site = self.view;
         self.enterSiteView(self.program.moduleByKey(method.module));
@@ -10866,7 +10879,7 @@ pub const Builder = struct {
     }
 
     /// Reserve the constructor before following its local-method capture edges.
-    /// Re-entry names that same node only where the local procedures it
+    /// Re-entry names that same node only where the methods it
     /// captures are built from the same declaration instances. A method whose
     /// own requirement is the codec calling it re-enters from the context of
     /// its use (`localSchemeDictionaries`), not from the one the composition

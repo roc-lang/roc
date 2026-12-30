@@ -54,9 +54,9 @@ const CallKey = struct { method: NameId, subject: ?TypeId };
 
 /// What a contract call resolved to.
 const Resolved = union(enum) {
-    /// A procedure, through its checked evidence edge. A local procedure
-    /// (a method of a type declared in a function body) is the family's
-    /// local value `local`.
+    /// A procedure, through its checked evidence edge. One that reaches a
+    /// local procedure (a method of a type declared in a function body) is
+    /// the family's captured value `local`.
     callable: struct { node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, env: types.Env, local: ?u32 = null },
     /// A nested generated derivation, walked structurally by this family.
     structural: DerivationId,
@@ -73,11 +73,13 @@ const FamilyKey = struct { kind: Kind, digest: [32]u8 };
 /// One renamed record field the constructor computes.
 const NameEntry = struct { record: TypeId, label: NameId };
 
-/// A function value the family captures, at the family's type `fn_ty`: a
-/// local procedure the family calls, or the dictionary a use supplies for a
-/// forwarded call, by the call's position in `forwardedRefs` order.
+/// A function value the family captures, at the family's type `fn_ty`: the
+/// target of contract call `call` of the family's module's table, which a
+/// local procedure implements or whose evidence reaches one
+/// (`EvidenceNode.reaches_local_procedure`), or the dictionary a use supplies
+/// for a forwarded call, by the call's position in `forwardedRefs` order.
 const LocalCall = struct {
-    source: union(enum) { local_proc: static_dispatch.EvidenceNodeId, forwarded: u32 },
+    source: union(enum) { contract_call: u32, forwarded: u32 },
     fn_ty: TypeId,
 };
 
@@ -112,18 +114,19 @@ pub const Family = struct {
     /// Explicit dict key route by dict type (`TypeId`) and key type (`TypeId`).
     dict_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
     key_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
-    /// The function values the family calls: local procedures, whose values
-    /// a use builds in its own body, where they are declared, and the
-    /// dictionaries of forwarded calls, which a use supplies from its own
-    /// evidence. The constructor captures them.
+    /// The function values the family calls: targets that reach a local
+    /// procedure, whose values a use builds in its own body, where that
+    /// procedure's context is in reach, and the dictionaries of forwarded
+    /// calls, which a use supplies from its own evidence. The constructor
+    /// captures them.
     locals: std.ArrayList(LocalCall) = .empty,
     /// Dictionaries of `.constraint` entries inside `.callable` calls'
     /// nested evidence, passed through the family's type table.
     dict_slots: std.ArrayList(DictSlot) = .empty,
     /// How many of `locals` are forwarded dictionaries.
     forwarded_count: u32 = 0,
-    /// The tuple of every renamed name, then every local procedure's
-    /// function value (the empty record when there are none).
+    /// The tuple of every renamed name, then every captured function value
+    /// (the empty record when there are none).
     names_ty: TypeId,
     /// A `Try` type whose declaration builds the family's other `Try`s.
     try_template: TypeId,
@@ -1180,7 +1183,7 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
     while (pending.pop()) |entry_task| {
         const derivation = table.generated_codec_derivations.items()[@backingInt(entry_task.id)];
         const env = entry_task.env;
-        for (derivation.callsSlice(table)) |call| {
+        for (derivation.callsSlice(table), derivation.calls.start..) |call, call_index| {
             const method = try methodName(program, names.methodNameText(call.method));
             const raw_subject_mono: ?TypeId = if (call.subject_ty.get()) |subject_ty|
                 try convertIn(program, env, subject_ty)
@@ -1241,9 +1244,9 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
             if (!entry.found_existing) {
                 var value = resolved;
                 switch (value) {
-                    .callable => |*callable| if (table.evidenceNode(callable.node).target.kind == .local_proc) {
+                    .callable => |*callable| if (table.evidenceNode(callable.node).reaches_local_procedure) {
                         callable.local = @intCast(family.locals.items.len);
-                        try family.locals.append(allocator, .{ .source = .{ .local_proc = callable.node }, .fn_ty = callable.fn_ty });
+                        try family.locals.append(allocator, .{ .source = .{ .contract_call = @intCast(call_index) }, .fn_ty = callable.fn_ty });
                     } else if (forwarded_refs.len != 0) {
                         try collectNodeDictSlots(program, env_arena, family_index, env, module, table, callable.node, callable.fn_ty, forwarded_refs, &slots_seen, &slot_codecs_seen);
                     },
@@ -1547,7 +1550,7 @@ fn localTypes(program: *Program, family_index: u32) Allocator.Error![]const Type
     return types_;
 }
 
-/// The constructor captures the family's local procedure values.
+/// The constructor captures the family's function values.
 fn constructorWorker(program: *Program, family_index: u32) Allocator.Error!WorkerId {
     const family = program.codec.families.items[family_index];
     return pieceWorker(program, family.module, .{ .family = .some(family_index), .kind = .constructor }, fnArgs(program, family.constructor_fn), family.runtime_fn, try localTypes(program, family_index), true);
@@ -1618,23 +1621,63 @@ pub fn dictionary(b: *Builder, structural: static_dispatch.StructuralEvidence) A
     return try constructorAt(b, family, id, try b.convert(structural.callable_ty));
 }
 
+/// The evidence node of each contract call the family captures, by the
+/// call's index in the family's module's table, as contract `use_id` of
+/// `b`'s module names it. The two contracts have the same content, so their
+/// calls pair in order, but each names its own types and evidence: a use's
+/// dictionaries are built from its own.
+fn useNodes(b: *Builder, fam_: *const Family, use_id: DerivationId) Allocator.Error!std.AutoHashMapUnmanaged(u32, static_dispatch.EvidenceNodeId) {
+    const allocator = b.allocator;
+    var nodes: std.AutoHashMapUnmanaged(u32, static_dispatch.EvidenceNodeId) = .empty;
+    errdefer nodes.deinit(allocator);
+    const table = b.view.view.static_dispatch_plans;
+    const family_table = b.program.module(fam_.module).view.static_dispatch_plans;
+    for (fam_.locals.items) |local| switch (local.source) {
+        .contract_call => |call| try nodes.put(allocator, call, family_table.evidenceSource(family_table.generated_codec_calls.items()[call].resolution.callable)),
+        .forwarded => {},
+    };
+    if (nodes.count() == 0 or (fam_.module == b.module and fam_.root == use_id)) return nodes;
+    const Pair = struct { family: DerivationId, use: DerivationId };
+    var visited: collections.DenseMapUnmanaged(DerivationId, void) = .empty;
+    defer visited.deinit(allocator);
+    var pending: std.ArrayList(Pair) = .empty;
+    defer pending.deinit(allocator);
+    try pending.append(allocator, .{ .family = fam_.root, .use = use_id });
+    try visited.put(allocator, fam_.root, {});
+    while (pending.pop()) |pair| {
+        const family_contract = &family_table.generated_codec_derivations.items()[@backingInt(pair.family)];
+        const calls = table.generated_codec_derivations.items()[@backingInt(pair.use)].callsSlice(table);
+        if (calls.len != family_contract.calls.len) invariant("contracts of one content differ in their calls");
+        for (family_contract.callsSlice(family_table), calls, family_contract.calls.start..) |family_call, call, call_index| switch (family_call.resolution) {
+            .callable => if (nodes.getPtr(@intCast(call_index))) |node| {
+                node.* = table.evidenceSource(call.resolution.callable);
+            },
+            .structural => |nested| if (!(try visited.getOrPut(allocator, nested)).found_existing) {
+                try pending.append(allocator, .{ .family = nested, .use = call.resolution.structural });
+            },
+            .forwarded, .pending, .checked_error => {},
+        };
+    }
+    return nodes;
+}
+
 /// A family's constructor at a use whose constructor type is `actual`:
-/// the immortal callable capturing the family's local procedure values at
-/// the use's types and the dictionaries the use's evidence supplies for its
-/// forwarded calls, then its variables' descriptors, adapted to `actual`.
+/// the immortal callable capturing the function values the use builds for the
+/// family's calls that reach a local procedure and the dictionaries its
+/// evidence supplies for the forwarded calls, then its variables'
+/// descriptors, adapted to `actual`.
 /// `use_id` is the derivation the use selected, in the use's module, whose
-/// forwarded calls name the use's evidence.
+/// calls name the use's evidence.
 fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId) Allocator.Error!Body.Word {
     const fam_ = b.program.codec.families.items[family];
     const bound = try b.relateVariables(fam_.constructor_fn, actual, fam_.env.vars.len);
     defer b.allocator.free(bound);
+    var nodes = try useNodes(b, &fam_, use_id);
+    defer nodes.deinit(b.allocator);
     const declarations = try b.allocator.alloc(?*Body.Declaration, fam_.locals.items.len);
     defer b.allocator.free(declarations);
     for (fam_.locals.items, declarations) |local, *declaration| declaration.* = switch (local.source) {
-        .local_proc => |node| local: {
-            if (fam_.module != b.module) invariant("a generated codec calling local procedures is used outside the module that recorded it");
-            break :local try b.localMethodDeclaration(node);
-        },
+        .contract_call => |call| try b.methodDeclaration(nodes.get(call).?),
         // Its dictionary is fixed by the variable of the family it is of,
         // which `bound` gives.
         .forwarded => null,
@@ -1656,7 +1699,7 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
         for (fam_.locals.items, captures[0..fam_.locals.items.len]) |local, *value| {
             const fn_ty = try b.program.substitute(b.allocator, local.fn_ty, bound);
             value.* = switch (local.source) {
-                .local_proc => |node| try b.localMethodWord(node, fn_ty),
+                .contract_call => |call| try b.methodWord(nodes.get(call).?, fn_ty),
                 // The use's own evidence for the call's type variable.
                 .forwarded => |position| try b.dictionaryOfRef(use_refs[position], table.evidence_refs.items()[use_refs[position]], fn_ty),
             };
@@ -1666,7 +1709,7 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
             dict_word.* = try b.dictionaryOfRef(use_refs[slot.forwarded_pos], table.evidence_refs.items()[use_refs[slot.forwarded_pos]], expected_fn);
         }
     }
-    // The constructor captures the local procedures' function values, then
+    // The constructor captures the family's function values, then
     // its type table at the descriptors of its family's types and its
     // forwarded dictionaries.
     const constructor = try constructorWorker(b.program, family);
@@ -2156,7 +2199,7 @@ const Gen = struct {
                         const ret_ty = fnRet(program_, callable.fn_ty);
                         return .{ .value = try b.emitErasedCall(value, callable.fn_ty, args, ret_ty), .ty = ret_ty };
                     },
-                    .local_proc => invariant("a generated codec's local procedure call has no local value"),
+                    .local_proc => invariant("a generated codec's local procedure call has no captured value"),
                     .structural => invariant("a generated codec call's callable evidence names a structural target"),
                 };
                 const callee = try program_.templateRefWorker(template);
@@ -2234,8 +2277,7 @@ const Gen = struct {
         return self.b.readField(self.fam().names_ty, self.names, index, try self.strTy());
     }
 
-    /// The function value of the family's local procedure `index`, which
-    /// follows the names.
+    /// The family's captured function value `index`, which follows the names.
     fn localValue(self: *Gen, index: u32) Allocator.Error!LocalId {
         if (self.constructor_locals) |locals| return locals[index];
         const fam_ = self.fam();

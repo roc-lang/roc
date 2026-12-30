@@ -1328,6 +1328,11 @@ pub const EvidenceNode = struct {
     /// evidence, so a consumer that knows only the type reaches the same
     /// answer. Set when publication seals the evidence graph.
     determined_by_type: bool = false,
+    /// Whether a local procedure implements the selected method or one its
+    /// evidence reaches, so only a body holding that procedure's context can
+    /// build the method's dictionary. Set when publication seals the evidence
+    /// graph.
+    reaches_local_procedure: bool = false,
 };
 
 /// An `EvidenceNode` as a published plan table stores it: its target's alias
@@ -1340,6 +1345,7 @@ pub const StoredEvidenceNode = struct {
     nested: EvidenceNested = .{ .resolved = .{} },
     subst: artifact_serialize.Span = .{},
     determined_by_type: bool = false,
+    reaches_local_procedure: bool = false,
 
     /// Store `node`, appending its target's alias, if it has one, to `aliases`.
     pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
@@ -1351,6 +1357,7 @@ pub const StoredEvidenceNode = struct {
             .nested = node.nested,
             .subst = node.subst,
             .determined_by_type = node.determined_by_type,
+            .reaches_local_procedure = node.reaches_local_procedure,
         };
     }
 
@@ -1364,6 +1371,7 @@ pub const StoredEvidenceNode = struct {
             .nested = self.nested,
             .subst = self.subst,
             .determined_by_type = self.determined_by_type,
+            .reaches_local_procedure = self.reaches_local_procedure,
         };
     }
 };
@@ -1756,6 +1764,9 @@ pub const GeneratedCodecDerivation = struct {
     /// call. Lowering reads the selecting site's evidence for such a
     /// contract's forwarded calls; any other contract needs none.
     forwarded: bool = false,
+    /// Whether a local procedure implements a method this contract, or a
+    /// contract it nests, calls (`EvidenceNode.reaches_local_procedure`).
+    reaches_local_procedure: bool = false,
     source_constructor_ty: CheckedTypeId,
     source_runtime_ty: CheckedTypeId,
     source_shape_ty: CheckedTypeId,

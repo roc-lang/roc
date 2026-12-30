@@ -16195,7 +16195,7 @@ const EvidencePass = struct {
         try self.recordForwardedRequirements();
 
         std.mem.sort(static_dispatch.SiteEvidenceEntry, self.site_evidence.items, {}, siteEvidenceLessThan);
-        try self.retireBodyBoundInspectOverrides();
+        self.retireBodyBoundInspectOverrides();
         std.mem.sort(static_dispatch.DestructuredUse, self.destructured_uses.items, {}, destructuredUseLessThan);
         {
             // A use whose evidence waited for a later chain was visited once
@@ -17208,7 +17208,9 @@ const EvidencePass = struct {
 
     /// Finish the derivation contracts and evidence nodes now that every edge
     /// between them is final. Record which contracts reach an enclosing
-    /// evidence parameter (`GeneratedCodecDerivation.forwarded`) and which
+    /// evidence parameter (`GeneratedCodecDerivation.forwarded`), which
+    /// contracts and nodes reach a method a local procedure implements
+    /// (`EvidenceNode.reaches_local_procedure`), and which
     /// nodes their type determines (`EvidenceNode.determined_by_type`), whose
     /// recursive dispatches then derive from their callables, and
     /// drop from the plan table each comparison, and each comparison call,
@@ -17219,9 +17221,15 @@ const EvidencePass = struct {
         // Contracts, then evidence nodes.
         const node_base: u32 = @intCast(derivations.len);
         const item_count = derivations.len + self.evidence_nodes.items.len;
-        const Edge = struct { from: u32, to: u32 };
+        // An edge through the lookup of the block-local alias a target is
+        // bound to is over the alias's own scheme, so only the reach of a
+        // local procedure crosses it.
+        const Source = packed struct(u32) { item: u31, through_lookup: bool = false };
+        const Edge = struct { from: Source, to: u32 };
         var edges = std.ArrayListUnmanaged(Edge).empty;
         defer edges.deinit(self.allocator);
+        var local_reach = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
+        defer local_reach.deinit(self.allocator);
         var forwards = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
         defer forwards.deinit(self.allocator);
         var undetermined = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, item_count);
@@ -17238,23 +17246,42 @@ const EvidencePass = struct {
                     forwards.set(raw);
                     undetermined.set(raw);
                 },
-                .callable => |node| try edges.append(self.allocator, .{ .from = @intCast(raw), .to = node_base + @backingInt(node) }),
-                .structural => |nested| try edges.append(self.allocator, .{ .from = @intCast(raw), .to = @backingInt(nested) }),
+                .callable => |node| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(raw) }, .to = node_base + @backingInt(node) }),
+                .structural => |nested| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(raw) }, .to = @backingInt(nested) }),
             };
         }
         var spans = std.ArrayListUnmanaged(artifact_serialize.Span).empty;
         defer spans.deinit(self.allocator);
+        var lookup_evidence = LookupEvidence{ .pass = self };
+        defer lookup_evidence.deinit();
         for (self.evidence_nodes.items, 0..) |node, node_index| {
             const item: u32 = node_base + @as(u32, @intCast(node_index));
             if (!self.targetDerivesFromType(node.target)) undetermined.set(item);
+            if (node.target.kind == .local_proc) local_reach.set(item);
+            if (node.target.alias) |alias| switch (alias.binding) {
+                // Its lookup's evidence is over the alias's own scheme,
+                // which names no type a function body declares.
+                .top_level => {},
+                .local => |local| if (alias.module.eql(self.import_views.current_owner)) {
+                    try lookup_evidence.appendSpans(local.lookup, &spans);
+                    while (spans.pop()) |span| for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
+                        switch (ref.resolution) {
+                            .direct => |nested| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(item), .through_lookup = true }, .to = node_base + @backingInt(nested) }),
+                            .structural => |structural| if (structural.generated_codec_derivation) |nested| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(item), .through_lookup = true }, .to = @backingInt(nested) }),
+                            .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+                        }
+                        if (ref.callable_contracts.len != 0) try spans.append(self.allocator, ref.callable_contracts);
+                    };
+                } else if (try self.importedLookupReachesLocalProcedure(alias.module, local.lookup)) local_reach.set(item),
+            };
             switch (node.nested) {
                 .from_callable => {},
-                .recursive => |repeated| try edges.append(self.allocator, .{ .from = item, .to = node_base + @backingInt(repeated) }),
+                .recursive => |repeated| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(item) }, .to = node_base + @backingInt(repeated) }),
                 .resolved, .through_alias => |span| try spans.append(self.allocator, span),
             }
             while (spans.pop()) |span| for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
                 switch (ref.resolution) {
-                    .direct => |nested| try edges.append(self.allocator, .{ .from = item, .to = node_base + @backingInt(nested) }),
+                    .direct => |nested| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(item) }, .to = node_base + @backingInt(nested) }),
                     .constraint => {
                         forwards.set(item);
                         undetermined.set(item);
@@ -17264,7 +17291,7 @@ const EvidencePass = struct {
                             .equality, .hash => {},
                             .parser, .encoder, .map, .map_effectful => undetermined.set(item),
                         }
-                        if (structural.generated_codec_derivation) |nested| try edges.append(self.allocator, .{ .from = item, .to = @backingInt(nested) });
+                        if (structural.generated_codec_derivation) |nested| try edges.append(self.allocator, .{ .from = .{ .item = @intCast(item) }, .to = @backingInt(nested) });
                     },
                     .from_callable, .from_scheme, .checked_error, .unreachable_value => undetermined.set(item),
                 }
@@ -17278,7 +17305,7 @@ const EvidencePass = struct {
         @memset(starts, 0);
         for (edges.items) |edge| starts[edge.to + 1] += 1;
         for (starts[1..], starts[0..item_count]) |*start, previous| start.* += previous;
-        const sources = try self.allocator.alloc(u32, edges.items.len);
+        const sources = try self.allocator.alloc(Source, edges.items.len);
         defer self.allocator.free(sources);
         const filled = try self.allocator.dupe(u32, starts[0..item_count]);
         defer self.allocator.free(filled);
@@ -17288,19 +17315,24 @@ const EvidencePass = struct {
         }
         var pending = std.ArrayListUnmanaged(u32).empty;
         defer pending.deinit(self.allocator);
-        for ([_]*std.DynamicBitSetUnmanaged{ &forwards, &undetermined }) |marks| {
+        for ([_]*std.DynamicBitSetUnmanaged{ &forwards, &undetermined, &local_reach }) |marks| {
             var seeds = marks.iterator(.{});
             while (seeds.next()) |seed| try pending.append(self.allocator, @intCast(seed));
-            while (pending.pop()) |item| for (sources[starts[item]..starts[item + 1]]) |dependent| {
-                if (marks.isSet(dependent)) continue;
-                marks.set(dependent);
-                try pending.append(self.allocator, dependent);
+            while (pending.pop()) |item| for (sources[starts[item]..starts[item + 1]]) |source| {
+                if (source.through_lookup and marks != &local_reach) continue;
+                if (marks.isSet(source.item)) continue;
+                marks.set(source.item);
+                try pending.append(self.allocator, source.item);
             };
         }
 
-        for (derivations, 0..) |*derivation, raw| derivation.forwarded = forwards.isSet(raw);
+        for (derivations, 0..) |*derivation, raw| {
+            derivation.forwarded = forwards.isSet(raw);
+            derivation.reaches_local_procedure = local_reach.isSet(raw);
+        }
         for (self.evidence_nodes.items, 0..) |*node, node_index| {
             node.determined_by_type = !undetermined.isSet(node_base + node_index);
+            node.reaches_local_procedure = local_reach.isSet(node_base + node_index);
             // The edge's callable says everything the node it repeats does.
             if (node.determined_by_type and node.nested == .recursive) node.nested = .from_callable;
         }
@@ -17352,6 +17384,65 @@ const EvidencePass = struct {
             const id = plan.generated_codec_derivation.get() orelse continue;
             if (self.comparisonIndex(id)) |index| plan.generated_codec_derivation = kept_ids[index];
         }
+    }
+
+    /// The evidence of the lookups block-local aliases of this module forward
+    /// to, indexed when the first alias is met: almost no module has one.
+    const LookupEvidence = struct {
+        pass: *EvidencePass,
+        by_use: ?collections.DenseMapUnmanaged(u32, artifact_serialize.Span) = null,
+
+        fn deinit(self: *LookupEvidence) void {
+            if (self.by_use) |*by_use| by_use.deinit(self.pass.allocator);
+        }
+
+        /// Append the evidence of `first`, the lookup an alias forwards to,
+        /// and of each lookup that one's own alias forwards to.
+        fn appendSpans(self: *LookupEvidence, first: CIR.Expr.Idx, spans: *std.ArrayListUnmanaged(artifact_serialize.Span)) Allocator.Error!void {
+            const pass = self.pass;
+            if (self.by_use == null) {
+                self.by_use = .empty;
+                for (pass.site_evidence.items) |site| try self.by_use.?.put(pass.allocator, site.key, .{ .start = site.start, .len = site.len });
+            }
+            var next: ?CIR.Expr.Idx = first;
+            while (next) |lookup| : (next = forwardedLookup(pass.resolved_value_refs, lookup)) {
+                if (self.by_use.?.get(@backingInt(lookup))) |span| try spans.append(pass.allocator, span);
+            }
+        }
+    };
+
+    /// The lookup that the block-local alias `lookup` names forwards to, or
+    /// null when `lookup` names no such alias.
+    fn forwardedLookup(refs: *const ResolvedValueRefTable, lookup: CIR.Expr.Idx) ?CIR.Expr.Idx {
+        const id = refs.lookupIdByExpr(lookup) orelse checkedArtifactInvariant("a block-local alias's lookup has no resolved reference", .{});
+        const ref = refs.ref(id);
+        return if (ref == .local_proc and ref.local_proc.is_alias) ref.local_proc.expr else null;
+    }
+
+    /// Whether the evidence of `first`, the lookup a block-local alias of the
+    /// imported module `module` forwards to, or of a lookup that one's own
+    /// alias forwards to, reaches a local procedure, as that module sealed it.
+    fn importedLookupReachesLocalProcedure(self: *EvidencePass, module: canonical.CheckedModuleDigest, first: CIR.Expr.Idx) Allocator.Error!bool {
+        const view = self.import_views.viewForKey(module) orelse
+            checkedArtifactInvariant("a method alias's module was unavailable during checked publication", .{});
+        const table = view.static_dispatch_plans;
+        var spans = std.ArrayListUnmanaged(artifact_serialize.Span).empty;
+        defer spans.deinit(self.allocator);
+        var next: ?CIR.Expr.Idx = first;
+        while (next) |lookup| : (next = forwardedLookup(view.resolved_value_refs, lookup)) {
+            if (table.siteEvidenceSpan(lookup)) |span| try spans.append(self.allocator, span);
+        }
+        while (spans.pop()) |span| for (table.evidence_refs.items()[span.start..][0..span.len]) |ref| {
+            switch (ref.resolution) {
+                .direct => |node| if (table.evidenceNode(node).reaches_local_procedure) return true,
+                .structural => |structural| if (structural.generated_codec_derivation) |id| {
+                    if (table.generated_codec_derivations.items()[@backingInt(id)].reaches_local_procedure) return true;
+                },
+                .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+            }
+            if (ref.callable_contracts.len != 0) try spans.append(self.allocator, ref.callable_contracts);
+        };
+        return false;
     }
 
     /// Whether `target`, selected by its dispatcher's type, has evidence its
@@ -18654,90 +18745,14 @@ const EvidencePass = struct {
     /// A `to_inspect` whose evidence reaches a method a local procedure
     /// implements is no inspect override: only the body that declares the
     /// procedure holds the context it is built in (design.md "Inspect
-    /// Overrides"). Reads the sealed nodes and the sorted site evidence.
-    fn retireBodyBoundInspectOverrides(self: *EvidencePass) Allocator.Error!void {
+    /// Overrides"). Reads the sealed nodes.
+    fn retireBodyBoundInspectOverrides(self: *EvidencePass) void {
         for (self.local_method_registry.entries.items()) |*entry| {
             const use = entry.inspect_evidence.get() orelse continue;
-            if (!try self.reachesLocalProcedure(use)) continue;
+            if (!self.evidence_nodes.items[@backingInt(use)].reaches_local_procedure) continue;
             entry.inspect_override = .none;
             entry.inspect_evidence = .none;
         }
-    }
-
-    /// Whether a local procedure implements the method `root` selects, or one
-    /// its evidence reaches, through the lookups of the block-local aliases
-    /// it is bound to and the calls of its derivation contracts. A node its
-    /// type determines reaches none.
-    fn reachesLocalProcedure(self: *EvidencePass, root: static_dispatch.EvidenceNodeId) Allocator.Error!bool {
-        if (self.evidence_nodes.items[@backingInt(root)].determined_by_type) return false;
-        const Task = union(enum) {
-            node: static_dispatch.EvidenceNodeId,
-            contract: static_dispatch.GeneratedCodecDerivationId,
-            refs: artifact_serialize.Span,
-        };
-        var pending = std.ArrayListUnmanaged(Task).empty;
-        defer pending.deinit(self.allocator);
-        var nodes = collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void).empty;
-        defer nodes.deinit(self.allocator);
-        var contracts = collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void).empty;
-        defer contracts.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .node = root });
-        while (pending.pop()) |task| switch (task) {
-            .node => |id| {
-                const node = self.evidence_nodes.items[@backingInt(id)];
-                if (node.determined_by_type) continue;
-                if ((try nodes.getOrPut(self.allocator, id)).found_existing) continue;
-                if (node.target.kind == .local_proc) return true;
-                if (node.target.alias) |alias| switch (alias.binding) {
-                    // Its lookup's evidence is over the alias's own scheme,
-                    // which names no type a function body declares.
-                    .top_level => {},
-                    .local => |local| {
-                        var lookup = local.lookup;
-                        while (true) {
-                            if (self.siteEvidenceSpan(lookup)) |span| try pending.append(self.allocator, .{ .refs = span });
-                            const ref_id = self.resolved_value_refs.lookupIdByExpr(lookup) orelse checkedArtifactInvariant("a block-local alias's lookup has no resolved reference", .{});
-                            const ref = self.resolved_value_refs.ref(ref_id);
-                            if (ref != .local_proc or !ref.local_proc.is_alias) break;
-                            lookup = ref.local_proc.expr;
-                        }
-                    },
-                };
-                switch (node.nested) {
-                    .from_callable => {},
-                    .recursive => |repeated| try pending.append(self.allocator, .{ .node = repeated }),
-                    .resolved, .through_alias => |span| try pending.append(self.allocator, .{ .refs = span }),
-                }
-            },
-            .contract => |id| {
-                if ((try contracts.getOrPut(self.allocator, id)).found_existing) continue;
-                for (self.plan_table.generated_codec_derivations.items()[@backingInt(id)].callsSlice(self.plan_table)) |call| switch (call.resolution) {
-                    .callable => |node| try pending.append(self.allocator, .{ .node = node }),
-                    .structural => |nested| try pending.append(self.allocator, .{ .contract = nested }),
-                    .pending, .forwarded, .checked_error => {},
-                };
-            },
-            .refs => |span| for (self.evidence_refs.items[span.start..][0..span.len]) |ref| {
-                switch (ref.resolution) {
-                    .direct => |node| try pending.append(self.allocator, .{ .node = node }),
-                    .structural => |structural| if (structural.generated_codec_derivation) |nested| try pending.append(self.allocator, .{ .contract = nested }),
-                    .constraint, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
-                }
-                if (ref.callable_contracts.len != 0) try pending.append(self.allocator, .{ .refs = ref.callable_contracts });
-            },
-        };
-        return false;
-    }
-
-    /// The published evidence of the use at `expr`, once it is sorted.
-    fn siteEvidenceSpan(self: *const EvidencePass, expr: CIR.Expr.Idx) ?artifact_serialize.Span {
-        const found = std.sort.binarySearch(static_dispatch.SiteEvidenceEntry, self.site_evidence.items, @backingInt(expr), struct {
-            fn order(key: u32, entry: static_dispatch.SiteEvidenceEntry) std.math.Order {
-                return std.math.order(key, entry.key);
-            }
-        }.order) orelse return null;
-        const entry = self.site_evidence.items[found];
-        return .{ .start = entry.start, .len = entry.len };
     }
 
     /// Preserve the checked registry's semantic resolution. Compiler-derived
