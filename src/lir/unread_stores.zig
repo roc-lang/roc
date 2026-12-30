@@ -31,6 +31,7 @@ const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
 const arc_read_slots = @import("arc_read_slots.zig");
+const early_part_reads = @import("early_part_reads.zig");
 const outcome_rereads = @import("outcome_rereads.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
 
@@ -138,6 +139,7 @@ pub fn run(
     try pass.solve();
     try pass.rereadOutcomes();
     try pass.rewrite();
+    try pass.readPartsEarly();
 }
 
 const Pass = struct {
@@ -171,7 +173,7 @@ const Pass = struct {
     added: std.ArrayList(LocalId) = .empty,
 
     const Site = struct { proc: u32, stmt: CFStmtId };
-    const Call = struct { proc: u32, stmt: CFStmtId, arg: LocalId };
+    const Call = struct { proc: u32, stmt: CFStmtId, arg: LocalId, position: u32 };
     const Result = struct { target: LocalId, next: collections.OptionalU32 };
     const Returned = struct { proc: u32, value: LocalId };
 
@@ -405,7 +407,7 @@ const Pass = struct {
                 for (0..args.len) |position| {
                     const arg = GuardedList.at(args, position);
                     const entry = try self.entryOf(arg) orelse continue;
-                    if (self.entries.items[entry].kind == .product) try self.calls.append(self.allocator, .{ .proc = proc, .stmt = stmt_id, .arg = arg });
+                    if (self.entries.items[entry].kind == .product) try self.calls.append(self.allocator, .{ .proc = proc, .stmt = stmt_id, .arg = arg, .position = @intCast(position) });
                     if (position >= params.len) {
                         try self.take(arg);
                         continue;
@@ -547,6 +549,37 @@ const Pass = struct {
             });
         }
         try outcome_rereads.run(self.allocator, self.store, self.layouts, builds.items, .{ .by_local = self.defs, .none = no_def, .many = many_defs });
+    }
+
+    /// Where some outcomes of a call need the record it was given, let the
+    /// others read its remaining parts before the call (`early_part_reads.zig`).
+    fn readPartsEarly(self: *Pass) Allocator.Error!void {
+        var calls = std.ArrayList(early_part_reads.Call).empty;
+        defer calls.deinit(self.allocator);
+        for (self.calls.items) |call| {
+            try calls.append(self.allocator, .{
+                .proc = @fromBackingInt(call.proc),
+                .call = call.stmt,
+                .record = GuardedList.at(self.store.getLocalSpan(self.store.getCFStmtImmediate(call.stmt).assign_call.args), call.position),
+                .taken = self.takenBy(call),
+            });
+        }
+        try early_part_reads.run(self.allocator, self.store, self.layouts, calls.items);
+    }
+
+    /// The slots of a call's product argument whose value the callee can
+    /// consume.
+    fn takenBy(self: *const Pass, call: Call) u64 {
+        const assign = &self.store.getCFStmtImmediate(call.stmt).assign_call;
+        const all = self.slotsOf(self.index[@backingInt(call.arg)]);
+        const slots = ParamSlots.of(self.store, self.layouts, assign, call.position) orelse return all;
+        const callee = self.store.getProcSpecImmediate(assign.proc);
+        if (callee.body.get() == null) {
+            const reads = arc_read_slots.publishedReads(self.store, callee, call.position) orelse return all;
+            return slots.read(self.store, reads).? & all;
+        }
+        const param = self.index[@backingInt(GuardedList.at(self.store.getLocalSpan(callee.args), call.position))];
+        return if (param == no_entry) all else slots.read(self.store, self.entries.items[param].use.taken).? & all;
     }
 
     /// The uses of `count` slots of `target` from `first`.
