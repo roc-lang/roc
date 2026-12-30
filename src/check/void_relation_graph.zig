@@ -47,12 +47,14 @@ pub fn deinit(self: *Self, gpa: Allocator) void {
     self.edges.deinit(gpa);
 }
 
+/// Add a node with no sources.
 pub fn addNode(self: *Self, gpa: Allocator, kind: Kind) Allocator.Error!Node {
     const node: Node = @fromBackingInt(std.math.cast(u32, self.kinds.items.len) orelse return error.OutOfMemory);
     try self.kinds.append(gpa, kind);
     return node;
 }
 
+/// Make `source` one of the things that make `node` erroneous.
 pub fn addSource(self: *Self, gpa: Allocator, node: Node, source: Node) Allocator.Error!void {
     try self.edges.append(gpa, .{ .node = node, .source = source });
 }
