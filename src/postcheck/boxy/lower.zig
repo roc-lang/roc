@@ -1024,8 +1024,9 @@ pub const SchemeSource = union(enum) {
 pub const CheckedRowNode = struct { ty: checked.CheckedTypeId, node: u32, index: u32 };
 
 /// A checked scheme as a literal chain's frame instantiates it: its scope,
-/// declared in no other, and the checked types that are its row nodes.
-pub const FrameScheme = struct { scope: RowScope, checked_nodes: []const CheckedRowNode };
+/// declared in no other, its requirements, and the checked types that are its
+/// row nodes.
+pub const FrameScheme = struct { scope: RowScope, params: []const static_dispatch.EvidenceParamRecord, checked_nodes: []const CheckedRowNode };
 
 const FrameSchemeKey = struct { module: ModuleIndex, source: SchemeSource };
 
@@ -2754,7 +2755,7 @@ pub const Program = struct {
             try self.appendCheckedRowNodes(parts, try self.genericEnv(module_index, scope.vars), &row_nodes, &nodes);
         }
         const frame = try self.arena.allocator().create(FrameScheme);
-        frame.* = .{ .scope = scope, .checked_nodes = nodes.items };
+        frame.* = .{ .scope = scope, .params = parts.params, .checked_nodes = nodes.items };
         try self.frame_schemes.put(self.allocator, key, frame);
         return frame;
     }
@@ -2836,7 +2837,8 @@ pub const Program = struct {
     /// The environment of the scheme of root type `root` declared in no other
     /// scope, whose variables `vars` take `bound` at a use of type `use_ty`:
     /// each of its row nodes takes the whole type at its position of
-    /// `use_ty`, or its plain value where there is none.
+    /// `use_ty`, or the one its requirements relate it to, or its plain value
+    /// where there is none.
     pub fn schemeAtUse(
         self: *Program,
         module_index: ModuleIndex,
@@ -2854,10 +2856,27 @@ pub const Program = struct {
         const captured = try self.allocator.alloc(Related, scope.row_nodes.len);
         defer self.allocator.free(captured);
         @memset(captured, .none);
-        if (use_ty) |actual| self.allocator.free(try self.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, actual }}, scope.vars.len, null, scope.row_nodes, captured));
+        if (use_ty) |actual| try self.captureUseType(&scope, actual, captured);
+        return try self.rowScopeAtUse(module_index, &scope, params, bound, captured, false);
+    }
+
+    /// Record in `captured` the whole type at the position each row node of
+    /// `scope`, declared in no other scope, has in the scheme's type at a use,
+    /// `use_ty`.
+    pub fn captureUseType(self: *Program, scope: *const RowScope, use_ty: TypeId, captured: []Related) Allocator.Error!void {
+        self.allocator.free(try self.relateVariablesCapturing(self.allocator, &.{.{ scope.fn_ty, use_ty }}, scope.vars.len, null, scope.row_nodes, captured));
+    }
+
+    /// The environment of the scheme with the requirements `params` whose
+    /// scope is `scope`, declared in no other, at a use whose types for its
+    /// variables are `bound` and for its row nodes are `captured`. Each row
+    /// node `captured` leaves out is its plain value where the use has
+    /// `decided` them all, and otherwise what the requirements relate it to.
+    pub fn rowScopeAtUse(self: *Program, module_index: ModuleIndex, scope: *const RowScope, params: []const static_dispatch.EvidenceParamRecord, bound: []const TypeId, captured: []Related, decided: bool) Allocator.Error!UseEnv {
         const whole = try self.arena.allocator().alloc(TypeId, scope.vars.len);
         @memcpy(whole[0..bound.len], bound);
         for (whole[bound.len..]) |*slot| slot.* = try self.store.emptyRecord();
+        if (!decided) try self.captureThroughRequirements(.{ .module = module_index, .vars = scope.vars, .row_nodes = scope.row_nodes, .params = params }, whole, captured);
         try self.fillNodes(scope.row_nodes, whole, captured);
         return .{ .env = .{ .module = module_index, .vars = scope.vars, .bound = whole }, .row_nodes = scope.row_nodes };
     }
@@ -2909,17 +2928,19 @@ pub const Program = struct {
         std.debug.assert(std.mem.eql(checked.CheckedTypeId, found.items, published));
     }
 
-    /// Whether checked type `root` of `module_index` holds a tag union with
-    /// a tag whose row ends in an uncommitted tag tail
+    /// Whether the scheme of a generalized local scope of `module_index`, of
+    /// type `root` with the requirements `params`, holds a tag union with a
+    /// tag whose row ends in an uncommitted tag tail
     /// (`CheckedTypeStoreView.uncommittedTagTail`), for a debug check of
     /// what checking publishes (`DispatchRefScope.holds_uncommitted_tag_tail`).
-    pub fn holdsUncommittedTagTail(self: *Program, module_index: ModuleIndex, root: checked.CheckedTypeId) Allocator.Error!bool {
+    pub fn holdsUncommittedTagTail(self: *Program, module_index: ModuleIndex, root: checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord) Allocator.Error!bool {
         const types_view = self.module(module_index).types();
         var pending: std.ArrayList(checked.CheckedTypeId) = .empty;
         defer pending.deinit(self.allocator);
         self.store.beginCheckedWalk();
         defer self.store.endCheckedWalk();
         try pending.append(self.allocator, root);
+        for (params) |param| try pending.appendSlice(self.allocator, &.{ param.callable_ty, param.dispatcher_ty });
         while (pending.pop()) |ty| {
             if (!try self.store.visitChecked(ty)) continue;
             switch (types_view.payload(ty)) {
@@ -2969,25 +2990,37 @@ pub const Program = struct {
         return self.store.get(ext).variable;
     }
 
-    /// Give each row node of worker `id` its binding in `bound`: the type at
-    /// its position in the use's actual type where a relation captured one
-    /// (`captured`, by row node), otherwise the node with the use's other
-    /// variables substituted, the plain record or tag union.
-    pub fn fillRowNodes(self: *Program, id: WorkerId, bound: []TypeId, captured: ?[]const Related) Allocator.Error!void {
+    /// Give each row node of worker `id` its binding in `bound`: the whole
+    /// value `captured` holds for it, by row node, otherwise the plain record
+    /// or tag union: the node at the use's other bindings, with each row node
+    /// inside it at its own.
+    pub fn fillRowNodes(self: *Program, id: WorkerId, bound: []TypeId, captured: []const Related) Allocator.Error!void {
         try self.fillNodes(self.worker(id).row_nodes, bound, captured);
     }
 
     /// `fillRowNodes` for the row nodes `row_nodes` of a scope whose
     /// variables take `bound`.
-    pub fn fillNodes(self: *Program, row_nodes: []const RowNode, bound: []TypeId, captured: ?[]const Related) Allocator.Error!void {
-        for (row_nodes, 0..) |node, position| {
-            if (captured) |relation| {
-                if (relation[position].get()) |actual| {
-                    bound[node.index] = actual;
-                    continue;
-                }
+    pub fn fillNodes(self: *Program, row_nodes: []const RowNode, bound: []TypeId, captured: []const Related) Allocator.Error!void {
+        if (row_nodes.len == 0) return;
+        for (row_nodes, captured) |node, whole| {
+            if (whole.get()) |actual| bound[node.index] = actual;
+        }
+        // A type is interned after its parts, so in the order of their ids
+        // every row node inside another is bound before it.
+        var plain: std.ArrayList(RowNode) = .empty;
+        defer plain.deinit(self.allocator);
+        for (row_nodes, captured) |node, whole| {
+            if (whole == .none) try plain.append(self.allocator, node);
+        }
+        std.mem.sortUnstable(RowNode, plain.items, {}, struct {
+            fn before(_: void, left: RowNode, right: RowNode) bool {
+                return @backingInt(left.ty) < @backingInt(right.ty);
             }
-            bound[node.index] = try self.plainValue(node.ty, bound);
+        }.before);
+        if (plain.items.len != 0) {
+            var by_type = try RowNodeIndex.init(self.allocator, row_nodes);
+            defer by_type.deinit(self.allocator);
+            for (plain.items) |node| bound[node.index] = try self.plainRowNode(&by_type, node, bound);
         }
         // Bool, primitive or builtin nominal, is the tag union `[False,
         // True]`, whose tags a body builds by position.
@@ -3002,6 +3035,77 @@ pub const Program = struct {
         }
     }
 
+    /// The plain record or tag union `node`, one of a scope's `row_nodes`,
+    /// is at the bindings `bound`, with each other row node inside it at its
+    /// own binding.
+    fn plainRowNode(self: *Program, row_nodes: *const RowNodeIndex, node: RowNode, bound: []const TypeId) Allocator.Error!TypeId {
+        return try self.substitute(self.allocator, try self.rewriteTypeWithRowNodes(self.allocator, node.ty, null, null, row_nodes, .parts, .strip), bound);
+    }
+
+    /// Whether `ty`, found at a row node's position by relating a method
+    /// requirement, says more of the value than its record or tag union
+    /// does: a nominal type, Bool included, or a named row node of the scope
+    /// holding the use, which that scope's own input describes
+    /// (`Store.tailNode`). Any other type there is the row node at the use's
+    /// bindings (`plainRowNode`).
+    fn describesWholeValue(self: *Program, ty: TypeId) bool {
+        if (self.store.tailNode(ty) != null) return true;
+        return switch (self.store.get(ty)) {
+            .nominal => true,
+            .primitive => |primitive| primitive == .bool,
+            .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => false,
+        };
+    }
+
+    pub fn allRelated(related: []const Related) bool {
+        for (related) |ty| if (ty == .none) return false;
+        return true;
+    }
+
+    /// Give each row node of `scope` that `captured` leaves out the whole
+    /// value at its position in the type `at_use`, which `ty`, over the
+    /// scope's variables, is at a use. `plain` marks, by row node, those a
+    /// type at the use shows to be the plain record or tag union.
+    pub fn captureWholeValues(self: *Program, scope: RequirementScope, ty: TypeId, at_use: TypeId, captured: []Related, plain: []bool) Allocator.Error!void {
+        const found = try self.allocator.alloc(Related, scope.row_nodes.len);
+        defer self.allocator.free(found);
+        @memset(found, .none);
+        self.allocator.free(try self.relateVariablesCapturing(self.allocator, &.{.{ ty, at_use }}, scope.vars.len, null, scope.row_nodes, found));
+        for (captured, found, plain) |*slot, related, *is_plain| {
+            if (slot.* != .none) continue;
+            const whole = related.get() orelse continue;
+            if (self.describesWholeValue(whole)) slot.* = .some(whole) else is_plain.* = true;
+        }
+    }
+
+    /// Give each row node of `scope` that `captured` leaves out the whole
+    /// value the methods answering the scope's requirements have at its
+    /// position, where the scope's variables take `bound`.
+    pub fn captureThroughRequirements(self: *Program, scope: RequirementScope, bound: []const TypeId, captured: []Related) Allocator.Error!void {
+        if (scope.params.len == 0 or allRelated(captured)) return;
+        const related = try self.relatedAt(scope.row_nodes, bound);
+        defer self.allocator.free(related);
+        try self.relateThroughRequirements(scope, related, captured);
+    }
+
+    /// `captureThroughRequirements` for the requirements of the dictionaries
+    /// of template worker `id`.
+    pub fn captureThroughTargetRequirements(self: *Program, id: WorkerId, bound: []const TypeId, captured: []Related) Allocator.Error!void {
+        if (self.worker(id).dictionary_params.len == 0 or allRelated(captured)) return;
+        const related = try self.relatedAt(self.worker(id).generic_row_nodes, bound);
+        defer self.allocator.free(related);
+        try self.relateThroughTargetRequirements(id, related, captured);
+    }
+
+    /// Each variable of a scope related to its type in `bound`, and each of
+    /// the scope's `row_nodes` to nothing. Caller frees.
+    fn relatedAt(self: *Program, row_nodes: []const RowNode, bound: []const TypeId) Allocator.Error![]Related {
+        const related = try self.allocator.alloc(Related, bound.len);
+        for (related, bound) |*slot, ty| slot.* = .some(ty);
+        for (row_nodes) |node| related[node.index] = .none;
+        return related;
+    }
+
     /// `ty` with each of worker `id`'s row nodes read as its whole-value
     /// variable, for a descriptor of it (`Worker.row_nodes`).
     pub fn rowNodesAsVariables(self: *Program, id: WorkerId, ty: TypeId) Allocator.Error!TypeId {
@@ -3011,7 +3115,7 @@ pub const Program = struct {
         if (self.row_node_reads.get(key)) |known| return known;
         const by_type = try self.row_node_indexes.getOrPut(self.allocator, id);
         if (!by_type.found_existing) by_type.value_ptr.* = try RowNodeIndex.init(self.arena.allocator(), target.row_nodes);
-        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, null, null, by_type.value_ptr, .keep);
+        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, null, null, by_type.value_ptr, .root_and_parts, .keep);
         try self.row_node_reads.put(self.allocator, key, read);
         return read;
     }
@@ -3035,8 +3139,7 @@ pub const Program = struct {
         if (row_nodes.len == 0) return try self.substitute(self.allocator, ty, bound);
         var by_type = try RowNodeIndex.init(self.allocator, row_nodes);
         defer by_type.deinit(self.allocator);
-        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, null, null, &by_type, .keep);
-        return try self.substitute(self.allocator, read, bound);
+        return try self.substitute(self.allocator, try self.readRowNodes(ty, &by_type), bound);
     }
 
     /// A type of worker `id`'s signature at the instantiation `bound`, its
@@ -3061,9 +3164,10 @@ pub const Program = struct {
     }
 
     /// The types the scheme variables of `callee` take at a call in the scope
-    /// `env` of `site_module`: the checked substitution's, where an erroneous
-    /// entry takes what the call's function type `call_fn` relates it to, or
-    /// seals.
+    /// `env` of `site_module` (`boundVariablesIn`). Each row node takes the
+    /// type at its position of the call's function type, or, when only the
+    /// callee's requirements mention it, of what those are at the call, or the
+    /// plain value (`fillRowNodes`).
     pub fn boundTypesIn(
         self: *Program,
         site_module: ModuleIndex,
@@ -3072,15 +3176,51 @@ pub const Program = struct {
         checked_subst: []const checked.CheckedTypeId,
         call_fn: ?TypeId,
     ) Allocator.Error![]TypeId {
+        const captured = try self.allocator.alloc(Related, self.worker(callee).row_nodes.len);
+        defer self.allocator.free(captured);
+        const variables = try self.boundVariablesIn(site_module, env, callee, checked_subst, call_fn, captured);
+        errdefer self.allocator.free(variables.bound);
+        if (variables.recorded) try self.captureThroughTargetRequirements(callee, variables.bound, captured);
+        try self.fillBoundRowNodes(callee, variables.bound, captured);
+        return variables.bound;
+    }
+
+    /// Complete `bound`, the variables `boundVariablesIn` bound of `callee`,
+    /// with its row nodes' values and its kind variables' storage.
+    pub fn fillBoundRowNodes(self: *Program, callee: WorkerId, bound: []TypeId, captured: []const Related) Allocator.Error!void {
+        try self.fillRowNodes(callee, bound, captured);
+        try self.resolveKindSlots(self.worker(callee).kinds, bound);
+    }
+
+    /// What `boundVariablesIn` binds.
+    pub const BoundVariables = struct {
+        /// The scheme's variables, then a placeholder for each row node.
+        bound: []TypeId,
+        /// Whether checking recorded an instantiation at the call.
+        recorded: bool,
+    };
+
+    /// The types the scheme variables of `callee` take at a call in the scope
+    /// `env` of `site_module`: the checked substitution's, where an erroneous
+    /// entry takes what the call's function type `call_fn` relates it to, or
+    /// seals. `captured` receives the type at the position each of the
+    /// callee's row nodes has in the call's function type. Caller frees.
+    pub fn boundVariablesIn(
+        self: *Program,
+        site_module: ModuleIndex,
+        env: types.Env,
+        callee: WorkerId,
+        checked_subst: []const checked.CheckedTypeId,
+        call_fn: ?TypeId,
+        captured: []Related,
+    ) Allocator.Error!BoundVariables {
         const target = self.worker(callee).*;
         const subst = try self.keptSubstitution(callee, checked_subst);
         // A use the checker recorded no instantiation for (a platform's use
         // of a procedure the app provides) takes every variable from the
         // call's function type.
         const recorded = subst.len != 0;
-        // The row nodes follow the variables; each takes the type at its
-        // position of the call's function type, or the plain value
-        // (`fillRowNodes`).
+        // The row nodes follow the variables.
         const first_node = target.scheme_vars.len - target.row_nodes.len;
         if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
@@ -3091,8 +3231,6 @@ pub const Program = struct {
         const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
         defer self.allocator.free(row_vars);
         @memset(row_vars, false);
-        const captured = try self.allocator.alloc(Related, target.row_nodes.len);
-        defer self.allocator.free(captured);
         @memset(captured, .none);
         const related: []Related = if (call_fn) |actual| blk: {
             const formal = try self.store.intern(.{ .function = .{ .args = target.params, .ret = target.ret, .effectful = false } });
@@ -3123,9 +3261,7 @@ pub const Program = struct {
             }
             slot.* = ty orelse try self.converter().sealedScheme(target.module, target.scheme_vars[index]);
         }
-        try self.fillRowNodes(callee, bound, captured);
-        try self.resolveKindSlots(target.kinds, bound);
-        return bound;
+        return .{ .bound = bound, .recorded = recorded };
     }
 
     /// Assert that this lowering may read the constant `const_ref` of
@@ -3690,7 +3826,7 @@ pub const Program = struct {
     /// at each of `row_nodes`' positions, as a whole: a nominal type stays
     /// that nominal type (`Worker.row_nodes`).
     pub fn relateVariablesCapturing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related) Allocator.Error![]Related {
-        return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null, .checked) orelse
+        return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null, .checked, .{}) orelse
             invariant("a use's type does not relate to the type it uses, which checking relates");
     }
 
@@ -3709,17 +3845,18 @@ pub const Program = struct {
     /// `relateVariablesCapturing`, also recording in `agreements` each
     /// variable the types relate at a second position to a different type:
     /// the pair of the two types it is related to, which a well-typed
-    /// relation makes equal, is appended. Null when the types are apart: at
-    /// some position they are functions of different arity, tuples of
-    /// different length, or different nominal types, so no instantiation
-    /// makes them equal. Only a relation checking never made
-    /// (`Relation.by_name`) is apart.
+    /// relation makes equal, is appended. A placeholder of `unresolved` on the
+    /// actual side is read as its record or tag union where the formal side
+    /// has parts. Null when the types are apart: at some position they are
+    /// functions of different arity, tuples of different length, or different
+    /// nominal types, so no instantiation makes them equal. Only a relation
+    /// checking never made (`Relation.by_name`) is apart.
     ///
     /// Positions are visited left to right, and a variable, a field kind, and
     /// a row node each keep the type of their first position. Relating one
     /// pair of types again would relate nothing further, so each pair is
     /// related once, however many positions of the roots share it.
-    fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId), relation: Relation) Allocator.Error!?[]Related {
+    fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId), relation: Relation, unresolved: UnresolvedRowNodes) Allocator.Error!?[]Related {
         const store = &self.store;
         const bound = try allocator.alloc(Related, count);
         defer allocator.free(bound);
@@ -3770,6 +3907,8 @@ pub const Program = struct {
                 } else if (formal == .tag_union and other == .primitive and other.primitive == .bool) {
                     // Bool is the tag union `[False, True]`.
                     try pending.append(allocator, .{ pair[0], try self.boolUnion() });
+                } else if (other == .variable) {
+                    if (unresolved.structureOf(other.variable)) |structure| try pending.append(allocator, .{ pair[0], structure });
                 }
                 continue;
             }
@@ -4119,7 +4258,7 @@ pub const Program = struct {
     }
 
     fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{ .row_nodes = &.{} }, .keep);
+        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{ .row_nodes = &.{} }, .root_and_parts, .keep);
     }
 
     /// `ty` of worker `id`'s scope at the instantiation `bound`, each named
@@ -4127,7 +4266,7 @@ pub const Program = struct {
     /// (`Store.tailNode`): the whole value of a use that relates nothing to
     /// the node.
     pub fn plainValue(self: *Program, ty: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{ .row_nodes = &.{} }, .strip);
+        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{ .row_nodes = &.{} }, .root_and_parts, .strip);
     }
 
     /// Whether a rewritten named row node keeps its position
@@ -4152,9 +4291,17 @@ pub const Program = struct {
         }
     };
 
-    /// `rewriteType`, reading each of `row_nodes` as its variable. A null
-    /// `bound` leaves every other variable itself.
-    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: ?Bindings, function_as: ?TypeId, row_nodes: *const RowNodeIndex, tail_nodes: TailNodes) Allocator.Error!TypeId {
+    /// Where a rewrite reads row nodes as their positions' variables.
+    const RowNodeReach = enum {
+        root_and_parts,
+        /// The rewritten type itself is rewritten through its parts, even
+        /// where it is a row node.
+        parts,
+    };
+
+    /// `rewriteType`, reading each of `row_nodes` within `reach` as its
+    /// variable. A null `bound` leaves every other variable itself.
+    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: ?Bindings, function_as: ?TypeId, row_nodes: *const RowNodeIndex, reach: RowNodeReach, tail_nodes: TailNodes) Allocator.Error!TypeId {
         // Nothing below calls back into the program, so one scratch serves
         // every rewrite.
         const scratch = &self.rewrite_scratch;
@@ -4170,7 +4317,8 @@ pub const Program = struct {
             if (read.known(frame.ty) != null) continue;
             const node = self.store.get(frame.ty);
             if (!frame.expanded) {
-                if (row_nodes.first(frame.ty)) |position| {
+                const row_node = if (reach == .parts and frame.ty == root) null else row_nodes.first(frame.ty);
+                if (row_node) |position| {
                     try done.put(gpa, frame.ty, try self.store.variable(row_nodes.row_nodes[position].index));
                     continue;
                 }
@@ -4433,7 +4581,7 @@ pub const Program = struct {
         defer self.allocator.free(bound);
         for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
         const formal = try self.converter().convert(module_index, callable_ty, .{ .module = module_index, .vars = vars, .bound = bound });
-        const related = try self.relateVariablesAgreeing(self.allocator, &.{.{ formal, interface }}, vars.len, null, &.{}, null, null, .by_name) orelse return false;
+        const related = try self.relateVariablesAgreeing(self.allocator, &.{.{ formal, interface }}, vars.len, null, &.{}, null, null, .by_name, .{}) orelse return false;
         self.allocator.free(related);
         return true;
     }
@@ -4754,6 +4902,26 @@ pub const Program = struct {
     /// determined, never for a worker's scope variable.
     const placeholder_base: u32 = 1 << 30;
 
+    /// The row nodes of a worker's scope. `relateThroughRequirements` names
+    /// one whose whole value it has not found by its position's placeholder
+    /// (`placeholder_base`).
+    const UnresolvedRowNodes = struct {
+        row_nodes: []const RowNode = &.{},
+        /// Each row node's whole value where it is found, or else its record
+        /// or tag union at what is related so far.
+        structures: []const TypeId = &.{},
+
+        /// The record or tag union the placeholder variable `index` stands
+        /// for, or null when it stands for no row node.
+        fn structureOf(self: UnresolvedRowNodes, index: u32) ?TypeId {
+            if (index < placeholder_base) return null;
+            for (self.row_nodes, self.structures) |node, structure| {
+                if (node.index == index - placeholder_base) return structure;
+            }
+            return null;
+        }
+    };
+
     /// `target` (a template's worker) instantiated by relating its type
     /// `formal` (over its scheme variables) to `actual`, as checking relates
     /// a selected target's scheme to the callable it is used at. A variable
@@ -4773,7 +4941,7 @@ pub const Program = struct {
         const captured = try self.allocator.alloc(Related, target_worker.row_nodes.len);
         defer self.allocator.free(captured);
         @memset(captured, .none);
-        const related = try self.relateVariablesAgreeing(self.allocator, &.{.{ formal, actual }}, count, null, target_worker.row_nodes, captured, null, .by_name) orelse return null;
+        const related = try self.relateVariablesAgreeing(self.allocator, &.{.{ formal, actual }}, count, null, target_worker.row_nodes, captured, null, .by_name, .{}) orelse return null;
         defer self.allocator.free(related);
         try self.relateThroughTargetRequirementsDefaulting(target, related, captured);
         const bound = try self.arena.allocator().alloc(TypeId, count);
@@ -4785,8 +4953,9 @@ pub const Program = struct {
 
     /// Fill the scheme variables of `target` that `related` leaves unrelated
     /// from the requirements of its own evidence parameters. `captured` holds
-    /// the whole value the use gives each of its row nodes.
-    pub fn relateThroughTargetRequirements(self: *Program, target: WorkerId, related: []Related, captured: []const Related) Allocator.Error!void {
+    /// the whole value the use gives each of its row nodes, and takes those
+    /// the requirements relate.
+    pub fn relateThroughTargetRequirements(self: *Program, target: WorkerId, related: []Related, captured: []Related) Allocator.Error!void {
         const target_worker = self.worker(target).*;
         if (target_worker.dictionary_params.len == 0) return;
         const key = switch (target_worker.key) {
@@ -4798,7 +4967,7 @@ pub const Program = struct {
         const params = try self.allocator.alloc(static_dispatch.EvidenceParamRecord, target_worker.dictionary_params.len);
         defer self.allocator.free(params);
         for (target_worker.dictionary_params, params) |param_index, *param| param.* = all_params[param_index];
-        try self.relateThroughRequirements(key.module, target_worker.scheme_vars, params, related, target_worker.generic_row_nodes, captured);
+        try self.relateThroughRequirements(.{ .module = key.module, .vars = target_worker.scheme_vars, .row_nodes = target_worker.generic_row_nodes, .params = params }, related, captured);
     }
 
     /// `relateThroughTargetRequirements`, then each variable still
@@ -4808,7 +4977,9 @@ pub const Program = struct {
     /// type, as checking defaults it, and a type built from that literal's
     /// (the `List(b)` that `List.map` returns for a function returning the
     /// literal) has that default inside it, never a seal of its own.
-    pub fn relateThroughTargetRequirementsDefaulting(self: *Program, target: WorkerId, related: []Related, captured: []const Related) Allocator.Error!void {
+    /// `captured` holds the whole value of each row node the use's type
+    /// relates, by row node, and takes those the requirements relate.
+    pub fn relateThroughTargetRequirementsDefaulting(self: *Program, target: WorkerId, related: []Related, captured: []Related) Allocator.Error!void {
         const target_worker = self.worker(target).*;
         while (true) {
             try self.relateThroughTargetRequirements(target, related, captured);
@@ -4823,79 +4994,199 @@ pub const Program = struct {
         }
     }
 
-    /// Fill the variables of `vars` (of `module`) that `related` leaves
-    /// unrelated from the requirements `params` (evidence parameters over
-    /// `vars`): a requirement whose dispatcher is determined resolves to a
-    /// method whose own type, related back to the requirement's callable,
-    /// determines the variables that callable names, until no requirement
-    /// determines more. A requirement on one of the scheme's row nodes
-    /// `row_nodes` (over `vars`, all generic) is on the whole value
-    /// `captured` says the use gives the node.
-    pub fn relateThroughRequirements(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord, related: []Related, row_nodes: []const RowNode, captured: []const Related) Allocator.Error!void {
-        const count = vars.len;
+    /// Where a variable is still unrelated, give each of `row_nodes` that no
+    /// requirement relates to a whole value its plain record or tag union,
+    /// once its own variables are related, so that a type holding it can
+    /// determine that variable. Returns whether any took one.
+    fn settleRowNodes(self: *Program, row_nodes: *const RowNodeIndex, related: []Related) Allocator.Error!bool {
+        var unrelated: usize = 0;
+        for (related) |ty| unrelated += @intFromBool(ty == .none);
+        for (row_nodes.row_nodes) |node| unrelated -= @intFromBool(related[node.index] == .none);
+        if (unrelated == 0) return false;
+        const partial = try self.allocator.alloc(TypeId, related.len);
+        defer self.allocator.free(partial);
+        try self.bindPlaceholders(related, partial);
+        var settled = false;
+        for (row_nodes.row_nodes) |node| {
+            if (related[node.index] != .none) continue;
+            const plain = try self.plainRowNode(row_nodes, node, partial);
+            if (try self.mentionsPlaceholder(plain)) continue;
+            related[node.index] = .some(plain);
+            settled = true;
+        }
+        return settled;
+    }
+
+    /// The types `related` holds, each it leaves out a placeholder
+    /// (`placeholder_base`).
+    fn bindPlaceholders(self: *Program, related: []const Related, partial: []TypeId) Allocator.Error!void {
+        for (related, partial, 0..) |ty, *slot, index| slot.* = ty.get() orelse try self.store.variable(placeholder_base + @as(u32, @intCast(index)));
+    }
+
+    /// A scheme's evidence parameters, and the scope their types are over.
+    pub const RequirementScope = struct {
+        module: ModuleIndex,
+        vars: []const checked.CheckedTypeId,
+        /// Row nodes of the scope, over `vars`, all generic.
+        row_nodes: []const RowNode,
+        params: []const static_dispatch.EvidenceParamRecord,
+    };
+
+    /// Fill the variables of `scope` that `related` leaves unrelated from the
+    /// scope's requirements: a requirement whose dispatcher is determined
+    /// resolves to a method whose own type, related back to the requirement's
+    /// callable, determines the variables that callable names, until no
+    /// requirement determines more. `captured` holds the whole value the use
+    /// gives each row node of the scope, which a requirement naming the node
+    /// is on. Each it leaves out takes the whole value the methods have at
+    /// its position, when they have one (`describesWholeValue`): what a use
+    /// supplies for a record or tag union only a requirement mentions, as
+    /// `ss.map(show)` alone mentions the item of `ss`.
+    pub fn relateThroughRequirements(self: *Program, scope: RequirementScope, related: []Related, captured: []Related) Allocator.Error!void {
+        const row_nodes = scope.row_nodes;
+        for (row_nodes, captured) |node, whole| {
+            if (whole != .none) related[node.index] = whole;
+        }
+        if (allRelated(related)) return;
+        var by_type = try RowNodeIndex.init(self.allocator, row_nodes);
+        defer by_type.deinit(self.allocator);
+        const requirements = try self.genericRequirements(scope, &by_type);
+        defer self.allocator.free(requirements);
+        while (true) {
+            try self.relateGenericRequirements(scope, requirements, &by_type, related);
+            if (!try self.settleRowNodes(&by_type, related)) break;
+        }
+        for (row_nodes, captured) |node, *whole| {
+            if (whole.* != .none) continue;
+            const ty = related[node.index].get() orelse continue;
+            if (self.describesWholeValue(ty)) whole.* = .some(ty);
+        }
+    }
+
+    /// A requirement's types over its scope's variables, all generic.
+    const GenericRequirement = struct {
+        /// With each row node read as its position's variable.
+        dispatcher: TypeId,
+        callable: TypeId,
+        /// With each row node the record or tag union it is.
+        structure: TypeId,
+    };
+
+    /// The types of `scope`'s requirements, whose row nodes are `row_nodes`.
+    /// Caller frees.
+    fn genericRequirements(self: *Program, scope: RequirementScope, row_nodes: *const RowNodeIndex) Allocator.Error![]GenericRequirement {
+        const generic = try self.genericBound(scope.vars.len);
+        defer self.allocator.free(generic);
+        const env: types.Env = .{ .module = scope.module, .vars = scope.vars, .bound = generic };
+        const requirements = try self.allocator.alloc(GenericRequirement, scope.params.len);
+        errdefer self.allocator.free(requirements);
+        for (scope.params, requirements) |param, *requirement| {
+            const dispatcher = try self.converter().convert(scope.module, param.dispatcher_ty, env);
+            const callable = try self.converter().convert(scope.module, param.callable_ty, env);
+            requirement.* = .{
+                .dispatcher = try self.readRowNodes(dispatcher, row_nodes),
+                .callable = try self.readRowNodes(callable, row_nodes),
+                .structure = callable,
+            };
+        }
+        return requirements;
+    }
+
+    /// `ty`, over a scope's variables, with each of `row_nodes` in it read as
+    /// its position's variable.
+    fn readRowNodes(self: *Program, ty: TypeId, row_nodes: *const RowNodeIndex) Allocator.Error!TypeId {
+        if (row_nodes.row_nodes.len == 0) return ty;
+        return try self.rewriteTypeWithRowNodes(self.allocator, ty, null, null, row_nodes, .root_and_parts, .keep);
+    }
+
+    /// Relate what the requirements `requirements` of `scope` determine, until
+    /// they determine no more (`relateThroughRequirements`).
+    fn relateGenericRequirements(self: *Program, scope: RequirementScope, requirements: []const GenericRequirement, by_type: *const RowNodeIndex, related: []Related) Allocator.Error!void {
+        const count = scope.vars.len;
+        const row_nodes = scope.row_nodes;
         const partial = try self.allocator.alloc(TypeId, count);
         defer self.allocator.free(partial);
-        const own = try self.allocator.alloc(TypeId, count);
-        defer self.allocator.free(own);
-        for (own, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const own_env: types.Env = .{ .module = module_index, .vars = vars, .bound = own };
-        var whole: std.ArrayList(RowNode) = .empty;
-        defer whole.deinit(self.allocator);
-        for (row_nodes, captured) |node, value| {
-            const ty = value.get() orelse continue;
-            related[node.index] = .some(ty);
-            try whole.append(self.allocator, node);
-        }
+        const structures = try self.allocator.alloc(TypeId, row_nodes.len);
+        defer self.allocator.free(structures);
+        const unresolved: UnresolvedRowNodes = .{ .row_nodes = row_nodes, .structures = structures };
         var changed = true;
-        while (changed) {
+        while (changed and !allRelated(related)) {
             changed = false;
-            for (related, partial, 0..) |ty, *slot, index| slot.* = ty.get() orelse try self.store.variable(placeholder_base + @as(u32, @intCast(index)));
-            const env: types.Env = .{ .module = module_index, .vars = vars, .bound = partial };
-            for (params) |param| {
-                const dispatcher = try self.typeAtUse(module_index, param.dispatcher_ty, env, whole.items);
+            // A whole value determines the variables of its record or tag
+            // union.
+            for (row_nodes) |node| {
+                const whole = related[node.index].get() orelse continue;
+                if (try self.relateDetermined(&.{.{ node.ty, whole }}, row_nodes, related)) changed = true;
+            }
+            try self.bindPlaceholders(related, partial);
+            for (row_nodes, structures) |node, *structure| structure.* = related[node.index].get() orelse try self.plainRowNode(by_type, node, partial);
+            for (scope.params, requirements) |param, requirement| {
+                const dispatcher = try self.substitute(self.allocator, requirement.dispatcher, partial);
                 if (try self.mentionsPlaceholder(dispatcher)) continue;
-                const callable = try self.typeAtUse(module_index, param.callable_ty, env, whole.items);
-                const method_target = switch (try self.resolveRequirement(.{ .module = module_index, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
-                    .target => |method_target| method_target,
-                    .structural, .crash, .scope_variable, .evidence_only, .callable_eval => continue,
+                const callable = try self.substitute(self.allocator, requirement.callable, partial);
+                const method_target, const method_formal = switch (try self.resolveRequirement(.{ .module = scope.module, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
+                    .target => |target| .{ target, try self.store.intern(.{ .function = .{ .args = self.worker(target).params, .ret = self.worker(target).ret, .effectful = false } }) },
+                    .callable_eval => |eval| .{ eval.wrapper, try self.entryFormal(eval.entry) },
+                    .structural, .crash, .scope_variable, .evidence_only => continue,
                 };
                 // The method's own type at the requirement's callable: its
                 // variables the callable determines take those types, the
                 // rest stay placeholders.
                 const method_worker = self.worker(method_target).*;
-                const method_formal = try self.store.intern(.{ .function = .{ .args = method_worker.params, .ret = method_worker.ret, .effectful = false } });
                 var agreements: std.ArrayList([2]TypeId) = .empty;
                 defer agreements.deinit(self.allocator);
-                const method_related = try self.relateVariablesAgreeing(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements, .by_name) orelse continue;
+                const method_related = try self.relateVariablesAgreeing(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements, .by_name, unresolved) orelse continue;
                 defer self.allocator.free(method_related);
                 // A method variable the callable names at two positions is
                 // one type, so a placeholder at one of them is the type the
                 // other holds there: `List.map` at the callable
                 // `(List(Bool), (Bool -> e)) -> List(U8)` fixes `e` to `U8`.
-                if (try self.relatePlaceholders(agreements.items, related)) changed = true;
+                if (try self.relatePlaceholders(agreements.items, unresolved, related)) changed = true;
                 const method_bound = try self.allocator.alloc(TypeId, method_related.len);
                 defer self.allocator.free(method_bound);
                 for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try self.store.variable(placeholder_base + @as(u32, @intCast(count + index)));
-                const method_ty = try self.substitute(self.allocator, method_formal, method_bound);
-                const back = try self.relateVariablesPartial(self.allocator, &.{.{ try self.converter().convert(module_index, param.callable_ty, own_env), method_ty }}, count);
-                defer self.allocator.free(back);
-                for (related, back) |*slot, determined| {
-                    if (slot.* != .none) continue;
-                    const ty = determined.get() orelse continue;
-                    if (try self.mentionsPlaceholder(ty)) continue;
-                    slot.* = .some(ty);
-                    changed = true;
-                }
+                const method_ty = try self.plainValue(method_formal, method_bound);
+                if (try self.relateDetermined(&.{.{ requirement.structure, method_ty }}, row_nodes, related)) changed = true;
             }
         }
+    }
+
+    /// Fill what `related` leaves out from `pairs`, each a type over the
+    /// variables `related` is indexed by and the type it is equal to: a
+    /// variable takes the type at its position, and a row node of `row_nodes`
+    /// the whole value at its own (`describesWholeValue`), once that type
+    /// names no placeholder. The equal types come from methods taken by their
+    /// names, so a pair can be apart (`Relation.by_name`), and then nothing is
+    /// filled. Returns whether anything was filled.
+    fn relateDetermined(self: *Program, pairs: []const [2]TypeId, row_nodes: []const RowNode, related: []Related) Allocator.Error!bool {
+        const wholes = try self.allocator.alloc(Related, row_nodes.len);
+        defer self.allocator.free(wholes);
+        @memset(wholes, .none);
+        const found = try self.relateVariablesAgreeing(self.allocator, pairs, related.len, null, row_nodes, wholes, null, .by_name, .{}) orelse return false;
+        defer self.allocator.free(found);
+        for (row_nodes, wholes) |node, whole| {
+            const ty = whole.get() orelse continue;
+            if (self.describesWholeValue(ty)) found[node.index] = whole;
+        }
+        var filled = false;
+        for (related, found) |*slot, determined| {
+            if (slot.* != .none) continue;
+            const ty = determined.get() orelse continue;
+            if (try self.mentionsPlaceholder(ty)) continue;
+            slot.* = .some(ty);
+            filled = true;
+        }
+        return filled;
     }
 
     /// Fill the variables `related` leaves unrelated from `pairs`, each a
     /// pair of types that are equal: where one side holds a variable's
     /// placeholder (`placeholder_base`), the variable is the type the other
-    /// side holds at that position, once that type names no placeholder.
-    /// Returns whether any variable was filled.
-    fn relatePlaceholders(self: *Program, pairs: []const [2]TypeId, related: []Related) Allocator.Error!bool {
+    /// side holds at that position, once that type names no placeholder. The
+    /// placeholder of a row node of `unresolved` takes only a whole value
+    /// (`describesWholeValue`), and its record or tag union equals the other
+    /// side too. Returns whether any variable was filled.
+    fn relatePlaceholders(self: *Program, pairs: []const [2]TypeId, unresolved: UnresolvedRowNodes, related: []Related) Allocator.Error!bool {
         const store = &self.store;
         var filled = false;
         var pending: std.ArrayList([2]TypeId) = .empty;
@@ -4918,6 +5209,11 @@ pub const Program = struct {
                 null;
             if (placeholder) |found| {
                 if (found.index >= related.len) invariant("a placeholder names a variable past the relation");
+                if (unresolved.structureOf(placeholder_base + found.index)) |structure| {
+                    if (store.get(found.ty) == .variable) continue;
+                    try pending.append(self.allocator, .{ structure, found.ty });
+                    if (!self.describesWholeValue(found.ty)) continue;
+                }
                 if (related[found.index] != .none or try self.mentionsPlaceholder(found.ty)) continue;
                 related[found.index] = .some(found.ty);
                 filled = true;
@@ -7762,7 +8058,7 @@ test "a method taken by its name is apart from an interface even where it names 
     }) |case| {
         const method = try store.intern(.{ .function = .{ .args = case.method, .ret = boolean, .effectful = false } });
         const interface = try store.intern(.{ .function = .{ .args = case.interface, .ret = boolean, .effectful = false } });
-        const related = try program.relateVariablesAgreeing(allocator, &.{.{ method, interface }}, 1, null, &.{}, null, null, .by_name);
+        const related = try program.relateVariablesAgreeing(allocator, &.{.{ method, interface }}, 1, null, &.{}, null, null, .by_name, .{});
         defer if (related) |bound| allocator.free(bound);
         try std.testing.expectEqual(case.apart, related == null);
     }
@@ -7803,7 +8099,7 @@ test "issue 14365: walking two types in step stays bounded by their shared graph
 
         program.test_type_pairs = 0;
         var filled = [_]Related{.none};
-        try std.testing.expect(try program.relatePlaceholders(&.{.{ placeholder, actual }}, &filled));
+        try std.testing.expect(try program.relatePlaceholders(&.{.{ placeholder, actual }}, .{}, &filled));
         try std.testing.expectEqual(number, filled[0].get().?);
         // The placeholder and its type are the last pair.
         try std.testing.expectEqual(count + 1, program.test_type_pairs);
