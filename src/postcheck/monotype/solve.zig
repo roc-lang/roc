@@ -371,7 +371,7 @@ const ScannedJoinedClass = struct {
 
 /// A closed checked type a measuring instantiation built, and its node.
 pub const ClosedTypeBuild = struct {
-    checked_ty: checked.CheckedTypeId,
+    address: CheckedTypeAddress,
     node: NodeId,
 };
 
@@ -3793,7 +3793,7 @@ pub const InstGraph = struct {
 
     /// Seal the closed checked types a measuring instantiation built and
     /// record the Monotype each denotes.
-    pub fn recordClosedCheckedMonos(self: *InstGraph, module: Common.LoweringModuleId, built: []const ClosedTypeBuild) Allocator.Error!void {
+    pub fn recordClosedCheckedMonos(self: *InstGraph, built: []const ClosedTypeBuild) Allocator.Error!void {
         var sealer = GraphTypeFinals.initSettledInterface(
             self,
             collections.DenseMap(NodeId, Type.TypeId).init(self.allocator),
@@ -3802,7 +3802,7 @@ pub const InstGraph = struct {
         defer sealer.deinit();
         for (built) |entry| {
             const mono = try sealer.sealNode(entry.node);
-            try self.closed_checked_monos.put(self.allocator, .{ .module = module, .type_id = entry.checked_ty }, mono);
+            try self.closed_checked_monos.put(self.allocator, entry.address, mono);
         }
     }
 

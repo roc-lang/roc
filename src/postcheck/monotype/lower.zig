@@ -6826,6 +6826,9 @@ const Builder = struct {
     /// with their capacity kept for the next backing. Scope maps are never
     /// forked.
     decl_scope_pool: std.ArrayList(*InstantiatingNodeMap) = .empty,
+    /// The closed types the measurement in progress has built, empty between
+    /// measurements (see `BodyContext.closedCheckedMono`).
+    closed_type_builds: std.ArrayList(solve.ClosedTypeBuild) = .empty,
     /// Node maps of finished instantiation contexts that no fork shares,
     /// emptied with their pages kept for the next context.
     node_map_pool: std.ArrayList(InstantiatingNodeMap) = .empty,
@@ -7387,6 +7390,7 @@ const Builder = struct {
             self.allocator.destroy(scope);
         }
         self.decl_scope_pool.deinit(self.allocator);
+        self.closed_type_builds.deinit(self.allocator);
         for (self.node_map_pool.items) |*node_map| node_map.deinit();
         self.node_map_pool.deinit(self.allocator);
         for (self.inst_maps_pool.items) |*maps| maps.deinit(self.allocator);
@@ -24672,15 +24676,17 @@ const InstantiatingNodeMap = struct {
 /// type instantiation can swap this small state without constructing another
 /// body context.
 /// How an instantiation context instantiates a closed checked type.
-const ClosedTypeInstantiation = enum {
+const ClosedTypeInstantiation = union(enum) {
     /// An unread leaf of the Monotype it denotes, shared by every closed type
     /// of that Monotype the context instantiates (its `leaf_scope`). Only the
     /// parts of it something reads are ever built.
     leaves,
     /// Learning the Monotypes closed types denote. A closed type whose
     /// Monotype is already known is a leaf; any other builds its structure and
-    /// is recorded in `measured`.
-    measuring,
+    /// is recorded here with its node, in the order the builds finish. The
+    /// declaration of another module's nominal joins the measurement that
+    /// reaches it, since the nominal's backing can be the one being built.
+    measuring: *std.ArrayList(solve.ClosedTypeBuild),
 };
 
 const TypeInstantiationContext = struct {
@@ -24691,7 +24697,6 @@ const TypeInstantiationContext = struct {
         pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
         decl_scopes: std.ArrayList(*InstantiatingNodeMap) = .empty,
         field_kind_decl_scopes: std.ArrayList(*collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind)) = .empty,
-        measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
 
         fn clearRetainingCapacity(self: *PooledMaps) void {
             self.field_kind_map.clearRetainingCapacity();
@@ -24700,12 +24705,10 @@ const TypeInstantiationContext = struct {
             self.pure_nodes.clearRetainingCapacity();
             self.decl_scopes.clearRetainingCapacity();
             self.field_kind_decl_scopes.clearRetainingCapacity();
-            self.measured.clearRetainingCapacity();
         }
 
         fn deinit(self: *PooledMaps, allocator: Allocator) void {
             self.pure_nodes.deinit(allocator);
-            self.measured.deinit(allocator);
             self.decl_scopes.deinit(allocator);
             self.field_kind_decl_scopes.deinit(allocator);
             self.field_kind_map.deinit(allocator);
@@ -24741,9 +24744,6 @@ const TypeInstantiationContext = struct {
     leaf_scope: ?solve.LeafScopeId = null,
     /// Debug-only: whether another context may share `leaf_scope`.
     leaf_scope_shared: if (@import("builtin").mode == .debug) bool else void = if (@import("builtin").mode == .debug) false else {},
-    /// Closed checked types a `.measuring` context built, each with its node,
-    /// in the order their builds finished.
-    measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
     /// The builder whose pool `node_map` returns to, when it is one.
     node_map_pool_owner: ?*Builder = null,
     /// The builder whose `inst_maps_pool` the non-forking maps return to.
@@ -24789,7 +24789,6 @@ const TypeInstantiationContext = struct {
             context.pure_nodes = maps.pure_nodes;
             context.decl_scopes = maps.decl_scopes;
             context.field_kind_decl_scopes = maps.field_kind_decl_scopes;
-            context.measured = maps.measured;
         }
         return context;
     }
@@ -24822,7 +24821,6 @@ const TypeInstantiationContext = struct {
             context.pure_nodes = maps.pure_nodes;
             context.decl_scopes = maps.decl_scopes;
             context.field_kind_decl_scopes = maps.field_kind_decl_scopes;
-            context.measured = maps.measured;
         }
         return context;
     }
@@ -24871,7 +24869,6 @@ const TypeInstantiationContext = struct {
             .pure_nodes = self.pure_nodes,
             .decl_scopes = self.decl_scopes,
             .field_kind_decl_scopes = self.field_kind_decl_scopes,
-            .measured = self.measured,
         };
         if (self.maps_pool_owner) |builder| {
             self.maps_pool_owner = null;
@@ -31445,15 +31442,18 @@ const BodyContext = struct {
     fn closedCheckedMono(self: *BodyContext, any_checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
         const checked_ty = try self.view.types.canonicalId(any_checked_ty);
         if (self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty))) |known| return known;
+        const builds = &self.builder.closed_type_builds;
+        if (builds.items.len != 0) Common.invariant("a closed checked type's measurement began inside another");
+        defer builds.clearRetainingCapacity();
         const previous = self.instantiation;
         self.instantiation = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), self.view.key.bytes);
         defer {
             self.instantiation.deinit();
             self.instantiation = previous;
         }
-        self.instantiation.closed_types = .measuring;
+        self.instantiation.closed_types = .{ .measuring = builds };
         _ = try self.instNode(checked_ty);
-        try self.graph.recordClosedCheckedMonos(checkedTypeAddress(self.view, checked_ty).module, self.instantiation.measured.items);
+        try self.graph.recordClosedCheckedMonos(builds.items);
         return self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse
             Common.invariant("measuring a closed checked type did not record its Monotype");
     }
@@ -31615,8 +31615,8 @@ const BodyContext = struct {
         }
         switch (self.instantiation.closed_types) {
             .leaves => {},
-            .measuring => if (try self.checkedTypeIsClosed(task.scoped_ty)) {
-                try self.instantiation.measured.append(self.allocator, .{ .checked_ty = task.scoped_ty, .node = node });
+            .measuring => |builds| if (try self.checkedTypeIsClosed(task.scoped_ty)) {
+                try builds.append(self.builder.allocator, .{ .address = checkedTypeAddress(self.view, task.scoped_ty), .node = node });
             },
         }
         return .{ .ret = .{ .node = node } };
@@ -31985,6 +31985,7 @@ const BodyContext = struct {
             const declaration_id: u32 = @backingInt(task.lookup.declaration.id);
             task.padding_nodes = try self.graph.arena().alloc(NodeId, padding_tys.len);
             const pending = try self.graph.arena().alloc(u32, padding_tys.len);
+            for (padding_tys) |padding_ty| try self.measureClosedDeclarationType(task.lookup.view, padding_ty);
             var pending_count: usize = 0;
             for (task.padding_nodes, 0..) |*node, index| {
                 const padding_index: u32 = @intCast(index);
@@ -32080,6 +32081,7 @@ const BodyContext = struct {
             return .{ .ret = .{ .node = cached } };
         }
         self.builder.count("nominal_backing_instantiations");
+        try self.measureClosedDeclarationType(source.view, source.declaration.backing);
 
         task.placeholder = try self.graph.newNode(.{ .unresolved = InstVariable.placeholder() });
         try self.graph.putNominalBackingNode(source.view.key.bytes, declaration_id, task.args, task.placeholder);
@@ -32087,6 +32089,21 @@ const BodyContext = struct {
         frame.cursor = 1;
         try self.enterDeclScopes(task, source.view, source.declaration, task.args);
         return instOccurrenceStep(source.declaration.backing, .owned);
+    }
+
+    /// Learn the Monotype of a closed type a declaration names before the
+    /// graph holds a placeholder for the declaration's instance. Measuring the
+    /// type can reach that very instance when the nominal takes no arguments,
+    /// and a measurement seals only finished nodes. An open type the
+    /// declaration names needs nothing: an instance a measurement reaches has
+    /// argument cells of its own, so it never finds this one's placeholder.
+    fn measureClosedDeclarationType(self: *BodyContext, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!void {
+        switch (self.instantiation.closed_types) {
+            .measuring => {},
+            .leaves => if (!try view.types.rootHasIdentityVariables(checked_ty)) {
+                _ = try self.closedCheckedMonoOf(view, checked_ty);
+            },
+        }
     }
 
     /// Enter `view` (when it is not the current one) and push declaration
@@ -32102,7 +32119,8 @@ const BodyContext = struct {
         if (!moduleBytesEqual(view.key.bytes, self.view.key.bytes)) {
             // `task.outer` tells cleanup to release the inner context, so it is
             // set only once there is one.
-            const inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
+            var inner = try TypeInstantiationContext.initPooled(self.builder, self.builder.allocateInstantiationScope(), view.key.bytes);
+            inner.closed_types = self.instantiation.closed_types;
             task.outer = .{ .view = self.view, .instantiation = self.instantiation };
             self.view = view;
             self.instantiation = inner;
