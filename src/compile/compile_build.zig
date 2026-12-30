@@ -301,6 +301,10 @@ pub const BuildEnv = struct {
     /// The modules this build diagrams every top-level `expect` of.
     expect_diagram_demand: ExpectDiagramDemand = .effectful,
 
+    /// Whether the root package's modules record what their derived methods
+    /// need (design.md "Derived Method Needs").
+    record_derived_needs: bool = false,
+
     /// The first of the modules this build started from, when it started
     /// from the ones it diagrams rather than from its root file.
     diagram_start: ?struct { package: []const u8, module_id: @import("messages.zig").ModuleId } = null,
@@ -624,6 +628,10 @@ pub const BuildEnv = struct {
 
     pub fn setExpectDiagramDemand(self: *BuildEnv, demand: ExpectDiagramDemand) void {
         self.expect_diagram_demand = demand;
+    }
+
+    pub fn setRecordDerivedNeeds(self: *BuildEnv, enabled: bool) void {
+        self.record_derived_needs = enabled;
     }
 
     pub fn setEntryClosureOnly(self: *BuildEnv, enabled: bool) void {
@@ -1048,6 +1056,7 @@ pub const BuildEnv = struct {
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
         coord.expect_diagram_demand = self.expect_diagram_demand;
+        coord.record_derived_needs = self.record_derived_needs;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;

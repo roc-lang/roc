@@ -43,6 +43,8 @@ pub const Item = struct {
         value: TypeId,
         alias: Alias,
         nominal: Nominal,
+        /// A method the compiler derives (`encoder_for : _`).
+        derived: Derived,
     };
 
     pub const Alias = struct {
@@ -63,19 +65,71 @@ pub const Item = struct {
         /// needs a default branch. Always false for an opaque type, whose
         /// tags no consumer can match on.
         non_exhaustive: bool = false,
-        /// The declaration asks the compiler to derive at least one method
-        /// (`is_eq : _`). A derived method's requirements on the type's
-        /// parameters follow from the payloads that use them, which its
-        /// published item does not show, so `keepsNonExhaustiveTags` reads
-        /// this. The derived methods themselves are value items, so this is
-        /// not part of the canonical form.
-        derives_methods: bool = false,
         /// The declared backing type. Null iff `is_opaque`: an opaque type's
-        /// backing is invisible to consumers, so changing it is patch-level
-        /// by construction.
+        /// backing is invisible to consumers. What the methods derived from
+        /// it need of consumers is stated by those methods' own items.
         backing: ?TypeId,
     };
 };
+
+/// What a compiler-derived method needs of its callers (design.md "Derived
+/// Methods In Package APIs"). The method is a dispatch and never a value, so
+/// needing less than before breaks no caller.
+pub const Derived = union(enum) {
+    /// No caller's types can make the method exist.
+    unavailable,
+    /// Sorted by `Need.lessThan`, without repeats.
+    needs: []const Need,
+    /// The payload types a derived `map` chooses the mapped one from, sorted
+    /// by `TypeText.lessThan`. Which one it maps follows from all of them at
+    /// each use's arguments.
+    payloads: []const TypeText,
+};
+
+/// One method that a type a derived method's caller chooses must have.
+pub const Need = struct {
+    /// Canonical text naming the caller's type and the method.
+    method: []const u8,
+    /// The canonical type the method must have, or null for a format's
+    /// method, whose type the codec protocol gives.
+    signature: ?[]const u8,
+    rendered: []const u8,
+
+    /// Orders by method, the needs that state a type first.
+    pub fn lessThan(_: void, a: Need, b: Need) bool {
+        return switch (std.mem.order(u8, a.method, b.method)) {
+            .lt => true,
+            .gt => false,
+            .eq => if (a.signature) |a_signature|
+                if (b.signature) |b_signature| std.mem.order(u8, a_signature, b_signature) == .lt else true
+            else
+                false,
+        };
+    }
+
+    /// Whether a caller meeting `self` meets `other`.
+    fn covers(self: Need, other: Need) bool {
+        if (!std.mem.eql(u8, self.method, other.method)) return false;
+        const signature = self.signature orelse return true;
+        return std.mem.eql(u8, signature, other.signature orelse return true);
+    }
+};
+
+/// A type written out, so it can be compared and shown without its nodes.
+pub const TypeText = struct {
+    canonical: []const u8,
+    rendered: []const u8,
+
+    /// Orders by canonical text.
+    pub fn lessThan(_: void, a: TypeText, b: TypeText) bool {
+        return std.mem.order(u8, a.canonical, b.canonical) == .lt;
+    }
+};
+
+/// The first index of the variables that stand for types no caller chooses,
+/// found in what a derived method reaches. They belong to no item, so
+/// `normalize` never numbers them.
+pub const first_backing_variable: u32 = 1 << 31;
 
 /// A canonical structural type, stored in the `types` pool.
 pub const ApiType = union(enum) {
@@ -264,7 +318,49 @@ fn constraintLessThan(_: void, a: Constraint, b: Constraint) bool {
 const NormalizeState = struct {
     next_index: u32,
     assigned: collections.DenseMapUnmanaged(TypeId, void),
+    /// Set while `describeTypes` numbers only backing variables.
+    describing: ?*BackingNumbers = null,
 };
+
+/// The numbers `describeTypes` gives backing variables, and how to undo them.
+const BackingNumbers = struct {
+    assigned: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    original: std.ArrayListUnmanaged(struct { id: TypeId, index: u32 }) = .empty,
+};
+
+/// Write `ids` out as one walk. A variable the caller chooses keeps its
+/// number, and backing variables are numbered by first occurrence.
+pub fn describeTypes(self: *PackageApi, ids: []const TypeId) std.mem.Allocator.Error!TypeText {
+    const gpa = self.arena.child_allocator;
+    var numbers = BackingNumbers{};
+    defer numbers.assigned.deinit(gpa);
+    defer numbers.original.deinit(gpa);
+    defer for (numbers.original.items) |original| {
+        self.getType(original.id).variable.index = original.index;
+    };
+    var state = NormalizeState{ .next_index = first_backing_variable, .assigned = .empty, .describing = &numbers };
+    defer state.assigned.deinit(gpa);
+    for (ids) |id| try self.normalizeType(id, &state);
+
+    const canonical = try self.typesCanonicalString(gpa, ids);
+    defer gpa.free(canonical);
+    var visited = collections.DenseMapUnmanaged(TypeId, void).empty;
+    defer visited.deinit(gpa);
+    var render_state = SExprState{ .gpa = gpa, .visited = &visited };
+    var rendered = std.Io.Writer.Allocating.init(gpa);
+    defer rendered.deinit();
+    for (ids, 0..) |id, i| {
+        if (i > 0) rendered.writer.writeAll(", ") catch return error.OutOfMemory; // Allocating writer only fails on OOM.
+        self.renderType(id, &rendered.writer, &render_state) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.OutOfMemory, // Allocating writer only fails on OOM.
+        };
+    }
+    return .{
+        .canonical = try self.allocator().dupe(u8, canonical),
+        .rendered = try self.allocator().dupe(u8, rendered.written()),
+    };
+}
 
 fn normalizeItem(self: *PackageApi, item: Item) std.mem.Allocator.Error!void {
     var state = NormalizeState{ .next_index = 0, .assigned = .{} };
@@ -280,6 +376,7 @@ fn normalizeItem(self: *PackageApi, item: Item) std.mem.Allocator.Error!void {
             for (nominal.formals) |formal| try self.normalizeType(formal, &state);
             if (nominal.backing) |backing| try self.normalizeType(backing, &state);
         },
+        .derived => {},
     }
 }
 
@@ -292,8 +389,20 @@ fn normalizeType(self: *PackageApi, id: TypeId, state: *NormalizeState) std.mem.
             // that self-referential constraints introduce.
             const gop = try state.assigned.getOrPut(self.arena.child_allocator, id);
             if (gop.found_existing) return;
-            variable.index = state.next_index;
-            state.next_index += 1;
+            if (state.describing) |numbers| {
+                if (variable.index >= first_backing_variable) {
+                    try numbers.original.append(self.arena.child_allocator, .{ .id = id, .index = variable.index });
+                    const number = try numbers.assigned.getOrPut(self.arena.child_allocator, variable.index);
+                    if (!number.found_existing) {
+                        number.value_ptr.* = state.next_index;
+                        state.next_index += 1;
+                    }
+                    variable.index = number.value_ptr.*;
+                }
+            } else {
+                variable.index = state.next_index;
+                state.next_index += 1;
+            }
             std.mem.sort(Constraint, variable.constraints, {}, constraintLessThan);
             for (variable.constraints) |constraint| {
                 try self.normalizeType(constraint.fn_ty, state);
@@ -400,7 +509,77 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
             }
             try writer.writeAll(")");
         },
+        .derived => |derived| {
+            try writer.writeAll("(derived");
+            switch (derived) {
+                .unavailable => try writer.writeAll(" (unavailable)"),
+                .needs => |needs| for (needs) |need| {
+                    try writer.print(" (need {s} {s})", .{ need.method, need.signature orelse "(protocol)" });
+                },
+                .payloads => |payloads| for (payloads) |payload| {
+                    try writer.print(" (payload {s})", .{payload.canonical});
+                },
+            }
+            try writer.writeAll(")");
+        },
     }
+}
+
+/// How a changed item affects the programs that use it.
+pub const ItemChange = enum {
+    none,
+    /// Every program the old item accepted, the new one accepts.
+    compatible,
+    breaking,
+};
+
+/// How `new_item` of `new` changes `old_item` of `old`, the item at the same
+/// path. Both APIs must have been normalized.
+pub fn compareItems(old: *const PackageApi, gpa: std.mem.Allocator, old_item: Item, new: *const PackageApi, new_item: Item) std.mem.Allocator.Error!ItemChange {
+    if (old_item.kind == .derived and new_item.kind == .derived) {
+        return compareDerived(old_item.kind.derived, new_item.kind.derived);
+    }
+    const old_canonical = try old.itemCanonicalString(gpa, old_item);
+    defer gpa.free(old_canonical);
+    const new_canonical = try new.itemCanonicalString(gpa, new_item);
+    defer gpa.free(new_canonical);
+    if (std.mem.eql(u8, old_canonical, new_canonical)) return .none;
+    return if (try old.keepsNonExhaustiveTags(gpa, old_item, new, new_item)) .compatible else .breaking;
+}
+
+fn compareDerived(old: Derived, new: Derived) ItemChange {
+    switch (old) {
+        .unavailable => return if (new == .unavailable) .none else .compatible,
+        .needs => |old_needs| switch (new) {
+            .unavailable => return .breaking,
+            .needs => |new_needs| {
+                if (!coversAll(old_needs, new_needs)) return .breaking;
+                return if (coversAll(new_needs, old_needs)) .none else .compatible;
+            },
+            .payloads => unreachable, // the item's name decides which method is derived
+        },
+        .payloads => |old_payloads| switch (new) {
+            .unavailable => return .breaking,
+            .payloads => |new_payloads| {
+                if (old_payloads.len != new_payloads.len) return .breaking;
+                for (old_payloads, new_payloads) |old_payload, new_payload| {
+                    if (!std.mem.eql(u8, old_payload.canonical, new_payload.canonical)) return .breaking;
+                }
+                return .none;
+            },
+            .needs => unreachable, // the item's name decides which method is derived
+        },
+    }
+}
+
+/// Whether a caller meeting all of `met` meets all of `asked`.
+fn coversAll(met: []const Need, asked: []const Need) bool {
+    for (asked) |need| {
+        for (met) |other| {
+            if (other.covers(need)) break;
+        } else return false;
+    }
+    return true;
 }
 
 /// Whether `new_item` accepts every program `old_item`, a transparent
@@ -409,17 +588,16 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
 /// in `new_item` with the same payload. Every match on `old_item` has a
 /// default branch and only an open tag row could hold its values, so neither
 /// a tag it gains nor losing its `..` turns an accepted use into a rejected
-/// one (design.md "Non-Exhaustive Nominal Tag Unions"). When `new_item`
-/// derives methods, a tag it gains must not use a parameter, since a derived
-/// method requires of each parameter what the payloads using it need.
-pub fn keepsNonExhaustiveTags(old: *const PackageApi, gpa: std.mem.Allocator, old_item: Item, new: *const PackageApi, new_item: Item) std.mem.Allocator.Error!bool {
+/// one (design.md "Non-Exhaustive Nominal Tag Unions"). What a tag it gains
+/// makes the type's derived methods need is stated by their own items.
+fn keepsNonExhaustiveTags(old: *const PackageApi, gpa: std.mem.Allocator, old_item: Item, new: *const PackageApi, new_item: Item) std.mem.Allocator.Error!bool {
     const old_nominal = switch (old_item.kind) {
         .nominal => |nominal| nominal,
-        .value, .alias => return false,
+        .value, .alias, .derived => return false,
     };
     const new_nominal = switch (new_item.kind) {
         .nominal => |nominal| nominal,
-        .value, .alias => return false,
+        .value, .alias, .derived => return false,
     };
     if (!old_nominal.non_exhaustive or new_nominal.is_opaque) return false;
     if (old_nominal.formals.len != new_nominal.formals.len) return false;
@@ -431,55 +609,12 @@ pub fn keepsNonExhaustiveTags(old: *const PackageApi, gpa: std.mem.Allocator, ol
     // Both lists are sorted by name.
     var new_i: usize = 0;
     for (old_tags) |old_tag| {
-        while (new_i < new_tags.len and std.mem.order(u8, new_tags[new_i].name, old_tag.name) == .lt) {
-            if (new_nominal.derives_methods and try new.tagUsesVariable(gpa, new_tags[new_i])) return false;
-            new_i += 1;
-        }
+        while (new_i < new_tags.len and std.mem.order(u8, new_tags[new_i].name, old_tag.name) == .lt) new_i += 1;
         if (new_i == new_tags.len or !std.mem.eql(u8, new_tags[new_i].name, old_tag.name)) return false;
         if (!try sameCanonicalTypes(old, gpa, old_tag.args, new, new_tags[new_i].args)) return false;
         new_i += 1;
     }
-    for (new_tags[new_i..]) |added| {
-        if (new_nominal.derives_methods and try new.tagUsesVariable(gpa, added)) return false;
-    }
     return true;
-}
-
-/// Whether a type variable occurs anywhere in `tag`'s payload.
-fn tagUsesVariable(self: *const PackageApi, gpa: std.mem.Allocator, tag: Tag) std.mem.Allocator.Error!bool {
-    var visited = collections.DenseMapUnmanaged(TypeId, void).empty;
-    defer visited.deinit(gpa);
-    var pending = std.ArrayListUnmanaged(TypeId).empty;
-    defer pending.deinit(gpa);
-    try pending.appendSlice(gpa, tag.args);
-    while (pending.pop()) |id| {
-        if ((try visited.getOrPut(gpa, id)).found_existing) continue;
-        switch (self.getType(id).*) {
-            .variable => return true,
-            .function => |function| {
-                try pending.appendSlice(gpa, function.args);
-                try pending.append(gpa, function.ret);
-            },
-            .record => |record| {
-                for (record.fields) |field| {
-                    try pending.append(gpa, field.ty);
-                    switch (field.kind) {
-                        .undetermined => |kind_var| try pending.append(gpa, kind_var),
-                        .required, .optional, .defaulted => {},
-                    }
-                }
-                if (record.ext) |ext| try pending.append(gpa, ext);
-            },
-            .tuple => |elems| try pending.appendSlice(gpa, elems),
-            .tag_union => |tag_union| {
-                for (tag_union.tags) |inner| try pending.appendSlice(gpa, inner.args);
-                if (tag_union.ext) |ext| try pending.append(gpa, ext);
-            },
-            .named => |named| try pending.appendSlice(gpa, named.args),
-            .empty_record, .empty_tag_union => {},
-        }
-    }
-    return false;
 }
 
 /// Whether `old_types` of `old` and `new_types` of `new` have the same
@@ -694,6 +829,20 @@ pub fn renderItemSignature(self: *const PackageApi, gpa: std.mem.Allocator, item
                 }
             }
         },
+        .derived => |derived| {
+            try writer.writeAll("_");
+            switch (derived) {
+                .unavailable => try writer.writeAll(" (cannot be derived)"),
+                .needs => |needs| for (needs, 0..) |need, i| {
+                    try writer.print("{s}{s}", .{ if (i == 0) " where " else ", ", need.rendered });
+                },
+                .payloads => |payloads| for (payloads, 0..) |payload, i| {
+                    try writer.print("{s}{s}", .{ if (i == 0) " (from payloads " else ", ", payload.rendered });
+                    if (i + 1 == payloads.len) try writer.writeAll(")");
+                },
+            }
+            return;
+        },
     }
 
     // Collect `where` clauses from every constrained variable reachable from
@@ -731,7 +880,9 @@ fn variableIndexLessThan(self: *const PackageApi, a: TypeId, b: TypeId) bool {
 }
 
 fn renderVariableName(variable: Variable, writer: *std.Io.Writer) WriteError!void {
-    if (variable.display_name) |name| {
+    if (variable.index >= first_backing_variable) {
+        try writer.writeAll("_");
+    } else if (variable.display_name) |name| {
         try writer.writeAll(name);
     } else if (variable.index < 26) {
         try writer.writeByte('a' + @as(u8, @intCast(variable.index)));
