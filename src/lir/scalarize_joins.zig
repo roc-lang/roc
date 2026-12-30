@@ -1754,8 +1754,10 @@ const Pass = struct {
         const empty_reads: []const LIR.CFStmtId = &.{};
         const direct_reads: []const LIR.CFStmtId = if (self.field_reads.get(param)) |list| list else empty_reads;
         const direct_forwards: []const LIR.CFStmtId = if (self.struct_forward_writes.get(param)) |writes| writes else &.{};
-        if (direct_reads.len == 0 and closure.reads.items.len == 0 and
-            direct_forwards.len == 0 and closure.struct_forwards.items.len == 0) return false;
+        // A parameter that is only handed on whole gains nothing from its own
+        // fields. Splitting the parameter it is handed to makes the transfer a
+        // read of each field, and the next round then finds those reads here.
+        if (direct_reads.len == 0 and closure.reads.items.len == 0) return false;
         const empty_writes: []const LIR.CFStmtId = &.{};
         const writes: []const LIR.CFStmtId = if (self.init_writes.get(param)) |list| list else empty_writes;
         const alias_writes: []const LIR.CFStmtId = if (self.alias_init_writes.get(param)) |list| list else empty_writes;
@@ -1794,7 +1796,8 @@ const Pass = struct {
             if (read.op.index >= field_count) return false;
         }
 
-        if (whole_reads.len != 0 and !try self.usedOnlyAfterLoop(listing_joins, whole_reads)) return false;
+        if (whole_reads.len != 0 and self.layouts.layoutContainsRefcounted(param_layout) and
+            !try self.usedOnlyAfterLoop(listing_joins, whole_reads)) return false;
 
         var claimed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
         defer claimed.deinit();
