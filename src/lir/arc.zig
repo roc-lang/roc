@@ -5945,6 +5945,15 @@ const Inserter = struct {
             } else if (stmt == .assign_low_level) {
                 if (self.spanContainsAlias(stmt.assign_low_level.args, &aliases)) return null;
                 cursor = stmt.assign_low_level.next;
+            } else if (stmt == .assign_struct) {
+                if (self.spanContainsAlias(stmt.assign_struct.fields, &aliases)) return null;
+                cursor = stmt.assign_struct.next;
+            } else if (stmt == .assign_tag) {
+                if (stmt.assign_tag.payload) |payload| if (aliases.contains(payload)) return null;
+                cursor = stmt.assign_tag.next;
+            } else if (stmt == .assign_list) {
+                if (self.spanContainsAlias(stmt.assign_list.elems, &aliases)) return null;
+                cursor = stmt.assign_list.next;
             } else if (stmt == .dyn) {
                 // A dynamic operation that names no alias of the root, such
                 // as an erased call that computes another argument, does not
@@ -20370,7 +20379,23 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
     // reading the result's discriminant. When only the restoring arm reads
     // `list` again, the alias carries its only unit into the outcome variant;
     // when the consuming arm reads it too, the alias must retain.
-    for ([_]bool{ false, true }) |success_reads_input| {
+    //
+    // A record, tag or list built between the alias and the call, as another
+    // argument or the callee's capture record is, changes nothing unless it
+    // holds `list` itself.
+    const Between = enum { nothing, record, tag, list, record_holding_input };
+    const Case = struct { between: Between, success_reads_input: bool };
+    for ([_]Case{
+        .{ .between = .nothing, .success_reads_input = false },
+        .{ .between = .nothing, .success_reads_input = true },
+        .{ .between = .record, .success_reads_input = false },
+        .{ .between = .record, .success_reads_input = true },
+        .{ .between = .tag, .success_reads_input = false },
+        .{ .between = .list, .success_reads_input = false },
+        .{ .between = .record_holding_input, .success_reads_input = false },
+    }) |case| {
+        const success_reads_input = case.success_reads_input;
+        const moves_input = !success_reads_input and case.between != .record_holding_input;
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const try_list = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
@@ -20397,6 +20422,8 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
         const callee = try f.addProc(&.{ param, choose_success }, callee_body, try_list);
 
         const item = try f.local(.str);
+        const other_item = try f.local(.str);
+        const other = try f.local(f.list_str);
         const input = try f.local(f.list_str);
         const argument = try f.local(f.list_str);
         const caller_choose = try f.local(.i64);
@@ -20430,9 +20457,23 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
             .next = merge_join,
         } }, .test_fixture);
         const choose = try f.assignI64(caller_choose, 1, call);
-        const alias_input = try f.assignRefLocal(argument, input, choose);
+        const build = switch (case.between) {
+            .nothing => choose,
+            .record, .record_holding_input => record: {
+                const held = if (case.between == .record) other else input;
+                const record_layout = try f.layouts.putStructFields(&.{
+                    .{ .index = 0, .layout = f.list_str },
+                });
+                break :record try f.assignStruct(try f.local(record_layout), &.{held}, choose);
+            },
+            .tag => try f.assignTag(try f.local(try_list), 1, other, choose),
+            .list => try f.assignList(try f.local(f.list_str), &.{other_item}, choose),
+        };
+        const alias_input = try f.assignRefLocal(argument, input, build);
         const make_input = try f.assignList(input, &.{item}, alias_input);
-        const caller_body = try f.assignFreshStr(item, make_input);
+        const make_other = try f.assignList(other, &.{}, make_input);
+        const make_other_item = try f.assignFreshStr(other_item, make_other);
+        const caller_body = try f.assignFreshStr(item, make_other_item);
         _ = try f.addProc(&.{}, caller_body, .i64);
 
         const base_proc_count = f.store.procSpecCount();
@@ -20445,9 +20486,10 @@ test "RC outcome restitution moves an argument alias's source unit through a mat
                 outcome_call = stmt.assign_call.proc != callee;
             }
         }
-        try testing.expectEqual(!success_reads_input, outcome_call);
-        try testing.expectEqual(base_proc_count + @intFromBool(!success_reads_input), f.store.procSpecCount());
-        try testing.expectEqual(@as(usize, @intFromBool(success_reads_input)), f.countRc(input, .incref) + f.countRc(argument, .incref));
+        try testing.expectEqual(moves_input, outcome_call);
+        try testing.expectEqual(base_proc_count + @intFromBool(moves_input), f.store.procSpecCount());
+        const retains: usize = if (moves_input) 0 else if (case.between == .record_holding_input) 2 else 1;
+        try testing.expectEqual(retains, f.countRc(input, .incref) + f.countRc(argument, .incref));
     }
 }
 
