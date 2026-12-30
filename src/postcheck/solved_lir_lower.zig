@@ -24,6 +24,7 @@ const Lifted = @import("monotype_lifted/ast.zig");
 const IrExport = @import("monotype_lifted/ir_export.zig");
 const SolvedInline = @import("solved_inline.zig");
 const proc_identity = @import("proc_identity.zig");
+const PayloadIdentity = @import("lambda_solved/payload_identity.zig");
 const Solved = @import("lambda_solved/ast.zig");
 const SolvedType = @import("lambda_solved/type.zig");
 const Instances = @import("lambda_solved/instances.zig");
@@ -920,6 +921,9 @@ const Lowerer = struct {
     /// Type digests shared by every procedure identity rendering; see
     /// `proc_identity.Memo`.
     identity_memo: proc_identity.Memo,
+    /// Which variant of a repeated label each static payload list names. A
+    /// body worker keeps its own.
+    payload_identities: PayloadIdentity.Identities = .{},
     /// Lowered capture record of every capture span seen so far. A capture
     /// record depends only on its captures, so one record serves every
     /// function type that carries the same span.
@@ -1600,6 +1604,7 @@ const Lowerer = struct {
         self.capture_types.deinit();
         self.source_symbols.deinit();
         self.identity_memo.deinit();
+        self.payload_identities.deinit(self.allocator);
         self.fn_reach_queue.deinit(self.allocator);
         self.fn_reachable.deinit(self.allocator);
         self.fn_written.deinit(self.allocator);
@@ -2075,6 +2080,7 @@ const Lowerer = struct {
         // which ordered commit relocates. A worker therefore derives its own
         // and never reads or grows the coordinator's cache.
         worker.packed_plans = collections.DenseMap(layout.Idx, lir_core.PackedData.Plan).init(allocator);
+        worker.payload_identities = .{};
         worker.expr_context_tys = ExprContextTys.init(allocator);
         worker.packed_literals = std.AutoHashMap(PackedLiteralKey, LIR.ListLiteral).init(allocator);
         worker.erased_owner_state_prefix = coordinator.erased_owner_states.items;
@@ -2088,6 +2094,7 @@ const Lowerer = struct {
 
     fn deinitFnBodyWorker(self: *Lowerer, workspace: *FnBodyWorkspace, deinit_store: bool) void {
         self.deinitPackedPlans();
+        self.payload_identities.deinit(self.allocator);
         self.expr_context_tys.deinit();
         self.worker_discovered_fns.deinit(self.allocator);
         self.folded_map_matches.deinit(self.allocator);
@@ -4021,39 +4028,39 @@ const Lowerer = struct {
         }
     }
 
-    /// Put a lowered row's variants of one label into one order wherever the
-    /// row appears: by label as the row already is, then by the payload types'
-    /// digests. A joined row may hold one label at two payload types (design.md
-    /// "Row Joins"), and two rows that hold the same variants must lower to one
-    /// Lambda Mono type whatever order their joins produced them in. A row
-    /// without a repeated label is left as it is.
-    fn orderRepeatedLabels(self: *Lowerer, tags: []Type.Tag) Common.LowerError!void {
-        var repeated = false;
-        for (tags, 0..) |tag, index| {
-            if (index > 0 and tags[index - 1].name == tag.name) repeated = true;
+    /// Record the payload identity of each variant of a label the solved row
+    /// `solved_tags` holds at several payload types (design.md "Row Joins"),
+    /// so a static type can name its variant of the lowered row. The solved
+    /// row already orders one label's variants by identity, so two rows that
+    /// hold the same variants lower to one Lambda Mono type.
+    fn identifyRepeatedLabels(self: *Lowerer, solved_tags: []const SolvedType.Tag, tags: []Type.Tag) Common.LowerError!void {
+        for (tags, solved_tags, 0..) |*tag, solved_tag, index| {
+            const repeated = (index > 0 and tags[index - 1].name == tag.name) or
+                (index + 1 < tags.len and tags[index + 1].name == tag.name);
+            if (!repeated) continue;
+            self.has_repeated_label = true;
+            tag.variant = .of(try self.types.addVariantIdentity(try self.payloadIdentity(solved_tag.static_payloads)));
         }
-        if (!repeated) return;
-        self.has_repeated_label = true;
-        const Keyed = struct { tag: Type.Tag, digest: [32]u8 };
-        const keyed = try self.allocator.alloc(Keyed, tags.len);
-        defer self.allocator.free(keyed);
-        for (tags, keyed) |tag, *entry| {
-            var hasher = base.Sha256.init(.{});
-            const payloads = self.types.span(tag.payloads);
-            for (0..payloads.len) |payload_index| {
-                const digest = try self.types.typeDigest(&self.solved.lifted.names, GuardedList.at(payloads, payload_index));
-                hasher.update(&digest.bytes);
-            }
-            entry.* = .{ .tag = tag, .digest = hasher.finalResult() };
+    }
+
+    fn payloadIdentity(self: *Lowerer, payloads: MonoType.Span) Common.LowerError!PayloadIdentity.Identity {
+        return try self.payload_identities.ofPayloads(self.allocator, self.solved.lifted.types.view(), &self.solved.lifted.names, payloads);
+    }
+
+    /// The variant of `name` in `row` whose static payload types are
+    /// `static_payloads`. A static type lists a label once, so it names one
+    /// variant even where a join put the label in the row at several payload
+    /// types.
+    fn variantIndex(self: *Lowerer, row: Type.Span, name: Type.names.TagNameId, static_payloads: MonoType.Span) Common.LowerError!u32 {
+        var identity: ?PayloadIdentity.Identity = null;
+        for (0..row.len) |index| {
+            const tag = self.types.tagAt(row, index);
+            if (tag.name != name) continue;
+            const variant = tag.variant.get() orelse return @intCast(index);
+            if (identity == null) identity = try self.payloadIdentity(static_payloads);
+            if (std.mem.eql(u8, &self.types.variantIdentity(variant).bytes, &identity.?.bytes)) return @intCast(index);
         }
-        const name_store = &self.solved.lifted.names;
-        std.mem.sort(Keyed, keyed, name_store, struct {
-            fn lessThan(names: @TypeOf(name_store), a: Keyed, b: Keyed) bool {
-                if (a.tag.name != b.tag.name) return names.tagLabelTextLessThan(a.tag.name, b.tag.name);
-                return std.mem.order(u8, &a.digest, &b.digest) == .lt;
-            }
-        }.lessThan);
-        for (tags, keyed) |*tag, entry| tag.* = entry.tag;
+        Common.invariant("a static type's tag has no variant in its Lambda Mono row");
     }
 
     fn nextTypeChild(self: *Lowerer, frame: *TypeFrame, task: *TypeVarTask) Common.LowerError!TypeStep {
@@ -4099,7 +4106,7 @@ const Lowerer = struct {
                     task.tys.shrinkRetainingCapacity(task.tag_payloads_start);
                     frame.index += 1;
                 }
-                try self.orderRepeatedLabels(task.tags.items);
+                try self.identifyRepeatedLabels(solved_tags, task.tags.items);
                 return try self.finishTypeVar(task, .{ .tag_union = try self.types.addTags(task.tags.items) });
             },
             .named => |named| {
@@ -4640,30 +4647,6 @@ const Lowerer = struct {
         return backing.ty;
     }
 
-    /// The variant of the joined row `row` that `declared_tag` is. A label is
-    /// two variants only where their payloads conflict, so exactly one
-    /// variant fits the declared payloads; a label the row holds once is that
-    /// variant.
-    fn declaredVariantIndex(self: *Lowerer, row: Type.Span, declared_tag: MonoType.Tag) Common.LowerError!u32 {
-        var only: ?u32 = null;
-        var repeated = false;
-        for (0..row.len) |index| {
-            if (self.types.tagAt(row, index).name != declared_tag.name) continue;
-            repeated = only != null;
-            only = @intCast(index);
-        }
-        if (!repeated) return only orelse Common.invariant("a stored value's declared tag has no variant in its program row");
-        var chosen: ?u32 = null;
-        for (0..row.len) |index| {
-            const program_tag = self.types.tagAt(row, index);
-            if (program_tag.name != declared_tag.name) continue;
-            if (!try self.fitsDeclaredPayloads(program_tag.payloads, declared_tag.payloads)) continue;
-            if (chosen != null) Common.invariant("two variants of one label both fit a stored value's declared payloads");
-            chosen = @intCast(index);
-        }
-        return chosen orelse Common.invariant("no variant of a repeated label fits a stored value's declared payloads");
-    }
-
     fn constTypeOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!const_store.ConstTypeId {
         return (try self.runConstSchema(.{ .ty = .{ .ty = ty } })).get(.ty);
     }
@@ -4926,7 +4909,7 @@ const Lowerer = struct {
                     .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("a compile-time root's tag union was declared as another kind of type"),
                 };
                 for (declared_tags) |declared_tag| {
-                    const tag = self.types.tagAt(span, try self.declaredVariantIndex(span, declared_tag));
+                    const tag = self.types.tagAt(span, try self.variantIndex(span, declared_tag.name, declared_tag.payloads));
                     try walk.frame_tags.append(allocator, tag);
                     for (declared_types.span(declared_tag.payloads), 0..) |declared_payload, index| {
                         try walk.frame_pairs.append(allocator, .{ .program = self.types.typeAt(tag.payloads, index), .declared = declared_payload });
@@ -5054,216 +5037,6 @@ const Lowerer = struct {
             },
             .primitive, .capture_record, .callable, .erased_fn, .erased_capture_ptr, .zst, .hole => Common.invariant("a compile-time root's leaf type was widened"),
         }
-    }
-
-    /// One requirement of a pair fitting its declaration: it holds when one
-    /// of its alternatives does. `FitAlternative`s are spans of pairs that
-    /// must all fit.
-    const FitRequirement = struct { alternatives_start: u32, alternatives_len: u32 };
-    const FitAlternative = struct { pairs_start: u32, pairs_len: u32 };
-
-    /// One pair being checked: every requirement must hold.
-    const FitFrame = struct {
-        pair: DeclaredTypePair,
-        requirements_start: u32,
-        requirements_len: u32,
-        requirement: u32 = 0,
-        alternative: u32 = 0,
-        pair_index: u32 = 0,
-    };
-
-    /// The state of one fit check.
-    const FitWalk = struct {
-        /// Each pair's finished answer; a pair still being checked fits as
-        /// far as its other parts do.
-        answers: std.AutoHashMap(DeclaredTypePair, bool),
-        active: std.AutoHashMap(DeclaredTypePair, void),
-        frames: std.ArrayList(FitFrame) = .empty,
-        requirements: std.ArrayList(FitRequirement) = .empty,
-        alternatives: std.ArrayList(FitAlternative) = .empty,
-        pairs: std.ArrayList(DeclaredTypePair) = .empty,
-
-        fn deinit(self: *FitWalk) void {
-            const allocator = self.answers.allocator;
-            self.answers.deinit();
-            self.active.deinit();
-            self.frames.deinit(allocator);
-            self.requirements.deinit(allocator);
-            self.alternatives.deinit(allocator);
-            self.pairs.deinit(allocator);
-        }
-    };
-
-    /// Whether a variant's program payloads fit its declared payloads: the
-    /// same kinds of type, primitives, record fields, arities and labels,
-    /// the checks that keep two variants of one label apart (design.md "Row
-    /// Joins").
-    fn fitsDeclaredPayloads(self: *Lowerer, program_payloads: Type.Span, declared_payloads: MonoType.Span) Common.LowerError!bool {
-        const declared = self.solved.lifted.types.view().span(declared_payloads);
-        if (declared.len != program_payloads.len) return false;
-        var walk: FitWalk = .{
-            .answers = std.AutoHashMap(DeclaredTypePair, bool).init(self.allocator),
-            .active = std.AutoHashMap(DeclaredTypePair, void).init(self.allocator),
-        };
-        defer walk.deinit();
-        for (declared, 0..) |declared_payload, index| {
-            if (!try self.fitsDeclared(&walk, .{ .program = self.types.typeAt(program_payloads, index), .declared = declared_payload })) return false;
-        }
-        return true;
-    }
-
-    fn fitsDeclared(self: *Lowerer, walk: *FitWalk, root: DeclaredTypePair) Common.LowerError!bool {
-        var answer: bool = if (try self.enterFit(walk, root)) |done| return done else undefined;
-        while (walk.frames.items.len != 0) {
-            const top = &walk.frames.items[walk.frames.items.len - 1];
-            const step = self.nextFitPair(walk, top);
-            switch (step) {
-                .pair => |pair| {
-                    if (try self.enterFit(walk, pair)) |done| self.takeFitAnswer(walk, done);
-                    continue;
-                },
-                .done => |fits| answer = fits,
-            }
-            const frame = walk.frames.pop().?;
-            walk.requirements.shrinkRetainingCapacity(frame.requirements_start);
-            _ = walk.active.remove(frame.pair);
-            try walk.answers.put(frame.pair, answer);
-            if (walk.frames.items.len == 0) return answer;
-            self.takeFitAnswer(walk, answer);
-        }
-        unreachable; // enterFit pushed a frame, and the loop returns when it pops the last one
-    }
-
-    const FitStep = union(enum) { pair: DeclaredTypePair, done: bool };
-
-    /// The next pair the top frame waits on, or its answer once every
-    /// requirement held or one could not.
-    fn nextFitPair(_: *Lowerer, walk: *FitWalk, frame: *FitFrame) FitStep {
-        while (true) {
-            if (frame.requirement == frame.requirements_len) return .{ .done = true };
-            const requirement = walk.requirements.items[frame.requirements_start + frame.requirement];
-            if (frame.alternative == requirement.alternatives_len) return .{ .done = false };
-            const alternative = walk.alternatives.items[requirement.alternatives_start + frame.alternative];
-            if (frame.pair_index == alternative.pairs_len) {
-                frame.requirement += 1;
-                frame.alternative = 0;
-                frame.pair_index = 0;
-                continue;
-            }
-            return .{ .pair = walk.pairs.items[alternative.pairs_start + frame.pair_index] };
-        }
-    }
-
-    /// Advance the top frame past the pair it waited on.
-    fn takeFitAnswer(_: *Lowerer, walk: *FitWalk, fits: bool) void {
-        const frame = &walk.frames.items[walk.frames.items.len - 1];
-        if (fits) {
-            frame.pair_index += 1;
-        } else {
-            frame.alternative += 1;
-            frame.pair_index = 0;
-        }
-    }
-
-    /// `pair`'s answer when it needs no frame, or null after opening one.
-    fn enterFit(self: *Lowerer, walk: *FitWalk, pair: DeclaredTypePair) Common.LowerError!?bool {
-        if (walk.answers.get(pair)) |known| return known;
-        // A pair met again inside itself fits as far as its other parts do.
-        if (walk.active.contains(pair)) return true;
-        const allocator = self.allocator;
-        const declared_types = self.solved.lifted.types.view();
-        const declared = declared_types.get(pair.declared);
-        const requirements_start: u32 = @intCast(walk.requirements.items.len);
-        const Single = struct {
-            fn add(w: *FitWalk, a: Allocator, child: DeclaredTypePair) Allocator.Error!void {
-                try w.requirements.append(a, .{ .alternatives_start = @intCast(w.alternatives.items.len), .alternatives_len = 1 });
-                try w.alternatives.append(a, .{ .pairs_start = @intCast(w.pairs.items.len), .pairs_len = 1 });
-                try w.pairs.append(a, child);
-            }
-        };
-        switch (self.types.get(pair.program)) {
-            .primitive => |primitive| return declared == .primitive and std.meta.eql(primitive, declared.primitive),
-            .record => |span| {
-                if (declared != .record) return false;
-                const declared_fields = declared_types.fieldSpan(declared.record);
-                if (declared_fields.len != span.len) return false;
-                for (declared_fields, 0..) |declared_field, index| {
-                    const field = self.types.fieldAt(span, index);
-                    if (field.name != declared_field.name) {
-                        walk.requirements.shrinkRetainingCapacity(requirements_start);
-                        return false;
-                    }
-                    try Single.add(walk, allocator, .{ .program = field.ty, .declared = declared_field.ty });
-                }
-            },
-            .tuple => |span| {
-                if (declared != .tuple) return false;
-                const declared_items = declared_types.span(declared.tuple);
-                if (declared_items.len != span.len) return false;
-                for (declared_items, 0..) |declared_item, index| {
-                    try Single.add(walk, allocator, .{ .program = self.types.typeAt(span, index), .declared = declared_item });
-                }
-            },
-            .tag_union => |span| {
-                if (declared != .tag_union) return false;
-                for (declared_types.tagSpan(declared.tag_union)) |declared_tag| {
-                    const declared_payloads = declared_types.span(declared_tag.payloads);
-                    const alternatives_start: u32 = @intCast(walk.alternatives.items.len);
-                    for (0..span.len) |index| {
-                        const tag = self.types.tagAt(span, index);
-                        if (tag.name != declared_tag.name or tag.payloads.len != declared_payloads.len) continue;
-                        try walk.alternatives.append(allocator, .{ .pairs_start = @intCast(walk.pairs.items.len), .pairs_len = @intCast(declared_payloads.len) });
-                        for (declared_payloads, 0..) |declared_payload, payload_index| {
-                            try walk.pairs.append(allocator, .{ .program = self.types.typeAt(tag.payloads, payload_index), .declared = declared_payload });
-                        }
-                    }
-                    const alternatives_len = @as(u32, @intCast(walk.alternatives.items.len)) - alternatives_start;
-                    if (alternatives_len == 0) {
-                        walk.requirements.shrinkRetainingCapacity(requirements_start);
-                        return false;
-                    }
-                    try walk.requirements.append(allocator, .{ .alternatives_start = alternatives_start, .alternatives_len = alternatives_len });
-                }
-            },
-            .list => |elem| {
-                if (declared != .list) return false;
-                try Single.add(walk, allocator, .{ .program = elem, .declared = declared.list });
-            },
-            .box => |elem| {
-                if (declared != .box) return false;
-                try Single.add(walk, allocator, .{ .program = elem, .declared = declared.box });
-            },
-            .named => |named| {
-                if (declared != .named) {
-                    const backing = liftedBacking(named, declared) orelse return false;
-                    try Single.add(walk, allocator, .{ .program = backing, .declared = pair.declared });
-                } else {
-                    if (!std.meta.eql(named.def, declared.named.def)) return false;
-                    const declared_args = declared_types.span(declared.named.args);
-                    if (declared_args.len != named.args.len) return false;
-                    for (declared_args, 0..) |declared_arg, index| {
-                        try Single.add(walk, allocator, .{ .program = self.types.typeAt(named.args, index), .declared = declared_arg });
-                    }
-                }
-            },
-            .callable, .erased_fn => return declared == .func or declared == .erased,
-            .zst => return switch (declared) {
-                .zst => true,
-                .record => |fields| fields.len == 0,
-                .tuple => |items| items.len == 0,
-                .primitive, .named, .tag_union, .list, .box, .func, .erased, .hole => false,
-            },
-            // A hole equals only itself.
-            .hole => return declared == .hole,
-            .capture_record, .erased_capture_ptr => return false,
-        }
-        try walk.active.put(pair, {});
-        try walk.frames.append(allocator, .{
-            .pair = pair,
-            .requirements_start = requirements_start,
-            .requirements_len = @as(u32, @intCast(walk.requirements.items.len)) - requirements_start,
-        });
-        return null;
     }
 
     // Const schemas //
@@ -5542,7 +5315,7 @@ const Lowerer = struct {
                 while (task.variants_initialized < task.variants.len) {
                     const declared_tag: ?MonoType.Tag = if (task.declared) |declared| self.declaredTags(declared)[task.variants_initialized] else null;
                     if (!task.variant_started) {
-                        task.variant_index = if (declared_tag) |wanted| try self.declaredVariantIndex(tags, wanted) else @intCast(task.variants_initialized);
+                        task.variant_index = if (declared_tag) |wanted| try self.variantIndex(tags, wanted.name, wanted.payloads) else @intCast(task.variants_initialized);
                     }
                     const tag = self.types.tagAt(tags, task.variant_index);
                     if (!task.variant_started) {
@@ -7750,7 +7523,7 @@ const Lowerer = struct {
             .tuple => |items| try self.structExprsStep(where, target, self.solved.lifted.exprSpan(items), self.tupleItemTypes(ty), next),
             .record => |fields| try self.recordStep(where, target, ty, fields, next),
             .record_update => |update| .{ .tail = .{ .record_update = .{ .where = where, .target = target, .ty = ty, .update = update, .next = next } } },
-            .tag => |tag| .{ .tail = .{ .tag_payload = .{ .where = where, .target = target, .ty = ty, .variant_index = try self.tagIndexForExpr(ty, tag.name, self.solved.lifted.exprSpan(tag.payloads)), .payloads = tag.payloads, .next = next } } },
+            .tag => |tag| .{ .tail = .{ .tag_payload = .{ .where = where, .target = target, .ty = ty, .variant_index = try self.tagIndex(ty, tag.name, expr_data.ty), .payloads = tag.payloads, .next = next } } },
             .call_proc => |call| try self.directCallStep(where, target, ty, expr_id, Lifted.directCallee(call).local, call, next),
             .fn_ref => |fn_ref| try self.fnRefStep(where, target, expr_id, fn_ref.fn_id, fn_ref.captures, ty, next),
             .nominal => |backing| try self.nominalStep(where, target, ty, backing, next),
@@ -7882,7 +7655,7 @@ const Lowerer = struct {
             .tuple => |items| try self.structExprsStep(where, target, self.solved.lifted.exprSpan(items), self.tupleItemTypes(expr_ty), next),
             .record => |fields| try self.recordStep(where, target, expr_ty, fields, next),
             .record_update => |update| .{ .tail = .{ .record_update = .{ .where = where, .target = target, .ty = expr_ty, .update = update, .next = next } } },
-            .tag => |tag| .{ .tail = .{ .tag_payload = .{ .where = where, .target = target, .ty = expr_ty, .variant_index = try self.tagIndexForExpr(expr_ty, tag.name, self.solved.lifted.exprSpan(tag.payloads)), .payloads = tag.payloads, .next = next } } },
+            .tag => |tag| .{ .tail = .{ .tag_payload = .{ .where = where, .target = target, .ty = expr_ty, .variant_index = try self.tagIndex(expr_ty, tag.name, expr_data.ty), .payloads = tag.payloads, .next = next } } },
             .lambda,
             .def_ref,
             .fn_def,
@@ -11707,7 +11480,7 @@ const Lowerer = struct {
 
         pub fn tagVariant(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!layout.VariantIndex {
             const tag = self.l.pat(pat_id).data.tag;
-            return try self.l.tagIndexForPat(ty, tag.name, self.l.solved.lifted.patSpan(tag.payloads));
+            return try self.l.tagIndex(ty, tag.name, self.l.pat(pat_id).ty);
         }
 
         pub fn tagPayloadCount(self: *const MatchTreeCtx, pat_id: Lifted.PatId) u32 {
@@ -11717,7 +11490,7 @@ const Lowerer = struct {
         pub fn tagPayload(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
             const tag = self.l.pat(pat_id).data.tag;
             const payloads = self.l.solved.lifted.patSpan(tag.payloads);
-            const payload_tys = self.l.tagPayloadTypesByIndex(ty, try self.l.tagIndexForPat(ty, tag.name, payloads));
+            const payload_tys = self.l.tagPayloadTypesByIndex(ty, try self.l.tagIndex(ty, tag.name, self.l.pat(pat_id).ty));
             if (payloads.len != payload_tys.len) Common.invariant("tag pattern payload arity differed from target tag type");
             return .{ .index = i, .ty = GuardedList.at(payload_tys, i), .pat = GuardedList.at(payloads, i) };
         }
@@ -11782,7 +11555,7 @@ const Lowerer = struct {
 
         pub fn ctorKey(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!u128 {
             return switch (self.l.pat(pat_id).data) {
-                .tag => |tag| try self.l.tagIndexForPat(ty, tag.name, self.l.solved.lifted.patSpan(tag.payloads)),
+                .tag => |tag| try self.l.tagIndex(ty, tag.name, self.l.pat(pat_id).ty),
                 .int_lit => |value| @bitCast(value.toI128()),
                 .dec_lit => |value| @bitCast(value.num),
                 // IEEE `==` behavior: +0.0 and -0.0 are the same
@@ -12483,7 +12256,7 @@ const Lowerer = struct {
             // A tested tag's payloads read from the storage type of its source;
             // a bound tag's from the storage type of its pattern type.
             const tag_ty = self.storageTypeOfLocalOr(task.source, task.ty);
-            task.variant_index = try self.tagIndexForPat(tag_ty, name, payloads);
+            task.variant_index = try self.tagIndex(tag_ty, name, self.pat(task.pat).ty);
             task.source_ty = self.storageTypeOfLocalOr(task.source, tag_ty);
             if (payloads.len != self.tagPayloadTypesByIndex(task.source_ty, task.variant_index).len) {
                 Common.invariant("tag pattern payload arity differed from target tag type");
@@ -16019,47 +15792,18 @@ const Lowerer = struct {
         };
     }
 
-    /// The variant of `name` in `ty`'s row whose payload types are
-    /// `payload_tys`. A joined row may hold one label at two payload types
-    /// (design.md "Row Joins"); a constructor or pattern belongs to one static
-    /// type, which lists the label once, and its own payload types pick the
-    /// variant. A label the row holds once is that variant.
-    fn tagIndexForPayloads(self: *Lowerer, ty: Type.TypeId, name: Type.names.TagNameId, payload_tys: []const Type.TypeId) layout.VariantIndex {
-        const tags = self.tagUnionTags(ty);
-        var only: ?layout.VariantIndex = null;
-        var candidates: u32 = 0;
-        for (0..tags.len) |index| {
-            const tag = GuardedList.at(tags, index);
+    /// The variant of `name` in the row of `ty`, the lowered type of an
+    /// expression or pattern whose static type is `static_ty`.
+    fn tagIndex(self: *Lowerer, ty: Type.TypeId, name: Type.names.TagNameId, static_ty: MonoType.TypeId) Common.LowerError!layout.VariantIndex {
+        const row = self.tagUnionRow(ty);
+        for (0..row.len) |index| {
+            const tag = self.types.tagAt(row, index);
             if (tag.name != name) continue;
-            candidates += 1;
-            only = @intCast(index);
-            const payloads = self.types.span(tag.payloads);
-            if (payloads.len != payload_tys.len) continue;
-            const same = for (0..payloads.len) |payload_index| {
-                if (GuardedList.at(payloads, payload_index) != payload_tys[payload_index]) break false;
-            } else true;
-            if (same) return @intCast(index);
+            if (tag.variant == .none) return @intCast(index);
+            const static_payloads = PayloadIdentity.staticTagPayloads(self.solved.lifted.types.view(), static_ty, name);
+            return @intCast(try self.variantIndex(row, name, static_payloads));
         }
-        if (candidates == 1) return only.?;
         Common.invariant("tag operation referenced tag absent from Lambda Mono type");
-    }
-
-    /// `tagIndexForPayloads` for a tag expression, whose payload expressions'
-    /// types are the variant's.
-    fn tagIndexForExpr(self: *Lowerer, ty: Type.TypeId, name: Type.names.TagNameId, payloads: anytype) Common.LowerError!layout.VariantIndex {
-        const payload_tys = try self.allocator.alloc(Type.TypeId, payloads.len);
-        defer self.allocator.free(payload_tys);
-        for (payload_tys, 0..) |*payload_ty, index| payload_ty.* = try self.lowerExprTy(GuardedList.at(payloads, index));
-        return self.tagIndexForPayloads(ty, name, payload_tys);
-    }
-
-    /// `tagIndexForPayloads` for a tag pattern, whose payload patterns' types
-    /// are the variant's.
-    fn tagIndexForPat(self: *Lowerer, ty: Type.TypeId, name: Type.names.TagNameId, payloads: anytype) Common.LowerError!layout.VariantIndex {
-        const payload_tys = try self.allocator.alloc(Type.TypeId, payloads.len);
-        defer self.allocator.free(payload_tys);
-        for (payload_tys, 0..) |*payload_ty, index| payload_ty.* = try self.lowerPatTy(GuardedList.at(payloads, index));
-        return self.tagIndexForPayloads(ty, name, payload_tys);
     }
 
     fn tagIndexByText(self: *Lowerer, ty: Type.TypeId, text: []const u8) layout.VariantIndex {
@@ -16072,10 +15816,14 @@ const Lowerer = struct {
     }
 
     fn tagUnionTags(self: *Lowerer, ty: Type.TypeId) Type.StoreSpanBorrow(Type.Tag, "tags") {
+        return self.types.tagSpan(self.tagUnionRow(ty));
+    }
+
+    fn tagUnionRow(self: *Lowerer, ty: Type.TypeId) Type.Span {
         var current = ty;
         while (true) {
             const content = self.types.get(current);
-            if (content == .tag_union) return self.types.tagSpan(content.tag_union);
+            if (content == .tag_union) return content.tag_union;
             if (content != .named) Common.invariant("tag operation expected tag-union type");
             const backing = content.named.backing.get() orelse Common.invariant("named tag has no backing");
             current = backing.ty;

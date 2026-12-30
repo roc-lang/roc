@@ -20,13 +20,17 @@ const Common = @import("../common.zig");
 const MonoType = @import("../monotype/type.zig");
 const Mono = @import("../monotype/ast.zig");
 const Lifted = @import("../monotype_lifted/ast.zig");
+const PayloadIdentity = @import("payload_identity.zig");
 
 const Allocator = std.mem.Allocator;
 
 /// Every Monotype that a join edge of `program` puts in a class with a
 /// structurally different Monotype; the caller keeps the row-bearing ones.
 pub fn joinedTypes(allocator: Allocator, program: *Lifted.Program) Allocator.Error!std.DynamicBitSetUnmanaged {
-    if (@import("builtin").mode == .debug) try verifyRecordedEdges(allocator, program);
+    if (@import("builtin").mode == .debug) {
+        try verifyRecordedEdges(allocator, program);
+        try verifyEdgeVariants(allocator, program);
+    }
     var joins = try Joins.init(allocator, &program.types, &program.names);
     defer joins.deinit();
     for (program.row_join_edges.items) |edge| try joins.relate(edge.value, edge.destination);
@@ -54,6 +58,78 @@ fn verifyRecordedEdges(allocator: Allocator, program: *Lifted.Program) Allocator
     for (0..program.stmts.len()) |index| {
         const edge = Mono.stmtRowJoinEdge(program, program.stmts.get(index)) orelse continue;
         if (!recorded.contains(edge)) Common.invariantFmt("statement {d} makes a join edge no pass recorded", .{index});
+    }
+}
+
+/// Debug check that no join edge names one label at two payload identities.
+/// A value and the destination it flows into agree on every label they share,
+/// so an edge that does not would send a value to a reader of another variant.
+fn verifyEdgeVariants(allocator: Allocator, program: *Lifted.Program) Allocator.Error!void {
+    const types = program.types.view();
+    var identities: PayloadIdentity.Identities = .{};
+    defer identities.deinit(allocator);
+    var visited: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+    defer visited.deinit(allocator);
+    var work: std.ArrayList(Pair) = .empty;
+    defer work.deinit(allocator);
+    const Push = struct {
+        fn spans(list: *std.ArrayList(Pair), gpa: Allocator, view: MonoType.Store.View, left: MonoType.Span, right: MonoType.Span) Allocator.Error!void {
+            if (left.len != right.len) return;
+            for (view.span(left), view.span(right)) |left_ty, right_ty| try list.append(gpa, .{ .left = left_ty, .right = right_ty });
+        }
+    };
+    for (program.row_join_edges.items) |edge| {
+        try work.append(allocator, .{ .left = edge.value, .right = edge.destination });
+        while (work.pop()) |pair| {
+            if (pair.left == pair.right or (try visited.getOrPut(allocator, pair)).found_existing) continue;
+            const left = types.get(pair.left);
+            const right = types.get(pair.right);
+            if (backingRelation(left, right)) |backing| {
+                try work.append(allocator, .{ .left = backing, .right = pair.right });
+                continue;
+            }
+            if (backingRelation(right, left)) |backing| {
+                try work.append(allocator, .{ .left = pair.left, .right = backing });
+                continue;
+            }
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) continue;
+            switch (left) {
+                .primitive, .zst, .hole, .erased => {},
+                .list => |elem| try work.append(allocator, .{ .left = elem, .right = right.list }),
+                .box => |elem| try work.append(allocator, .{ .left = elem, .right = right.box }),
+                .tuple => |items| try Push.spans(&work, allocator, types, items, right.tuple),
+                .func => |func| {
+                    try Push.spans(&work, allocator, types, func.args, right.func.args);
+                    try work.append(allocator, .{ .left = func.ret, .right = right.func.ret });
+                },
+                .record => |fields| {
+                    const left_fields = types.fieldSpan(fields);
+                    const right_fields = types.fieldSpan(right.record);
+                    if (left_fields.len != right_fields.len) continue;
+                    for (left_fields, right_fields) |left_field, right_field| {
+                        try work.append(allocator, .{ .left = left_field.ty, .right = right_field.ty });
+                        const left_value = left_field.value_ty.get() orelse continue;
+                        const right_value = right_field.value_ty.get() orelse continue;
+                        try work.append(allocator, .{ .left = left_value, .right = right_value });
+                    }
+                },
+                .named => |named| {
+                    try Push.spans(&work, allocator, types, named.args, right.named.args);
+                    const left_backing = named.backing.get() orelse continue;
+                    const right_backing = right.named.backing.get() orelse continue;
+                    try work.append(allocator, .{ .left = left_backing.ty, .right = right_backing.ty });
+                },
+                .tag_union => |tags| for (types.tagSpan(tags)) |left_tag| {
+                    for (types.tagSpan(right.tag_union)) |right_tag| {
+                        if (left_tag.name != right_tag.name) continue;
+                        if (!try identities.samePayloads(allocator, types, &program.names, left_tag.payloads, right_tag.payloads)) {
+                            Common.invariantFmt("a join edge names the tag {s} at two payload types", .{program.names.tagLabelText(left_tag.name)});
+                        }
+                        try Push.spans(&work, allocator, types, left_tag.payloads, right_tag.payloads);
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -104,6 +180,7 @@ const Joins = struct {
     rows: std.ArrayList(std.ArrayList(RowTag)) = .empty,
     joined: std.DynamicBitSetUnmanaged,
     work: std.ArrayList(Pair) = .empty,
+    payload_identities: PayloadIdentity.Identities = .{},
 
     fn init(allocator: Allocator, types: *MonoType.Store, name_store: *const names.NameStore) Allocator.Error!Joins {
         const count = types.view().types.len;
@@ -133,6 +210,7 @@ const Joins = struct {
         self.rows.deinit(self.allocator);
         self.joined.deinit(self.allocator);
         self.work.deinit(self.allocator);
+        self.payload_identities.deinit(self.allocator);
     }
 
     fn find(self: *Joins, ty: u32) u32 {
@@ -290,11 +368,12 @@ const Joins = struct {
         return index;
     }
 
-    /// A label both rows hold with as many payloads relates its payloads;
-    /// any other tag joins the row as it is.
+    /// A variant both rows hold relates its payloads; any other tag joins the
+    /// row as it is. Variants pair as `Solver.mergeTags` pairs them.
     fn mergeTag(self: *Joins, row: u32, tag: RowTag) Allocator.Error!void {
         for (self.rows.items[row].items) |existing| {
-            if (existing.name != tag.name or existing.payloads.len != tag.payloads.len) continue;
+            if (existing.name != tag.name) continue;
+            if (!try self.payload_identities.samePayloads(self.allocator, self.types.view(), self.name_store, existing.payloads, tag.payloads)) continue;
             return self.pushSpans(existing.payloads, tag.payloads);
         }
         try self.rows.items[row].append(self.allocator, tag);

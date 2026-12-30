@@ -1,0 +1,206 @@
+//! Which variant of a repeated label a tag is (design.md "Row Joins", "One
+//! label, two payload types").
+//!
+//! A row join changes two things in a tag's payload types: which tags their
+//! tag unions list, and which functions their function values may hold. The
+//! identity of a payload list is everything else about its Monotypes, so it is
+//! the same before and after every join, and it is an equivalence: any two
+//! payload lists with one identity can be unified, and no others can. Two tags
+//! of one label are one variant exactly when their payloads have one identity.
+//!
+//! Every tag of a Lambda Solved row carries the Monotype payloads it was
+//! lowered from (`Type.Tag.static_payloads`), and every constructor, pattern
+//! and stored value has a Monotype of its own, so each of them names its
+//! variant by identity and nothing compares solved types to find one.
+const std = @import("std");
+const base = @import("base");
+const names = @import("check").CheckedNames;
+
+const Common = @import("../common.zig");
+const MonoType = @import("../monotype/type.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// The identity of one payload type, or of one tag's payload list.
+pub const Identity = names.TypeDigest;
+
+/// The payload types the static Monotype `mono_ty` gives the tag `name`,
+/// through named backings.
+pub fn staticTagPayloads(types: MonoType.Store.View, mono_ty: MonoType.TypeId, name: names.TagNameId) MonoType.Span {
+    var current = mono_ty;
+    while (true) {
+        switch (types.get(current)) {
+            .tag_union => |tags| {
+                for (types.tagSpan(tags)) |tag| {
+                    if (tag.name == name) return tag.payloads;
+                }
+                Common.invariant("tag was absent from its static Monotype row");
+            },
+            .named => |named| current = (named.backing.get() orelse Common.invariant("tag operation's static type named no backing row")).ty,
+            .primitive, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("tag operation's static type was not a tag union"),
+        }
+    }
+}
+
+/// Payload identities of one Monotype store, each computed once.
+pub const Identities = struct {
+    /// Null while a type waits on its children's identities.
+    known: std.AutoHashMapUnmanaged(MonoType.TypeId, ?Identity) = .empty,
+    /// Types whose identities are being computed, each below the types it
+    /// waits on, so type nesting never becomes native call depth.
+    pending: std.ArrayList(MonoType.TypeId) = .empty,
+
+    pub fn deinit(self: *Identities, allocator: Allocator) void {
+        self.known.deinit(allocator);
+        self.pending.deinit(allocator);
+        self.* = undefined;
+    }
+
+    /// Whether two tags of one label with these payloads are one variant.
+    pub fn samePayloads(
+        self: *Identities,
+        allocator: Allocator,
+        types: MonoType.Store.View,
+        name_store: *const names.NameStore,
+        left: MonoType.Span,
+        right: MonoType.Span,
+    ) Allocator.Error!bool {
+        if (left.len != right.len) return false;
+        for (types.span(left), types.span(right)) |left_ty, right_ty| {
+            if (left_ty == right_ty) continue;
+            const left_identity = try self.ofType(allocator, types, name_store, left_ty);
+            const right_identity = try self.ofType(allocator, types, name_store, right_ty);
+            if (!std.mem.eql(u8, &left_identity.bytes, &right_identity.bytes)) return false;
+        }
+        return true;
+    }
+
+    /// The identity of a tag's payload list.
+    pub fn ofPayloads(
+        self: *Identities,
+        allocator: Allocator,
+        types: MonoType.Store.View,
+        name_store: *const names.NameStore,
+        payloads: MonoType.Span,
+    ) Allocator.Error!Identity {
+        var hasher = base.TypeDigestHasher.init();
+        writeU32(&hasher, payloads.len);
+        for (types.span(payloads)) |payload| {
+            const identity = try self.ofType(allocator, types, name_store, payload);
+            hasher.update(&identity.bytes);
+        }
+        return .{ .bytes = hasher.finalResult() };
+    }
+
+    fn ofType(
+        self: *Identities,
+        allocator: Allocator,
+        types: MonoType.Store.View,
+        name_store: *const names.NameStore,
+        ty: MonoType.TypeId,
+    ) Allocator.Error!Identity {
+        if (self.known.get(ty)) |identity| return identity.?;
+        // An allocation failure part way leaves no type waiting.
+        errdefer self.known.clearRetainingCapacity();
+        self.pending.clearRetainingCapacity();
+        try self.pending.append(allocator, ty);
+        while (self.pending.items.len != 0) {
+            const top = self.pending.items[self.pending.items.len - 1];
+            const entry = try self.known.getOrPut(allocator, top);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = null;
+            } else if (entry.value_ptr.* != null) {
+                _ = self.pending.pop();
+                continue;
+            }
+            const waiting = self.pending.items.len;
+            var walk: Walk = .{ .identities = self, .allocator = allocator, .hasher = base.TypeDigestHasher.init() };
+            try walk.node(types, name_store, types.get(top));
+            if (self.pending.items.len != waiting) continue;
+            _ = self.pending.pop();
+            self.known.getPtr(top).?.* = .{ .bytes = walk.hasher.finalResult() };
+        }
+        return self.known.get(ty).?.?;
+    }
+
+    /// One node's encoding: its own content, then its children's identities.
+    /// A child with no identity yet is put on `pending` instead, and the node
+    /// is encoded again once every child has one.
+    const Walk = struct {
+        identities: *Identities,
+        allocator: Allocator,
+        hasher: base.TypeDigestHasher,
+
+        fn child(self: *Walk, ty: MonoType.TypeId) Allocator.Error!void {
+            if (self.identities.known.get(ty)) |identity| {
+                // A type reaches itself only through a named type's backing
+                // or a tag union's payloads, and an identity reads neither.
+                const settled = identity orelse Common.invariant("a payload type's identity reached itself");
+                self.hasher.update(&settled.bytes);
+            } else {
+                try self.identities.pending.append(self.allocator, ty);
+            }
+        }
+
+        fn children(self: *Walk, types: MonoType.Store.View, span: MonoType.Span) Allocator.Error!void {
+            writeU32(&self.hasher, span.len);
+            for (types.span(span)) |ty| try self.child(ty);
+        }
+
+        fn node(self: *Walk, types: MonoType.Store.View, name_store: *const names.NameStore, content: MonoType.Content) Allocator.Error!void {
+            // An alias is its backing.
+            if (content == .named and content.named.kind == .alias) {
+                const backing = content.named.backing.get() orelse Common.invariant("a transparent alias had no backing type");
+                writeBytes(&self.hasher, "alias");
+                return self.child(backing.ty);
+            }
+            writeBytes(&self.hasher, @tagName(content));
+            switch (content) {
+                .primitive => |primitive| writeBytes(&self.hasher, @tagName(primitive)),
+                .zst, .hole => {},
+                // A join can give any tag union any tags.
+                .tag_union => {},
+                .erased => |source| self.hasher.update(&source.bytes),
+                .list, .box => |elem| try self.child(elem),
+                .tuple => |items| try self.children(types, items),
+                .func => |func| {
+                    try self.children(types, func.args);
+                    try self.child(func.ret);
+                },
+                .record => |fields| {
+                    writeU32(&self.hasher, fields.len);
+                    for (types.fieldSpan(fields)) |field| {
+                        writeBytes(&self.hasher, name_store.recordFieldLabelText(field.name));
+                        try self.child(field.ty);
+                        const value_ty = field.value_ty.get();
+                        writeU32(&self.hasher, @intFromBool(value_ty != null));
+                        if (value_ty) |ty| try self.child(ty);
+                    }
+                },
+                // The nominal and opaque views of one declaration are one
+                // type, whatever backing each may read.
+                .named => |named| {
+                    writeBytes(&self.hasher, name_store.moduleIdentityBytes(named.def.module));
+                    writeBytes(&self.hasher, name_store.typeNameText(named.def.type_name));
+                    const source_decl = named.def.source_decl.get();
+                    writeU32(&self.hasher, @intFromBool(source_decl != null));
+                    if (source_decl) |decl| writeU32(&self.hasher, decl);
+                    writeU32(&self.hasher, @intFromBool(named.def.site));
+                    writeBytes(&self.hasher, if (named.builtin_owner.get()) |owner| @tagName(owner) else "");
+                    try self.children(types, named.args);
+                },
+            }
+        }
+    };
+};
+
+fn writeU32(hasher: *base.TypeDigestHasher, value: u32) void {
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, value, .little);
+    hasher.update(&bytes);
+}
+
+fn writeBytes(hasher: *base.TypeDigestHasher, bytes: []const u8) void {
+    writeU32(hasher, @intCast(bytes.len));
+    hasher.update(bytes);
+}

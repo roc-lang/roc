@@ -57,6 +57,7 @@ const can = @import("can");
 const check = @import("check");
 
 const Common = @import("../common.zig");
+const PayloadIdentity = @import("payload_identity.zig");
 const RowJoins = @import("row_joins.zig");
 const AnyAll = collections.AnyAll;
 const WriteFirstSlice = collections.WriteFirstSlice;
@@ -130,8 +131,6 @@ const ArgumentScope = struct {
 const ExactClonePair = struct { mono: MonoType.TypeId, solved: Type.TypeVarId };
 const ExactCloneProofs = @import("../proofs.zig").Cache(ExactClonePair, Type.TypeVarId);
 
-const CompatibilityProofs = @import("../proofs.zig").Cache(UnifyPair, Type.TypeVarId);
-
 const UnifyPairSet = std.HashMap(UnifyPair, void, UnifyPairContext, std.hash_map.default_max_load_percentage);
 
 /// The pairs a unification walk has begun and not yet retired. A pair begun
@@ -193,11 +192,6 @@ const UnifyFinishAction = union(enum) {
         var_: Type.TypeVarId,
         target: Type.TypeVarId,
     },
-    /// Root-slot relations defer joining tag types until payload lifts are known.
-    merge_root_slot_tags: struct {
-        lhs: Type.TypeVarId,
-        rhs: Type.TypeVarId,
-    },
     link_structural_to_lifted_named: struct {
         structural: Type.TypeVarId,
         named: Type.TypeVarId,
@@ -216,9 +210,6 @@ const UnifyFrame = union(enum) {
         /// The pair's own `structural_isolated`, kept so a pair whose
         /// endpoint joined another class re-unifies under the same rules.
         structural_isolated: bool,
-        /// `Solver.lift_count` when this pair began; a different count at
-        /// its finish means a nominal lift lies at or below this pair.
-        lifts_before: u32,
     },
     /// Relate generated-private evidence for one public/private pair.
     relate: struct {
@@ -253,17 +244,6 @@ pub const WorkCounters = struct {
     arg_scope_queries: u64 = 0,
     arg_scope_hits: u64 = 0,
     arg_scope_walk_nodes: u64 = 0,
-    compatibility_queries: u64 = 0,
-    compatibility_pairs: u64 = 0,
-    /// Revisited pairs within a query, from cycles or shared subgraphs.
-    compatibility_cycles: u64 = 0,
-    compatibility_hits: u64 = 0,
-    compatibility_invalidations: u64 = 0,
-    compatibility_peak_entries: u64 = 0,
-    compatibility_peak_payload_bytes: u64 = 0,
-    compatibility_walks: u64 = 0,
-    compatibility_changed_nodes: u64 = 0,
-    compatibility_invalidation_edges: u64 = 0,
     /// Input member counts of rows offered to merging.
     row_members: u64 = 0,
     lambda_members: u64 = 0,
@@ -489,11 +469,8 @@ const Solver = struct {
     exact_clone_pairs: std.AutoHashMapUnmanaged(ExactClonePair, void) = .empty,
     exact_clone_nodes: collections.DenseMapUnmanaged(MonoType.TypeId, Type.TypeVarId) = .empty,
     exact_clone_dependencies: std.ArrayList(ExactCloneProofs.Dependency) = .empty,
-    compatibility_work: std.ArrayList(UnifyPair) = .empty,
-    compatibility_visited: UnifyPairSet.Unmanaged = .empty,
-    compatibility_proofs: CompatibilityProofs = .{},
-    compatibility_dependencies: std.ArrayList(CompatibilityProofs.Dependency) = .empty,
-    compatibility_entries: std.ArrayList(CompatibilityProofs.Entry) = .empty,
+    /// Which variant of a repeated label each tag's static payloads name.
+    payload_identities: PayloadIdentity.Identities = .{},
 
     allocator: Allocator,
     program: *Ast.Program,
@@ -644,13 +621,8 @@ const Solver = struct {
     /// Monotype type other than the root's own, so each such type unifies
     /// with the root's return once however many reads name it.
     comptime_read_tys: std.AutoHashMapUnmanaged(ComptimeReadKey, Type.TypeVarId) = .empty,
-    /// Nominal lifts unification has met: a structural type unified with a
-    /// nominal whose inspectable backing it matches.
-    lift_count: u32 = 0,
-    /// Set while a root-slot read unifies with its root's return. A lifted
-    /// pair, and every pair containing one, then unifies its components
-    /// without joining the two types, so the root keeps the type it owns.
-    preserving_lifted_roots: bool = false,
+    /// Pairs of Monotypes `containsLift` found free of lifted pairs.
+    lift_free: std.AutoHashMapUnmanaged(MonoPair, void) = .empty,
     mono_set_pool: collections.DenseMapPool(MonoType.TypeId, void),
     /// Uninhabitedness of lifted Monotypes whose proof never stopped at a
     /// type already on the walk's path. Such a result is a pure function of
@@ -792,11 +764,8 @@ const Solver = struct {
         self.exact_clone_pairs.deinit(self.allocator);
         self.exact_clone_nodes.deinit(self.allocator);
         self.exact_clone_dependencies.deinit(self.allocator);
-        self.compatibility_work.deinit(self.allocator);
-        self.compatibility_visited.deinit(self.allocator);
-        self.compatibility_proofs.deinit(self.allocator);
-        self.compatibility_dependencies.deinit(self.allocator);
-        self.compatibility_entries.deinit(self.allocator);
+        self.payload_identities.deinit(self.allocator);
+        self.lift_free.deinit(self.allocator);
         self.tag_row_indexes.deinit(self.allocator);
         self.tag_row_index_entries.deinit(self.allocator);
         var set_indexes = self.lambda_set_indexes.valueIterator();
@@ -2160,7 +2129,6 @@ const Solver = struct {
     }
 
     fn solveFn(self: *Solver, fn_id: Lifted.FnId, fn_: Lifted.Fn) Allocator.Error!void {
-        defer self.compatibility_proofs.clear(self.allocator);
         self.current_fn = fn_id;
         const fn_ty = self.program.fn_tys.items[@backingInt(fn_id)];
         const fn_content = self.program.types.rootContentCompressed(fn_ty);
@@ -3558,8 +3526,8 @@ const Solver = struct {
     /// The payloads of the tag `name` in the row of `ty`, as the static type
     /// `mono_ty` sees it. A joined row may hold the label at several payload
     /// types (`mergeTags`); the static type lists it once, and the variant
-    /// whose payloads its own payload types can unify with is the one it
-    /// constructs and matches.
+    /// with the static payloads' identity is the one it constructs and
+    /// matches.
     fn tagPayloadsSpanFor(self: *Solver, ty: Type.TypeVarId, name: Type.names.TagNameId, mono_ty: MonoType.TypeId) Allocator.Error!Type.Span {
         const content = try self.shapeContent(ty);
         if (std.meta.activeTag(content) != .tag_union) Common.invariant("tag operation had a non-tag-union checked type");
@@ -3567,226 +3535,19 @@ const Solver = struct {
         var counted = positions;
         const first = counted.next() orelse Common.invariant("tag was absent from checked tag-union type");
         if (counted.next() == null) return self.program.types.tagItem(content.tag_union, first).payloads;
-        const static_payloads = self.monoTagPayloads(mono_ty, name);
-        var selected: ?Type.Span = null;
+        const static_payloads = PayloadIdentity.staticTagPayloads(self.lifted.types, mono_ty, name);
         var candidates = positions;
         while (candidates.next()) |position| {
-            const payloads = self.program.types.tagItem(content.tag_union, position).payloads;
-            if (payloads.count() != static_payloads.len) continue;
-            var compatible = true;
-            for (0..static_payloads.len) |index| {
-                const fresh = try self.lowerTypeFresh(static_payloads[index]);
-                if (!try self.typesCompatible(self.program.types.spanItem(payloads, index), fresh)) {
-                    compatible = false;
-                    break;
-                }
-            }
-            if (!compatible) continue;
-            if (selected != null) Common.invariant("two variants of one label both fit a tag's static payloads");
-            selected = payloads;
+            const tag = self.program.types.tagItem(content.tag_union, position);
+            if (try self.sameVariant(tag.static_payloads, static_payloads)) return tag.payloads;
         }
-        return selected orelse Common.invariant("no variant of a repeated label fit a tag's static payloads");
+        Common.invariant("no variant of a repeated label has a tag's static payloads");
     }
 
-    /// The payload types the static Monotype `mono_ty` gives the tag `name`,
-    /// through named backings.
-    fn monoTagPayloads(self: *Solver, mono_ty: MonoType.TypeId, name: Type.names.TagNameId) []const MonoType.TypeId {
-        var current = mono_ty;
-        var remaining = self.lifted.types.types.len;
-        while (remaining > 0) : (remaining -= 1) {
-            switch (self.lifted.types.get(current)) {
-                .tag_union => |tags| {
-                    const span = self.lifted.types.tagSpan(tags);
-                    for (span) |tag| {
-                        if (tag.name == name) return self.lifted.types.span(tag.payloads);
-                    }
-                    Common.invariant("tag was absent from its static Monotype row");
-                },
-                .named => |named| current = (named.backing.get() orelse Common.invariant("tag operation's static type named no backing row")).ty,
-                .primitive, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("tag operation's static type was not a tag union"),
-            }
-        }
-        Common.invariant("tag operation's static type chained named backings without end");
-    }
-
-    /// Whether two payload spans could unify without a structural conflict:
-    /// the same count, and `typesCompatible` pairwise.
-    fn payloadsCompatible(self: *Solver, lhs: Type.Span, rhs: Type.Span) Allocator.Error!bool {
-        if (lhs.count() != rhs.count()) return false;
-        for (0..lhs.count()) |index| {
-            if (!try self.typesCompatible(self.program.types.spanItem(lhs, index), self.program.types.spanItem(rhs, index))) return false;
-        }
-        return true;
-    }
-
-    /// Whether unifying `a` with `b` would reach no structural conflict: the
-    /// checks `unifyRoots` raises an invariant on, asked ahead of time so that
-    /// two same-label tags whose payloads differ in shape become two variants
-    /// of one joined row (`mergeTags`) rather than a failed relation. Anything
-    /// unification can relate—unbound variables, callable slots, rows, named
-    /// types with their own relations—is compatible. Preserve lazy identity
-    /// proofs before materializing shapes that require a structural comparison.
-    fn typesCompatible(self: *Solver, a: Type.TypeVarId, b: Type.TypeVarId) Allocator.Error!bool {
-        if (diagnostics.isSet(.fresh_type_analysis)) self.compatibility_proofs.clear(self.allocator);
-        self.countWork(.compatibility_queries, 1);
-        const root_a = self.program.types.rootCompressed(a);
-        const root_b = self.program.types.rootCompressed(b);
-        if (root_a == root_b) return true;
-        self.invalidateCompatibilityProofs();
-        if (self.compatibility_proofs.get(UnifyPair.init(root_a, root_b))) |proven| {
-            self.countWork(.compatibility_hits, 1);
-            return proven.value != 0;
-        }
-        const epoch = self.program.types.analysis_changes.epoch;
-        const dependencies = &self.compatibility_dependencies;
-        dependencies.clearRetainingCapacity();
-        self.countWork(.compatibility_walks, 1);
-        var committable = true;
-        const work = &self.compatibility_work;
-        work.clearRetainingCapacity();
-        const visited = &self.compatibility_visited;
-        visited.clearRetainingCapacity();
-        try work.append(self.allocator, .{ .first = a, .second = b });
-        while (work.pop()) |pair| {
-            const left = self.program.types.rootCompressed(pair.first);
-            const right = self.program.types.rootCompressed(pair.second);
-            if (left == right) continue;
-            try dependencies.append(self.allocator, .{ .node = left });
-            try dependencies.append(self.allocator, .{ .node = right });
-            const raw_left = self.program.types.get(left);
-            const raw_right = self.program.types.get(right);
-            // Keep the same lazy relations that processUnifyPair uses. A
-            // compatibility query must not expand these clones and thereby
-            // destroy the proof that unification can join them directly.
-            if (raw_left == .mono and raw_right == .mono and raw_left.mono.id == raw_right.mono.id) continue;
-            if (try self.canLinkUntouchedLeafToInstance(left, raw_left, pair.second, right)) {
-                // This answer also observes clone-context ownership. Keep its
-                // direct lazy proof, but do not commit a structural certificate.
-                committable = false;
-                continue;
-            }
-            if (try self.canLinkUntouchedLeafToInstance(right, raw_right, pair.first, left)) {
-                committable = false;
-                continue;
-            }
-            const key = UnifyPair.init(left, right);
-            if ((try visited.getOrPut(self.allocator, key)).found_existing) {
-                self.countWork(.compatibility_cycles, 1);
-                continue;
-            }
-            if (epoch == self.program.types.analysis_changes.epoch) if (self.compatibility_proofs.get(key)) |proven| {
-                try dependencies.append(self.allocator, .{ .proof = proven.proof });
-                self.countWork(.compatibility_hits, 1);
-                if (proven.value == 0) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                continue;
-            };
-            self.countWork(.compatibility_pairs, 1);
-            const left_content = try self.resolvedContentAt(left);
-            const right_content = try self.resolvedContentAt(right);
-            const left_tag = std.meta.activeTag(left_content);
-            const right_tag = std.meta.activeTag(right_content);
-            if (left_tag == .unbound or right_tag == .unbound) continue;
-            // A named type and a bare structure are a lifted pair, which
-            // unification relates through the named type's backing when it
-            // may read that backing, and not at all otherwise.
-            if (left_tag == .named and right_tag != .named) {
-                const backing = liftedPairBacking(left_content, right_tag) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                try work.append(self.allocator, .{ .first = backing, .second = right });
-                continue;
-            }
-            if (right_tag == .named and left_tag != .named) {
-                const backing = liftedPairBacking(right_content, left_tag) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                try work.append(self.allocator, .{ .first = left, .second = backing });
-                continue;
-            }
-            if (left_tag != right_tag) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-            switch (left_content) {
-                .link, .mono, .image, .unbound => unreachable, // resolvedContentAt follows links, monos and images, and unbound pairs continued above
-                .primitive => |prim| if (prim != right_content.primitive) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable),
-                .zst, .hole, .lambda_set, .erased, .tag_union => {},
-                .list => |elem| try work.append(self.allocator, .{ .first = elem, .second = right_content.list }),
-                .box => |elem| try work.append(self.allocator, .{ .first = elem, .second = right_content.box }),
-                .tuple => |items| {
-                    const right_items = right_content.tuple;
-                    if (items.count() != right_items.count()) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                    for (0..items.count()) |index| {
-                        try work.append(self.allocator, .{ .first = self.program.types.spanItem(items, index), .second = self.program.types.spanItem(right_items, index) });
-                    }
-                },
-                .record => |fields| {
-                    const right_fields = right_content.record;
-                    if (fields.count() != right_fields.count()) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                    for (0..fields.count()) |index| {
-                        const field = self.program.types.fieldItem(fields, index);
-                        const right_field = self.program.types.fieldItem(right_fields, index);
-                        if (field.name != right_field.name) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                        if ((field.value_ty.get() == null) != (right_field.value_ty.get() == null)) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                        try work.append(self.allocator, .{ .first = field.ty, .second = right_field.ty });
-                        if (field.value_ty.get()) |value_ty| try work.append(self.allocator, .{ .first = value_ty, .second = right_field.value_ty.get().? });
-                    }
-                },
-                .func => |func| {
-                    const right_func = right_content.func;
-                    if (func.args.count() != right_func.args.count()) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                    for (0..func.args.count()) |index| {
-                        try work.append(self.allocator, .{ .first = self.program.types.spanItem(func.args, index), .second = self.program.types.spanItem(right_func.args, index) });
-                    }
-                    try work.append(self.allocator, .{ .first = func.ret, .second = right_func.ret });
-                },
-                .named => |named| {
-                    const right_named = right_content.named;
-                    // Named types with different declarations have relations
-                    // of their own (opaque views); only a pair of one
-                    // declaration is examined further.
-                    if (!std.meta.eql(named.def, right_named.def) or named.kind != right_named.kind or named.builtin_owner != right_named.builtin_owner) continue;
-                    if (named.args.count() != right_named.args.count()) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                    for (0..named.args.count()) |index| {
-                        try work.append(self.allocator, .{ .first = self.program.types.spanItem(named.args, index), .second = self.program.types.spanItem(right_named.args, index) });
-                    }
-                },
-            }
-        }
-        // All visited pairs now hold, including mutually recursive ones.
-        // A failed or graph-mutating walk never retains its assumptions.
-        if (committable and epoch == self.program.types.analysis_changes.epoch) {
-            self.compatibility_entries.clearRetainingCapacity();
-            var entries = visited.keyIterator();
-            while (entries.next()) |key| {
-                if (!self.compatibility_proofs.proven.contains(key.*)) try self.compatibility_entries.append(self.allocator, .{ .key = key.*, .value = 1 });
-            }
-            try self.compatibility_proofs.commit(self.allocator, self.compatibility_entries.items, dependencies.items);
-            self.recordCompatibilityStats();
-        }
-        return true;
-    }
-
-    fn recordCompatibilityStats(self: *Solver) void {
-        if (comptime @import("builtin").is_test or diagnostics.available) {
-            if (self.counters) |counters| {
-                counters.compatibility_peak_entries = @max(counters.compatibility_peak_entries, self.compatibility_proofs.proven.count());
-                counters.compatibility_peak_payload_bytes = @max(counters.compatibility_peak_payload_bytes, self.compatibility_proofs.retainedPayloadBytes());
-            }
-        }
-    }
-
-    /// A failed walk proves only the requested failure, never the provisional
-    /// successes on its visited set. Retain that counterexample as one proven.
-    fn rejectCompatibility(self: *Solver, key: UnifyPair, epoch: u64, committable: bool) Allocator.Error!bool {
-        if (committable and epoch == self.program.types.analysis_changes.epoch) {
-            try self.compatibility_proofs.commit(self.allocator, &.{.{ .key = key, .value = 0 }}, self.compatibility_dependencies.items);
-            self.recordCompatibilityStats();
-        }
-        return false;
-    }
-
-    fn invalidateCompatibilityProofs(self: *Solver) void {
-        const before = self.compatibility_proofs.invalidations;
-        const nodes_before = self.compatibility_proofs.changed_nodes;
-        const edges_before = self.compatibility_proofs.invalidation_edges;
-        self.compatibility_proofs.refresh(self.allocator, self.program.types.analysis_changes.epoch, &self.program.types);
-        self.countWork(.compatibility_invalidations, self.compatibility_proofs.invalidations - before);
-        self.countWork(.compatibility_changed_nodes, self.compatibility_proofs.changed_nodes - nodes_before);
-        self.countWork(.compatibility_invalidation_edges, self.compatibility_proofs.invalidation_edges - edges_before);
+    /// Whether two tags of one label with these static payloads are one
+    /// variant.
+    fn sameVariant(self: *Solver, left: MonoType.Span, right: MonoType.Span) Allocator.Error!bool {
+        return try self.payload_identities.samePayloads(self.allocator, self.lifted.types, self.lifted.names, left, right);
     }
 
     fn namedBacking(self: *Solver, ty: Type.TypeVarId) Allocator.Error!?Type.TypeVarId {
@@ -4521,10 +4282,222 @@ const Solver = struct {
         }
         entry.value_ptr.* = read_ty;
 
-        const was_preserving = self.preserving_lifted_roots;
-        self.preserving_lifted_roots = true;
-        defer self.preserving_lifted_roots = was_preserving;
-        try self.unify(read_ty, root_ty);
+        try self.relateLiftedRead(.{
+            .read_mono = read_mono,
+            .root_mono = self.lifted.fns[@backingInt(root_fn)].ret,
+            .read_ty = read_ty,
+            .root_ty = root_ty,
+        });
+    }
+
+    /// One position of a constant's type, in a read of it and in its root.
+    const ReadPair = struct {
+        read_mono: MonoType.TypeId,
+        root_mono: MonoType.TypeId,
+        read_ty: Type.TypeVarId,
+        root_ty: Type.TypeVarId,
+    };
+
+    const MonoPair = struct { read: MonoType.TypeId, root: MonoType.TypeId };
+
+    /// Relate a read of a constant with its root's return. The two Monotypes
+    /// are copies of one checked type, so they differ only in what each copy
+    /// lifted and widened, and walking them together finds every lift. A pair
+    /// with no lift in it is unified whole. A lifted pair, and every pair
+    /// containing one, is related component by component and keeps two types.
+    fn relateLiftedRead(self: *Solver, start: ReadPair) Allocator.Error!void {
+        var visited: std.AutoHashMapUnmanaged(ReadPair, void) = .empty;
+        defer visited.deinit(self.allocator);
+        var work: std.ArrayList(ReadPair) = .empty;
+        defer work.deinit(self.allocator);
+        try work.append(self.allocator, start);
+        while (work.pop()) |next| {
+            const pair: ReadPair = .{
+                .read_mono = self.withoutAliases(next.read_mono),
+                .root_mono = self.withoutAliases(next.root_mono),
+                .read_ty = self.program.types.rootCompressed(next.read_ty),
+                .root_ty = self.program.types.rootCompressed(next.root_ty),
+            };
+            if (pair.read_ty == pair.root_ty) continue;
+            if (!try self.containsLift(.{ .read = pair.read_mono, .root = pair.root_mono })) {
+                try self.unify(pair.read_ty, pair.root_ty);
+                continue;
+            }
+            if ((try visited.getOrPut(self.allocator, pair)).found_existing) continue;
+            try self.pushReadComponents(&work, pair);
+        }
+    }
+
+    /// Push the components of a pair that contains a lift.
+    fn pushReadComponents(self: *Solver, work: *std.ArrayList(ReadPair), pair: ReadPair) Allocator.Error!void {
+        const read_content = self.lifted.types.get(pair.read_mono);
+        const root_content = self.lifted.types.get(pair.root_mono);
+        if (read_content == .named and root_content == .named and
+            (read_content.named.backing.get() == null or root_content.named.backing.get() == null))
+        {
+            const read = try self.solvedNamed(pair.read_ty);
+            const root = try self.solvedNamed(pair.root_ty);
+            return self.pushReadSpans(work, read_content.named.args, root_content.named.args, read.args, root.args);
+        }
+        if (read_content == .named or root_content == .named) {
+            // A lift relates the named type's backing to the bare structure,
+            // and two instances of one named type relate their backings.
+            return work.append(self.allocator, .{
+                .read_mono = if (read_content == .named) self.monoBacking(read_content.named) else pair.read_mono,
+                .root_mono = if (root_content == .named) self.monoBacking(root_content.named) else pair.root_mono,
+                .read_ty = if (read_content == .named) try self.solvedBacking(pair.read_ty) else pair.read_ty,
+                .root_ty = if (root_content == .named) try self.solvedBacking(pair.root_ty) else pair.root_ty,
+            });
+        }
+        const read = try self.shapeContent(pair.read_ty);
+        const root = try self.shapeContent(pair.root_ty);
+        switch (read_content) {
+            .list => |elem| try work.append(self.allocator, .{ .read_mono = elem, .root_mono = root_content.list, .read_ty = read.list, .root_ty = root.list }),
+            .box => |elem| try work.append(self.allocator, .{ .read_mono = elem, .root_mono = root_content.box, .read_ty = read.box, .root_ty = root.box }),
+            .tuple => |items| try self.pushReadSpans(work, items, root_content.tuple, read.tuple, root.tuple),
+            .func => |func| {
+                try self.unify(read.func.callable, root.func.callable);
+                try self.pushReadSpans(work, func.args, root_content.func.args, read.func.args, root.func.args);
+                try work.append(self.allocator, .{ .read_mono = func.ret, .root_mono = root_content.func.ret, .read_ty = read.func.ret, .root_ty = root.func.ret });
+            },
+            .record => |fields| {
+                const read_fields = self.lifted.types.fieldSpan(fields);
+                const root_fields = self.lifted.types.fieldSpan(root_content.record);
+                if (read_fields.len != root_fields.len) Common.invariant("a constant read's record has other fields than its root's");
+                for (read_fields, root_fields, 0..) |read_field, root_field, index| {
+                    const read_solved = self.program.types.fieldItem(read.record, index);
+                    const root_solved = self.program.types.fieldItem(root.record, index);
+                    try work.append(self.allocator, .{ .read_mono = read_field.ty, .root_mono = root_field.ty, .read_ty = read_solved.ty, .root_ty = root_solved.ty });
+                    const read_value = read_field.value_ty.get() orelse continue;
+                    try work.append(self.allocator, .{
+                        .read_mono = read_value,
+                        .root_mono = root_field.value_ty.get() orelse Common.invariant("a constant read's field default differs from its root's"),
+                        .read_ty = read_solved.value_ty.get().?,
+                        .root_ty = root_solved.value_ty.get().?,
+                    });
+                }
+            },
+            .tag_union => |tags| for (self.lifted.types.tagSpan(tags)) |read_tag| {
+                const root_tag = self.monoTag(root_content.tag_union, read_tag.name) orelse continue;
+                try self.pushReadSpans(
+                    work,
+                    read_tag.payloads,
+                    root_tag.payloads,
+                    try self.tagPayloadsSpanFor(pair.read_ty, read_tag.name, pair.read_mono),
+                    try self.tagPayloadsSpanFor(pair.root_ty, read_tag.name, pair.root_mono),
+                );
+            },
+            .primitive, .named, .erased, .zst, .hole => unreachable, // named pairs returned above, and a leaf contains no lift
+        }
+    }
+
+    fn pushReadSpans(self: *Solver, work: *std.ArrayList(ReadPair), read_monos: MonoType.Span, root_monos: MonoType.Span, read_tys: Type.Span, root_tys: Type.Span) Allocator.Error!void {
+        if (read_monos.len != root_monos.len) Common.invariant("a constant read has another arity than its root");
+        for (self.lifted.types.span(read_monos), self.lifted.types.span(root_monos), 0..) |read_mono, root_mono, index| {
+            try work.append(self.allocator, .{
+                .read_mono = read_mono,
+                .root_mono = root_mono,
+                .read_ty = self.program.types.spanItem(read_tys, index),
+                .root_ty = self.program.types.spanItem(root_tys, index),
+            });
+        }
+    }
+
+    /// Whether the read's type names a type anywhere its root holds the bare
+    /// structure, or the root does where the read holds it.
+    fn containsLift(self: *Solver, start: MonoPair) Allocator.Error!bool {
+        var visited: std.AutoHashMapUnmanaged(MonoPair, void) = .empty;
+        defer visited.deinit(self.allocator);
+        var work: std.ArrayList(MonoPair) = .empty;
+        defer work.deinit(self.allocator);
+        try work.append(self.allocator, start);
+        while (work.pop()) |next| {
+            const pair: MonoPair = .{ .read = self.withoutAliases(next.read), .root = self.withoutAliases(next.root) };
+            if (pair.read == pair.root or self.lift_free.contains(pair)) continue;
+            if ((try visited.getOrPut(self.allocator, pair)).found_existing) continue;
+            const read = self.lifted.types.get(pair.read);
+            const root = self.lifted.types.get(pair.root);
+            if ((read == .named) != (root == .named)) {
+                // A type no value has joins any named type whole.
+                if (try self.monoProvenUninhabited(if (read == .named) pair.root else pair.read)) continue;
+                return true;
+            }
+            // Unification decides what a pair of other kinds means.
+            if (std.meta.activeTag(read) != std.meta.activeTag(root)) continue;
+            switch (read) {
+                .primitive, .erased, .zst, .hole => {},
+                .list => |elem| try work.append(self.allocator, .{ .read = elem, .root = root.list }),
+                .box => |elem| try work.append(self.allocator, .{ .read = elem, .root = root.box }),
+                .tuple => |items| try self.pushMonoPairs(&work, items, root.tuple),
+                .func => |func| {
+                    try self.pushMonoPairs(&work, func.args, root.func.args);
+                    try work.append(self.allocator, .{ .read = func.ret, .root = root.func.ret });
+                },
+                .record => |fields| for (self.lifted.types.fieldSpan(fields), self.lifted.types.fieldSpan(root.record)) |read_field, root_field| {
+                    try work.append(self.allocator, .{ .read = read_field.ty, .root = root_field.ty });
+                    const read_value = read_field.value_ty.get() orelse continue;
+                    const root_value = root_field.value_ty.get() orelse continue;
+                    try work.append(self.allocator, .{ .read = read_value, .root = root_value });
+                },
+                .tag_union => |tags| for (self.lifted.types.tagSpan(tags)) |read_tag| {
+                    const root_tag = self.monoTag(root.tag_union, read_tag.name) orelse continue;
+                    try self.pushMonoPairs(&work, read_tag.payloads, root_tag.payloads);
+                },
+                // Unification relates two instances of a named type through
+                // their backings, or their arguments when it has none.
+                .named => |named| if (named.backing.get() == null or root.named.backing.get() == null) {
+                    try self.pushMonoPairs(&work, named.args, root.named.args);
+                } else {
+                    try work.append(self.allocator, .{ .read = self.monoBacking(named), .root = self.monoBacking(root.named) });
+                },
+            }
+        }
+        // Every pair this query reached reaches only pairs it reached.
+        var reached = visited.keyIterator();
+        while (reached.next()) |pair| try self.lift_free.put(self.allocator, pair.*, {});
+        return false;
+    }
+
+    fn pushMonoPairs(self: *Solver, work: *std.ArrayList(MonoPair), read: MonoType.Span, root: MonoType.Span) Allocator.Error!void {
+        if (read.len != root.len) Common.invariant("a constant read has another arity than its root");
+        for (self.lifted.types.span(read), self.lifted.types.span(root)) |read_ty, root_ty| {
+            try work.append(self.allocator, .{ .read = read_ty, .root = root_ty });
+        }
+    }
+
+    fn monoTag(self: *Solver, tags: MonoType.Span, name: Type.names.TagNameId) ?MonoType.Tag {
+        for (self.lifted.types.tagSpan(tags)) |tag| if (tag.name == name) return tag;
+        return null;
+    }
+
+    /// `ty` without the transparent aliases around it.
+    fn withoutAliases(self: *Solver, ty: MonoType.TypeId) MonoType.TypeId {
+        var current = ty;
+        while (true) {
+            const content = self.lifted.types.get(current);
+            if (content != .named or content.named.kind != .alias) return current;
+            current = self.monoBacking(content.named);
+        }
+    }
+
+    fn monoBacking(_: *Solver, named: @FieldType(MonoType.Content, "named")) MonoType.TypeId {
+        return (named.backing.get() orelse Common.invariant("a constant read reached a named type without a backing")).ty;
+    }
+
+    /// The named type at a position whose static type is that named type.
+    fn solvedNamed(self: *Solver, ty: Type.TypeVarId) Allocator.Error!@FieldType(Type.Content, "named") {
+        var current = ty;
+        while (true) {
+            const content = try self.resolvedContent(current);
+            if (content != .named) Common.invariant("a constant read's named type was solved to a bare structure");
+            const backing = transparentAliasBacking(content) orelse return content.named;
+            current = backing;
+        }
+    }
+
+    fn solvedBacking(self: *Solver, ty: Type.TypeVarId) Allocator.Error!Type.TypeVarId {
+        const named = try self.solvedNamed(ty);
+        return (named.backing.get() orelse Common.invariant("a constant read reached a named type without a backing")).ty;
     }
 
     const ComptimeReadKey = struct { root_fn: Lifted.FnId, read_mono: MonoType.TypeId };
@@ -4549,9 +4522,7 @@ const Solver = struct {
                 ),
                 .finish => |finish| {
                     self.active_unifications.retire(finish.pair);
-                    if (!(self.preserving_lifted_roots and finish.lifts_before != self.lift_count and joinsTypeRoots(finish.action))) {
-                        try self.applyUnifyFinish(&self.unify_stack, finish.action, finish.structural_isolated);
-                    }
+                    try self.applyUnifyFinish(&self.unify_stack, finish.action, finish.structural_isolated);
                 },
                 .relate => |relate| try self.processRelate(&self.unify_stack, relate.public, relate.private),
                 .relate_exit => |pair| self.active_private_evidence_relations.retire(pair),
@@ -4654,7 +4625,7 @@ const Solver = struct {
         // Reserve the finish frame before pushing any children so it pops last
         // and retires `pair` once every type it scheduled has been unified.
         const finish_index = stack.items.len;
-        try stack.append(self.allocator, .{ .finish = .{ .pair = pair, .action = .none, .structural_isolated = structural_isolated, .lifts_before = self.lift_count } });
+        try stack.append(self.allocator, .{ .finish = .{ .pair = pair, .action = .none, .structural_isolated = structural_isolated } });
         try self.unifyRoots(stack, finish_index, a, b, left, right, structural_isolated);
     }
 
@@ -5132,11 +5103,7 @@ const Solver = struct {
                 const pairs_start = self.payload_pairs.items.len;
                 defer self.payload_pairs.shrinkRetainingCapacity(pairs_start);
                 const merged = try self.mergeTags(left_tags, right_tags, &self.payload_pairs);
-                if (self.preserving_lifted_roots) {
-                    stack.items[finish_index].finish.action = .{ .merge_root_slot_tags = .{ .lhs = a, .rhs = b } };
-                } else {
-                    try self.setMergedLinkRight(a, b, .{ .tag_union = merged });
-                }
+                try self.setMergedLinkRight(a, b, .{ .tag_union = merged });
                 try self.pushPayloadSpanPairs(stack, self.payload_pairs.items[pairs_start..]);
             },
             .named => |left_named| {
@@ -5175,15 +5142,6 @@ const Solver = struct {
         }
     }
 
-    /// Whether a finish action joins the two unified types into one type,
-    /// as opposed to settling a callable slot or an alias's own backing.
-    fn joinsTypeRoots(action: UnifyFinishAction) bool {
-        return switch (action) {
-            .link_rhs_to_lhs, .link_structural_to_lifted_named, .merge_root_slot_tags => true,
-            .none, .link_var_to_root => false,
-        };
-    }
-
     /// Write a merged callable or tag union into `lhs` and link `rhs` to it
     /// as soon as the pair is processed. The payload or capture pairs pushed
     /// after this see one class, so a nested unification that reaches either
@@ -5201,22 +5159,6 @@ const Solver = struct {
     ) Allocator.Error!void {
         switch (action) {
             .none => {},
-            .merge_root_slot_tags => |link| {
-                if (self.program.types.rootCompressed(link.lhs) != link.lhs or
-                    self.program.types.rootCompressed(link.rhs) != link.rhs)
-                {
-                    return self.reunifyMovedPair(stack, link.lhs, link.rhs, structural_isolated);
-                }
-                // Payload relations may have extended these tag types. Merge
-                // their current contents, never the spans from before the children.
-                const left = self.program.types.get(link.lhs).tag_union;
-                const right = self.program.types.get(link.rhs).tag_union;
-                const pairs_start = self.payload_pairs.items.len;
-                defer self.payload_pairs.shrinkRetainingCapacity(pairs_start);
-                const merged = try self.mergeTags(left, right, &self.payload_pairs);
-                try self.setMergedLinkRight(link.lhs, link.rhs, .{ .tag_union = merged });
-                try self.pushPayloadSpanPairs(stack, self.payload_pairs.items[pairs_start..]);
-            },
             .link_rhs_to_lhs => |link| {
                 if (self.program.types.rootCompressed(link.lhs) == link.lhs and
                     self.program.types.rootCompressed(link.rhs) == link.rhs)
@@ -5372,7 +5314,6 @@ const Solver = struct {
         else
             try self.program.types.add(structural_content);
         if (!structural_isolated) {
-            self.lift_count += 1;
             stack.items[finish_index].finish.action = .{ .link_structural_to_lifted_named = .{
                 .structural = structural_ty,
                 .named = named_ty,
@@ -5609,12 +5550,7 @@ const Solver = struct {
         joined.clearRetainingCapacity();
         for (0..public_tags.count()) |public_index| {
             const public_tag = self.program.types.tagItem(public_tags, public_index);
-            var private_positions = private_index.positions(public_tag.name);
-            const private_tag = while (private_positions.next()) |private_position| {
-                const candidate = self.program.types.tagItem(private_tags, private_position);
-                if (candidate.checked_name == public_tag.checked_name and
-                    candidate.payloads.count() == public_tag.payloads.count()) break candidate;
-            } else {
+            const private_tag = try self.privateVariant(public_tags, public_index, private_tags, &private_index) orelse {
                 try joined.append(self.allocator, public_tag);
                 continue;
             };
@@ -5631,6 +5567,32 @@ const Solver = struct {
             try joined.append(self.allocator, self.program.types.tagItem(private_tags, position));
         }
         try self.program.types.set(private_root, .{ .tag_union = try self.addLabelOrderedTags(joined.items) });
+    }
+
+    /// The private row's tag for the public row's tag at `public_index`. A
+    /// label both rows hold once is one variant, whose private payloads may
+    /// be the bare structure of a type the public view names; where either
+    /// row repeats the label, its variants pair by payload identity.
+    fn privateVariant(
+        self: *Solver,
+        public_tags: Type.Span,
+        public_index: usize,
+        private_tags: Type.Span,
+        private_index: *const RowLabels(Type.names.TagNameId),
+    ) Allocator.Error!?Type.Tag {
+        const public_tag = self.program.types.tagItem(public_tags, public_index);
+        // A row orders its tags by label, so a repeated label is adjacent.
+        const repeats = (public_index > 0 and self.program.types.tagItem(public_tags, public_index - 1).name == public_tag.name) or
+            (public_index + 1 < public_tags.count() and self.program.types.tagItem(public_tags, public_index + 1).name == public_tag.name);
+        var positions = private_index.positions(public_tag.name);
+        const first = positions.next() orelse return null;
+        if (!repeats and positions.next() == null) return self.program.types.tagItem(private_tags, first);
+        var candidates = private_index.positions(public_tag.name);
+        while (candidates.next()) |position| {
+            const candidate = self.program.types.tagItem(private_tags, position);
+            if (try self.sameVariant(public_tag.static_payloads, candidate.static_payloads)) return candidate;
+        }
+        return null;
     }
 
     /// The backing `unifyRoots` relates a bare structure of kind
@@ -5855,12 +5817,12 @@ const Solver = struct {
     }
 
     /// Merge two tag rows into one holding both rows' tags (design.md "Row
-    /// Joins"). A left tag pairs with a right tag of the same label whose
-    /// payloads it can unify with (`payloadsCompatible`), and the pair's
-    /// payloads are returned for the caller to unify; a tag with no such
-    /// partner stays its own variant, so one label can stand twice in the
-    /// merged row, at two payload types. Each static type that reaches the
-    /// row lists the label once, and selects its variant by payload
+    /// Joins"). A left tag pairs with the right tag of the same label and the
+    /// same static payload identity (`sameVariant`), and the pair's payloads
+    /// are returned for the caller to unify; a tag with no such partner stays
+    /// its own variant, so one label can stand twice in the merged row, at
+    /// two payload types. Each static type that reaches the row lists the
+    /// label once, and selects its variant by the same identity
     /// (`tagPayloadsSpanFor`), so no reader observes the other variant.
     fn mergeTags(
         self: *Solver,
@@ -5880,7 +5842,7 @@ const Solver = struct {
             const paired = while (right_positions.next()) |right_position| {
                 if (right_paired.isSet(right_position)) continue;
                 const right_tag = self.program.types.tagItem(rhs, right_position);
-                if (!try self.payloadsCompatible(left_tag.payloads, right_tag.payloads)) continue;
+                if (!try self.sameVariant(left_tag.static_payloads, right_tag.static_payloads)) continue;
                 try payload_pairs.append(self.allocator, .{ .lhs = left_tag.payloads, .rhs = right_tag.payloads });
                 right_paired.set(right_position);
                 break true;
@@ -5912,8 +5874,9 @@ const Solver = struct {
     }
 
     /// Store a joined row's tags. A row's tags are ordered by label, as
-    /// Monotype orders them, so two rows holding the same tags are one
-    /// representation.
+    /// Monotype orders them, and one label's variants by payload identity, so
+    /// two rows holding the same variants are one representation whatever
+    /// order their joins met them in.
     fn addLabelOrderedTags(self: *Solver, tags: []Type.Tag) Allocator.Error!Type.Span {
         const name_store = self.lifted.names;
         std.mem.sort(Type.Tag, tags, name_store, struct {
@@ -5921,7 +5884,31 @@ const Solver = struct {
                 return store.tagLabelTextLessThan(a.name, b.name);
             }
         }.lessThan);
+        var start: usize = 0;
+        while (start < tags.len) {
+            var end = start + 1;
+            while (end < tags.len and tags[end].name == tags[start].name) end += 1;
+            if (end - start > 1) try self.orderVariants(tags[start..end]);
+            start = end;
+        }
         return try self.program.types.addTags(tags);
+    }
+
+    /// Order the variants of one label by payload identity.
+    fn orderVariants(self: *Solver, variants: []Type.Tag) Allocator.Error!void {
+        const Keyed = struct { tag: Type.Tag, identity: PayloadIdentity.Identity };
+        const keyed = try self.allocator.alloc(Keyed, variants.len);
+        defer self.allocator.free(keyed);
+        for (variants, keyed) |tag, *entry| entry.* = .{
+            .tag = tag,
+            .identity = try self.payload_identities.ofPayloads(self.allocator, self.lifted.types, self.lifted.names, tag.static_payloads),
+        };
+        std.mem.sort(Keyed, keyed, {}, struct {
+            fn lessThan(_: void, a: Keyed, b: Keyed) bool {
+                return std.mem.order(u8, &a.identity.bytes, &b.identity.bytes) == .lt;
+            }
+        }.lessThan);
+        for (variants, keyed) |*tag, entry| tag.* = entry.tag;
     }
 
     /// Merge two lambda sets. Every member naming a lambda carries the one
@@ -7026,6 +7013,7 @@ const TypeCloner = struct {
                         .name = tag.name,
                         .checked_name = tag.checked_name,
                         .payloads = reader.nextSpan(),
+                        .static_payloads = tag.payloads,
                     };
                 }
                 break :blk .{ .tag_union = try store.addTags(lowered) };

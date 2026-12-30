@@ -52,6 +52,9 @@ pub const Tag = struct {
     name: names.TagNameId,
     checked_name: names.TagNameId,
     payloads: Span,
+    /// The Monotype payload types this tag was lowered from. Their identity
+    /// says which variant of its label the tag is (`payload_identity.zig`).
+    static_payloads: MonoType.Span,
 };
 
 /// Captured local recorded for a lambda-set member.
@@ -707,7 +710,7 @@ test "lambda solved empty spans use shared empty descriptor" {
     const unit = try store.add(.zst);
     const nonempty_span = try store.addSpan(&.{unit});
     const nonempty_fields = try store.addFields(&.{.{ .name = @fromBackingInt(@intCast(1)), .ty = unit, .default = .none }});
-    const nonempty_tags = try store.addTags(&.{.{ .name = @fromBackingInt(@intCast(2)), .checked_name = @fromBackingInt(@intCast(2)), .payloads = nonempty_span }});
+    const nonempty_tags = try store.addTags(&.{.{ .name = @fromBackingInt(@intCast(2)), .checked_name = @fromBackingInt(@intCast(2)), .payloads = nonempty_span, .static_payloads = .empty() }});
     const nonempty_captures = try store.addCaptures(&.{.{ .local = @fromBackingInt(@intCast(3)), .symbol = @fromBackingInt(@intCast(4)), .binder = .none, .ty = unit }});
     const nonempty_members = try store.addMembers(&.{.{ .lambda = @fromBackingInt(@intCast(5)), .captures = nonempty_captures, .inst = @import("ast.zig").Polymorphism.identity(0) }});
     try std.testing.expect(nonempty_span.len == 1);

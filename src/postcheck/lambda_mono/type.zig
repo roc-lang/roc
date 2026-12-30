@@ -73,7 +73,13 @@ pub const Tag = struct {
     name: names.TagNameId,
     checked_name: names.TagNameId,
     payloads: Span,
+    /// Which variant of its label this tag is (`Store.variantIdentity`), in a
+    /// row that holds the label at several payload types; none elsewhere.
+    variant: collections.OptionalId(VariantId) = .none,
 };
+
+/// Identifier for the payload identity of one variant of a repeated label.
+pub const VariantId = enum(u32) { _ };
 
 /// Callable variant entry.
 pub const FnVariant = struct {
@@ -181,6 +187,9 @@ pub const Store = struct {
     fields: StoreList(Field, "fields"),
     capture_fields: StoreList(CaptureField, "capture_fields"),
     tags: StoreList(Tag, "tags"),
+    /// Payload identities of the variants of repeated labels
+    /// (`lambda_solved/payload_identity.zig`).
+    variant_identities: StoreList(names.TypeDigest, "variant_identities"),
     fn_variants: StoreList(FnVariant, "fn_variants"),
     declared_fields: StoreList(DeclaredField, "declared_fields"),
     /// How many times `set` has replaced a type's content. Adding a type
@@ -199,6 +208,7 @@ pub const Store = struct {
             .fields = .empty,
             .capture_fields = .empty,
             .tags = .empty,
+            .variant_identities = .empty,
             .fn_variants = .empty,
             .declared_fields = .empty,
         };
@@ -208,6 +218,7 @@ pub const Store = struct {
         self.digest_scratch.deinit();
         self.declared_fields.deinit(self.allocator);
         self.fn_variants.deinit(self.allocator);
+        self.variant_identities.deinit(self.allocator);
         self.tags.deinit(self.allocator);
         self.capture_fields.deinit(self.allocator);
         self.fields.deinit(self.allocator);
@@ -361,6 +372,16 @@ pub const Store = struct {
         return GuardedList.at(self.tagSpan(span_), index);
     }
 
+    pub fn addVariantIdentity(self: *Store, identity: names.TypeDigest) std.mem.Allocator.Error!VariantId {
+        const id: VariantId = @fromBackingInt(std.math.cast(u32, self.variant_identities.len()) orelse return error.OutOfMemory);
+        try self.variant_identities.append(self.allocator, identity);
+        return id;
+    }
+
+    pub fn variantIdentity(self: *const Store, id: VariantId) names.TypeDigest {
+        return self.variant_identities.unsafeRawItemsForView()[@backingInt(id)];
+    }
+
     pub fn addDeclaredFields(self: *Store, values: []const DeclaredField) std.mem.Allocator.Error!Span {
         if (values.len == 0) return .empty();
         const start: u32 = @intCast(self.declared_fields.len());
@@ -502,6 +523,10 @@ pub const Store = struct {
                 for (0..tag_slice.len) |index| {
                     const tag = GuardedList.at(tag_slice, index);
                     writeBytes(hasher, name_store.tagLabelText(tag.name));
+                    if (tag.variant.get()) |variant| {
+                        writeBytes(hasher, "variant");
+                        hasher.update(&self.variantIdentity(variant).bytes);
+                    }
                     try self.writeTypeSpanDigest(hasher, scratch, tag.payloads);
                 }
             },
