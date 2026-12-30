@@ -30874,7 +30874,16 @@ loop first; otherwise each combination with it would be a state of its own.
   the loop's body into joins around it, as loop unswitching does
   (`body_clone.shareLoopExits`), so copies continue into the same code.
 - A loop and its joins become at most `max_copies` copies adding at most
-  `max_added_stmts` statements; a loop that would need more is left whole.
+  `max_added_stmts` statements, and at most `max_added_stmts_per_copy` for each
+  copy of the loop itself; a loop that would need more is left whole. The last
+  limit is about what splitting buys: a copy saves each pass a few tests, which
+  do not matter in a pass that runs hundreds of statements. A loop inside one
+  left whole is still split on its own.
+
+Pruning already knows every switch it keeps and the statements that define
+what each one reads, so it also reports whether any of them can decide on a tag
+the procedure names. Neither threading nor splitting changes a procedure where
+none can, so the phase skips it without analyzing it.
 
 The phase runs known-tag jump threading's rounds and splits when a round has
 nothing left to thread, reading the analysis that round leaves, so threading

@@ -20,7 +20,8 @@
 //! from the loop's entries. LIR joins are lexically scoped, so states whose
 //! copies would jump to each other with no nesting that expresses it share
 //! one copy, which keeps the tests that tell them apart. A loop is left as it
-//! is when its copies would exceed `max_copies` or `max_added_stmts`.
+//! is when its copies would exceed `max_copies`, or add more statements than
+//! `max_added_stmts` in all or `max_added_stmts_per_copy` each.
 
 const std = @import("std");
 const core = @import("lir_core");
@@ -46,6 +47,11 @@ pub const max_copies: usize = 64;
 
 /// The most statements splitting one loop adds to its procedure.
 pub const max_added_stmts: usize = 1024;
+
+/// The most statements splitting one loop adds for each copy of the loop. A
+/// copy adds about what one of its passes runs, and saves that pass a few
+/// tests, which are a negligible part of a pass longer than this.
+pub const max_added_stmts_per_copy: usize = 128;
 
 /// What splitting one procedure remembers between its rounds.
 pub const Progress = struct {
@@ -101,7 +107,7 @@ pub fn splitRound(
                 continue;
             }
         }
-        if (region.added_stmts > max_added_stmts) continue;
+        if (!region.withinBudget()) continue;
         try region.rewrite(proc, joins);
         for (region.copies.items) |copy| try progress.copies.put(copy.join_id, {});
         try changed.append(plan.arena, loop.scope);
@@ -676,6 +682,11 @@ const Region = struct {
             if (self.added_stmts > max_added_stmts * 8) return .rejected;
         }
         return .accepted;
+    }
+
+    fn withinBudget(self: *const Region) bool {
+        const loop_copies = self.declarations.items[0].copies.items.len;
+        return self.added_stmts <= @min(max_added_stmts, loop_copies * max_added_stmts_per_copy);
     }
 
     /// The statements a copy runs from `start` on, the copies they jump to,
@@ -1684,4 +1695,65 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
     // Enough of them split, and splitting pays where it happens.
     try testing.expect(split_count > 300);
     try testing.expect(tests_after * 10 < tests_before * 9);
+}
+
+/// Whether a loop that tests a first-pass flag after `work` other statements
+/// is split.
+fn splitsFlagLoop(work: usize) !bool {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var joins = body_clone.JoinParamIndex.init(testing.allocator);
+    defer joins.deinit();
+    var scratch = body_clone.AnalysisScratch.init(testing.allocator);
+    defer scratch.deinit();
+    var prng = std.Random.DefaultPrng.init(0);
+    var code: TestLoop = .{ .store = &store, .joins = &joins, .random = prng.random(), .arena = arena.allocator(), .stmts_left = 0 };
+
+    // loop(first, count): lower = count + -1; <work>; switch first {
+    //     1 => { first := 0; count := lower; jump loop }
+    //     else => switch lower { 0 => ret lower, else => { count := lower; jump loop } }
+    // }
+    const loop = joins.freshJoinPoint();
+    const first = try code.local(.bool);
+    const count = try code.local(.u64);
+    const lower = try code.local(.u64);
+    const again = try code.write(count, lower, try code.add(.{ .jump = .{ .target = loop } }));
+    const done = try code.add(.{ .ret = .{ .value = lower } });
+    const later = try code.add(.{ .switch_stmt = .{ .cond = lower, .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = done }}), .default_branch = again } });
+    const no = try code.local(.bool);
+    const back = try code.write(count, lower, try code.add(.{ .jump = .{ .target = loop } }));
+    const was_first = try code.add(.{ .assign_tag = .{ .target = no, .variant_index = 0, .discriminant = 0, .payload = null, .next = try code.write(first, no, back) } });
+    const cond = try code.local(.bool);
+    const check = try code.add(.{ .switch_stmt = .{ .cond = cond, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = was_first }}), .default_branch = later } });
+    var body = try code.add(.{ .assign_ref = .{ .target = cond, .op = .discriminant(first), .next = check } });
+    for (0..work) |_| body = try store.addLowLevelStmt(try code.local(.u64), .num_int_add_wrap, &.{ lower, lower }, body, .test_fixture);
+    const minus_one = try code.local(.u64);
+    body = try code.literal(minus_one, -1, try store.addLowLevelStmt(lower, .num_int_add_wrap, &.{ count, minus_one }, body, .test_fixture));
+
+    const yes = try code.local(.bool);
+    const start = try code.local(.u64);
+    const enter = try code.write(first, yes, try code.write(count, start, try code.add(.{ .jump = .{ .target = loop } })));
+    const entry = try code.literal(start, 9, try code.add(.{ .assign_tag = .{ .target = yes, .variant_index = 0, .discriminant = 1, .payload = null, .next = enter } }));
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(try code.add(.{ .join = .{ .id = loop, .params = try store.addLocalSpan(&.{ first, count }), .body = body, .remainder = entry } })),
+        .ret_layout = .u64,
+    }, .none);
+    store.getProcSpecPtr(proc).shapes.loop = true;
+
+    const before = try TestRun.of(&store, proc);
+    const split = try KnownTagJump.runProcSplittingLoops(&store, proc, testing.allocator, &joins, &scratch);
+    const after = try TestRun.of(&store, proc);
+    try testing.expectEqual(before.value, after.value);
+    try testing.expectEqual(split, after.tests < before.tests);
+    return split;
+}
+
+test "a loop is split while saving tests matters to the length of its pass" {
+    try testing.expect(try splitsFlagLoop(20));
+    try testing.expect(!try splitsFlagLoop(4 * max_added_stmts_per_copy));
 }
