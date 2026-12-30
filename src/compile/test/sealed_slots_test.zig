@@ -53,17 +53,27 @@ const source =
     \\pattern_arg = |{ w, h }| w * h
     \\folded = |rs| List.fold(rs, 0, |acc, { w }| acc + w)
     \\nested_fn = |n| [|m| { a: n, b: m }]
-    \\in_open = |n| One(parse(n))
+    \\in_open = |n| {
+    \\    c : [Red, Blue]
+    \\    c = if Str.is_empty(n) Red else Blue
+    \\    One(c)
+    \\}
     \\in_lifted = |n| {
-    \\    made = if Str.is_empty(n) { Two } else { One(parse(n)) }
+    \\    c : [Red, Blue]
+    \\    c = if Str.is_empty(n) Red else Blue
+    \\    made = if Str.is_empty(n) Two else One(c)
     \\    match made {
     \\        One(_) => made
     \\        Two => made
     \\    }
     \\}
-    \\in_try = |n| if Str.is_empty(n) { Ok(n) } else { Err(Bad(parse(n))) }
-    \\in_closed : Str -> [One(Try(U8, [InvalidU8])), Two]
-    \\in_closed = |n| if Str.is_empty(n) { Two } else { One(parse(n)) }
+    \\in_try = |n| {
+    \\    c : [Red, Blue]
+    \\    c = if Str.is_empty(n) Red else Blue
+    \\    if Str.is_empty(n) Ok(n) else Err(Bad(c))
+    \\}
+    \\in_closed : Str -> [One([Red, Blue]), Two]
+    \\in_closed = |n| if Str.is_empty(n) One(Red) else Two
 ;
 
 test "a template's stored sealed slots match the independent scalar oracle" {

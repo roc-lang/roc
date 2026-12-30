@@ -46836,7 +46836,8 @@ test "sealed slot batching separates full and result reach for aliases and conta
         try f.expectSlots(&variables, try f.function(&.{unit}, try f.tag(paths, empty)), &.{}, &.{2});
     }
     const callback = try f.function(&.{a}, unit);
-    try f.expectSlots(&variables, try f.function(&.{callback}, row), &.{}, &.{ 1, 2 });
+    // `row` ends in `a`, so `b` in its payload keeps its slot with it.
+    try f.expectSlots(&variables, try f.function(&.{callback}, row), &.{}, &.{2});
     const evidence_params = [_]static_dispatch.EvidenceParamRecord{try f.evidence(try f.function(&.{unit}, b), c)};
     // Only callable_ty is searched; dispatcher_ty alone does not disqualify c.
     try f.expectSlots(&variables, try f.function(&.{unit}, row), &evidence_params, &.{ 0, 2 });
