@@ -2306,7 +2306,12 @@ pub const Program = struct {
         // position. An importing unit reads the same list.
         const real_count = scheme_vars.items.len;
         const named_row_nodes = templates.templateNamedRowNodes(&template);
-        if (std.debug.runtime_safety) try self.assertNamedRowNodes(module_index, template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, named_row_nodes);
+        if (std.debug.runtime_safety) switch (template.uncommitted_tag_tail) {
+            .none, .held, .no_scheme => try self.assertNamedRowNodes(module_index, template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, named_row_nodes),
+            // A finished instance's type has no row nodes, whatever rows it
+            // holds.
+            .instance => std.debug.assert(named_row_nodes.len == 0),
+        };
         try scheme_vars.appendSlice(self.arena.allocator(), named_row_nodes);
         const bound = try self.arena.allocator().alloc(TypeId, scheme_vars.items.len);
         for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
