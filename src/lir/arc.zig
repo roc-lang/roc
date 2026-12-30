@@ -28073,6 +28073,64 @@ test "ARC takes a boxable dynamic product field with a box release and releases 
     try testing.expectError(error.Certification, arc_certify.certifyStore(testing.allocator, &d.f.store, &d.f.layouts, .{ .sigs = &sigs }, &.{proc}, &diag));
 }
 
+test "an open record keeps a field that is an open record until the last call reading any part of it" {
+    var d = try DynFixture.init();
+    defer d.deinit();
+    const Products = struct {
+        /// The shape of a record of two dynamic fields described by `field`.
+        fn pair(fixture: *DynFixture, field: LIR.LocalId) Allocator.Error!@FieldType(LIR.Local, "product") {
+            return try fixture.f.store.addStmtRow(LIR.ProductShape, .{
+                .layouts = try fixture.f.store.addU32Span(&.{ @backingInt(fixture.dynamic), @backingInt(fixture.dynamic) }),
+                .slots = try fixture.f.store.addU32Span(&.{ 0, 1, 2 }),
+                .descriptors = try fixture.f.span(&.{ field, field }),
+            });
+        }
+    };
+    // read_second(pair): second = pair.1; len = len(second); ret len
+    const read_pair_desc = try d.desc();
+    const read_field_desc = try d.desc();
+    const given = try d.value(read_pair_desc, .param);
+    const given_shape = try Products.pair(&d, read_field_desc);
+    d.f.store.getLocalPtr(given).product = given_shape;
+    const second = try d.value(read_field_desc, .frame);
+    const len = try d.f.local(.u64);
+    const measure = try d.f.assignLowLevel(len, &.{second}, .{}, try d.f.ret(len));
+    const read_second = try d.proc(&.{ read_pair_desc, read_field_desc, given }, try d.f.assignRefField(second, given, 1, measure), .u64, null);
+
+    // read_both(outer): a = outer.0; b = outer.1; n = read_second(a); m = read_second(b); ret m
+    const outer_desc = try d.desc();
+    const pair_desc = try d.desc();
+    const field_desc = try d.desc();
+    const outer = try d.value(outer_desc, .param);
+    const outer_shape = try Products.pair(&d, pair_desc);
+    d.f.store.getLocalPtr(outer).product = outer_shape;
+    var body: LIR.CFStmtId = undefined;
+    var pairs: [2]LIR.LocalId = undefined;
+    for ([_]usize{ 1, 0 }) |index| {
+        const pair = try d.value(pair_desc, .frame);
+        const pair_shape = try Products.pair(&d, field_desc);
+        d.f.store.getLocalPtr(pair).product = pair_shape;
+        const measured = try d.f.local(.u64);
+        if (index == 1) body = try d.f.ret(measured);
+        body = try d.f.store.addCFStmt(.{ .assign_call = .{
+            .proc = read_second,
+            .target = measured,
+            .args = try d.f.span(&.{ pair_desc, field_desc, pair }),
+            .extra = try d.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .param_slots = try d.f.store.addU32Span(&.{ 2, 2, 0, 1 }) }),
+            .next = body,
+        } }, .test_fixture);
+        pairs[index] = pair;
+    }
+    body = try d.f.assignRefField(pairs[0], outer, 0, try d.f.assignRefField(pairs[1], outer, 1, body));
+    const read_both = try d.proc(&.{ outer_desc, pair_desc, field_desc, outer }, body, .u64, null);
+
+    // The outer record counts one slot for each pair, and `read_second` reads
+    // the pair's slot 1, which is not the outer record's. `insert` certifies
+    // that neither pair is released before its call.
+    try d.run(&.{read_both});
+    for (pairs) |pair| try testing.expectEqual(@as(usize, 0), d.f.countRc(pair, .incref));
+}
+
 test "ARC certifies an in-place field release against the read-slot row of the released field" {
     for ([_]u64{ 0b01, 0b10 }) |row_slots| {
         var d = try DynFixture.init();
