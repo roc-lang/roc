@@ -31628,7 +31628,7 @@ const BodyContext = struct {
         }
         switch (self.instantiation.closed_types) {
             .shared, .leaves => {},
-            .measuring => |measurement| if (!try self.checkedTypeVariesByUse(task.scoped_ty)) {
+            .measuring => |measurement| if (try self.checkedTypeIsClosed(task.scoped_ty)) {
                 try measurement.builds.append(self.builder.allocator, .{ .address = checkedTypeAddress(self.view, task.scoped_ty), .node = node });
             },
         }
