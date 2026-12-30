@@ -479,10 +479,11 @@ pub const Constants = struct {
     /// definition has a diagnostic of its own.
     /// 230: each codec requirement a binding scheme captured records whether
     /// it is validation-only.
-    /// 231: a type header stores its full 32-bit argument position and count, and
+    /// 231: CommonIdents carries the builtin Hasher's qualified ident.
+    /// 232: a type header stores its full 32-bit argument position and count, and
     /// a nominal declaration records whether a row of its backing ends at a type
     /// variable.
-    pub const CACHE_VERSION = 231;
+    pub const CACHE_VERSION = 232;
 };
 
 /// Configuration for the Roc cache system.
