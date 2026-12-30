@@ -20,7 +20,8 @@
 //! from the loop's entries. LIR joins are lexically scoped, so states whose
 //! copies would jump to each other with no nesting that expresses it share
 //! one copy, which keeps the tests that tell them apart. A loop is left as it
-//! is when its copies would exceed `max_copies` or `max_added_stmts`.
+//! is when its copies would exceed `max_copies`, or add more statements than
+//! `max_added_stmts` in all or `max_added_stmts_per_copy` each.
 
 const std = @import("std");
 const core = @import("lir_core");
@@ -46,6 +47,11 @@ pub const max_copies: usize = 64;
 
 /// The most statements splitting one loop adds to its procedure.
 pub const max_added_stmts: usize = 1024;
+
+/// The most statements splitting one loop adds for each copy of the loop. A
+/// copy adds about what one of its passes runs, and saves that pass a few
+/// tests, which are a negligible part of a pass longer than this.
+pub const max_added_stmts_per_copy: usize = 128;
 
 /// What splitting one procedure remembers between its rounds.
 pub const Progress = struct {
@@ -101,7 +107,7 @@ pub fn splitRound(
                 continue;
             }
         }
-        if (region.added_stmts > max_added_stmts) continue;
+        if (!region.withinBudget()) continue;
         try region.rewrite(proc, joins);
         for (region.copies.items) |copy| try progress.copies.put(copy.join_id, {});
         try changed.append(plan.arena, loop.scope);
@@ -676,6 +682,11 @@ const Region = struct {
             if (self.added_stmts > max_added_stmts * 8) return .rejected;
         }
         return .accepted;
+    }
+
+    fn withinBudget(self: *const Region) bool {
+        const loop_copies = self.declarations.items[0].copies.items.len;
+        return self.added_stmts <= @min(max_added_stmts, loop_copies * max_added_stmts_per_copy);
     }
 
     /// The statements a copy runs from `start` on, the copies they jump to,
