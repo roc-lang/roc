@@ -49923,6 +49923,7 @@ fn relationOperandValues(self: *const Self, operands: RelationOperands) []const 
 /// order in which relations were checked does not matter.
 fn withdrawProblemsOfVoidRelations(self: *Self) Allocator.Error!void {
     try self.leaveRelation(.none);
+    if (self.erroneous_value_exprs.count() == 0 and self.erroneous_value_patterns.count() == 0) return;
     const items = self.problems.problems.items;
     const owners = self.problem_owners.items;
     std.debug.assert(owners.len == items.len);
@@ -49945,6 +49946,7 @@ fn withdrawProblemsOfVoidRelations(self: *Self) Allocator.Error!void {
 /// Which of `relations`, by position, read a value that is erroneous to them
 /// at the settled state (`VoidRelations`).
 fn findVoidRelations(self: *Self, relations: []const problem.RelationOwner) Allocator.Error!std.DynamicBitSetUnmanaged {
+    if (relations.len == 0) return .{};
     try self.claimRecordedProblems();
     var arena = std.heap.ArenaAllocator.init(self.gpa);
     defer arena.deinit();

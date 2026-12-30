@@ -42,7 +42,7 @@ test "issue 14585: arithmetic used directly as a Str is reported" {
 
 test "issue 14585: a missing method on a name a closure captures is reported" {
     try expectReports(
-        \\used = {
+        \\used = |_| {
         \\    name = "Ann"
         \\    greet = || name.trimm()
         \\    Str.is_empty(greet())
@@ -69,8 +69,8 @@ test "issue 14994: a number in a record used as a Str beside another use of the 
         \\used = {
         \\    age = 30
         \\    person = { name: "Ann", age }
-        \\    _line = "${person.name} is ${person.age}"
-        \\    (age + 1).to_str()
+        \\    _named = Str.is_empty("${person.name} is ${person.age}")
+        \\    Str.is_empty("Next year: ${(age + 1).to_str()}")
         \\}
     , &.{number_as_other});
 }

@@ -140,6 +140,7 @@ fn adjacency(
     }
     return try readers.build(arena);
 }
+
 /// A graph under test, and an arena for what it computes.
 const TestGraph = struct {
     arena: std.heap.ArenaAllocator,
