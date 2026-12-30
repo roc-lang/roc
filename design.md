@@ -25343,6 +25343,19 @@ because it binds checked roles to boundary cells and selects generated calls
 by class. A body thus pays for the parts of its closed types that it reads,
 not for their size.
 
+A class that holds a cell of a closed or finished type stays such a class
+after its structure is read and after other cells of the type join it.
+Checking or finishing the type decided each of its field kinds, so an
+undetermined field-kind cell a record literal brings into the class only
+learns that decision and constrains nothing. Interface capture therefore takes
+the class as one settled type, whether or not anything read it, unless a cell
+at or below it is unresolved, stands for a hole, or carries representation or
+request evidence. A record outside such a class is captured open while one of
+its fields still names an undetermined field-kind cell, even a resolved one,
+because the cell may be shared with a field the type does not hold. Requests
+for a closed type thus keep one identity however their bodies used it, and
+replaying one does not grow with the type.
+
 Graph node identities remain append-only, including recursive placeholders and
 all per-node request evidence. As relations are produced, explicit evidence
 from checked data unifies those nodes:

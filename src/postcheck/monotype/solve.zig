@@ -1648,8 +1648,9 @@ pub const InterfaceConstraints = struct {
             comptime kinds: enum {
                 /// Any field kind is neutral.
                 neutral,
-                /// Only a producer-sealed field kind has committed its slot.
-                sealed_only,
+                /// A field kind recorded in the field itself is committed; an
+                /// undetermined-kind cell is not, even once resolved.
+                committed_only,
             },
         ) Allocator.Error!void {
             if (T == NodeId) return try items.add(.{ .node = value });
@@ -1657,10 +1658,14 @@ pub const InterfaceConstraints = struct {
             if (comptime collections.CompactOptionalPayload(T)) |Payload| return addScanLeaves(items, ?Payload, value.get(), kinds);
             if (T == InstFieldKind) return switch (kinds) {
                 .neutral => {},
-                // Even a resolved field-kind cell still carries relation
-                // evidence (required may join an explicit default). Only a
-                // producer-sealed field has committed its slot representation.
-                .sealed_only => if (value != .sealed) try items.add(.{ .decided = false }),
+                // A kind the field itself names is exactly what the field's
+                // sealed type records, so importing that type restores it. A
+                // kind cell is shared with other fields, whose relation a
+                // sealed type cannot hold.
+                .committed_only => switch (value) {
+                    .sealed, .required, .optional, .defaulted => {},
+                    .undetermined => try items.add(.{ .decided = false }),
+                },
             };
             switch (@typeInfo(T)) {
                 .@"struct" => |info| inline for (info.field_names, info.field_types) |field_name, field_type| try addScanLeaves(items, field_type, @field(value, field_name), kinds),
@@ -1743,7 +1748,13 @@ pub const InterfaceConstraints = struct {
                 // generated-private backing, so nothing
                 // below it can stop sharing.
                 if (graph.leafType(root) != null) return .{ .value = true };
-                try addScanLeaves(items, InstNode, (try graph.content(root)), .sealed_only);
+                const content = try graph.content(root);
+                // Reading a leaf keeps its class's root, so `root` still
+                // answers for the class.
+                if (graph.decided_type_roots.items[@backingInt(root)])
+                    try addScanLeaves(items, InstNode, content, .neutral)
+                else
+                    try addScanLeaves(items, InstNode, content, .committed_only);
                 return .{ .group = .all };
             }
 
@@ -2437,6 +2448,11 @@ pub const InstGraph = struct {
     /// owner holds apart from every equal value, because lifting a value into
     /// a nominal rewrites its whole class (design.md "Monotype Instantiation").
     owned_component_roots: std.ArrayList(bool),
+    /// Classes that hold a cell of a finished or closed type, whether or not
+    /// its structure has been read. Producing the type decided each of its
+    /// field kinds, so a kind cell such a class gained from a relation adds
+    /// nothing to the type.
+    decided_type_roots: std.ArrayList(bool),
     /// Exact producer-authored membership on union-find classes. Only the
     /// representative's bits are authoritative; union joins them with OR.
     /// Shared allocation-free scratch and cache for exact structural
@@ -2556,6 +2572,7 @@ pub const InstGraph = struct {
             .constructor_evidence_requests = .empty,
             .private_backing_roots = .empty,
             .owned_component_roots = .empty,
+            .decided_type_roots = .empty,
             .containment_pending = .empty,
             .containment_visit_epochs = .{},
             .containment_cache = collections.DenseMap(NodeId, ContainmentQueryCache).init(allocator),
@@ -2626,6 +2643,7 @@ pub const InstGraph = struct {
         self.constructor_evidence_requests.clearRetainingCapacity();
         self.private_backing_roots.clearRetainingCapacity();
         self.owned_component_roots.clearRetainingCapacity();
+        self.decided_type_roots.clearRetainingCapacity();
         self.containment_pending.clearRetainingCapacity();
         self.containment_visit_epochs.clearRetainingCapacity();
         var containment_entries = self.containment_cache.valueIterator();
@@ -2683,6 +2701,7 @@ pub const InstGraph = struct {
         self.constructor_evidence_requests.deinit(allocator);
         self.private_backing_roots.deinit(allocator);
         self.owned_component_roots.deinit(allocator);
+        self.decided_type_roots.deinit(allocator);
         self.containment_pending.deinit(allocator);
         self.containment_visit_epochs.deinit(allocator);
         self.current_durable.deinit();
@@ -3367,7 +3386,7 @@ pub const InstGraph = struct {
     /// leaf's structure after relations freeze adds nodes that denote parts
     /// of an already-imported finished type; that relates nothing.
     /// The per-node columns that grow with `nodes`, one entry per node.
-    const node_columns = .{ "parents", "versions", "analysis_changes", "class_member_next", "class_member_head", "class_member_tail", "containment_visit_epochs", "request_source_interfaces", "constructor_evidence_requests", "private_backing_roots", "owned_component_roots", "class_finished_monos" };
+    const node_columns = .{ "parents", "versions", "analysis_changes", "class_member_next", "class_member_head", "class_member_tail", "containment_visit_epochs", "request_source_interfaces", "constructor_evidence_requests", "private_backing_roots", "owned_component_roots", "decided_type_roots", "class_finished_monos" };
 
     /// Room for one more node in `nodes` and every per-node column. Each
     /// column's capacity is kept at least `nodes`'s, so a node fitting in
@@ -3400,6 +3419,7 @@ pub const InstGraph = struct {
         self.constructor_evidence_requests.appendAssumeCapacity(false);
         self.private_backing_roots.appendAssumeCapacity(false);
         self.owned_component_roots.appendAssumeCapacity(false);
+        self.decided_type_roots.appendAssumeCapacity(node_content == .leaf);
         self.class_finished_monos.appendAssumeCapacity(.none);
         self.markOwnedComponents(node_content);
         self.countDiagnostic("nodes_created");
@@ -4569,12 +4589,26 @@ pub const InstGraph = struct {
         {
             Common.invariant("named-instance relation received different declarations");
         }
+        if (left_node == right_node) return;
+        if (self.sameWitness(left, right) and try self.typeIsResolved(left_node)) {
+            try self.union_(left_node, right_node);
+            return;
+        }
 
         try self.ensureRelatedNamedInstanceNode(left_node);
         try self.ensureRelatedNamedInstanceNode(right_node);
         try self.bindRelatedNamedBacking(left_node, left);
         try self.bindRelatedNamedBacking(right_node, right);
         self.unionRelatedNamedInstanceNodes(left_node, right_node);
+    }
+
+    /// Whether two applications of one declaration hold one representation
+    /// witness: the same argument cells and the same backing cell.
+    fn sameWitness(self: *InstGraph, left: *const InstNamed, right: *const InstNamed) bool {
+        for (left.args, right.args) |left_arg, right_arg| if (!self.sameClass(left_arg, right_arg)) return false;
+        const left_backing = left.backing.get() orelse return right.backing.get() == null;
+        const right_backing = right.backing.get() orelse return false;
+        return left_backing.authority == right_backing.authority and self.sameClass(left_backing.node, right_backing.node);
     }
 
     /// Whether the main type relation or a backed-nominal relation proved
@@ -6642,6 +6676,7 @@ pub const InstGraph = struct {
         const loser_content = self.nodes.items[@backingInt(loser)];
         self.private_backing_roots.items[@backingInt(winner)] = self.private_backing_roots.items[@backingInt(winner)] or self.private_backing_roots.items[@backingInt(loser)];
         self.owned_component_roots.items[@backingInt(winner)] = self.owned_component_roots.items[@backingInt(winner)] or self.owned_component_roots.items[@backingInt(loser)];
+        self.decided_type_roots.items[@backingInt(winner)] = self.decided_type_roots.items[@backingInt(winner)] or self.decided_type_roots.items[@backingInt(loser)];
         self.constructor_evidence_requests.items[@backingInt(winner)] =
             self.constructor_evidence_requests.items[@backingInt(winner)] or
             self.constructor_evidence_requests.items[@backingInt(loser)];
@@ -13457,6 +13492,44 @@ test "interface constraints distinguish variable sharing defaults and field-kind
     try std.testing.expect(copied_kind == .undetermined);
     try std.testing.expect(copied_kind.undetermined != kind);
     try std.testing.expectEqual(ResolvedFieldKind.required, graph.resolvedFieldKind(copied_kind).?);
+}
+
+test "issue 13183: a closed type is captured as one settled leaf after a body reads it and relates a literal to it" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var name_store = names.NameStore.init(allocator);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(allocator, &types, &name_store);
+    defer graph.destroy();
+    const field = try name_store.internRecordFieldLabel("field");
+    const str = try graph.newNode(.{ .primitive = .str });
+    const closed_ty = try graph.sealNode(try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = field, .ty = str, .kind = .required, .default = .none }}),
+        .ext = try graph.newNode(.empty_record),
+    } }));
+
+    const closed = try graph.checkedLeaf(try graph.newLeafScope(), closed_ty);
+    const unread = try InterfaceConstraints.capture(graph, graph.arena(), &.{closed});
+    try std.testing.expect(unread.nodes[0] == .mono);
+    _ = try graph.content(closed);
+    const read = try InterfaceConstraints.capture(graph, graph.arena(), &.{closed});
+
+    const value = try graph.newNode(.{ .primitive = .str });
+    const slot = try graph.newNode(.{ .unresolved = InstVariable.fieldSlot() });
+    const kind = try graph.newUndeterminedFieldKind();
+    graph.registerUndeterminedFieldKindCells(kind, slot, value);
+    try graph.unify(closed, try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = field, .ty = slot, .value_ty = .of(value), .kind = .{ .undetermined = kind }, .default = .none }}),
+        .ext = try graph.newNode(.empty_record),
+    } }));
+    const related = try InterfaceConstraints.capture(graph, graph.arena(), &.{closed});
+
+    // Neither the read nor the literal's kind cell changes what the class
+    // constrains, so all three captures are one identity.
+    const identity = try unread.identity(graph);
+    try std.testing.expect(try identity.eql(try read.identity(graph), &types, &name_store));
+    try std.testing.expect(try identity.eql(try related.identity(graph), &types, &name_store));
 }
 
 test "interface constraints preserve nominal equality and independent private backing authority" {
