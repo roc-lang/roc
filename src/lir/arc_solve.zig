@@ -5432,6 +5432,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
     defer demanded.deinit(allocator);
     var any = false;
     while (true) {
+        owners.bindingChanged();
         // Only a lender some borrowed component is anchored on can have a
         // detachable member; a site whose alias chain reaches none is
         // skipped without building the places.
@@ -5525,17 +5526,39 @@ const ParamOwners = struct {
     callers: ?CallsByCallee = null,
     order: ProcOrder = .{},
     work: std.ArrayList(u32) = .empty,
-    seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// The parameters the current question reached.
+    seen: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// The answers known under the current binding.
+    answers: std.AutoHashMapUnmanaged(u32, bool) = .empty,
 
     fn deinit(self: *ParamOwners) void {
         const allocator = self.solver.allocator;
+        self.answers.deinit(allocator);
         if (self.callers) |*callers| callers.deinit(allocator);
         self.order.deinit();
         self.work.deinit(allocator);
         self.seen.deinit(allocator);
     }
 
+    /// Forgets the answers found under a binding that has since changed.
+    fn bindingChanged(self: *ParamOwners) void {
+        self.answers.clearRetainingCapacity();
+    }
+
     fn mayOwn(self: *ParamOwners, param: u32) SolveError!bool {
+        const allocator = self.solver.allocator;
+        if (self.answers.get(param)) |answer| return answer;
+        const answer = try self.findOwner(param);
+        if (answer) {
+            try self.answers.put(allocator, param, true);
+        } else {
+            // Everything the walk reached was walked to its callers too.
+            for (self.seen.keys()) |reached| try self.answers.put(allocator, reached, false);
+        }
+        return answer;
+    }
+
+    fn findOwner(self: *ParamOwners, param: u32) SolveError!bool {
         const solver = self.solver;
         const allocator = solver.allocator;
         if (self.callers == null) self.callers = try CallsByCallee.build(allocator, solver);
@@ -5543,6 +5566,10 @@ const ParamOwners = struct {
         self.seen.clearRetainingCapacity();
         try self.reach(param);
         while (self.work.pop()) |reached| {
+            if (self.answers.get(reached)) |answer| {
+                if (answer) return true;
+                continue;
+            }
             const proc = solver.param_proc[reached].get().?;
             const spec = solver.store.getProcSpecImmediate(@fromBackingInt(proc));
             if (spec.exported or spec.module_worker) return true;
