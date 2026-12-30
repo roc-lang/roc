@@ -296,7 +296,8 @@ const Pass = struct {
 
     /// Read back, into `before`, the fields of `record` that `arm` uses again.
     /// `fields` are the locals it was built from, and `first_slot` is where its
-    /// ownership slots start in the record the call was given.
+    /// ownership slots start in the record the call was given, null where it
+    /// lies inside a tag.
     fn rereadFields(
         self: *Pass,
         site: Site,
@@ -304,33 +305,71 @@ const Pass = struct {
         arm: CFStmtId,
         record: LocalId,
         fields: LIR.LocalSpan,
-        first_slot: u32,
+        first_slot: ?u32,
     ) Allocator.Error!void {
         const product = ProductFields.of(self.store, self.layouts, record) orelse return;
         if (product.shape != null) return;
         for (0..fields.len) |position| {
             const operand = GuardedList.at(self.store.getLocalSpan(fields), position);
             if (!self.countsValue(operand)) continue;
-            const slot = first_slot + product.slotBase(@intCast(position));
-            const count = self.layouts.ownershipSlotCount(self.store.getLocal(operand).layout_idx);
-            if (self.takenWithin(site, slot, count) == 0) continue;
-            const read = LIR.RefOp.field(record, @intCast(position));
-            const root = self.definitions.rootOf(self.store, operand);
-            if (try self.rereadValue(arms, arm, root, operand, read)) continue;
-            const definition = self.definitions.of(self.store, root) orelse continue;
-            if (definition.* != .assign_struct) continue;
-            // A record built into this one, whose own parts are used again.
-            const nested = definition.assign_struct.fields;
-            const added_before = self.before.items.len;
-            const added_locals = self.added.items.len;
-            const part = try self.addLocal(self.store.getLocal(root));
-            try self.before.append(self.allocator, .{ .assign_ref = .{ .target = part, .op = read, .next = undefined } });
-            try self.rereadFields(site, arms, arm, part, nested, slot);
-            if (self.before.items.len == added_before + 1) {
-                self.before.shrinkRetainingCapacity(added_before);
-                self.added.shrinkRetainingCapacity(added_locals);
+            const slot = if (first_slot) |first| first + product.slotBase(@intCast(position)) else null;
+            if (slot) |first| {
+                const count = self.layouts.ownershipSlotCount(self.store.getLocal(operand).layout_idx);
+                if (self.takenWithin(site, first, count) == 0) continue;
             }
+            try self.rereadPart(site, arms, arm, operand, LIR.RefOp.field(record, @intCast(position)), slot);
         }
+    }
+
+    /// Read back, into `before`, what `arm` uses again of the part `read` reads
+    /// out of the record the call was given, which `operand` was built into.
+    fn rereadPart(
+        self: *Pass,
+        site: Site,
+        arms: []const CFStmtId,
+        arm: CFStmtId,
+        operand: LocalId,
+        read: LIR.RefOp,
+        slot: ?u32,
+    ) Allocator.Error!void {
+        const root = self.definitions.rootOf(self.store, operand);
+        if (try self.rereadValue(arms, arm, root, operand, read)) return;
+        const definition = (self.definitions.of(self.store, root) orelse return).*;
+        if (definition != .assign_struct and definition != .assign_tag) return;
+        // A record or a tag built into this part, whose own parts are used
+        // again.
+        const added_before = self.before.items.len;
+        const added_locals = self.added.items.len;
+        const part = try self.addLocal(self.store.getLocal(root));
+        try self.before.append(self.allocator, .{ .assign_ref = .{ .target = part, .op = read, .next = undefined } });
+        if (definition == .assign_struct) {
+            try self.rereadFields(site, arms, arm, part, definition.assign_struct.fields, slot);
+        } else if (self.payloadRead(part, definition.assign_tag)) |payload_read| {
+            // A tag's payload lies behind the slots of the union, all of which
+            // the callee can consume with it.
+            try self.rereadPart(site, arms, arm, definition.assign_tag.payload.?, payload_read, null);
+        }
+        if (self.before.items.len == added_before + 1) {
+            self.before.shrinkRetainingCapacity(added_before);
+            self.added.shrinkRetainingCapacity(added_locals);
+        }
+    }
+
+    /// The read of the payload `tag` built its variant with out of `value`, null
+    /// where the variant holds nothing counted in one piece.
+    fn payloadRead(self: *const Pass, value: LocalId, tag: @FieldType(LIR.CFStmt, "assign_tag")) ?LIR.RefOp {
+        const payload = tag.payload orelse return null;
+        if (!self.countsValue(payload)) return null;
+        const union_layout = self.layouts.getLayout(self.store.getLocal(value).layout_idx);
+        if (union_layout.tag != .tag_union) return null;
+        const stored = self.layouts.getTagUnionInfo(union_layout).variants.get(tag.variant_index).payload_layout;
+        if (self.store.getLocal(payload).layout_idx != stored) return null;
+        const variant: layout_mod.VariantIndex = @intCast(tag.variant_index);
+        const discriminant: layout_mod.VariantIndex = @intCast(tag.discriminant);
+        return if (self.layouts.getLayout(stored).tag == .struct_)
+            LIR.RefOp.tagPayloadStruct(value, variant, discriminant)
+        else
+            LIR.RefOp.tagPayload(value, 0, variant, discriminant);
     }
 
     fn takenWithin(_: *const Pass, site: Site, first: u32, count: u32) u64 {
