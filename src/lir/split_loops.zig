@@ -1373,7 +1373,7 @@ const TestRun = struct {
             const stmt = store.getCFStmt(at);
             const next: CFStmtId = switch (stmt) {
                 .assign_literal => |s| blk: {
-                    try values.put(s.target, @intCast(s.value.i64_literal.value));
+                    try values.put(s.target, @bitCast(s.value.i64_literal.value));
                     break :blk s.next;
                 },
                 .assign_tag => |s| blk: {
@@ -1492,12 +1492,13 @@ const TestLoop = struct {
     }
 
     fn fill(self: *TestLoop, at: Hole) Allocator.Error!void {
-        const kind = if (at.env.joins.len == 0) 0 else if (at.depth > 7 or self.stmts_left == 0) 9 else self.random.uintLessThan(u32, 10);
+        const kind = if (at.env.joins.len == 0) 0 else if (at.depth > 7 or self.stmts_left == 0) 9 else self.random.uintLessThan(u32, 11);
         self.stmts_left -|= 1;
         const code = switch (kind) {
             0, 1 => try self.joinAt(at),
             2, 3, 4, 5 => try self.testAt(at),
             6, 7 => try self.sumAt(at),
+            8 => try self.pickAt(at),
             else => try self.jumpAt(at),
         };
         self.store.getCFStmtPtr(at.stmt).* = self.store.getCFStmt(code);
@@ -1505,7 +1506,7 @@ const TestLoop = struct {
 
     fn joinAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
         var params: Params = .{ .id = self.joins.freshJoinPoint(), .tags = undefined, .count = try self.local(.u64), .sum = try self.local(.u64), .inside = false };
-        for (&params.tags) |*tag| tag.* = try self.local(.bool);
+        for (&params.tags) |*param| param.* = try self.local(.bool);
         const remainder = try self.hole();
         try self.pending.append(self.arena, .{ .stmt = remainder, .env = .{
             .joins = try std.mem.concat(self.arena, Params, &.{ at.env.joins, &.{params} }),
@@ -1538,16 +1539,51 @@ const TestLoop = struct {
     }
 
     fn testAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
-        const cond = try self.local(.bool);
         const arms = [_]CFStmtId{ try self.hole(), try self.hole(), try self.hole() };
         for (arms) |arm| try self.pending.append(self.arena, .{ .stmt = arm, .env = at.env, .depth = at.depth + 1 });
+        return self.testOf(at.env, arms, null);
+    }
+
+    /// Switch to one of `arms` on a tag or on where the countdown is.
+    fn testOf(self: *TestLoop, env: Env, arms: [3]CFStmtId, continuation: ?CFStmtId) Allocator.Error!CFStmtId {
+        const cond = try self.local(.bool);
         const branches = try self.store.addCFSwitchBranches(&.{ .{ .value = 0, .body = arms[0] }, .{ .value = 2, .body = arms[1] } });
-        const check = try self.add(.{ .switch_stmt = .{ .cond = cond, .branches = branches, .default_branch = arms[2] } });
-        if (at.env.tags.len != 0 and self.random.uintLessThan(u32, 4) != 0) {
-            const tag = at.env.tags[self.random.uintLessThan(usize, at.env.tags.len)];
-            return self.add(.{ .assign_ref = .{ .target = cond, .op = .discriminant(tag), .next = check } });
+        const check = try self.add(.{ .switch_stmt = .{ .cond = cond, .branches = branches, .default_branch = arms[2], .continuation = continuation } });
+        if (env.tags.len != 0 and self.random.uintLessThan(u32, 4) != 0) {
+            const tested = env.tags[self.random.uintLessThan(usize, env.tags.len)];
+            return self.add(.{ .assign_ref = .{ .target = cond, .op = .discriminant(tested), .next = check } });
         }
-        return self.compareAt(at.env, cond, check);
+        return self.compareAt(env, cond, check);
+    }
+
+    /// Bind a tag that switches pick, and go on with it to read.
+    fn pickAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
+        const picked = try self.local(.bool);
+        const inner = try self.hole();
+        var env = at.env;
+        env.tags = try std.mem.concat(self.arena, LocalId, &.{ at.env.tags, &.{picked} });
+        try self.pending.append(self.arena, .{ .stmt = inner, .env = env, .depth = at.depth });
+        return self.pick(at.env, picked, inner, 2);
+    }
+
+    /// A switch whose arms each write `target`, some through a switch of
+    /// their own or sharing another arm's code, and all go on to `next`.
+    fn pick(self: *TestLoop, env: Env, target: LocalId, next: CFStmtId, depth: usize) Allocator.Error!CFStmtId {
+        var arms: [3]CFStmtId = undefined;
+        for (&arms, 0..) |*arm, index| {
+            arm.* = switch (self.random.uintLessThan(u32, 5)) {
+                0 => if (depth == 0) try self.tag(target, next) else try self.pick(env, target, next, depth - 1),
+                1 => if (index == 0) try self.tag(target, next) else arms[0],
+                2 => try self.compareAt(env, target, next),
+                else => try self.tag(target, next),
+            };
+        }
+        return self.testOf(env, arms, next);
+    }
+
+    /// Bind `target` to some tag.
+    fn tag(self: *TestLoop, target: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.add(.{ .assign_tag = .{ .target = target, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, 3), .payload = null, .next = next } });
     }
 
     /// Bind `target` to whether the countdown is at some number.
@@ -1573,19 +1609,18 @@ const TestLoop = struct {
         var code = try self.add(.{ .jump = .{ .target = to.id } });
         code = try self.write(to.count, at.env.count, code);
         if (!to.inside or at.env.sum != to.sum) code = try self.write(to.sum, at.env.sum, code);
-        for (to.tags) |tag| {
+        for (to.tags) |param| {
             switch (self.random.uintLessThan(u32, 10)) {
                 0, 1, 2, 3 => {
                     const made = try self.local(.bool);
-                    code = try self.write(tag, made, code);
-                    code = try self.add(.{ .assign_tag = .{ .target = made, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, 3), .payload = null, .next = code } });
+                    code = try self.tag(made, try self.write(param, made, code));
                 },
                 4, 5 => {
-                    code = try self.add(.{ .assign_tag = .{ .target = tag, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, 3), .payload = null, .next = code } });
+                    code = try self.tag(param, code);
                 },
                 6, 7 => {
                     const read = try self.local(.bool);
-                    code = try self.write(tag, read, code);
+                    code = try self.write(param, read, code);
                     code = if (at.env.tags.len == 0)
                         try self.compareAt(at.env, read, code)
                     else
@@ -1593,10 +1628,10 @@ const TestLoop = struct {
                 },
                 8 => {
                     const computed = try self.local(.bool);
-                    code = try self.compareAt(at.env, computed, try self.write(tag, computed, code));
+                    code = try self.compareAt(at.env, computed, try self.write(param, computed, code));
                 },
                 else => if (!to.inside) {
-                    code = try self.add(.{ .assign_tag = .{ .target = tag, .variant_index = 0, .discriminant = 1, .payload = null, .next = code } });
+                    code = try self.add(.{ .assign_tag = .{ .target = param, .variant_index = 0, .discriminant = 1, .payload = null, .next = code } });
                 },
             }
         }
@@ -1629,6 +1664,7 @@ test "splitting and pruning random loops keeps what they compute and tests no mo
         if (seed % 2 == 0) try PruneJoinParams.runProc(&store, proc, testing.allocator, null);
         const pruned = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, pruned.value);
+        try testing.expect(pruned.tests <= before.tests);
         const split = try KnownTagJump.runProcSplittingLoops(&store, proc, testing.allocator, &joins, &scratch);
         const after = try TestRun.of(&store, proc);
         try testing.expectEqual(before.value, after.value);

@@ -21,10 +21,11 @@
 //! parameters, is needed by nothing, so it goes too. A procedure without join
 //! parameters is left unchanged.
 //!
-//! Deleting writes can leave a switch whose arms all do the same thing: jump
-//! to one join. Such a switch decides nothing, so it is replaced by that
-//! jump. Its condition may then be needed by nothing, so the pass repeats
-//! after replacing a switch; otherwise one round deletes everything it can.
+//! A switch whose arms only compute values and then all go on to one
+//! statement, or all jump to one join, affects nothing but those values. Its
+//! condition is needed only when a value one of its arms computes is, so a
+//! parameter that only decides its own next value goes along with the switch
+//! that decides it. The switch is replaced by what its arms go on to.
 //!
 //! A parameter is never removed when anything reads it outside an operand
 //! position: a join's retained or maybe-uninitialized lists. A procedure
@@ -48,7 +49,51 @@ const LocalSet = collections.DenseMap(LocalId, void);
 
 /// One statement that only computes its target, chained to the previous such
 /// statement with the same target.
-const Compute = struct { stmt: CFStmtId, target: LocalId, next: CFStmtId, previous: collections.OptionalU32 };
+const Compute = struct {
+    stmt: CFStmtId,
+    target: LocalId,
+    next: CFStmtId,
+    previous: collections.OptionalU32,
+    /// The innermost of `decisions` this statement is in an arm of, unless
+    /// something other than a computing statement keeps that switch anyway.
+    decision: collections.OptionalU32 = .none,
+};
+
+/// One `switch_stmt`.
+const Decision = struct {
+    stmt: CFStmtId,
+    /// What every arm goes on to after only computing values.
+    outcome: ?Outcome = null,
+    /// The innermost switch this one is in an arm of, like
+    /// `Compute.decision`.
+    decision: collections.OptionalU32 = .none,
+    needed: bool = false,
+};
+
+/// Where some of a switch's arms have got to.
+const Outcome = struct {
+    stmt: CFStmtId,
+    /// The edges into `stmt` they arrive by.
+    edges: u32,
+    /// How many arms they are.
+    arms: u32,
+};
+
+/// What the walk found out about a statement.
+const Reached = struct {
+    /// The edges into it.
+    edges: u32 = 1,
+    /// Its index in `ends`, if `ends` has it there.
+    end: u32 = 0,
+    role: union(enum) {
+        /// Something other than what is needed keeps it.
+        kept,
+        /// Its index in `computes`.
+        compute: u32,
+        /// Its index in `decisions`.
+        decision: u32,
+    } = .kept,
+};
 
 /// Prune one procedure with task-local scratch; rewritten LIR stays in the store.
 /// `guarded_reads` holds the static data slots whose reads can fail (see
@@ -56,7 +101,7 @@ const Compute = struct { stmt: CFStmtId, target: LocalId, next: CFStmtId, previo
 pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
     var pass = Pass.init(store, proc_id, scratch_allocator, guarded_reads);
     defer pass.deinit();
-    while (try pass.round()) {}
+    try pass.run();
 }
 
 const Pass = struct {
@@ -66,9 +111,13 @@ const Pass = struct {
     /// Static data slots whose reads can fail.
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
     stmts: std.ArrayList(CFStmtId) = .empty,
+    reached: collections.DenseMap(CFStmtId, Reached),
     /// The `join` statements whose joins have parameters.
     joins: std.ArrayList(CFStmtId) = .empty,
-    switches: std.ArrayList(CFStmtId) = .empty,
+    /// Every switch, each before the ones inside its arms.
+    decisions: std.ArrayList(Decision) = .empty,
+    /// Where the arms of the switch `findOutcome` is at stop.
+    ends: std.ArrayList(Outcome) = .empty,
     /// Every statement that only computes its target.
     computes: std.ArrayList(Compute) = .empty,
     /// The last of each local's statements in `computes`.
@@ -77,7 +126,7 @@ const Pass = struct {
     needed: LocalSet,
     /// Needed locals whose defining statements are not followed yet.
     pending: std.ArrayList(LocalId) = .empty,
-    /// Statements this round deletes, mapped to their successor.
+    /// Statements to delete, mapped to what replaces them.
     deleted: collections.DenseMap(CFStmtId, CFStmtId),
 
     fn init(store: *LirStore, proc_id: LIR.LirProcSpecId, allocator: Allocator, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Pass {
@@ -86,6 +135,7 @@ const Pass = struct {
             .proc_id = proc_id,
             .allocator = allocator,
             .guarded_reads = guarded_reads,
+            .reached = collections.DenseMap(CFStmtId, Reached).init(allocator),
             .last_compute = collections.DenseMap(LocalId, u32).init(allocator),
             .needed = LocalSet.init(allocator),
             .deleted = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
@@ -94,8 +144,10 @@ const Pass = struct {
 
     fn deinit(self: *Pass) void {
         self.stmts.deinit(self.allocator);
+        self.reached.deinit();
         self.joins.deinit(self.allocator);
-        self.switches.deinit(self.allocator);
+        self.decisions.deinit(self.allocator);
+        self.ends.deinit(self.allocator);
         self.computes.deinit(self.allocator);
         self.last_compute.deinit();
         self.needed.deinit();
@@ -103,37 +155,30 @@ const Pass = struct {
         self.deleted.deinit();
     }
 
-    /// Delete everything nothing needs, then replace each switch that leaves
-    /// deciding nothing. Returns whether it replaced one, which may leave
-    /// more that nothing needs.
-    fn round(self: *Pass) Allocator.Error!bool {
-        self.stmts.clearRetainingCapacity();
-        self.joins.clearRetainingCapacity();
-        self.switches.clearRetainingCapacity();
-        self.computes.clearRetainingCapacity();
-        self.last_compute.clearRetainingCapacity();
-        self.needed.clearRetainingCapacity();
-        self.pending.clearRetainingCapacity();
-        self.deleted.clearRetainingCapacity();
-
+    /// Delete everything nothing needs.
+    fn run(self: *Pass) Allocator.Error!void {
         const store = self.store;
         const proc = store.getProcSpecImmediate(self.proc_id);
-        const body = proc.body.get() orelse return false;
+        const body = proc.body.get() orelse return;
 
         try self.needSpan(proc.args);
-        var walk = try BodyClone.ReachableStmts.initWithAllocator(store, body, self.allocator);
-        defer walk.deinit();
-        while (try walk.next()) |stmt_id| {
-            try self.stmts.append(self.allocator, stmt_id);
-            try self.noteStmt(stmt_id, store.getCFStmt(stmt_id));
+        try self.walk(body);
+        if (self.joins.items.len == 0) return;
+
+        // A switch comes after the ones whose arms it is in, so going
+        // backwards decides the inner ones first.
+        var index = self.decisions.items.len;
+        while (index > 0) {
+            index -= 1;
+            try self.findOutcome(@intCast(index));
         }
-        if (self.joins.items.len == 0) return false;
 
         while (self.pending.pop()) |local| {
             var cursor = self.last_compute.get(local);
-            while (cursor) |index| {
-                const compute = self.computes.items[index];
+            while (cursor) |compute_index| {
+                const compute = self.computes.items[compute_index];
                 try BodyClone.tryForEachStmtRead(store, store.getCFStmt(compute.stmt), self, Pass.need);
+                try self.needDecision(compute.decision);
                 cursor = compute.previous.get();
             }
         }
@@ -141,34 +186,43 @@ const Pass = struct {
         for (self.computes.items) |compute| {
             if (!self.needed.contains(compute.target)) try self.deleted.put(compute.stmt, compute.next);
         }
-        for (self.joins.items) |join| try self.pruneJoinParams(join);
-
-        // The walk reaches a switch before the switches inside its arms, so
-        // the inner ones are replaced before the outer ones are looked at.
-        var replaced_switch = false;
-        var index = self.switches.items.len;
-        while (index > 0) {
-            index -= 1;
-            const switch_id = self.switches.items[index];
-            const next = self.onlyOutcome(switch_id) orelse continue;
-            try self.deleted.put(switch_id, next);
-            replaced_switch = true;
+        for (self.decisions.items) |decision| {
+            if (!decision.needed) try self.deleted.put(decision.stmt, decision.outcome.?.stmt);
         }
-        if (self.deleted.count() == 0) return false;
+        for (self.joins.items) |join| try self.pruneJoinParams(join);
+        if (self.deleted.count() == 0) return;
 
         for (self.stmts.items) |stmt_id| {
             if (self.deleted.contains(stmt_id)) continue;
             BodyClone.redirectSuccessors(store, stmt_id, self, resolve);
         }
         store.getProcSpecPtr(self.proc_id).body = .some(resolve(self, body));
-        return replaced_switch;
     }
 
-    /// Record a statement that only computes its target; any other statement
-    /// needs what it reads, and keeps the locals it defines.
-    fn noteStmt(self: *Pass, stmt_id: CFStmtId, stmt: LIR.CFStmt) Allocator.Error!void {
+    /// Record every statement and count the edges into it.
+    fn walk(self: *Pass, body: CFStmtId) Allocator.Error!void {
+        var work = std.ArrayList(CFStmtId).empty;
+        defer work.deinit(self.allocator);
+        try work.append(self.allocator, body);
+        while (work.pop()) |stmt_id| {
+            const reached = try self.reached.getOrPut(stmt_id);
+            if (reached.found_existing) {
+                reached.value_ptr.edges += 1;
+                continue;
+            }
+            reached.value_ptr.* = .{};
+            try self.stmts.append(self.allocator, stmt_id);
+            try self.noteStmt(stmt_id, self.store.getCFStmt(stmt_id), reached.value_ptr);
+            try BodyClone.appendSuccessors(self.store, &work, stmt_id, self.allocator);
+        }
+    }
+
+    /// Record a statement that only computes its target, or a switch. Any
+    /// other statement needs what it reads, and keeps the locals it defines.
+    fn noteStmt(self: *Pass, stmt_id: CFStmtId, stmt: LIR.CFStmt, reached: *Reached) Allocator.Error!void {
         if (self.computeNext(stmt)) |next| {
             const target = BodyClone.definedTarget(stmt).?;
+            const index: u32 = @intCast(self.computes.items.len);
             const last = try self.last_compute.getOrPut(target);
             try self.computes.append(self.allocator, .{
                 .stmt = stmt_id,
@@ -176,12 +230,17 @@ const Pass = struct {
                 .next = next,
                 .previous = if (last.found_existing) .some(last.value_ptr.*) else .none,
             });
-            last.value_ptr.* = @intCast(self.computes.items.len - 1);
+            last.value_ptr.* = index;
+            reached.role = .{ .compute = index };
             return;
         }
         const store = self.store;
-        try BodyClone.tryForEachStmtRead(store, stmt, self, Pass.need);
         switch (stmt) {
+            .switch_stmt => {
+                reached.role = .{ .decision = @intCast(self.decisions.items.len) };
+                try self.decisions.append(self.allocator, .{ .stmt = stmt_id });
+                return;
+            },
             .join => |join| {
                 if (join.params.len != 0) try self.joins.append(self.allocator, stmt_id);
                 const extra = store.stmtRowOrDefault(join.extra);
@@ -190,7 +249,6 @@ const Pass = struct {
                 try self.needSpan(extra.maybe_uninitialized_conditions);
                 return;
             },
-            .switch_stmt => try self.switches.append(self.allocator, stmt_id),
             .init_uninitialized,
             .assign_ref,
             .assign_literal,
@@ -222,7 +280,87 @@ const Pass = struct {
             .crash,
             => {},
         }
+        try BodyClone.tryForEachStmtRead(store, stmt, self, Pass.need);
         try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.need);
+    }
+
+    /// Find what every arm of a switch goes on to, or need the switch when
+    /// they go on to different things.
+    fn findOutcome(self: *Pass, index: u32) Allocator.Error!void {
+        const switch_stmt = self.store.getCFStmtImmediate(self.decisions.items[index].stmt).switch_stmt;
+        const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
+        const arms: u32 = @intCast(branches.len + 1);
+        self.ends.clearRetainingCapacity();
+        // The continuation has an edge from the switch itself.
+        if (switch_stmt.continuation) |continuation| try self.addEnd(.{ .stmt = continuation, .edges = 1, .arms = 0 });
+        var agree = try self.follow(switch_stmt.default_branch, index, arms);
+        for (0..branches.len) |branch_index| {
+            if (!agree) break;
+            agree = try self.follow(GuardedList.at(branches, branch_index).body, index, arms);
+        }
+        var outcome: ?Outcome = null;
+        for (self.ends.items) |end| {
+            if (end.arms == 0) continue;
+            if (outcome) |first| {
+                agree = agree and self.jumpAlike(end.stmt, first.stmt);
+            } else outcome = end;
+        }
+        if (!agree) return self.needDecision(.some(index));
+        self.decisions.items[index].outcome = outcome.?;
+    }
+
+    fn addEnd(self: *Pass, end: Outcome) Allocator.Error!void {
+        self.reached.getPtr(end.stmt).?.end = @intCast(self.ends.items.len);
+        try self.ends.append(self.allocator, end);
+    }
+
+    /// Follow an arm of a switch with `arms` arms through statements that
+    /// only compute values and switches that decide only those, and record in
+    /// `ends` where it stops: where all the arms have come together, at a
+    /// statement something else also leads to, or at one that does more. Arms
+    /// that come together earlier go on as one. Returns whether the arms may
+    /// still all go on to the same thing.
+    fn follow(self: *Pass, arm: CFStmtId, decision: u32, arms: u32) Allocator.Error!bool {
+        var at: Outcome = .{ .stmt = arm, .edges = 1, .arms = 1 };
+        while (true) {
+            const reached = self.reached.getPtr(at.stmt).?;
+            if (reached.end < self.ends.items.len and self.ends.items[reached.end].stmt == at.stmt) {
+                const earlier = self.ends.swapRemove(reached.end);
+                if (reached.end < self.ends.items.len) {
+                    self.reached.getPtr(self.ends.items[reached.end].stmt).?.end = reached.end;
+                }
+                at.edges += earlier.edges;
+                at.arms += earlier.arms;
+            }
+            if (at.arms < arms and at.edges == reached.edges) switch (reached.role) {
+                .kept => {},
+                .compute => |index| {
+                    const compute = &self.computes.items[index];
+                    compute.decision = .some(decision);
+                    at = .{ .stmt = compute.next, .edges = 1, .arms = at.arms };
+                    continue;
+                },
+                .decision => |index| {
+                    const inner = &self.decisions.items[index];
+                    if (inner.outcome) |outcome| {
+                        inner.decision = .some(decision);
+                        at = .{ .stmt = outcome.stmt, .edges = outcome.edges, .arms = at.arms };
+                        continue;
+                    }
+                },
+            };
+            try self.addEnd(at);
+            // Nothing more arrives at a statement all edges into are
+            // accounted for, so only a jump can still match another arm's.
+            return at.arms == arms or at.edges < reached.edges or self.store.getCFStmtImmediate(at.stmt).* == .jump;
+        }
+    }
+
+    /// Whether two statements are jumps to the same join.
+    fn jumpAlike(self: *const Pass, a: CFStmtId, b: CFStmtId) bool {
+        const a_stmt = self.store.getCFStmtImmediate(a);
+        const b_stmt = self.store.getCFStmtImmediate(b);
+        return a_stmt.* == .jump and b_stmt.* == .jump and a_stmt.jump.target == b_stmt.jump.target;
     }
 
     /// The successor of a statement that only computes its target from its
@@ -267,6 +405,18 @@ const Pass = struct {
         };
     }
 
+    /// Need a switch's condition, and the switches it is in an arm of.
+    fn needDecision(self: *Pass, first: collections.OptionalU32) Allocator.Error!void {
+        var cursor = first;
+        while (cursor.get()) |index| {
+            const decision = &self.decisions.items[index];
+            if (decision.needed) return;
+            decision.needed = true;
+            cursor = decision.decision;
+            try BodyClone.tryForEachStmtRead(self.store, self.store.getCFStmt(decision.stmt), self, Pass.need);
+        }
+    }
+
     fn need(self: *Pass, local: LocalId) Allocator.Error!void {
         if ((try self.needed.getOrPut(local)).found_existing) return;
         try self.pending.append(self.allocator, local);
@@ -275,23 +425,6 @@ const Pass = struct {
     fn needSpan(self: *Pass, span: LIR.LocalSpan) Allocator.Error!void {
         const locals = self.store.getLocalSpan(span);
         for (0..locals.len) |index| try self.need(GuardedList.at(locals, index));
-    }
-
-    /// What every arm of the switch does, when that is one statement they
-    /// share or a jump to one join.
-    fn onlyOutcome(self: *Pass, switch_id: CFStmtId) ?CFStmtId {
-        const switch_stmt = self.store.getCFStmtImmediate(switch_id).switch_stmt;
-        const outcome = self.resolve(switch_stmt.default_branch);
-        const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
-        for (0..branches.len) |index| {
-            const arm = self.resolve(GuardedList.at(branches, index).body);
-            if (arm == outcome) continue;
-            const arm_stmt = self.store.getCFStmtImmediate(arm);
-            const outcome_stmt = self.store.getCFStmtImmediate(outcome);
-            if (arm_stmt.* != .jump or outcome_stmt.* != .jump) return null;
-            if (arm_stmt.jump.target != outcome_stmt.jump.target) return null;
-        }
-        return outcome;
     }
 
     fn pruneJoinParams(self: *Pass, join_stmt: CFStmtId) Allocator.Error!void {
@@ -307,13 +440,19 @@ const Pass = struct {
         self.store.getCFStmtPtr(join_stmt).join.params = kept_span;
     }
 
-    /// The first statement at or after `id` that this round keeps. Deleted
-    /// statements each move strictly forward, so a run of them ends at a kept
-    /// statement.
+    /// The first statement at or after `id` that stays. What replaces a
+    /// deleted statement comes strictly after it, so a run of deleted ones
+    /// ends at one that stays.
     fn resolve(self: *Pass, id: CFStmtId) CFStmtId {
+        var kept = id;
+        while (self.deleted.get(kept)) |next| kept = next;
+        // Point the run at its end, so edges into it share one pass over it.
         var current = id;
-        while (self.deleted.get(current)) |next| current = next;
-        return current;
+        while (self.deleted.getPtr(current)) |next| {
+            current = next.*;
+            next.* = kept;
+        }
+        return kept;
     }
 };
 

@@ -30592,29 +30592,33 @@ copying rather than shaving constant factors.
 What is needed is found by marking. A statement that only computes its target
 (`set_local`, `assign_ref`, `assign_literal`, `assign_list`, a descriptor-free
 `assign_struct` or `assign_tag`, or a low-level `PureTotal` calls pure and
-total) needs its operands only when its target is needed. Every other statement
-needs what it reads and keeps the locals it defines: a call, a partial
-low-level, or anything else that can have an effect, fail, or diverge. Reads
-outside operand positions are needs too: a join's retained or
+total) needs its operands only when its target is needed. A switch whose arms
+only compute values and then all go on to one statement, or all jump to one
+join, needs its condition only when a value one of its arms computes is needed.
+Every other statement needs what it reads and keeps the locals it defines: a
+call, a partial low-level, or anything else that can have an effect, fail, or
+diverge. Reads outside operand positions are needs too: a join's retained or
 maybe-uninitialized lists and another local's descriptor. A procedure argument
 is defined by the call, so a join parameter that is also one is kept.
 
-One walk collects the computing statements by target and the needs of the rest,
-and following each needed local to the statements that define it reaches
-everything needed. Everything else is deleted at once by routing its incoming
-edges to its successor; copying a successor over a deleted statement would
-duplicate any join it copied. Dead definitions go whether or not a parameter
-does: a dead alias of a value is still a read ARC keeps the value alive for, so
-left in place it keeps a list shared across a consuming call exactly as a write
-would. Marking starts from what is needed, not from what is unread, so a
-parameter that only feeds its own next value around a loop is removed: the
-length an iterator chain tracks when the loop never asks for it is one.
+One walk collects the computing statements by target, the switches, the edges
+into each statement, and the needs of the rest. Each switch's arms are then
+followed, inner switches first, to find where they come together: arms go on
+through a statement once every edge into it is accounted for, so each statement
+is passed for one switch, the innermost one around it. Following each needed
+local to the statements that define it, and each of those to the switch around
+it, reaches everything needed. Everything else is deleted at once by routing
+its incoming edges to its successor, or for a switch to what its arms go on to;
+copying a successor over a deleted statement would duplicate any join it
+copied. Dead definitions go whether or not a parameter does: a dead alias of a
+value is still a read ARC keeps the value alive for, so left in place it keeps
+a list shared across a consuming call exactly as a write would. Only procedures
+with join parameters change.
 
-Deleting writes can leave a switch with nothing to decide: every arm goes to
-one statement, or jumps to one join. The switch is replaced by that
-continuation, inner switches before outer ones. Its condition may then be
-needed by nothing, so the pass repeats after replacing a switch, and only then.
-Only procedures with join parameters change.
+Marking starts from what is needed, not from what is unread, so a parameter
+that only feeds its own next value around a loop is removed, and so is one that
+also decides, through a switch, what that value is. The length an iterator
+chain tracks when the loop never asks for it is both.
 
 The builtins compute an iterator's length with wrapping arithmetic wherever a
 guard or the values' ranges already rule out overflow, because arithmetic that
