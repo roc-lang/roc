@@ -30706,8 +30706,10 @@ the other exits; building and taking apart such a tuple costs that backend
 nothing, and it drops a component nothing reads. A loop with a single variable
 delivers that variable as it is: nothing is built around it, and splitting a
 record variable the continuation uses whole would take the record apart on entry
-to the loop and rebuild it at the exit. A loop no `break` leaves with a value
-declares no join.
+to the loop and rebuild it at the exit. A loop only one `break` leaves with a
+value has nothing to merge: that `break` defines the result and continues at the
+statement after the loop, and the loop declares no join. Neither does a loop no
+`break` leaves with a value.
 
 ### Unread Join-Parameter Pruning
 

@@ -1263,6 +1263,14 @@ const Lowerer = struct {
 
     const InlineScopeRebases = DenseChainMap(InlineScopeRebaseKey, "source", LIR.InlineScopeId);
 
+    const LoopDeliveries = union(enum) {
+        none,
+        /// One `break` delivers. This statement writes its value to the
+        /// result and precedes its arrival at `done`.
+        one: LIR.CFStmtId,
+        many,
+    };
+
     const LoopContext = struct {
         join_id: LIR.JoinPointId,
         params: LIR.LocalSpan,
@@ -1273,8 +1281,8 @@ const Lowerer = struct {
         /// How a `break` delivers a tuple of refcounted values (see `loopValueJoin`);
         /// null when it writes `result_target` and continues at `after_loop`.
         done: ?ValueJoin,
-        /// Some lowered `break` delivers a value through `done`.
-        delivers: bool = false,
+        /// What the `break`s lowered so far deliver through `done`.
+        deliveries: LoopDeliveries = .none,
     };
 
     const PayloadCondition = struct {
@@ -7915,8 +7923,10 @@ const Lowerer = struct {
                 const expr = value orelse break :blk .{ .ret = try self.assignZst(where, loop.result_target, loop.after_loop) };
                 if (loop.done) |done| {
                     if (!try self.exprDiverges(expr)) {
-                        self.loop_stack.items[self.loop_stack.items.len - 1].delivers = true;
-                        break :blk .{ .tail = try self.valueDeliveryTask(where, loop.result_target, expr, loop.result_ty, done) };
+                        const write = try self.valueDeliveryWrite(where, loop.result_target, loop.result_ty, done);
+                        const deliveries = &self.loop_stack.items[self.loop_stack.items.len - 1].deliveries;
+                        deliveries.* = if (deliveries.* == .none) .{ .one = write.next } else .many;
+                        break :blk .{ .tail = exprTask(where, write.target, expr, loop.result_ty, write.next) };
                     }
                 }
                 break :blk .{ .tail = exprTask(where, loop.result_target, expr, loop.result_ty, loop.after_loop) };
@@ -10186,7 +10196,14 @@ const Lowerer = struct {
             1 => {
                 task.body_stmt = input.?;
                 self.leaveValueJoin(&task.consumer_pushed);
-                if (!self.currentLoop().delivers) task.done = null;
+                if (task.done) |done| switch (self.currentLoop().deliveries) {
+                    .none => task.done = null,
+                    .one => |write| if (done == .own) {
+                        try self.continueFromOnlyExit(write, task.target, task.next);
+                        task.done = null;
+                    },
+                    .many => {},
+                };
                 const initial_values = self.solved.lifted.exprSpan(task.initial_values);
                 const jump_args = try self.lowerExprsToJoinTempsAtTypes(task.param_span, task.param_tys, initial_values);
                 defer jump_args.deinit(self.allocator);
@@ -10235,6 +10252,22 @@ const Lowerer = struct {
         const result_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
         if (!self.result.layouts.layoutContainsRefcounted(result_layout)) return null;
         return self.valueJoinFor(next, target);
+    }
+
+    /// Make the only `break` that delivers a loop's result continue at the
+    /// statement after the loop. `write` is its write of the join parameter
+    /// `target`; with one exit there is nothing to merge, so it becomes the
+    /// result's only definition and the loop declares no join.
+    fn continueFromOnlyExit(self: *Lowerer, write: LIR.CFStmtId, target: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!void {
+        const value = self.result.store.getCFStmtImmediate(write).set_local.value;
+        // A result defined nowhere else is owned by whatever owns `value`.
+        const owner = self.erasedOwnerStatePtr(target);
+        if (owner.* == .root) owner.* = .{ .alias = value };
+        try self.result.store.replaceCFStmt(write, .{ .assign_ref = .{
+            .target = target,
+            .op = .local(value),
+            .next = next,
+        } }, self.result.store.stmtOrigin(write));
     }
 
     /// Remove the loop's lowerer state. Idempotent.
@@ -13334,10 +13367,14 @@ const Lowerer = struct {
     }
 
     fn isConstruction(self: *const Lowerer, expr_id: Lifted.ExprId) bool {
-        return switch (self.solved.lifted.getExpr(expr_id).data) {
-            .tuple, .record, .tag, .nominal => true,
-            else => false,
-        };
+        const data = self.solved.lifted.getExpr(expr_id).data;
+        return data == .tuple or data == .record or data == .tag or data == .nominal;
+    }
+
+    fn isLocalReadOrLiteral(self: *const Lowerer, expr_id: Lifted.ExprId) bool {
+        const data = self.solved.lifted.getExpr(expr_id).data;
+        return data == .local or data == .unit or data == .int_lit or data == .frac_f32_lit or
+            data == .frac_f64_lit or data == .dec_lit or data == .str_lit;
     }
 
     /// Whether every leaf of the construction `root` is a local read or a
@@ -13356,17 +13393,17 @@ const Lowerer = struct {
             if (self.work_free_constructions.contains(visit.expr)) continue;
             children.clearRetainingCapacity();
             const data = view.getExpr(visit.expr).data;
-            switch (data) {
-                .tuple => |items| try appendExprIds(self.allocator, &children, view.exprSpan(items)),
-                .tag => |tag| try appendExprIds(self.allocator, &children, view.exprSpan(tag.payloads)),
-                .nominal => |child| try children.append(self.allocator, child),
-                .record => |span| {
-                    const fields = view.fieldExprSpan(span);
-                    for (0..GuardedList.borrowLen(fields)) |index| {
-                        try children.append(self.allocator, GuardedList.at(fields, index).value);
-                    }
-                },
-                else => unreachable, // only constructions are visited
+            if (data == .tuple) {
+                try appendExprIds(self.allocator, &children, view.exprSpan(data.tuple));
+            } else if (data == .tag) {
+                try appendExprIds(self.allocator, &children, view.exprSpan(data.tag.payloads));
+            } else if (data == .nominal) {
+                try children.append(self.allocator, data.nominal);
+            } else {
+                const fields = view.fieldExprSpan(data.record);
+                for (0..GuardedList.borrowLen(fields)) |index| {
+                    try children.append(self.allocator, GuardedList.at(fields, index).value);
+                }
             }
             if (!visit.children_decided) {
                 try pending.append(self.allocator, .{ .expr = visit.expr, .children_decided = true });
@@ -13376,11 +13413,10 @@ const Lowerer = struct {
                 continue;
             }
             const does_no_work = for (children.items) |child| {
-                const child_does_no_work = switch (view.getExpr(child).data) {
-                    .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit => true,
-                    .tuple, .record, .tag, .nominal => self.work_free_constructions.get(child).?,
-                    else => false,
-                };
+                const child_does_no_work = if (self.isConstruction(child))
+                    self.work_free_constructions.get(child).?
+                else
+                    self.isLocalReadOrLiteral(child);
                 if (!child_does_no_work) break false;
             } else true;
             try self.work_free_constructions.put(visit.expr, does_no_work);
