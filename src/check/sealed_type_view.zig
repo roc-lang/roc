@@ -91,8 +91,8 @@ pub const SealedCapabilityRow = struct {
 };
 
 /// Per solver variable: whether publication reached it, through which
-/// row-tail positions, and whether its type reaches a flex or rigid variable,
-/// an uncommitted tag tail, or a row a use may lift.
+/// row-tail positions, and whether its type reaches a flex or rigid variable
+/// or an uncommitted tag tail.
 pub const SealedVarFacts = packed struct(u8) {
     reached: bool = false,
     record_tail: bool = false,
@@ -106,24 +106,16 @@ pub const SealedVarFacts = packed struct(u8) {
     /// tag tail a scheme quantified (`SealedTypeView.uncommittedTagTail`).
     /// Marked, and meaningful, together with `identity_variables`.
     uncommitted_tag_tail: bool = false,
-    /// Whether that type reaches, through the same children, a row a use may
-    /// lift into a nominal type (`SealedTypeView.mayLift`). Marked, and
-    /// meaningful, together with `identity_variables`.
-    liftable_row: bool = false,
-    _padding: u2 = 0,
+    _padding: u3 = 0,
 
     /// Add what a child's type reaches to what this type reaches. Returns
     /// whether that was anything new.
     fn addReached(self: *SealedVarFacts, child: SealedVarFacts) bool {
         const identity_variables = self.identity_variables or child.identity_variables;
         const uncommitted_tag_tail = self.uncommitted_tag_tail or child.uncommitted_tag_tail;
-        const liftable_row = self.liftable_row or child.liftable_row;
-        const grew = identity_variables != self.identity_variables or
-            uncommitted_tag_tail != self.uncommitted_tag_tail or
-            liftable_row != self.liftable_row;
+        const grew = identity_variables != self.identity_variables or uncommitted_tag_tail != self.uncommitted_tag_tail;
         self.identity_variables = identity_variables;
         self.uncommitted_tag_tail = uncommitted_tag_tail;
-        self.liftable_row = liftable_row;
         return grew;
     }
 };
@@ -295,29 +287,10 @@ pub const SealedTypeView = struct {
         return self.facts(var_).identity_variables;
     }
 
-    /// Whether `var_`'s checked type reaches a row a use may lift
-    /// (`mayLift`). `var_` is its class's checked representative.
-    pub fn reachesLiftableRow(self: SealedTypeView, var_: Var) bool {
-        return self.facts(var_).liftable_row;
-    }
-
-    /// Whether a use's copy of `var_`'s checked type may lift that type
-    /// itself into a nominal type (design.md "Uncommitted Tag Tails"). A
-    /// record row ending in an uncommitted record tail may lift as well; that
-    /// tail is an identity variable, so this answers false for it.
-    pub fn mayLift(self: SealedTypeView, var_: Var) bool {
-        return rowMayLift(self.typeStore(), var_);
-    }
-
-    /// Whether a row ending in `var_`, an empty row, may lift for ending
-    /// there.
-    pub fn tailMayLift(self: SealedTypeView, var_: Var) bool {
-        const word = self.typeStore().resolveVarWord(var_).word;
-        return switch (word.kind) {
-            .empty_tag_union => word.unlistedTagsTail() or word.flags().uncommitted_tag_tail or word.flags().nominal_backing_structure,
-            .empty_record => word.flags().nominal_backing_structure,
-            .err, .field_presence, .flex, .rigid, .alias, .record, .tag_union, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful => false,
-        };
+    /// Whether `var_`'s checked type reaches an uncommitted tag tail a scheme
+    /// quantified. `var_` is its class's checked representative.
+    pub fn reachesUncommittedTagTail(self: SealedTypeView, var_: Var) bool {
+        return self.facts(var_).uncommitted_tag_tail;
     }
 
     /// What a scheme rooted at `var_`, its class's checked representative,
@@ -701,13 +674,13 @@ pub const ReachScratch = struct {
 };
 
 /// Mark, on each representative a walk newly reached, whether its checked
-/// type reaches a flex or rigid variable, an uncommitted tag tail, and a row
-/// a use may lift: a type reaches what it is itself and what its
+/// type reaches a flex or rigid variable and whether it reaches an
+/// uncommitted tag tail: a type reaches what it is itself and what its
 /// children reach, over the children `SealedTypeView.payload` renders. Every
 /// child of a reached representative is reached, so each child is either
 /// newly reached too or was reached by an earlier walk, whose fact is
 /// already marked. The new facts are computed backward from the variables,
-/// the tails, the rows and the earlier facts over the reversed edges between the newly reached
+/// the tails and the earlier facts over the reversed edges between the newly reached
 /// representatives, so cycles among them are classified exactly and each
 /// edge is visited at most once per fact.
 fn markReachingFacts(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, scratch: *ReachScratch) Allocator.Error!void {
@@ -720,18 +693,11 @@ fn markReachingFacts(allocator: Allocator, env: *const ModuleEnv, var_facts: []S
         lister.parent = @intCast(position);
         lister.reached = switch (env.types.kindOf(var_)) {
             .flex, .rigid => .{ .identity_variables = true },
-            .empty_tag_union => uncommitted: {
-                const uncommitted = isUncommittedTagTail(env, var_);
-                break :uncommitted .{ .uncommitted_tag_tail = uncommitted, .liftable_row = uncommitted };
-            },
+            .empty_tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, var_) },
             // A row with no tags over an empty tail renders as the empty tag
             // union, without a child for its tail.
-            .tag_union => .{
-                .uncommitted_tag_tail = isUncommittedTagTail(env, env.types.tagUnionAt(env.types.resolveDescIdx(var_)).ext),
-                .liftable_row = rowMayLift(&env.types, var_),
-            },
-            .record => .{ .liftable_row = rowMayLift(&env.types, var_) },
-            .err, .field_presence, .alias, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful => .{},
+            .tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, env.types.tagUnionAt(env.types.resolveDescIdx(var_)).ext) },
+            .err, .field_presence, .alias, .empty_record, .record, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful => .{},
         };
         try identityChildren(env, var_, &lister);
         if (var_facts[@backingInt(var_)].addReached(lister.reached)) try scratch.work.append(allocator, @intCast(position));
@@ -760,24 +726,6 @@ fn markReachingFacts(allocator: Allocator, env: *const ModuleEnv, var_facts: []S
             if (var_facts[@backingInt(reached[parent])].addReached(child_facts)) try scratch.work.append(allocator, parent);
         }
     }
-}
-
-/// `SealedTypeView.mayLift` over a store.
-fn rowMayLift(type_store: *const types.Store, var_: Var) bool {
-    const row = type_store.resolveVar(var_);
-    return switch (type_store.rowLift(row)) {
-        .uncommitted_tail, .unlisted_tags_tail => true,
-        // An empty row an opening minted is the declaration's own structure;
-        // a row that only ends in one is not.
-        .backing_tail => switch (row.desc.content) {
-            .structure => |flat| switch (flat) {
-                .record, .tag_union => true,
-                .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => false,
-            },
-            .flex, .rigid, .alias, .field_presence, .err => false,
-        },
-        .declared_backing, .committed, .variable => false,
-    };
 }
 
 /// Whether the class of `var_` is an empty tag union inference closed a row

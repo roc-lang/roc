@@ -461,9 +461,6 @@ pub const InterfaceConstraints = struct {
         constructor_evidence: bool = false,
         related_group: MaybeRelatedGroup = .none,
         private_backing: bool = false,
-        /// The node is a tail a use may still lift the row ending in
-        /// (`InstGraph.liftable_row_tails`).
-        liftable_tail: bool = false,
         finished: Type.MaybeTypeId = .none,
     };
     /// A related group index or none. Groups are numbered densely among a
@@ -729,7 +726,7 @@ pub const InterfaceConstraints = struct {
     /// being unified. `mergeEqualStructure` also keeps owned components apart.
     fn mergeableStructure(open: OpenNode) bool {
         if (open.source != .none or open.constructor_evidence or open.related_group != .none or
-            open.private_backing or open.liftable_tail or open.finished != .none) return false;
+            open.private_backing or open.finished != .none) return false;
         return switch (open.content) {
             .list, .box, .tuple, .record, .tag_union, .empty_record, .empty_tag_union, .zst => true,
             .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => false,
@@ -876,7 +873,6 @@ pub const InterfaceConstraints = struct {
             if (node.finished.get()) |ty| try graph.registerImportedMono(id, try domain.mapScalar(Type.TypeId, ty));
             graph.private_backing_roots.items[@backingInt(id)] = graph.private_backing_roots.items[@backingInt(id)] or node.private_backing;
             if (node.constructor_evidence) graph.registerConstructorEvidenceRequest(id);
-            if (node.liftable_tail) try graph.markLiftableRowTail(id);
             if (node.source.get()) |source| graph.request_source_interfaces.items[@backingInt(id)] = .of(instance.nodes[@backingInt(source)]);
         }
         var related = collections.DenseMap(u32, NodeId).init(graph.allocator);
@@ -1298,7 +1294,6 @@ pub const InterfaceConstraints = struct {
             if (self.graph.requestSourceInterface(raw)) |source| captured.source = .of(self.node_ids.get(self.graph.find(source)).?);
             captured.constructor_evidence = self.graph.requestPropagatesConstructorEvidence(raw);
             captured.private_backing = self.graph.private_backing_roots.items[@backingInt(root)];
-            captured.liftable_tail = self.graph.liftable_row_tails.contains(root);
             switch (self.finished_witnesses) {
                 .record => if (self.graph.classFinishedMono(root)) |ty| {
                     captured.finished = .of(try self.retained.sealType(ty));
@@ -1762,9 +1757,6 @@ pub const InterfaceConstraints = struct {
                 }
                 switch ((try graph.content(root))) {
                     .unresolved => return false,
-                    // A use may lift the row that ends here, so the row is
-                    // not one finished type yet.
-                    .empty_tag_union, .empty_record => return !graph.liftable_row_tails.contains(root),
                     .named => |named| {
                         if (named.backing.get()) |backing| if (backing.authority == .generated_private) {
                             return false;
@@ -1779,6 +1771,8 @@ pub const InterfaceConstraints = struct {
                     .func,
                     .tag_union,
                     .record,
+                    .empty_tag_union,
+                    .empty_record,
                     .erased,
                     .zst,
                     .hole,
@@ -2334,13 +2328,6 @@ pub const InstGraph = struct {
     active_snapshot_nodes: collections.DenseMap(Type.TypeId, NodeId),
     /// Finished Monotypes already imported into the current ownership scope.
     imported_type_nodes: collections.DenseMap(Type.TypeId, NodeId),
-    /// The class roots that are an empty row a checked row ends in without
-    /// being committed to it, so a use may still lift that row into a nominal
-    /// type (design.md "Uncommitted Tag Tails"). Joining a class with an empty
-    /// row that is not one of these commits it. While a row ends in one it is
-    /// no finished type: equal rows are distinct, and each keeps its own
-    /// class in a captured interface.
-    liftable_row_tails: collections.DenseMap(NodeId, void),
     /// One memo per leaf scope, from each closed type instantiated as a
     /// checked-origin leaf there to its node.
     leaf_scopes: std.ArrayList(collections.DenseMap(Type.TypeId, NodeId)) = .empty,
@@ -2548,7 +2535,6 @@ pub const InstGraph = struct {
             .imported_type_nodes = collections.DenseMap(Type.TypeId, NodeId).init(allocator),
             .leaf_alias_origins = collections.DenseMap(NodeId, std.ArrayList(LeafOrigin)).init(allocator),
             .imported_monos = collections.DenseMap(NodeId, Type.TypeId).init(allocator),
-            .liftable_row_tails = collections.DenseMap(NodeId, void).init(allocator),
             .class_finished_monos = .empty,
             .nominal_backing_index = NominalBackingIndex.init(allocator, .{ .instances = &graph.nominal_backing_instances }),
             .nominal_backing_instances = .empty,
@@ -2617,7 +2603,6 @@ pub const InstGraph = struct {
         while (alias_lists.next()) |list| self.list_pools.leaf_origins.give(self.allocator, list);
         self.leaf_alias_origins.clearRetainingCapacity();
         self.imported_monos.clearRetainingCapacity();
-        self.liftable_row_tails.clearRetainingCapacity();
         self.class_finished_monos.clearRetainingCapacity();
         self.nominal_backing_index.clearRetainingUsedCapacity();
         self.nominal_backing_instances.clearRetainingCapacity();
@@ -2720,7 +2705,6 @@ pub const InstGraph = struct {
         }
         self.containment_cache.deinit();
         self.imported_monos.deinit();
-        self.liftable_row_tails.deinit();
         self.class_finished_monos.deinit(allocator);
         self.active_snapshot_nodes.deinit();
         self.imported_type_nodes.deinit();
@@ -6595,7 +6579,6 @@ pub const InstGraph = struct {
         self.constructor_evidence_requests.items[@backingInt(winner)] =
             self.constructor_evidence_requests.items[@backingInt(winner)] or
             self.constructor_evidence_requests.items[@backingInt(loser)];
-        self.joinLiftableRowTails(winner, winner_content, loser, loser_content);
         const joins_nominal_with_structural = winner_content != .unresolved and loser_content != .unresolved and
             self.contentIsNamed(winner_content) != self.contentIsNamed(loser_content);
         const joins_public_with_representation = winner_content != .unresolved and loser_content != .unresolved and
@@ -6650,31 +6633,6 @@ pub const InstGraph = struct {
         var members = self.classMemberIterator(public_root);
         while (members.next()) |member| _ = self.imported_monos.remove(member);
         self.class_finished_monos.items[@backingInt(public_root)] = .none;
-    }
-
-    /// Record that the row ending in `tail` may still be lifted by a use,
-    /// when it does end there (see `liftable_row_tails`).
-    pub fn markLiftableRowTail(self: *InstGraph, tail: NodeId) Allocator.Error!void {
-        const root = self.find(tail);
-        switch (self.nodes.items[@backingInt(root)]) {
-            .empty_tag_union, .empty_record => try self.liftable_row_tails.put(root, {}),
-            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .named, .erased, .zst, .hole => {},
-        }
-    }
-
-    /// Carry `liftable_row_tails` through a join. A variable takes whatever
-    /// tail it joins; any other content the joined class holds commits it,
-    /// unless it is such a tail as well.
-    fn joinLiftableRowTails(self: *InstGraph, winner: NodeId, winner_content: InstNode, loser: NodeId, loser_content: InstNode) void {
-        const winner_is_tail = winner_content == .empty_tag_union or winner_content == .empty_record;
-        const loser_is_tail = loser_content == .empty_tag_union or loser_content == .empty_record;
-        if (!winner_is_tail and !loser_is_tail) return;
-        const winner_liftable = self.liftable_row_tails.contains(winner);
-        const loser_liftable = self.liftable_row_tails.remove(loser);
-        if (winner_liftable and !loser_liftable and loser_content != .unresolved) _ = self.liftable_row_tails.remove(winner);
-        // No tail loses to a variable (`unifyRoots`), so a losing tail's mark
-        // never has to move to a class without one.
-        std.debug.assert(!loser_liftable or winner_content != .unresolved);
     }
 
     /// Whether class content is a named type, including an unread leaf of one.
@@ -7579,7 +7537,6 @@ pub const InstGraph = struct {
                 if (flat.tags.len != 0) Common.invariant("instantiation unified a non-empty tag union with an empty tag union");
                 try self.unify(flat.ext, empty);
                 try self.setContent(row, .empty_tag_union);
-                if (self.liftable_row_tails.contains(self.find(empty))) try self.markLiftableRowTail(row);
                 try self.union_(empty, row);
             },
             .record => {
@@ -7592,7 +7549,6 @@ pub const InstGraph = struct {
                 if (flat.fields.len == 0) {
                     try self.unify(flat.ext, empty);
                     try self.setContent(row, .empty_record);
-                    if (self.liftable_row_tails.contains(self.find(empty))) try self.markLiftableRowTail(row);
                     try self.union_(empty, row);
                 } else {
                     // The empty construction adopts the explicit optional or

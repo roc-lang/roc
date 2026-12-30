@@ -31402,11 +31402,8 @@ const BodyContext = struct {
             else
                 return null,
             // The scope selects roles by class, so a single node is its cell
-            // as well, but for a row's tail, which the row owns.
-            .leaves => if (occurrence == .owned and self.checkedTypeIsSingleNode(checked_ty))
-                return null
-            else
-                try self.closedCheckedMono(checked_ty),
+            // as well.
+            .leaves => try self.closedCheckedMono(checked_ty),
             .measuring => if (self.checkedTypeIsSingleNode(checked_ty))
                 return null
             else
@@ -31498,7 +31495,6 @@ const BodyContext = struct {
                         frame.cursor = 2;
                         return instOccurrenceStep(ext, .owned);
                     }
-                    try self.markTailMayLift(task.checked_ty, result.get(.node));
                     break :built try self.graph.newNode(.{ .record = .{
                         .fields = task.first.get(.fields),
                         .ext = result.get(.node),
@@ -31522,7 +31518,6 @@ const BodyContext = struct {
                         frame.cursor = 2;
                         return instOccurrenceStep(ext, .owned);
                     }
-                    try self.markTailMayLift(task.checked_ty, result.get(.node));
                     break :built try self.graph.newNode(.{ .tag_union = .{
                         .tags = task.first.get(.tags),
                         .ext = result.get(.node),
@@ -31552,11 +31547,7 @@ const BodyContext = struct {
                     break :built variable_node;
                 },
                 .empty_record => break :built try self.graph.newNode(.empty_record),
-                .empty_tag_union => {
-                    const node = try self.graph.newNode(.empty_tag_union);
-                    try self.markTailMayLift(task.checked_ty, node);
-                    break :built node;
-                },
+                .empty_tag_union => break :built try self.graph.newNode(.empty_tag_union),
                 .nominal => |nominal| {
                     if (nominal.representation == .builtin and checked.builtinRuntimeEncoding(nominal.representation.builtin) == .primitive) {
                         break :built try self.graph.newNode(.{ .primitive = checked.builtinRuntimeEncoding(nominal.representation.builtin).primitive });
@@ -31633,12 +31624,6 @@ const BodyContext = struct {
             },
         }
         return .{ .ret = .{ .node = node } };
-    }
-
-    /// Tell the graph that a use may still lift the row `checked_ty`, which
-    /// ends in `tail`, when checking left it so.
-    fn markTailMayLift(self: *BodyContext, checked_ty: checked.CheckedTypeId, tail: NodeId) Allocator.Error!void {
-        if (self.view.types.mayLift(checked_ty)) try self.graph.markLiftableRowTail(tail);
     }
 
     // Pure instances //
@@ -51841,7 +51826,7 @@ const BodyContext = struct {
 
     /// Whether lowering `ty` takes no input from the enclosing specialization:
     /// it is fixed (`CheckedTypeStoreView.rootIsFixed`), or no use can lift a
-    /// row it reaches and every variable it reaches seals without
+    /// union it reaches and every variable it reaches seals without
     /// specialization (`CheckedTypePayload.variableSealsWithoutSpecialization`),
     /// an undetermined field kind's variable among them, the same decisions the
     /// checked artifact's direct-dispatch classification makes. This is the sealing half of the `direct_closed` rule (design.md
@@ -51872,14 +51857,13 @@ const BodyContext = struct {
             switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype sealing scan"),
                 .field_kind, .err, .empty_record => {},
-                .empty_tag_union => if (self.view.types.mayLift(next)) return false,
+                .empty_tag_union => if (self.view.types.uncommittedTagTail(next)) return false,
                 .flex, .rigid => if (!payload.variableSealsWithoutSpecialization()) return false,
                 .alias => |alias| {
                     try pending.appendSlice(self.allocator, alias.args);
                     try pending.append(self.allocator, alias.backing);
                 },
                 .record => |record| {
-                    if (self.view.types.mayLift(next)) return false;
                     for (0..record.fields.len()) |field_index| {
                         const field = record.fields.get(field_index);
                         try pending.append(self.allocator, field.ty);
@@ -51897,7 +51881,6 @@ const BodyContext = struct {
                     try pending.append(self.allocator, function.ret);
                 },
                 .tag_union => |tag_union| {
-                    if (self.view.types.mayLift(next)) return false;
                     for (0..tag_union.tags.len()) |tag_index| {
                         const tag = tag_union.tags.get(tag_index);
                         try pending.appendSlice(self.allocator, tag.args);
