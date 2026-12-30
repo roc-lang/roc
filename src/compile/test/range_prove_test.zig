@@ -2078,12 +2078,13 @@ test "a remainder bounds its divisor only where the remainder ran" {
     // A loop after the remainder keeps its ordering with the divisor, so
     // `b - r` in the body is proven in the loop as written. `c - r` is not:
     // the loop's entry tests `r <= c` once, the copy that test guards
-    // subtracts unchecked, and the loop as written keeps its check. The
-    // copy also repeats the one checked subtraction neither version proves.
+    // subtracts unchecked, and the loop as written keeps its check, the only
+    // checked subtraction in either procedure.
     const looped = try ruleCounts("calc : U8, U8, U8 -> U8\ncalc = |a, b, _c| {\n    r = a % b\n    var $acc = 0\n    for x in [a, b] {\n        $acc = $acc.bitwise_xor(x.bitwise_and(b - r))\n    }\n    $acc\n}\n", three_bytes, "num_rem_by");
     const looped_unrelated = try ruleCounts("calc : U8, U8, U8 -> U8\ncalc = |a, b, c| {\n    r = a % b\n    var $acc = 0\n    for x in [a, b] {\n        $acc = $acc.bitwise_xor(x.bitwise_and(c - r))\n    }\n    $acc\n}\n", three_bytes, "num_rem_by");
     try std.testing.expectEqual(looped_unrelated.sub_proven, looped.sub_proven);
-    try std.testing.expectEqual(looped_unrelated.sub_crash, looped.sub_crash + 2);
+    try std.testing.expectEqual(@as(usize, 0), looped.sub_crash);
+    try std.testing.expectEqual(@as(usize, 1), looped_unrelated.sub_crash);
     try std.testing.expectEqual(looped_unrelated.is_lte, looped.is_lte + 1);
 }
 
