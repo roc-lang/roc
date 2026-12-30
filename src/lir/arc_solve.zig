@@ -2670,8 +2670,9 @@ const OutcomeSolver = struct {
     /// The outcomes some return can hand the parameter back on in more than one
     /// way, and so in none.
     unkept_discriminants: std.ArrayList(u32) = .empty,
-    /// Whether the procedure solved last makes a call whose callee hands
-    /// nothing back yet, and might once it owns more of its parameters.
+    /// Whether the procedure solved last makes a call whose callee does not
+    /// hand back what it is given yet, and might once it owns more of its
+    /// parameters.
     awaits_rows: bool = false,
     returned_locals: collections.DenseMap(LIR.LocalId, void),
     joins: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
@@ -3229,6 +3230,15 @@ const OutcomeSolver = struct {
                         if (self.continuations.get(current)) |continuation| {
                             const untracked = GuardedList.borrowLen(args) > arc_sig.tracked_param_count;
                             const comes_back = given != 0 and walk.unit.handedBack() and !untracked;
+                            if (comes_back) {
+                                const rows = switch (continuation) {
+                                    .decided => |decided| decided.rows,
+                                    .forward => |index| self.forwards.items[index].rows,
+                                };
+                                for (self.rowsOf(rows)) |row| {
+                                    if (given & ~row.restituted_params == 0) break;
+                                } else self.awaits_rows = true;
+                            }
                             switch (continuation) {
                                 .decided => |decided| {
                                     const rows = self.rowsOf(decided.rows);
