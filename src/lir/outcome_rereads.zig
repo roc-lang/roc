@@ -20,6 +20,13 @@
 //! The same is done for a value inside a tag built for the call, as in
 //! `step(Wrap(a, b))`: it is read back out of the tag's payload.
 //!
+//! A call can also be given one list of a tag that holds two, as in
+//! `match s.tag { Pair(a, b) => match step(b) { Ok(new) => ..., Err(_) => s } }`.
+//! Ownership has one unit for all a tag holds, so taking `b` leaves the tag
+//! without `a` too, and what is left of it can only be read before that. There
+//! `a` is read in front of the call, and each use of the tag on the arm builds
+//! it again from `a` and from `b`, which the call handed back.
+//!
 //! Every definition added here gives a local the value it already has.
 
 const std = @import("std");
@@ -42,10 +49,12 @@ const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 const ProductFields = arc_dismantle.ProductFields;
 
-/// A record or tag one statement builds and one direct call is passed.
+/// A record or tag one statement builds and one direct call is passed, or
+/// a value read out of a tag that is.
 pub const Build = struct {
     proc: LIR.LirProcSpecId,
     value: LocalId,
+    /// The statement that builds it, or the call where it was not built.
     build: CFStmtId,
     call: CFStmtId,
     /// The value's ownership slots the callee can update in place. Sharing any
@@ -110,6 +119,8 @@ fn sameShape(store: *const LirStore, a: LocalId, b: LocalId) bool {
 /// A call whose result a switch decides, with the record built for it.
 const Site = struct {
     build: Build,
+    /// The values the call is given, `build` first, where none was built for it.
+    given: []const Build,
     result_switch: CFStmtId,
 };
 
@@ -133,10 +144,18 @@ fn runProc(
 ) Allocator.Error!void {
     var sites = std.ArrayList(Site).empty;
     defer sites.deinit(allocator);
-    for (builds) |build| {
+    var index: usize = 0;
+    while (index < builds.len) {
+        const build = builds[index];
+        var end = index + 1;
+        if (build.build == build.call) {
+            while (end < builds.len and builds[end].build == build.call) end += 1;
+        }
+        const given = builds[index..end];
+        index = end;
         const call = store.getCFStmtImmediate(build.call).assign_call;
         const result_switch = try arc_solve.findResultSwitch(allocator, store, layouts, call.target, call.next, null) orelse continue;
-        try sites.append(allocator, .{ .build = build, .result_switch = result_switch });
+        try sites.append(allocator, .{ .build = build, .given = given, .result_switch = result_switch });
     }
     if (sites.items.len == 0) return;
     var pass = Pass{
@@ -159,7 +178,8 @@ fn runProc(
 
 /// A part to put back into a record or tag union.
 const Refill = struct {
-    /// The reads that lead to the part, outermost first.
+    /// The reads that lead to the part, outermost first. Each names as its
+    /// source what holds the part in front of the call.
     path: []const LIR.RefOp,
     /// Where the arm finds the part.
     read: LIR.RefOp,
@@ -179,6 +199,14 @@ const Use = struct {
     },
     local: LocalId,
     position: u32,
+};
+
+/// A part of a tag read in front of a call: `read` gives it to `target`.
+const Front = struct {
+    target: LocalId,
+    read: LIR.RefOp,
+    /// Whether the procedure reads it there already.
+    is_there: bool,
 };
 
 /// A statement that gets a container built again in front of it.
@@ -234,6 +262,9 @@ const Pass = struct {
     reread: std.ArrayList(Reread) = .empty,
     /// The definitions going before the current arm.
     before: std.ArrayList(LIR.CFStmt) = .empty,
+    /// What the arms read in front of the current call out of a tag it takes
+    /// something from.
+    front: std.ArrayList(Front) = .empty,
     /// The records and tags built into the current record that lead to the
     /// value being read back, outermost first.
     within: std.ArrayList(LocalId) = .empty,
@@ -253,6 +284,11 @@ const Pass = struct {
     edit_arena: std.heap.ArenaAllocator,
     /// The statements reached from an arm that a use of one local follows.
     region: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// Whether what follows the current call uses the value it is given through
+    /// a tag that value was read out of, once that is known.
+    uses_tag: ?bool = null,
+    /// The build of the record the current call is given, or the call.
+    current_build: CFStmtId = undefined, // set for each site
     /// The switch on the current call's result.
     result_switch: CFStmtId = undefined, // set for each site
     /// Whether uses were changed since `order` was built.
@@ -270,6 +306,7 @@ const Pass = struct {
         self.changed_switches.deinit();
         self.reread.deinit(self.allocator);
         self.before.deinit(self.allocator);
+        self.front.deinit(self.allocator);
         self.within.deinit(self.allocator);
         self.place.deinit();
         self.uses.deinit(self.allocator);
@@ -341,6 +378,9 @@ const Pass = struct {
             self.changed_switches.clearRetainingCapacity();
         }
         self.result_switch = site.result_switch;
+        self.current_build = site.build.build;
+        self.front.clearRetainingCapacity();
+        self.uses_tag = null;
         if (!try self.collectBetween(site)) return;
 
         var arms = std.ArrayList(CFStmtId).empty;
@@ -352,35 +392,96 @@ const Pass = struct {
             try self.addArm(&arms, result_switch.default_branch);
         }
         for (arms.items) |arm| {
-            try self.readBack(arms.items, arm, site.build);
+            try self.readBack(arms.items, arm, site);
             if (!self.changesArm()) continue;
             try self.applyEdits(site.build.proc, arm);
             const head = try self.chainStmts(self.before.items, arm, self.store.stmtOrigin(site.build.call));
             BodyClone.redirectSuccessors(self.store, site.result_switch, Redirect{ .from = arm, .to = head }, Redirect.resolve);
             try self.changed_switches.put(site.result_switch, {});
         }
+        if (self.front.items.len == 0) return;
+        try self.nameFront(site.build);
+        self.before.clearRetainingCapacity();
+        for (self.front.items) |front| {
+            if (!front.is_there) try self.before.append(self.allocator, .{ .assign_ref = .{ .target = front.target, .op = front.read, .next = undefined } });
+        }
+        if (self.before.items.len != 0) try self.insertBefore(site.build.proc, site.build.build, self.before.items);
     }
 
-    /// Collect, in `before`, what `arm` reads back out of the record of `build`.
-    fn readBack(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, build: Build) Allocator.Error!void {
+    /// Have what follows the build use the values that `front` reads, where it
+    /// reads them out of the same payload: the call can take that one apart.
+    fn nameFront(self: *Pass, build: Build) Allocator.Error!void {
+        for (self.front.items) |front| {
+            const payload = front.read.source;
+            try self.nameReads(build, payload, payload, front);
+            for (self.aliasesOf(payload)) |entry| {
+                if (try self.namesRoot(payload, entry.alias)) try self.nameReads(build, payload, entry.alias, front);
+            }
+        }
+    }
+
+    fn nameReads(self: *Pass, build: Build, payload: LocalId, name: LocalId, front: Front) Allocator.Error!void {
+        for (self.order.topology.reads_of.row(name)) |use| {
+            const read = self.store.getCFStmtPtr(@fromBackingInt(use));
+            if (read.* != .assign_ref or read.assign_ref.op != front.read.withSource(name)) continue;
+            if (!sameShape(self.store, read.assign_ref.target, front.target)) continue;
+            if (try self.onlyFollows(use, build.build, payload)) read.assign_ref.op = .local(front.target);
+        }
+    }
+
+    /// Whether every way to `use` passes `build`, with `payload` holding one
+    /// value from there on.
+    fn onlyFollows(self: *Pass, use: u32, build: CFStmtId, payload: LocalId) Allocator.Error!bool {
+        self.region.clearRetainingCapacity();
+        try self.region.put(self.allocator, use, {});
+        var index: usize = 0;
+        while (index < self.region.count()) : (index += 1) {
+            const stmt = self.region.keys()[index];
+            if (stmt == @backingInt(build)) continue;
+            if (self.order.defines(stmt, payload)) return false;
+            const preds = self.order.topology.preds.rowAt(stmt);
+            if (preds.len == 0) return false;
+            for (preds) |pred| try self.region.put(self.allocator, pred, {});
+        }
+        return true;
+    }
+
+    /// Collect, in `before`, what `arm` reads back out of the record built for
+    /// the call of `site`.
+    fn readBack(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, site: Site) Allocator.Error!void {
         // An arm that uses none of what the callee changes can share the
         // rest with it. One that does gets the whole record back, and with it
         // the values the callee never touches: keeping one of those from
         // before the call as well would take a second reference to it.
         const added_before = self.added.items.len;
         self.clearArm();
-        self.slots = build.changed;
-        try self.rereadBuilt(arms, arm, build);
+        self.slots = site.build.changed;
+        try self.rereadBuilt(arms, arm, site);
         if (!self.changesArm()) return;
         self.added.shrinkRetainingCapacity(added_before);
         self.clearArm();
         self.slots = std.math.maxInt(u64);
-        try self.rereadBuilt(arms, arm, build);
+        try self.rereadBuilt(arms, arm, site);
     }
 
-    fn rereadBuilt(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, build: Build) Allocator.Error!void {
+    fn rereadBuilt(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, site: Site) Allocator.Error!void {
+        const build = site.build;
         const stmt = self.store.getCFStmt(build.build);
         if (stmt == .assign_struct) return self.rereadFields(arms, arm, build.value, stmt.assign_struct.fields, 0);
+        if (stmt == .assign_call) {
+            if (self.uses_tag == null) {
+                self.uses_tag = for (site.given) |given| {
+                    try self.collectPlace(self.definitions.rootOf(self.store, given.value), given.value);
+                    if (try self.usesTag(arms)) break true;
+                } else false;
+            }
+            if (!self.uses_tag.?) return;
+            for (site.given) |given| {
+                const root = self.definitions.rootOf(self.store, given.value);
+                if (try self.isNeededAround(arms, arm, root, given.value)) try self.refill(arm, .local(given.value));
+            }
+            return;
+        }
         const read = self.payloadRead(build.value, stmt.assign_tag) orelse return;
         try self.rereadPart(arms, arm, stmt.assign_tag.payload.?, read, null);
     }
@@ -541,10 +642,8 @@ const Pass = struct {
             LIR.RefOp.tagPayload(value, 0, variant, discriminant);
     }
 
-    /// Collect, in `place`, what `root` was read out of. Whether `arm` uses its
-    /// value through one of those, and some other arm does not: the caller keeps
-    /// what every arm uses whatever the call does.
-    fn isNeededAround(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, root: LocalId, operand: LocalId) Allocator.Error!bool {
+    /// Collect, in `place`, what `root` was read out of.
+    fn collectPlace(self: *Pass, root: LocalId, operand: LocalId) Allocator.Error!void {
         self.place.chain.clearRetainingCapacity();
         var part = root;
         while (self.linkOf(part)) |link| {
@@ -552,11 +651,39 @@ const Pass = struct {
             try self.place.chain.append(self.allocator, link);
             part = link.container;
         }
-        if (!try self.usesContainer(arm)) return false;
+    }
+
+    /// Collect, in `place`, what `root` was read out of. Whether `arm` uses its
+    /// value through one of those, and some other arm does not: the caller keeps
+    /// what every arm uses whatever the call does.
+    fn isNeededAround(self: *Pass, arms: []const CFStmtId, arm: CFStmtId, root: LocalId, operand: LocalId) Allocator.Error!bool {
+        try self.collectPlace(root, operand);
+        if (!try self.usesContainer(arm, 0)) return false;
         for (arms) |other| {
-            if (!try self.usesContainer(other)) return true;
+            if (!try self.usesContainer(other, 0)) return true;
         }
         return false;
+    }
+
+    /// Whether the current value was read out of a tag that holds something else
+    /// counted beside it, and one of `arms` uses the value through that tag. Uses
+    /// of the tag's payload alone need nothing here: a call hands a part of one
+    /// back to it.
+    fn usesTag(self: *Pass, arms: []const CFStmtId) Allocator.Error!bool {
+        const chain = self.place.chain.items;
+        const first = for (chain, 0..) |link, position| {
+            if (self.isSharedPayload(link.part)) break position;
+        } else return false;
+        for (arms) |arm| {
+            if (try self.usesContainer(arm, first)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `read` reads the payload of a tag that holds more than one
+    /// counted value.
+    fn isSharedPayload(self: *const Pass, read: LIR.RefOp) bool {
+        return read.kind == .tag_payload_struct and self.layouts.ownershipSlotCount(self.partLayout(read).?) > 1;
     }
 
     /// What `part` was read out of, where that can be built again.
@@ -579,8 +706,14 @@ const Pass = struct {
         const layout = self.layouts.getLayout(self.store.getLocal(read.source).layout_idx);
         return switch (read.kind) {
             .field => if (layout.tag == .struct_) self.layouts.getStructFieldLayoutByOriginalIndex(layout.getStruct().idx, read.index) else null,
-            .tag_payload_struct => if (layout.tag == .tag_union) self.layouts.getTagUnionInfo(layout).variants.get(read.variant_index).payload_layout else null,
-            .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => null,
+            .tag_payload, .tag_payload_struct => {
+                if (layout.tag != .tag_union) return null;
+                const held = self.layouts.getTagUnionInfo(layout).variants.get(read.variant_index).payload_layout;
+                // One of several payloads cannot be put back by itself.
+                if (read.kind == .tag_payload and self.layouts.getLayout(held).tag == .struct_) return null;
+                return held;
+            },
+            .local, .discriminant, .list_reinterpret, .nominal => null,
         };
     }
 
@@ -601,9 +734,10 @@ const Pass = struct {
         return true;
     }
 
-    /// Whether `arm` uses the current value through what it was read out of.
-    fn usesContainer(self: *Pass, arm: CFStmtId) Allocator.Error!bool {
-        for (self.place.chain.items, 0..) |link, position| {
+    /// Whether `arm` uses the current value through what it was read out of, from
+    /// the container at `first` on.
+    fn usesContainer(self: *Pass, arm: CFStmtId, first: usize) Allocator.Error!bool {
+        for (self.place.chain.items[first..], first..) |link, position| {
             if (try self.place.usedFrom(self.store, &self.order, @backingInt(arm), link.container, position)) return true;
             for (self.aliasesOf(link.container)) |entry| {
                 if (try self.namesRoot(link.container, entry.alias) and
@@ -765,10 +899,12 @@ const Pass = struct {
                     const op = read.op;
                     const held = try self.addLocal(self.store.getLocal(edit.local));
                     try out.append(self.allocator, .{ .assign_ref = .{ .target = held, .op = op, .next = undefined } });
-                    const built = try self.rebuild(out, held, edit.refills.items, 0);
+                    const read_index = out.items.len - 1;
+                    const built = try self.rebuild(out, held, edit.refills.items, 0, false);
+                    self.dropUnread(out, read_index);
                     self.store.getCFStmtPtr(stmt).assign_ref.op = .local(built);
                 } else {
-                    const built = try self.rebuild(out, edit.local, edit.refills.items, 0);
+                    const built = try self.rebuild(out, edit.local, edit.refills.items, 0, false);
                     try BodyClone.renameReads(self.allocator, self.store, stmt, RenamedRead{ .from = edit.local, .to = built }, RenamedRead.name);
                 }
             }
@@ -778,12 +914,14 @@ const Pass = struct {
 
     /// Build what `container` held again, in a new local, from `refills` and
     /// from what it still holds. Their paths lead from it after `depth` steps.
-    fn rebuild(self: *Pass, out: *std.ArrayList(LIR.CFStmt), container: LocalId, refills: []const Refill, depth: usize) Allocator.Error!LocalId {
+    /// What lies `in_tag` is gone from there after the call, so the rest of it is
+    /// read in front.
+    fn rebuild(self: *Pass, out: *std.ArrayList(LIR.CFStmt), container: LocalId, refills: []const Refill, depth: usize, in_tag: bool) Allocator.Error!LocalId {
         const held = self.store.getLocal(container);
         const layout = self.layouts.getLayout(held.layout_idx);
         if (layout.tag == .tag_union) {
             const part = refills[0].path[depth];
-            const payload = try self.rebuildPart(out, part.withSource(container), refills, depth);
+            const payload = try self.rebuildPart(out, part.withSource(container), refills, depth, in_tag);
             const target = try self.addLocal(held);
             try out.append(self.allocator, .{ .assign_tag = .{
                 .target = target,
@@ -801,7 +939,7 @@ const Pass = struct {
         }
         const fields = try self.allocator.alloc(LocalId, count);
         defer self.allocator.free(fields);
-        for (fields, 0..) |*field, index| field.* = try self.rebuildPart(out, .field(container, @intCast(index)), refills, depth);
+        for (fields, 0..) |*field, index| field.* = try self.rebuildPart(out, .field(container, @intCast(index)), refills, depth, in_tag);
         const target = try self.addLocal(held);
         try out.append(self.allocator, .{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = undefined } });
         return target;
@@ -809,7 +947,7 @@ const Pass = struct {
 
     /// A new local holding what `read` reads out of its container, with those
     /// of `refills` that lie in it put back.
-    fn rebuildPart(self: *Pass, out: *std.ArrayList(LIR.CFStmt), read: LIR.RefOp, refills: []const Refill, depth: usize) Allocator.Error!LocalId {
+    fn rebuildPart(self: *Pass, out: *std.ArrayList(LIR.CFStmt), read: LIR.RefOp, refills: []const Refill, depth: usize, in_tag: bool) Allocator.Error!LocalId {
         var within = std.ArrayList(Refill).empty;
         defer within.deinit(self.allocator);
         var op = read;
@@ -822,9 +960,53 @@ const Pass = struct {
             }
             try within.append(self.allocator, part);
         }
+        const into_tag = in_tag or self.isSharedPayload(read);
+        // What the part was read out of still has a name from before the call.
+        if (within.items.len != 0 and into_tag) return self.rebuild(out, within.items[0].path[depth + 1].source, within.items, depth + 1, true);
+        if (in_tag and op == read) return self.readInFront(read);
         const target = try self.addLocal(.{ .layout_idx = self.partLayout(read).? });
         try out.append(self.allocator, .{ .assign_ref = .{ .target = target, .op = op, .next = undefined } });
-        return if (within.items.len == 0) target else self.rebuild(out, target, within.items, depth + 1);
+        if (within.items.len == 0) return target;
+        const read_index = out.items.len - 1;
+        const built = try self.rebuild(out, target, within.items, depth + 1, false);
+        self.dropUnread(out, read_index);
+        return built;
+    }
+
+    /// Drop the read at `index` of `stmts` unless one after it uses what it
+    /// reads: a container built entirely of parts put back is not looked at.
+    fn dropUnread(self: *Pass, stmts: *std.ArrayList(LIR.CFStmt), index: usize) void {
+        const Uses = struct {
+            local: LocalId,
+            found: bool = false,
+
+            fn note(uses: *@This(), local: LocalId) void {
+                if (local == uses.local) uses.found = true;
+            }
+        };
+        var uses = Uses{ .local = stmts.items[index].assign_ref.target };
+        for (stmts.items[index + 1 ..]) |stmt| BodyClone.forEachStmtRead(self.store, stmt, &uses, Uses.note);
+        if (!uses.found) _ = stmts.orderedRemove(index);
+    }
+
+    /// A local that is given what `read` reads in front of the current call.
+    fn readInFront(self: *Pass, read: LIR.RefOp) Allocator.Error!LocalId {
+        for (self.front.items) |front| {
+            if (front.read == read) return front.target;
+        }
+        const layout = self.partLayout(read).?;
+        const is_there: ?LocalId = for (self.order.topology.reads_of.row(read.source)) |use| {
+            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(use));
+            if (stmt.* != .assign_ref or stmt.assign_ref.op != read) continue;
+            const target = stmt.assign_ref.target;
+            const value = self.store.getLocal(target);
+            if (value.layout_idx != layout or value.dyn != null or value.product != .none) continue;
+            if (self.order.topology.defs_of.row(target).len != 1) continue;
+            if (try self.onlyFollows(@backingInt(self.current_build), @fromBackingInt(use), read.source)) break target;
+        } else null;
+        const target = is_there orelse try self.addLocal(.{ .layout_idx = layout });
+        try self.front.append(self.allocator, .{ .target = target, .read = read, .is_there = is_there != null });
+        return target;
     }
 
     /// Add `stmts` in a row in front of `next`. The first of them, or `next`.

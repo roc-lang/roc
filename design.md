@@ -34655,8 +34655,8 @@ view's residual shell, numbered in the view's own layout, where a tag-union
 view's one slot is slot 0. A view whose shell names every refcounted slot of
 its layout carries nothing but that representation, so it is readable after
 the container has given every slot away: a struct view for its scalar fields
-and the views nested in it, a tag-union view only for its discriminant, which
-sits in the copied inline bytes. So `when model.page is` still reads the
+and the views nested in it, a tag-union view for its discriminant and for a
+payload holding no refcounted data, which sit in the copied inline bytes. So `when model.page is` still reads the
 page's tag after `model.page` itself left the dying `model` by a take into
 the next model. This is what lets
 `{ cursor, builder: { nodes, children }, node }` returned from one call
@@ -34774,12 +34774,13 @@ a container (or out of a view the container holds) is solved as a take of its
 one slot at its definition when both of the following hold:
 
 - every occurrence of the view and of its borrowed pure aliases is a
-  discriminant read or exactly one borrowed `tag_payload_struct` view that
-  owns every refcounted byte of the union. A second payload view, a second
+  discriminant read, a payload read holding no refcounted data, or exactly one
+  borrowed `tag_payload_struct` view that owns every refcounted byte of the
+  union. A second payload view, a second
   variant, a whole use, or any other occurrence leaves the view to the
-  consuming-operand rule above. A discriminant read of a view reads the tag
-  word in the representation the view's definition copied, so it observes
-  none of the container's slots
+  consuming-operand rule above. A discriminant read of a view, and a payload
+  read holding no refcounted data, reads the representation the view's
+  definition copied, so it observes none of the container's slots
 - at least one refcounted field read through that payload view binds an owned
   target, so holding the union can spare a retain
 
@@ -34929,15 +34930,16 @@ it is a claim of the parent's slots offset by its first slot, and a read
 through it of a slot already claimed is a read after a take unless the view's
 residual shell names that slot. A tag union read the same way is a view of
 its parent's one slot: a payload read through it after that slot was claimed
-is a read after a take, and a residual shell naming its slot leaves it
-readable only for its discriminant. A read that yields no refcounted data
+is a read after a take, and a residual shell naming its slot leaves only its
+inline bytes readable: its discriminant and the payloads that hold no
+refcounted data. A read that yields no refcounted data
 reads only its source's inline bytes, so it requires the source's bound
 representation, not a live unit: a scalar field of a struct, or a scalar
 payload of an ordinary inline tag union, stays readable after every
 refcounted slot has left (derived equality of `[Leaf, Node(Tree, U64)]` takes
 and releases the child's recursion box, then reads the `U64`). Such a tag
 payload read still proves its variant against the value's known variant, and
-no payload, scalar or not, is read through a residual-shell tag union view.
+stays valid through a residual-shell tag union view.
 Path states keep the first word inline and share sparse
 persistent words for higher indices; forks and outcome-restitution receipts retain
 exact prior sets. Join comparison and memo hashing use field-set contents rather

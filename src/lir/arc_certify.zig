@@ -1117,10 +1117,6 @@ const ValueInfo = struct {
     /// the value gives the container it was read from, through any chain of
     /// supply reads, one more unit of the slots it reaches.
     payload_supply: bool = false,
-    /// A tag union view whose residual shell names its one slot. It copies
-    /// only its container's inline representation, and of that only the
-    /// discriminant is readable: no payload is read through it.
-    discriminant_only: bool = false,
     /// Complete outcome rows and exact argument-transfer receipts for a
     /// direct call result. Empty for every other value.
     call_outcomes: arc_sig.OutcomeSpan = .empty,
@@ -7510,8 +7506,7 @@ const Certifier = struct {
             // rather than a live unit: a struct's scalar sibling of a field
             // given away, or a scalar payload of an inline tag union whose
             // refcounted payload slots have left. A tag union payload read
-            // still proves the variant it reads, and a discriminant-only
-            // shell admits no payload read at all.
+            // still proves the variant it reads.
             if (self.isInlineProductRepresentation(source)) {
                 _ = try self.requireAggregateRepresentation(state, source);
                 return;
@@ -7519,11 +7514,6 @@ const Certifier = struct {
             if (tag_discriminant) |discriminant| {
                 if (self.layouts.getLayout(self.store.getLocal(source).layout_idx).tag == .tag_union) {
                     const representation = try self.requireAggregateRepresentation(state, source);
-                    if (self.values.items[representation].discriminant_only) {
-                        self.diag.context_local = source;
-                        self.diag.context_proc = self.current_proc;
-                        return self.fail("payload read through tag union shell {d}, which holds only its discriminant", .{@backingInt(source)});
-                    }
                     try self.recordPayloadVariant(state, representation, discriminant);
                     return;
                 }
@@ -7532,7 +7522,7 @@ const Certifier = struct {
         // A view whose residual shell names every refcounted slot of its
         // layout holds no unit: it copies only its container's inline
         // representation, which stays readable after every stored unit has
-        // left. A tag union shell is readable only for its discriminant:
+        // left. No refcounted payload is read through a tag union shell:
         // `requireFieldUntaken` reads through it as a view of the slot it
         // copied (design.md "Field Takes From Dying Aggregates").
         if (shell.len != 0 and try self.shellCoversLayout(self.store.getLocal(target).layout_idx, shell)) {
@@ -7546,7 +7536,6 @@ const Certifier = struct {
             info.payload_source = representation;
             info.payload_projection = projection;
             info.payload_taken = false;
-            info.discriminant_only = self.layouts.getLayout(self.store.getLocal(target).layout_idx).tag == .tag_union;
             return;
         }
         if (take_kind == .none and tag_discriminant == null and projection.kind == .field and
@@ -12859,12 +12848,11 @@ test "certify flags a payload read through a tag union shell" {
     try testing.expect(std.mem.find(u8, f.diag.message(), "after the field's stored unit was taken") != null);
 }
 
-test "certify flags a scalar payload read through a tag union shell" {
+test "certify accepts a scalar payload read through a tag union shell" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
     try buildUnionReadAfterTake(&f, &.{0}, .scalar);
-    try testing.expectError(error.Certification, f.certify());
-    try testing.expect(std.mem.find(u8, f.diag.message(), "holds only its discriminant") != null);
+    try f.certify();
 }
 
 /// What `buildInlineUnionReadAfterTake` reads from the union once its

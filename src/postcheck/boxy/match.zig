@@ -631,13 +631,26 @@ pub const Ctx = struct {
 
     pub fn readTagPayload(self: Ctx, dest: LIR.LocalId, payload_ty: types.TypeId, source: LIR.LocalId, variant: layout.VariantIndex, index: u32, single: bool, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         const union_ty = try self.b.structuralType(self.occType(source));
-        const start = try self.b.beginBackward();
-        if (try self.b.closed(union_ty)) {
-            const payloads = self.store().span((try self.unionTags(union_ty))[variant].payloads);
-            try self.b.readTagPayloadInto(dest, source, union_ty, variant, payloads, index);
-        } else {
+        if (!try self.b.closed(union_ty)) {
+            const start = try self.b.beginBackward();
             try self.b.readDynamicTagPayloadInto(dest, source, try self.b.descOf(union_ty), variant, index, single, payload_ty);
+            return try self.b.endBackward(start, next);
         }
+        const payloads = self.store().span((try self.unionTags(union_ty))[variant].payloads);
+        var held: ?LIR.LocalId = null;
+        const following = self.b.store.getCFStmt(next);
+        const whole = LIR.RefOp.tagPayloadStruct(source, variant, variant);
+        if (payloads.len > 1 and following == .assign_ref and following.assign_ref.op == whole) {
+            // `next` starts by reading all the variant's payloads for another
+            // one: this one is read out of them too.
+            held = following.assign_ref.target;
+            const start = try self.b.beginBackward();
+            try self.b.readTagPayloadInto(dest, source, union_ty, variant, payloads, index, &held);
+            const read = try self.b.endBackward(start, following.assign_ref.next);
+            return try self.b.store.addCFStmt(.{ .assign_ref = .{ .target = held.?, .op = whole, .next = read } }, self.b.origin(.source));
+        }
+        const start = try self.b.beginBackward();
+        try self.b.readTagPayloadInto(dest, source, union_ty, variant, payloads, index, &held);
         return try self.b.endBackward(start, next);
     }
 

@@ -106,6 +106,8 @@ const Pass = struct {
     /// argument.
     stored_parts: std.ArrayList(CFStmtId) = .empty,
     consumers: std.ArrayList(CFStmtId) = .empty,
+    /// The reads of a whole tag payload that holds more than one counted value.
+    payload_reads: std.ArrayList(CFStmtId) = .empty,
     own_reads: OwnReads,
     /// The joins of the current procedure.
     joins: std.ArrayList(CFStmtId) = .empty,
@@ -132,6 +134,7 @@ const Pass = struct {
         self.snapshot_reads.deinit();
         self.stored_parts.deinit(self.allocator);
         self.consumers.deinit(self.allocator);
+        self.payload_reads.deinit(self.allocator);
         self.own_reads.deinit();
         self.joins.deinit(self.allocator);
         self.param_writes.deinit();
@@ -150,6 +153,7 @@ const Pass = struct {
         self.joins.clearRetainingCapacity();
         self.stored_parts.clearRetainingCapacity();
         self.consumers.clearRetainingCapacity();
+        self.payload_reads.clearRetainingCapacity();
         var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
         defer walk.deinit();
         const join_points = store.getJoinPointSpan(store.getProcSpecImmediate(proc_id).join_points);
@@ -190,7 +194,7 @@ const Pass = struct {
             kept_parts += 1;
         }
         self.stored_parts.shrinkRetainingCapacity(kept_parts);
-        try self.own_reads.run(proc_id, self.stored_parts.items, self.consumers.items, self.stmts.items);
+        try self.own_reads.run(proc_id, self.stored_parts.items, self.consumers.items, self.payload_reads.items, self.stmts.items);
         if (self.own_reads.dead.items.len == 0) return;
         self.sources.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
@@ -621,7 +625,8 @@ const Pass = struct {
             .assign_ref => |assign| if (assign.extra == .none) switch (assign.op.kind) {
                 .local => if (self.oneValue(assign.target, assign.op.source)) try self.aliases.append(self.allocator, stmt_id),
                 .field => if (self.isCounted(assign.target)) try self.stored_parts.append(self.allocator, stmt_id),
-                .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
+                .tag_payload_struct => if (self.layouts.ownershipSlotCount(store.getLocal(assign.target).layout_idx) > 1) try self.payload_reads.append(self.allocator, stmt_id),
+                .discriminant, .tag_payload, .list_reinterpret, .nominal => {},
             },
             .assign_struct => |build| if (self.isCounted(build.target)) try self.stored_parts.append(self.allocator, stmt_id),
             .assign_call => try self.consumers.append(self.allocator, stmt_id),

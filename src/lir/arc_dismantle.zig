@@ -3586,10 +3586,13 @@ fn classifyStatement(
                 .tag_payload, .tag_payload_struct => {
                     // A payload holding no refcounted data is read from the
                     // union's inline bytes, which outlive every take, so it
-                    // observes none of a union root's slots: the `Err`
+                    // observes none of the slots of a union root, or of a
+                    // view, which has its own copy of them: the `Err`
                     // payload `?` reads on its error edge leaves the `Ok`
                     // record's fields free to leave the dying result.
-                    if (!analysis.rc_local[@backingInt(stmt.target)] and analysis.unionRootOf(stmt.op.source) != null) {
+                    if (!analysis.rc_local[@backingInt(stmt.target)] and
+                        (analysis.unionRootOf(stmt.op.source) != null or analysis.unionViewOf(stmt.op.source) != null))
+                    {
                         try analysis.noteDef(stmt.target, current);
                         return;
                     }

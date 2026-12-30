@@ -3568,8 +3568,9 @@ pub const Builder = struct {
             defer self.allocator.free(destination_payloads);
             const values = try self.allocator.alloc(LocalId, payload_types.len);
             defer self.allocator.free(values);
+            var held: ?LocalId = null;
             for (values, payload_types, destination_payloads, 0..) |*slot, payload_ty, destination_ty, index| {
-                const payload = try self.readTagPayload(value, from, variant, payload_types, index);
+                const payload = try self.readTagPayload(value, from, variant, payload_types, index, &held);
                 slot.* = try self.adaptValue(payload, payload_ty, destination_ty);
             }
             const built = try self.buildTag(to_raw, tag.name, values);
@@ -5622,7 +5623,8 @@ pub const Builder = struct {
             self.hole = hole;
             const payloads = store.span(tag.payloads);
             if (payloads.len != 1) invariant("a literal conversion's error tag does not carry one message");
-            const message = try self.readTagPayload(err.value, err_ty, index, payloads, 0);
+            var held: ?LocalId = null;
+            const message = try self.readTagPayload(err.value, err_ty, index, payloads, 0, &held);
             try self.emitTerminal(.{ .crash = .{
                 .msg = .{ .local = message },
                 .extra = try self.store.addStmtRow(LIR.CrashExtra, .{ .literal_rejection = site }),
@@ -13042,8 +13044,9 @@ pub const Builder = struct {
                                 self.hole = then;
                             }
                             const payloads = self.program.store.span(tags[variant].payloads);
+                            var held: ?LocalId = null;
                             for (tag.args, 0..) |arg_pattern, arg_index| {
-                                const payload_local = try self.readTagPayload(item.value, structural, variant, payloads, arg_index);
+                                const payload_local = try self.readTagPayload(item.value, structural, variant, payloads, arg_index, &held);
                                 try pending.append(self.allocator, .{ .pattern = arg_pattern, .value = payload_local, .ty = payloads[arg_index] });
                             }
                         },
@@ -14296,7 +14299,8 @@ pub const Builder = struct {
         }
         const variant = try self.closedVariant(ty, name);
         const payload_ty = variant.payloads[index];
-        return .{ .value = try self.readTagPayload(value, ty, variant.index, variant.payloads, index), .ty = payload_ty };
+        var held: ?LocalId = null;
+        return .{ .value = try self.readTagPayload(value, ty, variant.index, variant.payloads, index, &held), .ty = payload_ty };
     }
 
     /// The committed layout a closed tag union stores variant `variant`'s
@@ -14344,16 +14348,20 @@ pub const Builder = struct {
 
     /// Payload `index` of variant `variant` (with payload types `payloads`)
     /// of the closed tag union `value` of type `union_ty`.
-    pub fn readTagPayload(self: *Builder, value: LocalId, union_ty: TypeId, variant: usize, payloads: []const TypeId, index: usize) Allocator.Error!LocalId {
+    pub fn readTagPayload(self: *Builder, value: LocalId, union_ty: TypeId, variant: usize, payloads: []const TypeId, index: usize, held: *?LocalId) Allocator.Error!LocalId {
         const local = try self.localOf(payloads[index], .frame);
-        try self.readTagPayloadInto(local, value, union_ty, variant, payloads, index);
+        try self.readTagPayloadInto(local, value, union_ty, variant, payloads, index, held);
         return local;
     }
 
     /// `readTagPayload` into `target`. A union whose committed layout has no
     /// storage holds only zero-sized payloads, so its payload is the
     /// zero-sized value of the payload's type and reads nothing.
-    pub fn readTagPayloadInto(self: *Builder, target: LocalId, value: LocalId, union_ty: TypeId, variant: usize, payloads: []const TypeId, index: usize) Allocator.Error!void {
+    ///
+    /// `held` is the local that holds all the variant's payloads, once one of
+    /// them was read out of it here. Reading the others out of the same one lets
+    /// ARC take the union apart (design.md "Field Takes From Dying Aggregates").
+    pub fn readTagPayloadInto(self: *Builder, target: LocalId, value: LocalId, union_ty: TypeId, variant: usize, payloads: []const TypeId, index: usize, held: *?LocalId) Allocator.Error!void {
         const committed = self.program.result.layouts.getLayout(try self.program.layouts.layoutOf(union_ty));
         if (committed.tag != .tag_union) {
             if (self.store.getLocal(target).layout_idx != .zst) invariant("a storage-free union has a payload with storage");
@@ -14372,8 +14380,12 @@ pub const Builder = struct {
             try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = LIR.LocalSpan.empty(), .next = undefined } });
             return;
         }
-        const payload_struct = try self.closedLocal(payload_layout);
-        try self.emitLinear(.{ .assign_ref = .{ .target = payload_struct, .op = whole, .next = undefined } });
+        const payload_struct = held.* orelse whole: {
+            const all = try self.closedLocal(payload_layout);
+            try self.emitLinear(.{ .assign_ref = .{ .target = all, .op = whole, .next = undefined } });
+            held.* = all;
+            break :whole all;
+        };
         const field_layout = self.structFieldLayout(payload_layout, @intCast(index));
         try self.readSlotInto(target, LIR.RefOp.field(payload_struct, @intCast(index)), payloads[index], field_layout);
     }

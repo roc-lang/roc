@@ -107,10 +107,11 @@ pub const OwnReads = struct {
     /// Rewrite the uses in the procedure `proc_id`. `parts` are its reads of
     /// refcounted fields and its statements that build records, each the only
     /// definition of its target, `consumers` its direct calls and the operations
-    /// that take an argument, and `stmts` all its statements. The definitions
+    /// that take an argument, `payload_reads` its reads of a tag payload that
+    /// holds more than one counted value, and `stmts` all its statements. The definitions
     /// left without a use are in `dead` then, for the caller to drop, and the
     /// statements that take the place of rewritten ones in `moved`.
-    pub fn run(self: *OwnReads, proc_id: LIR.LirProcSpecId, parts: []const CFStmtId, consumers: []const CFStmtId, stmts: []const CFStmtId) Allocator.Error!void {
+    pub fn run(self: *OwnReads, proc_id: LIR.LirProcSpecId, parts: []const CFStmtId, consumers: []const CFStmtId, payload_reads: []const CFStmtId, stmts: []const CFStmtId) Allocator.Error!void {
         self.dead.clearRetainingCapacity();
         self.is_dead.clearRetainingCapacity();
         self.moved.clearRetainingCapacity();
@@ -144,7 +145,7 @@ pub const OwnReads = struct {
                 if (try self.isShared(&order.?, call, arg) or try self.isReadTooEarly(&order.?, proc_id, call, arg)) try self.choose(arg);
             }
         }
-        try self.countUses(consumers, stmts);
+        try self.countUses(consumers, payload_reads, stmts);
         if (self.use_counts.count() != 0) for (consumers) |consumer| {
             const args = self.takenArgs(consumer);
             for (0..args.len) |position| {
@@ -154,6 +155,14 @@ pub const OwnReads = struct {
                 if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
                 if (try self.isLastUse(&order.?, consumer, arg)) try self.choose(arg);
             }
+        };
+        if (self.use_counts.count() != 0) for (payload_reads) |payload_read| {
+            const read = self.store.getCFStmtImmediate(payload_read).assign_ref;
+            const tag = read.op.source;
+            if (self.is_chosen.contains(tag) or (self.use_counts.get(tag) orelse 0) < 2) continue;
+            if (order == null) order = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
+            if (!self.isTakenApart(&order.?, read.target)) continue;
+            if (try self.isLastUse(&order.?, payload_read, tag)) try self.choose(tag);
         };
         if (self.chosen.items.len == 0) return;
         try self.collectDead(&order.?);
@@ -304,8 +313,22 @@ pub const OwnReads = struct {
         return self.store.getLocalSpan(if (stmt.* == .assign_call) stmt.assign_call.args else stmt.assign_low_level.args);
     }
 
-    /// Count the uses of each field one of `consumers` is given.
-    fn countUses(self: *OwnReads, consumers: []const CFStmtId, stmts: []const CFStmtId) Allocator.Error!void {
+    /// Whether something other than a read is given a counted field of
+    /// `payload`.
+    fn isTakenApart(self: *const OwnReads, order: *const UseOrder, payload: LocalId) bool {
+        for (order.topology.reads_of.row(payload)) |use| {
+            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(use));
+            if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .field or !self.isCounted(stmt.assign_ref.target)) continue;
+            for (order.topology.reads_of.row(stmt.assign_ref.target)) |field_use| {
+                if (self.store.getCFStmtImmediate(@fromBackingInt(field_use)).* != .assign_ref) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Count the uses of each field one of `consumers` is given, and of each one
+    /// that `payload_reads` read out of.
+    fn countUses(self: *OwnReads, consumers: []const CFStmtId, payload_reads: []const CFStmtId, stmts: []const CFStmtId) Allocator.Error!void {
         self.use_counts.clearRetainingCapacity();
         for (consumers) |consumer| {
             const args = self.takenArgs(consumer);
@@ -314,6 +337,11 @@ pub const OwnReads = struct {
                 const definition = self.definitions.getPtr(arg) orelse continue;
                 if (definition.was == .assign_ref) try self.use_counts.put(arg, 0);
             }
+        }
+        for (payload_reads) |payload_read| {
+            const tag = self.store.getCFStmtImmediate(payload_read).assign_ref.op.source;
+            const definition = self.definitions.getPtr(tag) orelse continue;
+            if (definition.was == .assign_ref) try self.use_counts.put(tag, 0);
         }
         if (self.use_counts.count() == 0) return;
         for (stmts) |stmt| BodyClone.forEachStmtRead(self.store, self.store.getCFStmtImmediate(stmt).*, self, countUse);
