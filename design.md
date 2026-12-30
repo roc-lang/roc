@@ -15226,6 +15226,15 @@ type finalization:
   state one requirement, as literals that share a type variable do when each
   is created with its constraint.
 
+Finding the literals to decide costs work proportional to the literals
+decided, not to the literals waiting. A type's rank only falls, so waiting
+literals are filed by rank (`pending_literals_by_rank`): a boundary reads those
+filed at its own rank or deeper, and files each that keeps waiting under the
+lower rank its type has now. They are also chained by type
+(`pending_literals_by_type`): the unifier reports the root of every marked
+variable it relates (`Scratch.related_literal_roots`), so a determined type
+leads to its own literals.
+
 This is a mechanism, not a typing rule. A conversion requirement on an
 undetermined type establishes nothing until that type is determined: it
 relates the literal's type to no other type, and a builtin target discharges
