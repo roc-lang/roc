@@ -8244,7 +8244,7 @@ pub const InstGraph = struct {
             .closed => switch (right_side) {
                 .closed => null,
                 .open => {
-                    try self.solveTail(right.ext, add_to_right, try self.tailBesideClosed(right, left.ext));
+                    try self.closeTail(right, add_to_right, left.ext);
                     return left.ext;
                 },
                 .repeats => left.ext,
@@ -8252,7 +8252,7 @@ pub const InstGraph = struct {
             .repeats => |repeats| repeats.closed_tail,
             .open => switch (right_side) {
                 .closed => {
-                    try self.solveTail(left.ext, add_to_left, try self.tailBesideClosed(left, right.ext));
+                    try self.closeTail(left, add_to_left, right.ext);
                     return right.ext;
                 },
                 .repeats => |repeats| repeats.closed_tail,
@@ -8361,13 +8361,21 @@ pub const InstGraph = struct {
         }
     };
 
-    /// What is left of the open tail of `row` once a closed row settled which
-    /// tags `row` has.
-    fn tailBesideClosed(self: *InstGraph, row: FlatTagRow, closed_tail: NodeId) Allocator.Error!NodeId {
+    /// Solve the open tail of `row` from a closed row, which ends in
+    /// `closed_tail` and names `additions` beyond the tags of `row`.
+    fn closeTail(self: *InstGraph, row: FlatTagRow, additions: []const InstTag, closed_tail: NodeId) Allocator.Error!void {
         // A quantified tag tail is an empty tag union, never a variable that
         // stands for a row of its own, so it repeats nothing.
-        if (row.tags.len == 0 or (try self.content(row.ext)).unresolved.tag_tail) return closed_tail;
-        return try self.newRepeatingTail(.{ .tags = row.tags, .closed_tail = closed_tail });
+        if (row.tags.len == 0 or (try self.content(row.ext)).unresolved.tag_tail) {
+            return try self.solveTail(row.ext, additions, closed_tail);
+        }
+        const repeats: TagRepeats = .{ .tags = row.tags, .closed_tail = closed_tail };
+        if (additions.len != 0) return try self.solveTail(row.ext, additions, try self.newRepeatingTail(repeats));
+        // The tail holds nothing new, so its own variable records the tags it
+        // can repeat.
+        const recorded = try self.arena().create(TagRepeats);
+        recorded.* = repeats;
+        try self.setContent(self.find(row.ext), .{ .unresolved = .repeatingTail(recorded) });
     }
 
     /// The tags `row` names that its tail can repeat: all of them for an open
