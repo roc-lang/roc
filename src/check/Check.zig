@@ -1653,10 +1653,12 @@ derived_comparison_exprs: std.ArrayListUnmanaged(DerivedComparisonExpr) = .empty
 /// components are derived exactly once, however many queue entries carry it.
 component_derived_relations: std.ArrayListUnmanaged(Var) = .empty,
 component_derived_relation_set: std.AutoHashMapUnmanaged(Var, DerivedRelation) = .empty,
-/// Whether a derived `is_eq` or `to_hash` of a nominal declaration dispatches
-/// components of its backing at each application's own arguments
-/// (`derivedBackingDispatches`). A declaration's answer never changes.
-derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.NominalDecl.Idx, derivation: EqHashDerivation }, bool) = .empty,
+/// What a derived `is_eq` or `to_hash` of each nominal declaration compares or
+/// hashes (`derivedBacking`). A declaration's answer never changes.
+derived_backings: std.AutoHashMapUnmanaged(DerivedBackingKey, DerivedBacking) = .empty,
+/// Storage for `DerivedBacking.component_formals_start`: one entry for each
+/// formal of a declaration.
+derived_component_formals: std.ArrayListUnmanaged(bool) = .empty,
 /// The applications of such declarations whose components one comparison or
 /// hash derived, in derivation order, and the last one of each
 /// `DerivedApplication.Key`.
@@ -2533,7 +2535,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .derived_comparison_exprs = .keyed,
     .component_derived_relations = .keyed,
     .component_derived_relation_set = .keyed,
-    .derived_backing_dispatches = .keyed,
+    .derived_backings = .keyed,
+    .derived_component_formals = .keyed,
     .derived_applications = .keyed,
     .last_derived_application = .keyed,
     .settled_applications = .keyed,
@@ -67367,16 +67370,16 @@ fn pushStructuralDeriveComponents(
             try pending.append(self.gpa, tag_union.ext);
         },
 
-        // Nominal types qualify if their args and their declaration's backing
-        // template qualify (builtin numbers/Str/Bool/List declare both
-        // derivations; Box declares neither). Formals in the template are
-        // optimistically admitted like any rigid; the args are checked
-        // directly.
+        // Nominal types qualify if their declaration's backing template
+        // qualifies, and with it the args that stand for a formal the
+        // template compares or hashes (builtin numbers/Str/Bool/List declare
+        // both derivations; Box declares neither). Formals in the template
+        // are optimistically admitted like any rigid.
         .nominal_type => |nominal| {
             const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse return false;
             if (self.methodUse(method_lookup) != .derived_method) return true;
             if (self.nominalIsBuiltinDecl(nominal, .box)) return false;
-            try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+            try self.pushComponentArguments(pending, nominal, derivation);
             if (self.nominalDeclBackingTemplate(nominal)) |template| {
                 if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal);
                 try pending.append(self.gpa, template);
@@ -67855,10 +67858,12 @@ fn nominalStructuralDeriveBlocker(
     if (self.nominalIsBuiltinDecl(nominal_type, .box)) return receiver;
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    for (self.types.sliceNominalArgs(nominal_type)) |arg_var| {
-        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen, formal_args)) |blocker| return blocker;
-    }
     const template = self.nominalDeclBackingTemplate(nominal_type) orelse return null;
+    var pending: std.ArrayList(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    try self.pushComponentArguments(&pending, nominal_type, derivation);
+    std.mem.reverse(Var, pending.items);
+    if (try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen, formal_args)) |blocker| return blocker;
     if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal_type);
     return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen, formal_args);
 }
@@ -67907,63 +67912,176 @@ fn nominalIsBuiltinScalar(self: *Self, nominal: types_mod.NominalType) bool {
         self.nominalIsBuiltinBoolType(nominal);
 }
 
-/// Whether a derived `is_eq` or `to_hash` of `nominal`'s declaration
-/// dispatches components of its backing at each application's own arguments
-/// (design.md "Derived Comparison Evidence"). It does when the declaration's
-/// backing, or the backing of a derived-marker nominal inside it, holds a
-/// nominal with a method of its own that is no builtin scalar: that method can
-/// have a `where` clause its arguments fail, or the wrong type. Every other
-/// component is a structure, a formal, whose argument is a component of its
-/// own, or a builtin scalar, which always succeeds.
-fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!bool {
-    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return false;
-    if (self.derived_backing_dispatches.get(.{ .decl = decl_idx, .derivation = derivation })) |known| return known;
-    const backing = self.nominalDeclBackingTemplate(nominal) orelse return false;
+const DerivedBackingKey = struct { decl: types_mod.NominalDecl.Idx, derivation: EqHashDerivation };
 
-    var pending: std.ArrayList(Var) = .empty;
+/// What a derived `is_eq` or `to_hash` of a nominal declaration compares or
+/// hashes.
+const DerivedBacking = struct {
+    /// Whether the backing holds a component with a method of its own, which
+    /// each application dispatches at its own arguments. Every other component
+    /// is a structure, a formal, or a builtin scalar, which always succeeds.
+    dispatches: bool,
+    /// Which formals are components themselves, so that their arguments need
+    /// the derived method: a range of `derived_component_formals`, as long as
+    /// the declaration's formals. A formal that only a component's own method
+    /// sees needs what that method requires, and one the backing never holds
+    /// needs nothing.
+    component_formals_start: u32,
+};
+
+/// What a derived `is_eq` or `to_hash` of `nominal`'s declaration compares or
+/// hashes (design.md "Derived Comparison Evidence"), or null when it has no
+/// valid backing.
+///
+/// One walk answers for every declaration it enters. A nominal with a derived
+/// marker inside a backing contributes its own backing's answers: its
+/// dispatches, and its arguments for the formals that are components of it.
+/// Either can be found after the nominal was visited, so each walk keeps the
+/// places that contain it and sends them what it finds.
+fn derivedBacking(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!?DerivedBacking {
+    const root_decl = self.types.lookupNominalDecl(nominal) orelse return null;
+    if (self.derived_backings.get(.{ .decl = root_decl, .derivation = derivation })) |known| return known;
+    const root_backing = self.nominalDeclBackingTemplate(nominal) orelse return null;
+
+    // An application inside the backing of the walk `within`.
+    const Site = struct { within: u32, nominal: types_mod.NominalType, next: collections.OptionalU32 };
+    const Walk = struct { decl: types_mod.NominalDecl.Idx, backing: DerivedBacking, last_site: collections.OptionalU32 };
+    const Item = union(enum) {
+        component: struct { within: u32, var_: Var },
+        /// This walk's backing holds a component with a method of its own.
+        dispatches: u32,
+    };
+    var sites: std.ArrayList(Site) = .empty;
+    defer sites.deinit(self.gpa);
+    var walks: std.ArrayList(Walk) = .empty;
+    defer walks.deinit(self.gpa);
+    var walk_by_decl: collections.DenseMapUnmanaged(types_mod.NominalDecl.Idx, u32) = .empty;
+    defer walk_by_decl.deinit(self.gpa);
+    var visited: std.AutoHashMapUnmanaged(struct { within: u32, var_: Var }, void) = .empty;
+    defer visited.deinit(self.gpa);
+    var pending: std.ArrayList(Item) = .empty;
     defer pending.deinit(self.gpa);
-    var visited = self.reach_marks.acquire();
-    defer self.reach_marks.release(&visited);
 
-    try pending.append(self.gpa, backing);
-    const dispatches = while (pending.pop()) |var_| {
+    try walks.append(self.gpa, .{ .decl = root_decl, .backing = try self.unknownDerivedBacking(root_decl), .last_site = .none });
+    try walk_by_decl.put(self.gpa, root_decl, 0);
+    try pending.append(self.gpa, .{ .component = .{ .within = 0, .var_ = root_backing } });
+    while (pending.pop()) |item| {
+        const within, const var_ = switch (item) {
+            .component => |component| .{ component.within, component.var_ },
+            .dispatches => |index| {
+                const walk = &walks.items[index];
+                if (walk.backing.dispatches) continue;
+                walk.backing.dispatches = true;
+                var site = walk.last_site;
+                while (site.get()) |site_index| {
+                    try pending.append(self.gpa, .{ .dispatches = sites.items[site_index].within });
+                    site = sites.items[site_index].next;
+                }
+                continue;
+            },
+        };
         const resolved = self.types.resolveVar(var_);
-        if (try visited.testAndInsert(resolved.var_)) continue;
+        if ((try visited.getOrPut(self.gpa, .{ .within = within, .var_ = resolved.var_ })).found_existing) continue;
         switch (resolved.desc.content) {
-            .flex, .rigid, .err, .field_presence => {},
-            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .flex, .rigid => {
+                const walk = walks.items[within];
+                const formals = self.types.sliceVars(self.types.getNominalDecl(walk.decl).formals);
+                for (formals, 0..) |formal, index| {
+                    if (!self.types.variableHasRoot(formal, resolved.var_)) continue;
+                    self.derived_component_formals.items[walk.backing.component_formals_start + index] = true;
+                    var site = walk.last_site;
+                    while (site.get()) |site_index| {
+                        const application = sites.items[site_index];
+                        const arg = self.types.sliceNominalArgs(application.nominal)[index];
+                        try pending.append(self.gpa, .{ .component = .{ .within = application.within, .var_ = arg } });
+                        site = application.next;
+                    }
+                }
+            },
+            .err, .field_presence => {},
+            .alias => |alias| try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = self.types.getAliasBackingVar(alias) } }),
             .structure => |flat_type| switch (flat_type) {
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
                 .record => |record| {
                     for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try pending.append(self.gpa, presence.typeVar());
+                        try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = presence.typeVar() } });
                     }
-                    try pending.append(self.gpa, record.ext);
+                    try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = record.ext } });
                 },
                 .tag_union => |tag_union| {
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
-                        try pending.appendSlice(self.gpa, self.types.sliceVars(args));
+                        for (self.types.sliceVars(args)) |arg| {
+                            try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = arg } });
+                        }
                     }
-                    try pending.append(self.gpa, tag_union.ext);
+                    try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = tag_union.ext } });
                 },
-                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| {
+                    try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = elem } });
+                },
                 .nominal_type => |component| {
                     const method_lookup = self.nominalEqHashMethod(component, derivation) orelse continue;
                     if (self.methodUse(method_lookup) != .derived_method) {
-                        if (self.nominalIsBuiltinScalar(component)) continue;
-                        break true;
+                        if (!self.nominalIsBuiltinScalar(component)) try pending.append(self.gpa, .{ .dispatches = within });
+                        continue;
                     }
                     if (self.nominalIsBuiltinDecl(component, .box)) continue;
-                    try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(component));
-                    // A formal of the component's declaration stands for an
-                    // argument walked above.
-                    if (self.nominalDeclBackingTemplate(component)) |template| try pending.append(self.gpa, template);
+                    const template = self.nominalDeclBackingTemplate(component) orelse continue;
+                    const decl = self.types.lookupNominalDecl(component).?;
+                    const inner = self.derived_backings.get(.{ .decl = decl, .derivation = derivation }) orelse inner: {
+                        const entered = try walk_by_decl.getOrPut(self.gpa, decl);
+                        if (!entered.found_existing) {
+                            entered.value_ptr.* = @intCast(walks.items.len);
+                            try walks.append(self.gpa, .{ .decl = decl, .backing = try self.unknownDerivedBacking(decl), .last_site = .none });
+                            try pending.append(self.gpa, .{ .component = .{ .within = entered.value_ptr.*, .var_ = template } });
+                        }
+                        const walk = &walks.items[entered.value_ptr.*];
+                        try sites.append(self.gpa, .{ .within = within, .nominal = component, .next = walk.last_site });
+                        walk.last_site = .some(@intCast(sites.items.len - 1));
+                        break :inner walk.backing;
+                    };
+                    if (inner.dispatches) try pending.append(self.gpa, .{ .dispatches = within });
+                    const args = self.types.sliceNominalArgs(component);
+                    for (args, self.componentFormals(inner, args.len)) |arg, is_component| {
+                        if (is_component) try pending.append(self.gpa, .{ .component = .{ .within = within, .var_ = arg } });
+                    }
                 },
             },
         }
-    } else false;
-    try self.derived_backing_dispatches.put(self.gpa, .{ .decl = decl_idx, .derivation = derivation }, dispatches);
-    return dispatches;
+    }
+    try self.derived_backings.ensureUnusedCapacity(self.gpa, @intCast(walks.items.len));
+    for (walks.items) |walk| {
+        self.derived_backings.putAssumeCapacityNoClobber(.{ .decl = walk.decl, .derivation = derivation }, walk.backing);
+    }
+    return walks.items[0].backing;
+}
+
+/// A backing none of whose components have been found.
+fn unknownDerivedBacking(self: *Self, decl_idx: types_mod.NominalDecl.Idx) Allocator.Error!DerivedBacking {
+    const start: u32 = @intCast(self.derived_component_formals.items.len);
+    try self.derived_component_formals.appendNTimes(self.gpa, false, self.types.getNominalDecl(decl_idx).formals.count);
+    return .{ .dispatches = false, .component_formals_start = start };
+}
+
+fn componentFormals(self: *const Self, backing: DerivedBacking, formals_len: usize) []const bool {
+    return self.derived_component_formals.items[backing.component_formals_start..][0..formals_len];
+}
+
+/// Push each argument of `nominal` that its derived method compares or hashes
+/// as a component of its own (`DerivedBacking.component_formals_start`).
+fn pushComponentArguments(self: *Self, pending: *std.ArrayList(Var), nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!void {
+    const backing = try self.derivedBacking(nominal, derivation) orelse return;
+    const args = self.types.sliceNominalArgs(nominal);
+    for (args, self.componentFormals(backing, args.len)) |arg, is_component| {
+        if (is_component) try pending.append(self.gpa, arg);
+    }
+}
+
+/// Whether a derived `is_eq` or `to_hash` of `nominal` dispatches components
+/// of its backing at the application's own arguments.
+fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!bool {
+    const backing = try self.derivedBacking(nominal, derivation) orelse return false;
+    return backing.dispatches;
 }
 
 /// The words naming `nominal`'s application in `settled_applications`, or null
@@ -68211,12 +68329,6 @@ fn deriveComponentsWithin(
             if (try self.openNominalBackingForApp(nominal, env, self.getRegionAt(parent_constraint.fn_var))) |backing| {
                 try pending.append(self.gpa, backing);
             }
-            const nominal_args = types_mod.Store.getNominalArgsRange(nominal);
-            var offset = nominal_args.count;
-            while (offset > 0) {
-                offset -= 1;
-                try pending.append(self.gpa, self.types.getVarAt(nominal_args, @intCast(offset)));
-            }
         },
     }
     while (pending.pop()) |var_| {
@@ -68300,12 +68412,9 @@ fn deriveComponentsWithin(
                         try applications.append(self.gpa, .{ .nominal = nominal, .constraint = constraint });
                         break :blk;
                     }
-                    // The backing's formals stand for the arguments, and
-                    // nothing else in it needs an answer.
-                    const nominal_args = types_mod.Store.getNominalArgsRange(nominal);
-                    for (0..nominal_args.count) |offset| {
-                        try pending.append(self.gpa, self.types.getVarAt(nominal_args, @intCast(offset)));
-                    }
+                    // Nothing in the backing needs an answer but the
+                    // formals it holds, which stand for the arguments.
+                    try self.pushComponentArguments(&pending, nominal, relation);
                 },
             },
             .flex, .rigid => _ = try self.mkDerivedComponentConstraint(resolved.var_, relation, parent_constraint, env, owner, .value),

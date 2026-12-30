@@ -40,7 +40,7 @@ fn expectNeeds(source: []const u8, expected: []const u8) TestEnv.TestEnvError!vo
     try testing.expectEqualStrings(expected, out.items);
 }
 
-test "a derived is_eq needs is_eq of a parameter its type does not store, as comparing a value does" {
+test "a derived is_eq needs nothing of a parameter its type does not store" {
     try expectNeeds(
         \\Test :: [].{
         \\    Tagged(a) :: { name : Str }.{
@@ -48,7 +48,7 @@ test "a derived is_eq needs is_eq of a parameter its type does not store, as com
         \\    }
         \\}
     ,
-        \\Test.Tagged.is_eq 1 method.is_eq: a, a, (a, a -> Bool) -> {}
+        \\Test.Tagged.is_eq 1: _a -> {}
         \\
     );
 }
@@ -101,7 +101,7 @@ test "a derived is_eq needs what a stored type's own is_eq needs" {
         \\    }
         \\}
     ,
-        \\Test.Outer.is_eq 1 method.weird method.is_eq: b, b, (b -> Str), b, (b, b -> Bool) -> {}
+        \\Test.Outer.is_eq 1 method.weird: b, b, (b -> Str) -> {}
         \\
     );
 }

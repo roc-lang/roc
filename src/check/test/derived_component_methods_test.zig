@@ -522,3 +522,257 @@ test "a component whose is_eq has the wrong type is reported at the comparison" 
         try env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = line, .start_column = 12, .end_column = 18 });
     }
 }
+
+/// Expect exactly the errors `titles` from comparing or hashing an `Outer(arg)`.
+fn expectOuterProblems(declarations: []const u8, arg: []const u8, method: enum { is_eq, to_hash }, titles: []const []const u8) TestEnv.TestEnvError!void {
+    const use = switch (method) {
+        .is_eq => try std.fmt.allocPrint(testing.allocator, "{s}\nuse : Outer({s}) -> Bool\nuse = |x| x == x\n", .{ declarations, arg }),
+        .to_hash => try std.fmt.allocPrint(testing.allocator, "{s}\nuse : Outer({s}), Hasher -> Hasher\nuse = |x, hasher| x.to_hash(hasher)\n", .{ declarations, arg }),
+    };
+    defer testing.allocator.free(use);
+    var env = try TestEnv.init("Test", use);
+    defer env.deinit();
+    errdefer std.debug.print("source:\n{s}\n", .{use});
+    try env.assertTypeErrorTitles(titles);
+}
+
+/// `Shown` has `to_str` and neither derived method, and `Plain` the reverse.
+/// `Inner`'s own methods require only `to_str` of `a`.
+const unrelated_requirement =
+    \\Shown := [Shown(U64)].{
+    \\    to_str : Shown -> Str
+    \\    to_str = |Shown.Shown(n)| n.to_str()
+    \\}
+    \\
+    \\Plain := [Plain(U64)].{
+    \\    is_eq : _
+    \\    to_hash : _
+    \\}
+    \\
+    \\Inner(a) := { value : a }.{
+    \\    is_eq : Inner(a), Inner(a) -> Bool where [a.to_str : a -> Str]
+    \\    is_eq = |x, y| x.value.to_str() == y.value.to_str()
+    \\
+    \\    to_hash : Inner(a), Hasher -> Hasher where [a.to_str : a -> Str]
+    \\    to_hash = |x, hasher| x.value.to_str().to_hash(hasher)
+    \\}
+    \\
+    \\
+;
+
+/// The declarations `Outer` can hold an `Inner(a)` through.
+const outers_of_inner = [_][]const u8{
+    "Outer(a) := { inner : Inner(a) }.{\n    is_eq : _\n    to_hash : _\n}\n",
+    "Outer(a) := [None, Some(Str, (U8, { inner : Inner(a) }))].{\n    is_eq : _\n    to_hash : _\n}\n",
+    "Outer(a) := { inners : List(Inner(a)) }.{\n    is_eq : _\n    to_hash : _\n}\n",
+    "Middle(b) := { inner : Inner(b) }.{\n    is_eq : _\n    to_hash : _\n}\n\n" ++
+        "Outer(a) := { middle : Middle(a) }.{\n    is_eq : _\n    to_hash : _\n}\n",
+    "Outer(a) := [End(Inner(a)), More(Try(Outer(a), Str))].{\n    is_eq : _\n    to_hash : _\n}\n",
+};
+
+test "a derived method requires exactly what a component's own method requires" {
+    inline for (outers_of_inner) |outer| {
+        try expectOuterProblems(unrelated_requirement ++ outer, "Shown", .is_eq, &.{});
+        try expectOuterProblems(unrelated_requirement ++ outer, "Shown", .to_hash, &.{});
+        try expectOuterProblems(unrelated_requirement ++ outer, "Plain", .is_eq, &.{"Missing Method"});
+        try expectOuterProblems(unrelated_requirement ++ outer, "Plain", .to_hash, &.{"Missing Method"});
+    }
+}
+
+test "a function comparing or hashing a derived type states what its components' methods require" {
+    const Case = struct { []const u8, []const []const u8 };
+    const cases = [_]Case{
+        .{ " where [a.to_str : a -> Str]", &.{} },
+        .{ "", &.{"Missing Method"} },
+        .{ " where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]", &.{"Missing Method"} },
+    };
+    for (cases) |case| {
+        const clause, const titles = case;
+        for ([_][]const u8{
+            "use : Outer(a) -> Bool{s}\nuse = |x| x == x\n",
+            "use : Outer(a), Hasher -> Hasher{s}\nuse = |x, hasher| x.to_hash(hasher)\n",
+        }) |template| {
+            const use = try std.mem.replaceOwned(u8, testing.allocator, template, "{s}", clause);
+            defer testing.allocator.free(use);
+            const source = try std.mem.concat(testing.allocator, u8, &.{ unrelated_requirement, outers_of_inner[3], "\n", use });
+            defer testing.allocator.free(source);
+            var env = try TestEnv.init("Test", source);
+            defer env.deinit();
+            try env.assertTypeErrorTitles(titles);
+        }
+    }
+}
+
+test "a derived method requires everything each of its components requires" {
+    const outer = unrelated_requirement ++
+        \\Both := [Both(U64)].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\
+        \\    to_str : Both -> Str
+        \\    to_str = |Both.Both(n)| n.to_str()
+        \\}
+        \\
+        \\Outer(a) := { inner : Inner(a), items : List(a) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+    ;
+    try expectOuterProblems(outer, "Both", .is_eq, &.{});
+    try expectOuterProblems(outer, "Both", .to_hash, &.{});
+    try expectOuterProblems(outer, "Shown", .is_eq, &.{"Missing Method"});
+    try expectOuterProblems(outer, "Shown", .to_hash, &.{"Missing Method"});
+    try expectOuterProblems(outer, "Plain", .is_eq, &.{"Missing Method"});
+    try expectOuterProblems(outer, "Plain", .to_hash, &.{"Missing Method"});
+    // Neither component's requirement is met.
+    try expectOuterProblems(outer, "[Tag(U8 -> U8)]", .is_eq, &.{ "Missing Method", "Type Does Not Support Equality" });
+}
+
+test "a derived method requires nothing of an argument no component's method needs" {
+    const phantom =
+        \\Plain := [Plain]
+        \\
+        \\Outer(unit) := { amount : U64, names : List(Str) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+    ;
+    const structural_phantom =
+        \\Plain := [Plain]
+        \\
+        \\Outer(unit) := { amount : U64 }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+    ;
+    const ignored =
+        \\Plain := [Plain]
+        \\
+        \\Named(a) := { name : Str, value : a }.{
+        \\    is_eq : Named(a), Named(a) -> Bool
+        \\    is_eq = |x, y| x.name == y.name
+        \\
+        \\    to_hash : Named(a), Hasher -> Hasher
+        \\    to_hash = |x, hasher| x.name.to_hash(hasher)
+        \\}
+        \\
+        \\Middle(unit, b) := { named : Named(b) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Outer(a) := { middle : Middle(a, a) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+    ;
+    for ([_][]const u8{ phantom, structural_phantom, ignored }) |outer| {
+        for ([_][]const u8{ "Plain", "U64 -> U64", "Box(U64)" }) |arg| {
+            try expectOuterProblems(outer, arg, .is_eq, &.{});
+            try expectOuterProblems(outer, arg, .to_hash, &.{});
+        }
+        for ([_][]const u8{
+            "\nuse : Outer(a) -> Bool\nuse = |x| x == x\n",
+            "\nuse : Outer(a), Hasher -> Hasher\nuse = |x, hasher| x.to_hash(hasher)\n",
+        }) |use| {
+            const source = try std.mem.concat(testing.allocator, u8, &.{ outer, use });
+            defer testing.allocator.free(source);
+            try expectNoErrors(source);
+        }
+    }
+}
+
+test "a Dict's keys and a Set's items need to_hash wherever a derived type holds them" {
+    const types =
+        \\Key := [Key(U64)].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\
+    ;
+    const outer_marker = ".{\n    is_eq : _\n    to_hash : _\n}\n";
+    for ([_][]const u8{
+        types ++ "Outer(a) := { dict : Dict(a, U64) }" ++ outer_marker,
+        types ++ "Outer(a) := { set : Set(a) }" ++ outer_marker,
+        types ++ "Outer(a) := { dicts : List(Dict(a, U64)) }" ++ outer_marker,
+        types ++ "Middle(b) := { set : Set(b) }" ++ outer_marker ++ "\nOuter(a) := [Some(Middle(a))]" ++ outer_marker,
+        types ++ "Middle(b) := { value : b }" ++ outer_marker ++ "\nOuter(a) := { set : Set(Middle(a)) }" ++ outer_marker,
+    }) |outer| {
+        try expectOuterProblems(outer, "Str", .is_eq, &.{});
+        try expectOuterProblems(outer, "Key", .is_eq, &.{"Missing Method"});
+    }
+    // A value is compared and never hashed.
+    try expectOuterProblems(types ++ "Outer(a) := { dict : Dict(Str, a) }" ++ outer_marker, "Key", .is_eq, &.{});
+}
+
+test "a derived method of recursive types requires what their arguments become" {
+    const types =
+        \\Plain := [Plain]
+        \\
+        \\Ping(a, b) := [End, Ping(Pong(a, b)), Swapped(Turn(a))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Pong(a, b) := [End(a), Pong(Ping(a, b))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Turn(a) := [Turn(Over(U8, a))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Over(c, d) := [End(c), Over(Over(d, c))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\
+    ;
+    const marker = ".{\n    is_eq : _\n    to_hash : _\n}\n";
+    // `Pong` stores its first argument, which `Ping` passes it, and neither
+    // stores the second. `Over` stores each of its arguments in turn.
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "Outer(a) := [Some(Ping(Str, a))]", &.{} },
+        .{ "Outer(a) := [Some(Ping(a, Str))]", &.{"Type Does Not Support Equality"} },
+        .{ "Outer(a) := [Some(Turn(a))]", &.{"Type Does Not Support Equality"} },
+        .{ "Outer(a) := { pings : List(Ping(Str, a)) }", &.{} },
+        .{ "Outer(a) := { pings : List(Turn(a)) }", &.{"Type Does Not Support Equality"} },
+    }) |case| {
+        const outer, const titles = case;
+        const source = try std.mem.concat(testing.allocator, u8, &.{ types, outer, marker });
+        defer testing.allocator.free(source);
+        try expectOuterProblems(source, "Str", .is_eq, &.{});
+        try expectOuterProblems(source, "Str", .to_hash, &.{});
+        try expectOuterProblems(source, "Plain", .is_eq, titles);
+    }
+}
+
+test "a derived method requires itself of the row a type's parameter supplies" {
+    const outers = [_][]const u8{
+        "Outer(others) := [Known, ..others].{\n    is_eq : _\n}\n",
+        "Outer(others) := { names : List(Str), tag : [Known, ..others] }.{\n    is_eq : _\n}\n",
+        "Outer(others) := { name : Str, ..others }.{\n    is_eq : _\n}\n",
+        "Outer(others) := { names : List(Str), ..others }.{\n    is_eq : _\n}\n",
+    };
+    for (outers) |outer| {
+        for ([_]struct { []const u8, usize }{
+            .{ "\nsame : Outer(others) -> Bool where [others.is_eq : others, others -> Bool]\nsame = |x| x == x\n", 0 },
+            .{ "\nsame : Outer(others) -> Bool\nsame = |x| x == x\n", 1 },
+        }) |use| {
+            const clause, const problems = use;
+            const source = try std.mem.concat(testing.allocator, u8, &.{ outer, clause });
+            defer testing.allocator.free(source);
+            var env = try TestEnv.init("Test", source);
+            defer env.deinit();
+            errdefer std.debug.print("source:\n{s}\n", .{source});
+            try testing.expectEqual(problems, try env.typeProblemCount());
+        }
+    }
+}

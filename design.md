@@ -6098,8 +6098,9 @@ The checker publishes the needs with the module (Derived Method Needs), and
 `roc bump` only reads and describes them, so it holds no derivation rule of
 its own. They come out as follows.
 
-- `is_eq` and `to_hash` need the same method of every parameter, whether or
-  not the backing stores one, and of every part of the backing.
+- `is_eq` and `to_hash` need the same method of every part of the backing, and
+  so of each parameter the backing stores, except where a part's own method
+  needs something else of it (Derived Comparison Evidence).
 - `encoder_for` and `parser_for` need the same method of each parameter the
   backing stores, `is_eq` and `to_hash` of one that a parsed `Set` or `Dict`
   is keyed by, and of the format each method the codec protocol calls for the
@@ -12281,6 +12282,24 @@ other, exactly as if the program had written `x.component == y.component`:
 checking validates it, reports it when it is missing, and records its
 evidence, and no later stage selects its method again.
 
+One rule follows, the same for `is_eq` and `to_hash`: a derived method requires
+the union of what the same method of every type inside its own type requires.
+It makes no difference whether an inner type's method is derived or written
+out, whether the type is declared by Builtin, by this module, or by another
+one, or which methods its `where` clause names:
+
+- `Outer(a) := { inner : Inner(a) }` requires `a.to_str` when `Inner`'s own
+  `is_eq` requires `a.to_str`, and then does not require `a.is_eq`.
+- A type holding a `Dict` or a `Set` requires `to_hash` of its keys or items to
+  be compared, because the `is_eq` of `Dict` and `Set` does.
+- A type parameter needs the method itself only where the type holds a value of
+  it that the derived method compares or hashes directly. `Tagged(a) :=
+  { name : Str }` holds none, so it requires nothing of `a`.
+
+A type whose requirements are not met, or which holds a function or a `Box`,
+is rejected where it is compared or hashed. A function that compares a value of
+a type with variables states or infers the same union in its own `where` clause.
+
 - **Checking** leaves a comparison or hash of a record, tuple, or tag union a
   dispatch while its type can still change. Once types settle, one with no
   recorded component becomes the structural operation later stages decompose
@@ -12305,7 +12324,10 @@ evidence, and no later stage selects its method again.
   have the derived type, no `where` clause, and no reference to the module being
   checked. `{ handlers : List(U64 -> U64) }` is therefore no more comparable
   inside a nominal than on its own. The components of any other application are
-  its arguments and structure.
+  the arguments its backing compares or hashes directly. `Check.derivedBacking`
+  answers both questions about a declaration, whether its backing dispatches
+  and which of its formals are such components, in one walk that also answers
+  them for every declaration it enters.
 - **Repeats.** One comparison, named by the root of its derivation lineage
   (`Check.dispatchDerivationRoot`), derives each application once. A later
   occurrence with structurally identical arguments, such as a recursive type
