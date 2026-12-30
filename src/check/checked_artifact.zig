@@ -18052,7 +18052,8 @@ const EvidencePass = struct {
             // A row variable holds one requirement per record or tag union
             // ending in it; the relation's own value names which.
             if (param.constraint.openRowValue()) |stated| {
-                if (constraint_fn_var != null and !self.types.sameVariable(stated, called_value)) continue;
+                if (constraint_fn_var != null and !self.types.sameVariable(stated, called_value) and
+                    self.fallbackCallableRelation(param, constraint_fn_var) != .independent_reuse_slot_nested) continue;
             }
             if (same_method_fallback == null) same_method_fallback = @intCast(k);
             if (constraint_fn_root) |fn_root| {

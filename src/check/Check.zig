@@ -1557,6 +1557,8 @@ scratch_replay_walked: std.AutoHashMapUnmanaged(DispatchReplayPair, void) = .emp
 /// Raw body constraint callable -> its `where_method_use` record. Deferred
 /// constraint fixpoints revisit the same raw body-dispatch use; this index makes them reuse
 /// the recorded signature copy in constant time.
+stated_signature_values: std.AutoHashMapUnmanaged(Var, Var) = .empty,
+stated_value_copies: std.ArrayListUnmanaged(StatedValueCopy) = .empty,
 where_method_use_record_by_fn_var: std.AutoHashMapUnmanaged(Var, u32) = .empty,
 /// Obligations that relating a generalized type's same-method requirements
 /// deferred onto the types it related, keyed by the obligation's callable. One
@@ -2500,6 +2502,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_replay_kind_grafts = .scratch,
     .scratch_replay_walk = .scratch,
     .scratch_replay_walked = .scratch,
+    .stated_signature_values = .keyed,
+    .stated_value_copies = .keyed,
     .where_method_use_record_by_fn_var = .keyed,
     .merged_method_obligations = .keyed,
     .merged_method_definitions = .keyed,
@@ -15197,6 +15201,7 @@ fn recordWhereMethodUse(
             .fresh_var = @backingInt(entry.value_ptr.*),
         });
     }
+    try self.recordStatedValueCopies(&self.var_map);
     if (self.scratch_evidence_pairs.items.len == 0) {
         base.invariant("where-method use instantiation produced no callable copy", .{});
     }
@@ -16437,6 +16442,8 @@ fn instantiateVarHelpFromScheme(
             try self.scratch_use_owned.append(self.gpa, requirement.constraint.fn_var);
         }
     }
+
+    try self.recordStatedValueCopies(instantiator.var_map);
 
     // Give the copies their regions, which error reporting reads.
     const copy_origins = try self.setInstantiatedCopyRegions(first_copy, region_behavior, var_to_instantiate);
@@ -30618,6 +30625,8 @@ fn whereSignaturesContainError(self: *Self, where: ?CIR.WhereClause.Span) Alloca
     return false;
 }
 
+const StatedValueCopy = struct { copy: Var, stated: Var };
+
 /// A `where` clause on a row variable an annotation writes as a record's or
 /// tag union's extension (`{ id : U64, ..r }` with `where [r.is_eq : r, r ->
 /// Bool]`) states a requirement on each record or tag union that ends in it,
@@ -30628,22 +30637,27 @@ fn whereSignaturesContainError(self: *Self, where: ?CIR.WhereClause.Span) Alloca
 /// reads one an inferred open row holds. Runs once per annotation, after its
 /// type is generated and before anything is related to it.
 fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) Allocator.Error!void {
-    const Ending = struct { row: Var, value: Var };
+    const Clause = struct { holder: Var, index: u32 };
+    const Ending = struct { row: Var, value: Var, within: ?Clause };
+    const Pending = struct { var_: Var, within: ?Clause };
     var endings: std.ArrayListUnmanaged(Ending) = .empty;
     defer endings.deinit(self.gpa);
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
-    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    var pending: std.ArrayListUnmanaged(Pending) = .empty;
     defer pending.deinit(self.gpa);
-    try pending.append(self.gpa, root);
-    while (pending.pop()) |var_| {
-        const resolved = self.types.resolveVar(var_);
+    try pending.append(self.gpa, .{ .var_ = root, .within = null });
+    while (pending.pop()) |item| {
+        const resolved = self.types.resolveVar(item.var_);
         if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         switch (resolved.desc.content) {
-            .flex, .rigid, .field_presence, .err => {},
+            .flex, .field_presence, .err => {},
+            .rigid => |rigid| for (self.types.sliceStaticDispatchConstraints(rigid.constraints), 0..) |constraint, index| {
+                try pending.append(self.gpa, .{ .var_ = constraint.fn_var, .within = .{ .holder = resolved.var_, .index = @intCast(index) } });
+            },
             .alias => |alias| {
-                try pending.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
-                try pending.append(self.gpa, self.types.getAliasBackingVar(alias));
+                for (self.types.sliceAliasArgs(alias)) |child| try pending.append(self.gpa, .{ .var_ = child, .within = item.within });
+                try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .within = item.within });
             },
             .structure => |flat| switch (flat) {
                 .record, .tag_union => {
@@ -30655,12 +30669,12 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                         switch (current.desc.content) {
                             .structure => |segment_flat| switch (segment_flat) {
                                 .record => |record| {
-                                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(self.gpa, presence.typeVar());
+                                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .within = item.within });
                                     segment = record.ext;
                                     continue;
                                 },
                                 .tag_union => |tag_union| {
-                                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| try pending.appendSlice(self.gpa, self.types.sliceVars(args));
+                                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| for (self.types.sliceVars(args)) |child| try pending.append(self.gpa, .{ .var_ = child, .within = item.within });
                                     segment = tag_union.ext;
                                     continue;
                                 },
@@ -30670,19 +30684,22 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                                 segment = self.types.getAliasBackingVar(alias);
                                 continue;
                             },
-                            .rigid => |rigid| if (self.holdsRowVariableWhereClause(rigid.constraints)) {
-                                try endings.append(self.gpa, .{ .row = current.var_, .value = resolved.var_ });
+                            .rigid => |rigid| {
+                                try pending.append(self.gpa, .{ .var_ = current.var_, .within = null });
+                                if (self.holdsRowVariableWhereClause(rigid.constraints)) {
+                                    try endings.append(self.gpa, .{ .row = current.var_, .value = resolved.var_, .within = item.within });
+                                }
                             },
                             .flex, .err, .field_presence => {},
                         }
                         break;
                     }
                 },
-                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |child| try pending.append(self.gpa, .{ .var_ = child, .within = item.within }),
+                .nominal_type => |nominal| for (self.types.sliceNominalArgs(nominal)) |child| try pending.append(self.gpa, .{ .var_ = child, .within = item.within }),
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try pending.append(self.gpa, func.ret);
+                    for (self.types.sliceVars(func.args)) |child| try pending.append(self.gpa, .{ .var_ = child, .within = item.within });
+                    try pending.append(self.gpa, .{ .var_ = func.ret, .within = item.within });
                 },
                 .empty_record, .empty_tag_union => {},
             },
@@ -30700,19 +30717,25 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
         if (!first) continue;
         const rigid = self.types.resolveVar(ending.row).desc.content.rigid;
         stated.clearRetainingCapacity();
-        for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| {
+        for (0..rigid.constraints.len()) |clause_index| {
+            const constraint = self.types.sliceStaticDispatchConstraints(rigid.constraints)[clause_index];
             if (constraint.receiver != .holder or constraint.origin != .where_clause) {
                 try stated.append(self.gpa, constraint);
                 continue;
             }
             for (endings.items[index..]) |value_ending| {
                 if (value_ending.row != ending.row) continue;
+                if (value_ending.within) |within| {
+                    if (within.holder == ending.row and within.index == clause_index) continue;
+                    try self.stated_signature_values.put(self.gpa, value_ending.value, value_ending.value);
+                }
                 var instantiator = self.baseInstantiator(env.rank(), .fresh_flex);
                 instantiator.rank_behavior = .ignore_rank;
                 instantiator.share_leaves = true;
                 instantiator.polarity_var_behavior = .preserve;
                 instantiator.kept_row_tail = ending.row;
                 self.var_map.clearRetainingCapacity();
+                for (endings.items) |kept| try self.var_map.put(kept.value, kept.value);
                 try self.var_map.put(ending.row, value_ending.value);
                 const signature = try instantiator.instantiateVar(constraint.fn_var);
                 try self.setCopiedVarsRegion(&self.var_map, self.getRegionAt(constraint.fn_var));
@@ -69515,8 +69538,22 @@ fn annotatedRowRequirementFor(self: *Self, range: StaticDispatchConstraint.SafeL
         if (stated.receiver != .open_row_value or !stated.fn_name.eql(fn_name)) continue;
         const stated_value = self.openRowValueReceiver(stated) orelse continue;
         if (self.types.classHasRoot(stated_value, value_root)) return stated.fn_var;
+        for (self.stated_value_copies.items) |copy| {
+            if (copy.stated == self.types.resolveVar(stated_value).var_ and self.types.classHasRoot(copy.copy, value_root)) return stated.fn_var;
+        }
     }
     return null;
+}
+
+fn recordStatedValueCopies(self: *Self, var_map: anytype) Allocator.Error!void {
+    if (self.stated_signature_values.count() == 0) return;
+    var iter = var_map.iterator();
+    while (iter.next()) |entry| {
+        const stated = self.stated_signature_values.get(entry.key_ptr.*) orelse continue;
+        if (entry.value_ptr.* == stated) continue;
+        try self.stated_value_copies.append(self.gpa, .{ .copy = entry.value_ptr.*, .stated = stated });
+        try self.stated_signature_values.put(self.gpa, entry.value_ptr.*, stated);
+    }
 }
 
 /// The name an annotation wrote for a row variable, or null for an
