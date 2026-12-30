@@ -1366,6 +1366,9 @@ ambiguity_candidate_journal: std.ArrayListUnmanaged(AmbiguityCandidateFlip) = .e
 ambiguity_candidates_def_start: usize = 0,
 /// How many candidates generalization events have looked at.
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many waiting literals, and how many requirements of a type, deciding
+/// open literals and operators read.
+test_open_requirement_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Prefix covered by the module-final residual judgment. Generalization may
 /// judge entries out of order, so the first residual pass still scans the
 /// whole prefix; afterward committed target probes only append a suffix and
@@ -1795,10 +1798,27 @@ pending_pattern_literals: std.ArrayListUnmanaged(PendingPatternLiteral) = .empty
 /// against (`Scratch.determined_literals`), one run per unification in
 /// progress.
 determined_literal_vars: std.ArrayListUnmanaged(Var) = .empty,
-/// How many leading `pending_literals` have already been found still
-/// undetermined. The rest were introduced since, and it is zero when a
-/// unification inside a probe has determined a deferred literal's type.
+/// How many leading `pending_literals` a dispatch pass or a boundary has
+/// already looked at. The rest were introduced since.
 pending_literals_scanned: usize = 0,
+/// How many `pending_literals` still wait. Every list below is empty when
+/// none does.
+pending_literals_waiting: usize = 0,
+/// The waiting literals by a rank their type is no deeper than. A type's
+/// rank only falls, so a boundary finds every literal it decides at its own
+/// rank or a deeper one, and files each that keeps waiting under the rank its
+/// type has fallen to.
+pending_literals_by_rank: std.ArrayListUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+/// The waiting literals of each type, by the type's root when
+/// `related_literal_roots` was last read.
+pending_literals_by_type: std.AutoHashMapUnmanaged(Var, PendingLiteralChain) = .empty,
+/// The roots that types of deferred literals had when a unification related
+/// them (`Scratch.related_literal_roots`), until `readRelatedLiterals` files
+/// their literals under the roots they have now. A discarded probe drops the
+/// ones it added.
+related_literal_roots: std.ArrayListUnmanaged(Var) = .empty,
+/// The literals one `settlePendingLiteralsAt` looks at.
+scratch_pending_literals: std.ArrayListUnmanaged(u32) = .empty,
 /// The use that instantiated each literal-conversion constraint copied out of
 /// a generalized scheme, keyed by the copy's own callable var. A copy's
 /// provenance names the literal inside the reusable definition, so a failure
@@ -2386,6 +2406,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidate_journal = .frame_partitioned,
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
+    .test_open_requirement_reads = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
     .pending_method_receivers = .keyed,
     .pending_method_receivers_taken = .keyed,
@@ -2543,6 +2564,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_literals = .settled,
     .pending_pattern_literals = .scratch,
     .pending_literals_scanned = .settled,
+    .pending_literals_waiting = .settled,
+    .pending_literals_by_rank = .settled,
+    .pending_literals_by_type = .settled,
+    .related_literal_roots = .settled,
+    .scratch_pending_literals = .scratch,
     .determined_literal_vars = .settled,
     .instantiated_literal_conversion_uses = .keyed,
     .open_numeral_literals = .settled,
@@ -5761,6 +5787,7 @@ pub fn deinit(self: *Self) void {
     var subtree_entries = self.polarized_instance_subtrees.valueIterator();
     while (subtree_entries.next()) |entries| entries.deinit(self.gpa);
     for (self.try_row_fixpoints.items) |*fixpoint| fixpoint.deinit(self.gpa);
+    for (self.pending_literals_by_rank.items) |*filed| filed.deinit(self.gpa);
     for (self.platform_requirement_solutions.items) |solution| {
         self.gpa.free(@constCast(solution.identity_vars));
     }
@@ -10245,9 +10272,11 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
     defer self.determined_literal_vars.shrinkRetainingCapacity(determined_top);
     const determined_literals = self.unify_scratch.determined_literals.items();
     if (determined_literals.len != 0) try self.determined_literal_vars.appendSlice(self.gpa, determined_literals);
+    if (self.pending_literals_waiting != 0) {
+        try self.related_literal_roots.appendSlice(self.gpa, self.unify_scratch.related_literal_roots.items());
+    }
     try self.adoptUnifyScratch(env, b, owner);
     if (self.determined_literal_vars.items.len != determined_top) {
-        self.pending_literals_scanned = 0;
         try self.settlePendingLiteralsAt(env, .introduced, determined_top);
     }
 
@@ -17663,9 +17692,70 @@ const PendingLiteral = struct {
     node: CIR.Node.Idx,
     kind: Kind,
     expect_slot: ?ExpectEffectSlotId,
+    /// False once decided.
+    waiting: bool = true,
+    /// The next literal of the same type (`PendingLiteralChain`).
+    next: collections.OptionalU32 = .none,
 
     const Kind = enum { numeral, quote };
 };
+
+/// The pending literals of one type, as indices into `pending_literals`,
+/// linked by `PendingLiteral.next`. Decided literals stay linked.
+const PendingLiteralChain = struct { first: u32, last: u32 };
+
+/// Add a literal whose conversion is deferred to `pending_literals`, filed
+/// under its type and the rank its type was created at.
+fn appendPendingLiteral(self: *Self, occurrence_var: Var, pending: PendingLiteral, env: *const Env) Allocator.Error!void {
+    const index: u32 = @intCast(self.pending_literals.items.len);
+    try self.pending_literals.append(self.gpa, pending);
+    self.pending_literals_waiting += 1;
+    try self.filePendingLiteralAtRank(index, env.rank());
+    try self.joinPendingLiteralChain(self.types.resolveVar(occurrence_var).var_, .{ .first = index, .last = index });
+}
+
+fn filePendingLiteralAtRank(self: *Self, index: u32, rank: Rank) Allocator.Error!void {
+    const slot = @backingInt(rank);
+    while (self.pending_literals_by_rank.items.len <= slot) {
+        try self.pending_literals_by_rank.append(self.gpa, .empty);
+    }
+    try self.pending_literals_by_rank.items[slot].append(self.gpa, index);
+}
+
+fn joinPendingLiteralChain(self: *Self, type_root: Var, chain: PendingLiteralChain) Allocator.Error!void {
+    const entry = try self.pending_literals_by_type.getOrPut(self.gpa, type_root);
+    if (!entry.found_existing) {
+        entry.value_ptr.* = chain;
+        return;
+    }
+    self.pending_literals.items[entry.value_ptr.last].next = .some(chain.first);
+    entry.value_ptr.last = chain.last;
+}
+
+/// File the literals of every type unifications related since the last read
+/// under the root the type has now, and add those whose type has settled to
+/// `determined`.
+fn readRelatedLiterals(self: *Self, determined: *std.ArrayListUnmanaged(u32)) Allocator.Error!void {
+    for (self.related_literal_roots.items) |related_root| {
+        const chain = self.pending_literals_by_type.get(related_root) orelse continue;
+        const resolved = self.types.resolveVarWord(related_root);
+        switch (resolved.word.kind) {
+            .flex => if (resolved.var_ != related_root) {
+                _ = self.pending_literals_by_type.remove(related_root);
+                try self.joinPendingLiteralChain(resolved.var_, chain);
+            },
+            .rigid, .alias, .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {
+                _ = self.pending_literals_by_type.remove(related_root);
+                var next: collections.OptionalU32 = .some(chain.first);
+                while (next.get()) |index| {
+                    try determined.append(self.gpa, index);
+                    next = self.pending_literals.items[index].next;
+                }
+            },
+        }
+    }
+    self.related_literal_roots.clearRetainingCapacity();
+}
 
 /// Deferred Literal Conversion (design.md): introduce a number literal
 /// expression as an undetermined type marked as a numeral, with no
@@ -17690,11 +17780,11 @@ fn deferNumeralConversion(
         .literal = .numeral,
     } }, env);
     try self.cir.store.recordLiteralDispatchPlan(node_idx, .numeral, occurrence_var, null, null);
-    try self.pending_literals.append(self.gpa, .{
+    try self.appendPendingLiteral(occurrence_var, .{
         .node = node_idx,
         .kind = .numeral,
         .expect_slot = self.current_expect_effect_slot,
-    });
+    }, env);
     try self.open_literal_vars.append(self.gpa, occurrence_var);
     if (is_int_unbound) {
         try self.int_unbound_vars.put(self.types.resolveVar(occurrence_var).var_, {});
@@ -17724,11 +17814,11 @@ fn deferQuoteConversion(
         .literal = .quote,
     } }, env);
     try self.cir.store.recordLiteralDispatchPlan(node_idx, .quote, occurrence_var, null, null);
-    try self.pending_literals.append(self.gpa, .{
+    try self.appendPendingLiteral(occurrence_var, .{
         .node = node_idx,
         .kind = .quote,
         .expect_slot = self.current_expect_effect_slot,
-    });
+    }, env);
     try self.open_literal_vars.append(self.gpa, occurrence_var);
     return true;
 }
@@ -17889,14 +17979,34 @@ fn settlePendingLiterals(self: *Self, env: *Env, scope: PendingLiteralScope) All
 /// related to that variable, as its constraint would have been deferred on
 /// it, so a rejection can show where the type was determined.
 fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, determined_top: usize) Allocator.Error!void {
-    const first: usize = switch (scope) {
-        .introduced => self.pending_literals_scanned,
-        .boundary, .all => 0,
-    };
-    if (first == self.pending_literals.items.len) return;
+    if (self.pending_literals_waiting == 0) return;
     // A probe's rollback would discard a constraint created here while its
     // literal had already left the list.
     if (self.probe_depth != 0 or self.commit_probe_active) return;
+
+    const rank = env.rank();
+    const visit = &self.scratch_pending_literals;
+    visit.clearRetainingCapacity();
+    try self.readRelatedLiterals(visit);
+    const introduced_from = self.pending_literals_scanned;
+    self.pending_literals_scanned = self.pending_literals.items.len;
+    switch (scope) {
+        .introduced => for (introduced_from..self.pending_literals.items.len) |index| {
+            try visit.append(self.gpa, @intCast(index));
+        },
+        .boundary => for (self.pending_literals_by_rank.items, 0..) |*filed, filed_rank| {
+            if (filed_rank < @backingInt(rank)) continue;
+            try visit.appendSlice(self.gpa, filed.items);
+            filed.clearRetainingCapacity();
+        },
+        .all => for (self.pending_literals_by_rank.items) |*filed| {
+            try visit.appendSlice(self.gpa, filed.items);
+            filed.clearRetainingCapacity();
+        },
+    }
+    if (visit.items.len == 0) return;
+    // Literals are decided in the order they were introduced.
+    std.mem.sortUnstable(u32, visit.items, {}, std.sort.asc(u32));
 
     // The conversions this pass creates, by the type they convert to.
     // Literals of one type state one requirement, as literals that share a
@@ -17904,15 +18014,16 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
     var conversions: std.AutoArrayHashMapUnmanaged(Var, SettledConversion) = .empty;
     defer conversions.deinit(self.gpa);
 
-    const rank = env.rank();
-    var kept: usize = first;
-    var index: usize = first;
-    while (index < self.pending_literals.items.len) : (index += 1) {
+    for (visit.items, 0..) |index, position| {
+        if (position != 0 and visit.items[position - 1] == index) continue;
+        if (builtin.is_test) self.test_open_requirement_reads += 1;
         const pending = self.pending_literals.items[index];
+        if (!pending.waiting) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(@backingInt(pending.node)));
         const occurrence_var: Var = ModuleEnv.varFrom(expr_idx);
         const region = self.cir.store.getExprRegion(expr_idx);
         const resolved = self.types.resolveThroughAliases(occurrence_var);
+        if (resolved.desc.content != .flex) self.retirePendingLiteral(index);
         switch (resolved.desc.content) {
             .flex => {
                 const waits = switch (scope) {
@@ -17921,10 +18032,10 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
                     .all => false,
                 };
                 if (waits) {
-                    self.pending_literals.items[kept] = pending;
-                    kept += 1;
+                    if (scope == .boundary) try self.filePendingLiteralAtRank(index, resolved.desc.rank);
                     continue;
                 }
+                self.retirePendingLiteral(index);
             },
             // The value is erroneous; finalization seals the literal as a
             // checked error.
@@ -17969,8 +18080,13 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
             };
         }
     }
-    self.pending_literals.shrinkRetainingCapacity(kept);
-    self.pending_literals_scanned = kept;
+    if (self.pending_literals_waiting == 0) {
+        self.pending_literals.clearRetainingCapacity();
+        self.pending_literals_scanned = 0;
+        for (self.pending_literals_by_rank.items) |*filed| filed.clearRetainingCapacity();
+        self.pending_literals_by_type.clearRetainingCapacity();
+        self.related_literal_roots.clearRetainingCapacity();
+    }
 
     for (conversions.values()) |conversion| {
         if (conversion.determined_against) |determined_var| {
@@ -17979,6 +18095,13 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
             _ = try self.unify(conversion.occurrence_var, conversion.constrained_var, env);
         }
     }
+}
+
+/// The pending literal at `index` is decided.
+fn retirePendingLiteral(self: *Self, index: u32) void {
+    std.debug.assert(self.pending_literals.items[index].waiting);
+    self.pending_literals.items[index].waiting = false;
+    self.pending_literals_waiting -= 1;
 }
 
 /// One type's conversion requirement created by `settlePendingLiterals`: a
@@ -45826,8 +45949,13 @@ fn finishBinopExpr(
                     => unreachable, // the enclosing prong matches only arithmetic operators
                 };
 
-            const lhs_is_from_numeral = self.varLiteralKind(lhs_var) == .numeral;
-            const rhs_is_from_numeral = self.varLiteralKind(rhs_var) == .numeral;
+            // Whether an operand is an open number literal reads every
+            // requirement its type has, so it is asked only about the other
+            // operand of one no number type fits.
+            const rhs_is_no_number = self.varIsDefinitelyNonNumericOperand(rhs_var);
+            const lhs_is_no_number = self.varIsDefinitelyNonNumericOperand(lhs_var);
+            const lhs_is_from_numeral = rhs_is_no_number and self.varLiteralKind(lhs_var) == .numeral;
+            const rhs_is_from_numeral = lhs_is_no_number and self.varLiteralKind(rhs_var) == .numeral;
 
             if (lhs_is_from_numeral and try self.reportDefinitelyInvalidNumericBinopOperand(rhs_var, expr_var, expr_idx, binop.op, .rhs, env, expr_region)) {
                 return;
@@ -46088,7 +46216,7 @@ fn reportDefinitelyInvalidNumericBinopOperand(
     env: *Env,
     region: Region,
 ) Allocator.Error!bool {
-    if (!self.varIsDefinitelyNonNumericOperand(operand_var)) return false;
+    std.debug.assert(self.varIsDefinitelyNonNumericOperand(operand_var));
 
     const expected_num = try self.freshFromContent(try self.mkBuiltinNumberTypeContentFromKind(.dec), env, region);
     const binop_ctx: problem.Context.BinopContext.Binop = switch (op) {
@@ -49687,6 +49815,7 @@ const InstantiationMark = struct {
     ambiguity_candidate_journal_len: usize,
     scheme_requirement_candidates_len: usize,
     open_literal_vars_len: usize,
+    related_literal_roots_len: usize,
     open_numeral_literals_len: usize,
     instantiated_interpolation_owners_len: usize,
     open_row_holders_len: usize,
@@ -49757,6 +49886,7 @@ const InstantiationMark = struct {
         // Likewise, open literals registered during the probe (by in-probe
         // instantiation) reference vars the discarded probe drops.
         self.check.open_literal_vars.shrinkRetainingCapacity(self.open_literal_vars_len);
+        self.check.related_literal_roots.shrinkRetainingCapacity(self.related_literal_roots_len);
         self.check.open_numeral_literals.shrinkRetainingCapacity(self.open_numeral_literals_len);
         self.check.instantiated_interpolation_owners.shrinkRetainingCapacity(self.instantiated_interpolation_owners_len);
         self.check.open_row_holders.shrinkRetainingCapacity(self.open_row_holders_len);
@@ -49905,6 +50035,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .ambiguity_candidate_journal_len = ambiguity_candidate_journal_len,
         .scheme_requirement_candidates_len = scheme_requirement_candidates_len,
         .open_literal_vars_len = open_literal_vars_len,
+        .related_literal_roots_len = self.related_literal_roots.items.len,
         .open_numeral_literals_len = open_numeral_literals_len,
         .instantiated_interpolation_owners_len = instantiated_interpolation_owners_len,
         .open_row_holders_len = open_row_holders_len,
@@ -49966,6 +50097,8 @@ const Probe = struct {
     /// instantiation the probe runs (a deferred-callable link included)
     /// records copies the discarded probe drops.
     instantiated_field_kinds_len: usize,
+    /// The length of `related_literal_roots` when the probe began.
+    related_literal_roots_len: usize,
     /// A relation stopped at a row that repeats a label and predates the
     /// probe, and the actual operand of that relation.
     repeated_label_row: ?struct { row: Var, actual: Var } = null,
@@ -50037,6 +50170,7 @@ fn beginProbe(self: *Self, site: SpeculationSite, env: ?*Env) Probe {
         .first_var = @fromBackingInt(@intCast(self.types.len())),
         .deferred_len = if (env) |probe_env| probe_env.deferred_static_dispatch_constraints.items().len else 0,
         .instantiated_field_kinds_len = self.instantiated_field_kinds.items.len,
+        .related_literal_roots_len = self.related_literal_roots.items.len,
         .side_lists = self.probeSideLists(),
     };
 }
@@ -50071,6 +50205,9 @@ fn probeKeep(self: *Self, probe: *Probe, b: Var) Allocator.Error!void {
     const env = probe.env orelse unreachable; // a probe that keeps a relation has the env it ranks the relation's variables in
     try self.probe_absorbed_defaults.appendSlice(self.gpa, self.unify_scratch.absorbed_record_defaults.items());
     try self.probe_determined_literals.appendSlice(self.gpa, self.unify_scratch.determined_literals.items());
+    if (self.pending_literals_waiting != 0) {
+        try self.related_literal_roots.appendSlice(self.gpa, self.unify_scratch.related_literal_roots.items());
+    }
     try self.adoptUnifyScratch(env, b, .current_group);
 }
 
@@ -50088,7 +50225,6 @@ fn probeYes(self: *Self, probe: *Probe) Allocator.Error!void {
         defer self.determined_literal_vars.shrinkRetainingCapacity(determined_top);
         try self.determined_literal_vars.appendSlice(self.gpa, self.probe_determined_literals.items);
         self.probe_determined_literals.clearRetainingCapacity();
-        self.pending_literals_scanned = 0;
         try self.settlePendingLiteralsAt(env, .introduced, determined_top);
     }
     try self.registerProbeLinks();
@@ -50126,6 +50262,7 @@ fn discardProbe(self: *Self, probe: *Probe) void {
     self.instantiated_field_kinds.shrinkRetainingCapacity(probe.instantiated_field_kinds_len);
     self.probe_absorbed_defaults.clearRetainingCapacity();
     self.probe_determined_literals.clearRetainingCapacity();
+    self.related_literal_roots.shrinkRetainingCapacity(probe.related_literal_roots_len);
     if (probe.env) |env| {
         env.var_pool.dropVarsFrom(probe.first_var);
         env.deferred_static_dispatch_constraints.shrinkRetainingCapacity(probe.deferred_len);
@@ -50179,7 +50316,6 @@ fn instantiatingProbeYes(self: *Self, probing: *InstantiatingProbe) Allocator.Er
         defer self.determined_literal_vars.shrinkRetainingCapacity(determined_top);
         try self.determined_literal_vars.appendSlice(self.gpa, self.probe_determined_literals.items);
         self.probe_determined_literals.clearRetainingCapacity();
-        self.pending_literals_scanned = 0;
         try self.settlePendingLiteralsAt(probing.probe.env.?, .introduced, determined_top);
     }
     self.commit_probe_active = false;
@@ -53024,6 +53160,7 @@ const DispatchDedupScratch = struct {
     snapshot: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty,
     retained_constraints: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty,
     retained_by_key: std.AutoHashMapUnmanaged(GeneralizedAttachedConstraintKey, Var) = .empty,
+    merged_callables: std.AutoArrayHashMapUnmanaged(Var, void) = .empty,
     seen: std.AutoHashMapUnmanaged(GeneralizedSchemeRequirementKey, SeenRequirement) = .empty,
 
     const SeenRequirement = struct {
@@ -53045,6 +53182,7 @@ const DispatchDedupScratch = struct {
         self.snapshot.deinit(gpa);
         self.retained_constraints.deinit(gpa);
         self.retained_by_key.deinit(gpa);
+        self.merged_callables.deinit(gpa);
         self.seen.deinit(gpa);
     }
 
@@ -53055,6 +53193,7 @@ const DispatchDedupScratch = struct {
         self.snapshot.clearRetainingCapacity();
         self.retained_constraints.clearRetainingCapacity();
         self.retained_by_key.clearRetainingCapacity();
+        self.merged_callables.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
     }
 };
@@ -53120,6 +53259,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     const snapshot = &scratch.snapshot;
     const retained_constraints = &scratch.retained_constraints;
     const retained_by_key = &scratch.retained_by_key;
+    const merged_callables = &scratch.merged_callables;
 
     while (pending_receivers.pop()) |receiver_var| {
         // Unifying two callables appends merged constraint ranges to the
@@ -53135,6 +53275,7 @@ fn deduplicateGeneralizedDispatchRequirements(
         }
 
         retained_by_key.clearRetainingCapacity();
+        merged_callables.clearRetainingCapacity();
         for (snapshot.items) |constraint| {
             // Literal metadata is aggregated by the literal-specific path.
             if (constraint.origin == .from_literal) continue;
@@ -53152,9 +53293,14 @@ fn deduplicateGeneralizedDispatchRequirements(
             }
             const merged = try self.unifyEquivalentGeneralizedCallables(entry.value_ptr.*, constraint.fn_var, env);
             self.canonical_key_writer.invalidateAnchoredKeys();
-            if (merged) {
-                try self.appendGeneralizedIdentityVars(entry.value_ptr.*, pending_receivers, value, env);
-            }
+            if (merged) try merged_callables.put(self.gpa, entry.value_ptr.*, {});
+        }
+        // Merging callables can bring the requirements of the variables they
+        // reach together. A callable's variables are read once, after
+        // everything merged into it.
+        for (merged_callables.keys()) |retained_fn_var| {
+            if (builtin.is_test) self.test_open_requirement_reads += snapshot.items.len;
+            try self.appendGeneralizedIdentityVars(retained_fn_var, pending_receivers, value, env);
         }
 
         const resolved = self.types.resolveVar(receiver_var);
@@ -57320,6 +57466,7 @@ fn varLiteralKind(self: *Self, var_: Var) ?StaticDispatchConstraint.LiteralKind 
     const resolved = self.types.resolveVar(var_);
     if (resolved.desc.content != .flex) return null;
     const constraints = self.types.sliceStaticDispatchConstraints(resolved.desc.content.flex.constraints);
+    if (builtin.is_test) self.test_open_requirement_reads += constraints.len;
     // A deferred literal counts as its conversion constraint would, under
     // the oracle's precedence: numeral, then quote.
     return switch (resolved.desc.content.flex.literal) {

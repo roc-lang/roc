@@ -1912,7 +1912,11 @@ const Unifier = struct {
 
         // An erroneous type determines nothing: it leaves a marked variable
         // as it is.
-        if (flexLiteral(vars.a.desc.content) != flexLiteral(vars.b.desc.content) and
+        const a_literal = flexLiteral(vars.a.desc.content);
+        const b_literal = flexLiteral(vars.b.desc.content);
+        if (a_literal != .none) _ = try self.scratch.related_literal_roots.append(self.scratch.gpa, vars.a.var_);
+        if (b_literal != .none) _ = try self.scratch.related_literal_roots.append(self.scratch.gpa, vars.b.var_);
+        if (a_literal != b_literal and
             (vars.a.desc.content != .flex or vars.b.desc.content != .flex) and
             vars.a.desc.content != .err and vars.b.desc.content != .err)
         {
@@ -6472,6 +6476,10 @@ pub const Scratch = struct {
     /// the literal would have been deferred on. The literal can now be
     /// decided.
     determined_literals: VarSafeList,
+    /// The root of every deferred literal's type (`Flex.literal`) this
+    /// unification related, as it was before: the type may have another root
+    /// now, or be determined.
+    related_literal_roots: VarSafeList,
 
     /// The parts of one merged composite while `keptParts` gathers them.
     kept_parts: std.ArrayList(Var) = .empty,
@@ -6637,6 +6645,7 @@ pub const Scratch = struct {
             .gpa = gpa,
             .fresh_vars = try VarSafeList.initCapacity(gpa, 8),
             .determined_literals = try VarSafeList.initCapacity(gpa, 2),
+            .related_literal_roots = try VarSafeList.initCapacity(gpa, 4),
             .effect_dependency_seen = collections.DenseMap(Var, void).init(gpa),
             .unify_work_stack = try WorkFrame.SafeList.initCapacity(gpa, 32),
             .mismatch_flags = try MkSafeList(bool).initCapacity(gpa, 8),
@@ -6693,6 +6702,7 @@ pub const Scratch = struct {
         self.growth_path_tags.deinit(self.gpa);
         self.fresh_vars.deinit(self.gpa);
         self.determined_literals.deinit(self.gpa);
+        self.related_literal_roots.deinit(self.gpa);
         self.kept_parts.deinit(self.gpa);
         self.effect_dependency_seen.deinit();
         self.effect_dependencies.deinit(self.gpa);
@@ -6764,6 +6774,7 @@ pub const Scratch = struct {
         self.merged_tags.clearRetainingCapacity();
         self.deferred_constraints.clearRetainingCapacity();
         self.determined_literals.clearRetainingCapacity();
+        self.related_literal_roots.clearRetainingCapacity();
         self.only_in_a_static_dispatch_constraints.clearRetainingCapacity();
         self.only_in_b_static_dispatch_constraints.clearRetainingCapacity();
         self.in_both_static_dispatch_constraints.clearRetainingCapacity();
