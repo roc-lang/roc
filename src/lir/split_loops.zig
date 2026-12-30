@@ -1772,7 +1772,30 @@ pub const TestRun = struct {
                     continue;
                 },
                 .ret => |s| return .{ .value = values.get(s.value) orelse return error.ReadsUnwritten, .tests = tests, .entry_tests = entry_tests },
-                .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .dyn, .store_struct, .store_tag, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .crash => unreachable, // the tests that run procedures build no other statement
+                // The tests that run procedures build no other statement.
+                .init_uninitialized,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .store_struct,
+                .store_tag,
+                .dyn,
+                .debug,
+                .expect,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .crash,
+                => unreachable,
             };
             try scopes.put(next, scope);
             at = next;

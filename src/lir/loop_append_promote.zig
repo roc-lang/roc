@@ -462,7 +462,8 @@ const Pass = struct {
     answered_queries: collections.DenseMap(CFStmtId, AnsweredQuery),
     /// Ownership transfers of the current proc through which a list entered
     /// a promoted chain. Each is followed by a measurement of the list it
-    /// acquires, so it bounds its chain: no later chain flows through it.
+    /// acquires, so no other chain flows through it: a chain whose list it
+    /// takes ends there.
     entry_transfers: collections.DenseMap(CFStmtId, void),
     /// Promoted loops of the current proc, keyed by their join statement.
     loop_versions: collections.DenseMap(CFStmtId, LoopVersion),
@@ -1088,8 +1089,12 @@ const Pass = struct {
                     const list_arg0 = arg_count > 0 and self.isListLocal(GuardedList.at(args, 0));
                     const rebinds = assign.op == .list_reserve or assign.op == .list_reserve_for_append or assign.op == .list_append_unsafe or assign.op == .list_append_range_within or assign.op == .list_copy_range_within or assign.op == .list_append_sublist or assign.op == .list_append_le_bytes or assign.op == .list_set or assign.op == .list_clear;
                     // A transfer through which a list entered a promoted
-                    // chain stays the unmodeled use that bounds that chain.
-                    const transfers = assign.op == .list_map_prepare_reuse and !self.entry_transfers.contains(current);
+                    // chain consumes the list and adds no edge, so a chain
+                    // that reaches it ends there. Whether the list has
+                    // another use after it is up to `classifyMetadataTransfers`,
+                    // as for every consumption.
+                    const enters_chain = self.entry_transfers.contains(current);
+                    const transfers = assign.op == .list_map_prepare_reuse and !enters_chain;
                     const writes_in_place = assign.op == .list_map_write_unsafe;
                     const read_ok = assign.op == .list_len or assign.op == .list_get_unsafe or assign.op == .list_move_out_unsafe or assign.op == .list_slack_unique or assign.op == .list_owned_unique or assign.op == .list_prefetch;
                     if (assign.op == .list_owned_unique and list_arg0) {
@@ -1136,7 +1141,7 @@ const Pass = struct {
                         // modeled use; any list appearing in another operand
                         // position (a source list to copy from, say) is a
                         // borrow the chain analysis treats as foreign.
-                        const tracked = (i == 0 and list_arg0 and (rebinds or transfers or writes_in_place or read_ok)) or
+                        const tracked = (i == 0 and list_arg0 and (rebinds or transfers or enters_chain or writes_in_place or read_ok)) or
                             (i > 0 and !self.isListLocal(arg));
                         try noteUse(scan, arg, tracked);
                     }
@@ -5972,6 +5977,91 @@ test "promote versions a set loop into a dispatching head and a unique-only copy
     try testing.expectEqual(BodyShape{ .unchecked_sets = 1, .jumps_to_copy = 1 }, hot);
     const cold = try shapeOf(store, alias_a, head.id, copy.id);
     try testing.expectEqual(BodyShape{ .switches = 1, .checked_sets = 1, .unchecked_sets = 1, .jumps_to_head = 1 }, cold);
+}
+
+/// Adds a loop whose passes overwrite an element of `out` until `leaving` is
+/// one, when the loop hands its list to `merge` through `merged`.
+fn addSetLoopInto(f: *PromoteTest, init_list: LocalId, leaving: LocalId, merged: LocalId, merge: LIR.JoinPointId) Allocator.Error!CFStmtId {
+    const store = &f.store;
+    // loop J(out):
+    //   body: switch leaving { 1: x = ref out; set merged := x; jump merge
+    //                          default: a = ref out; s = list_set(a, 0, 9); set out := s; jump J }
+    //   remainder: set out := init; jump J
+    const out = try store.addLocal(.{ .layout_idx = f.list });
+    const x = try store.addLocal(.{ .layout_idx = f.list });
+    const a = try store.addLocal(.{ .layout_idx = f.list });
+    const s = try store.addLocal(.{ .layout_idx = f.list });
+    const join_id = f.freshJoinPointId();
+
+    const leave_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
+    const leave_set = try store.addCFStmt(.{ .set_local = .{ .target = merged, .value = x, .mode = .initialize_join_param, .next = leave_jump } }, .test_fixture);
+    const leave = try store.addCFStmt(.{ .assign_ref = .{ .target = x, .op = .local(out), .next = leave_set } }, .test_fixture);
+    const back_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = s, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
+    const site = try addSetSite(f, s, a, back_set);
+    const pass = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out), .next = site } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = leaving,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = leave }}),
+        .default_branch = pass,
+    } }, .test_fixture);
+    const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const entry_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = init_list, .mode = .initialize_join_param, .next = entry_jump } }, .test_fixture);
+    return store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{out}), .body = body, .remainder = entry_set } }, .test_fixture);
+}
+
+test "promote rewrites every loop that hands its list to the same merge" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // join M(merged): ret merged
+    // remainder: switch c { 1: <loop into M>, default: <loop into M> }
+    const c = try store.addLocal(.{ .layout_idx = .u8 });
+    const leaving = try store.addLocal(.{ .layout_idx = .u8 });
+    const init_list = try store.addLocal(.{ .layout_idx = f.list });
+    const merged = try store.addLocal(.{ .layout_idx = f.list });
+    const merge = f.freshJoinPointId();
+    const first = try addSetLoopInto(&f, init_list, leaving, merged, merge);
+    const second = try addSetLoopInto(&f, init_list, leaving, merged, merge);
+    const branch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = c,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = first }}),
+        .default_branch = second,
+    } }, .test_fixture);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = merged } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .join = .{ .id = merge, .params = try store.addLocalSpan(&.{merged}), .body = ret, .remainder = branch } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(4),
+        .args = try store.addLocalSpan(&.{ init_list, c, leaving }),
+        .body = .some(body),
+        .ret_layout = f.list,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    // Both loops carry the limit and the owned flag, and each has a copy
+    // that overwrites in place without a check.
+    for ([_]CFStmtId{ first, second }) |loop| {
+        const head = store.getCFStmtImmediate(loop).join;
+        const params = store.getLocalSpan(head.params);
+        try testing.expectEqual(@as(usize, 3), params.len);
+        const dispatch = store.getCFStmtImmediate(firstPastJoins(store, head.body)).switch_stmt;
+        try testing.expectEqual(GuardedList.at(params, 2), dispatch.cond);
+        const copy = store.getCFStmtImmediate(GuardedList.at(store.getCFSwitchBranches(dispatch.branches), 0).body).join;
+        const hot = try shapeOf(store, copy.body, head.id, copy.id);
+        try testing.expectEqual(@as(u32, 0), hot.checked_sets);
+        try testing.expectEqual(@as(u32, 1), hot.unchecked_sets);
+        try testing.expectEqual(@as(u32, 1), hot.jumps_to_copy);
+    }
+}
+
+/// The statement a chain of join declarations starting at `stmt` runs first.
+fn firstPastJoins(store: *const LirStore, stmt: CFStmtId) CFStmtId {
+    var at = stmt;
+    while (store.getCFStmt(at) == .join) at = store.getCFStmt(at).join.remainder;
+    return at;
 }
 
 test "promote keeps a foreign back edge on the head inside the copy" {
