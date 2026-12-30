@@ -12628,15 +12628,11 @@ subject-free identity. Runtime execution still calls the gate for every key,
 propagates its error, and passes its successful state to that key's encoder.
 
 Monotype instantiates a generated-codec contract once at the codec boundary.
-A contract (or structural-evidence) instantiation context instantiates each
-closed checked type as an unread leaf of the Monotype it denotes. The graph
-remembers, per lane, the Monotype each closed checked type denotes, measuring
-one it does not know by instantiating it once with every known closed
-component as a leaf. Within the context, equal closed types share one leaf
-through the context's leaf scope, which a bound role names its boundary cell
-in, so a leaf read later reaches that cell exactly as the eager
-instantiation's memo would have. A contract relating a nested shape to its
-boundary therefore reads only the levels that differ, not the whole shape.
+Its closed checked types are leaves, as in every instantiation context (see
+"Monotype Instantiation"), and a bound role names its boundary cell in the
+context's leaf scope, so a leaf read later reaches that cell. A contract
+relating a nested shape to its boundary therefore reads only the levels that
+differ, not the whole shape.
 Generated-call roles are selected by their subject's class, and a closed
 subject joins the boundary component it denotes only when a class holding
 both is read, so instantiating a contract reads its boundary shape down to
@@ -25193,6 +25189,32 @@ that class would become a nominal, and a backing sharing it would come to name
 the nominal it backs. Such an owned occurrence is neither read from nor
 recorded in the cache; its components are. Allocation failure removes active
 entries, and copying completed cells into a child scope skips active entries.
+
+A closed checked type denotes one Monotype wherever it occurs, so every
+context instantiates it as an unread leaf of that Monotype rather than node by
+node; a primitive or an empty row is one node either way and is built
+directly. The graph remembers, per lane, the Monotype each closed checked type
+denotes. One it does not know is measured: instantiated once, in a context of
+its own where every known closed type is a leaf and every other closed type is
+built and recorded, then sealed together with everything recorded. A
+declaration from another module joins the measurement that reached it. A
+measurement seals only finished nodes, and a nominal without arguments has one
+backing cell per graph, so a declaration's own closed types are measured
+before the graph holds the placeholder for the instance they belong to.
+
+Equal closed types in a context are one cell of its leaf scope, and a leaf
+read later reaches its components as cells of that scope. A context that
+starts from another's completed cells shares its leaf scope too, since every
+component of a copied leaf counts as copied with it, whether or not anything
+has read it. Two contexts sharing a scope may therefore share the cell of a
+closed type neither had mentioned when they parted, exactly as if the parent
+had mentioned it first. A context binds a closed type to an explicit cell only
+in a scope of its own; the one exception is a type built only of functions,
+tuples, empty rows and primitives, whose cells are interchangeable because no
+representation evidence can attach to them. A body thus pays for the parts of
+its closed types that it reads or relates to differing evidence, and not for
+their size.
+
 Graph node identities remain append-only, including recursive placeholders and
 all per-node request evidence. As relations are produced, explicit evidence
 from checked data unifies those nodes:
