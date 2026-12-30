@@ -18,7 +18,9 @@
 //! statement ever gives a value, as when one path enters its join or a loop
 //! hands it on unchanged, merges nothing: it is no parameter but that
 //! statement's definition, and an alias if the statement moves another value
-//! in. Last, what was read out of a record for a call that can fail is read
+//! in. A record built of nothing but every field of another record, as
+//! `{ a: s.a, b: s.b }` is of `s`, is an alias of that record.
+//! Last, what was read out of a record for a call that can fail is read
 //! again wherever else it is used (`own_reads.zig`). Runs in every mode, after
 //! `ScopedGvn` where that runs, which leaves join parameters' aliases alone.
 
@@ -47,11 +49,15 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
     const writes = try allocator.alloc(Writes, store.localCount());
     defer allocator.free(writes);
     @memset(writes, .none);
+    const definitions = try allocator.alloc(collections.OptionalU32, store.localCount());
+    defer allocator.free(definitions);
+    @memset(definitions, .none);
     var pass = Pass{
         .allocator = allocator,
         .store = store,
         .layouts = layouts,
         .writes = writes,
+        .definitions = definitions,
         .snapshot_reads = .init(allocator),
         .param_writes = .init(allocator),
         .sources = .init(allocator),
@@ -86,6 +92,9 @@ const Pass = struct {
     layouts: *const layout_mod.Store,
     /// By local id.
     writes: []Writes,
+    /// The last statement noted that reads a field or another local into each
+    /// local, by local id.
+    definitions: []collections.OptionalU32,
     stmts: std.ArrayList(CFStmtId) = .empty,
     /// The alias definitions of the current procedure.
     aliases: std.ArrayList(CFStmtId) = .empty,
@@ -154,6 +163,7 @@ const Pass = struct {
         self.deleted.clearRetainingCapacity();
         self.handed_on.clearRetainingCapacity();
         self.has_parts = false;
+        try self.nameWholeCopies(proc_id);
         try self.defineParams(proc_id);
         self.snapshots.clearRetainingCapacity();
         for (self.aliases.items) |stmt_id| {
@@ -188,6 +198,116 @@ const Pass = struct {
         for (self.own_reads.dead.items) |stmt_id| try self.deleted.put(stmt_id, BodyClone.linearNextOrNull(self.store.getCFStmtImmediate(stmt_id).*).?);
         try self.stmts.appendSlice(self.allocator, self.own_reads.moved.items);
         try self.rewrite(proc_id);
+    }
+
+    /// Make each record built of every field of another one an alias of it.
+    fn nameWholeCopies(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
+        const store = self.store;
+        var order: ?UseOrder = null;
+        defer if (order) |*built| built.deinit();
+        var kept_parts: usize = 0;
+        for (self.stored_parts.items) |stmt_id| {
+            const stmt = store.getCFStmtImmediate(stmt_id);
+            if (stmt.* == .assign_struct and self.writes[@backingInt(stmt.assign_struct.target)] == .once) {
+                const build = stmt.assign_struct;
+                if (self.copiedRecord(build.target, build.fields)) |record| {
+                    if (try self.holdsStill(&order, proc_id, record, build.fields)) {
+                        try store.replaceCFStmt(stmt_id, .{ .assign_ref = .{
+                            .target = build.target,
+                            .op = LIR.RefOp.local(record),
+                            .next = build.next,
+                        } }, store.stmtOrigin(stmt_id));
+                        self.definitions[@backingInt(build.target)] = .some(@backingInt(stmt_id));
+                        try self.aliases.append(self.allocator, stmt_id);
+                        continue;
+                    }
+                }
+            }
+            self.stored_parts.items[kept_parts] = stmt_id;
+            kept_parts += 1;
+        }
+        self.stored_parts.shrinkRetainingCapacity(kept_parts);
+    }
+
+    /// The record of the same shape as `target` that each of `fields` was read
+    /// out of at its own place.
+    fn copiedRecord(self: *const Pass, target: LocalId, fields: LIR.LocalSpan) ?LocalId {
+        const locals = self.store.getLocalSpan(fields);
+        var record: ?LocalId = null;
+        for (0..locals.len) |index| {
+            const field = GuardedList.at(locals, index);
+            if (self.layouts.getLayout(self.store.getLocal(field).layout_idx).tag == .zst) continue;
+            const read = self.fieldRead(field) orelse return null;
+            if (read.index != index) return null;
+            const source = self.firstName(read.source);
+            if (record) |found| {
+                if (!self.isSamePlace(found, source)) return null;
+            } else {
+                if (!self.oneValue(target, source) or self.writes[@backingInt(source)] == .pinned) return null;
+                record = source;
+            }
+        }
+        return record;
+    }
+
+    /// The read of a field that gives `local` its one value, through names.
+    fn fieldRead(self: *const Pass, local: LocalId) ?LIR.RefOp {
+        const name = self.firstName(local);
+        if (self.writes[@backingInt(name)] != .once) return null;
+        const definition = self.definitions[@backingInt(name)].get() orelse return null;
+        const read = self.store.getCFStmtImmediate(@fromBackingInt(definition)).assign_ref;
+        return if (read.op.kind == .field) read.op else null;
+    }
+
+    /// The local `local` is an alias of, through every alias with one
+    /// definition.
+    fn firstName(self: *const Pass, local: LocalId) LocalId {
+        var name = local;
+        while (self.writes[@backingInt(name)] == .once) {
+            const definition = self.definitions[@backingInt(name)].get() orelse break;
+            const read = self.store.getCFStmtImmediate(@fromBackingInt(definition)).assign_ref;
+            if (read.op.kind != .local or read.op.source == local) break;
+            name = read.op.source;
+        }
+        return name;
+    }
+
+    /// Whether two records are the same local, or the same field of what is. A
+    /// local written more than once may not have held the same record for both
+    /// reads.
+    fn isSamePlace(self: *const Pass, a: LocalId, b: LocalId) bool {
+        var left = a;
+        var right = b;
+        while (left != right) {
+            const left_read = self.fieldRead(left) orelse return false;
+            const right_read = self.fieldRead(right) orelse return false;
+            if (left_read.index != right_read.index) return false;
+            left = self.firstName(left_read.source);
+            right = self.firstName(right_read.source);
+            if (left == right) return self.writes[@backingInt(left)] == .once or self.writes[@backingInt(left)] == .none;
+        }
+        return true;
+    }
+
+    /// Whether `record`, which each of `fields` was read out of, cannot have
+    /// been given another value by the time those are stored: nothing on the
+    /// way from it to one of them is used after such a write.
+    fn holdsStill(self: *Pass, order: *?UseOrder, proc_id: LIR.LirProcSpecId, record: LocalId, fields: LIR.LocalSpan) Allocator.Error!bool {
+        if (self.writes[@backingInt(record)] != .again) return true;
+        if (order.* == null) order.* = try UseOrder.initFromStore(self.allocator, self.store, proc_id);
+        const uses = &order.*.?;
+        const locals = self.store.getLocalSpan(fields);
+        for (uses.topology.defs_of.row(record)) |write| {
+            for (0..locals.len) |index| {
+                var name = GuardedList.at(locals, index);
+                while (name != record) {
+                    if (try uses.usesAfter(write, name)) return false;
+                    const definition = self.definitions[@backingInt(name)].get() orelse break;
+                    name = self.store.getCFStmtImmediate(@fromBackingInt(definition)).assign_ref.op.source;
+                }
+            }
+        }
+        return true;
     }
 
     /// Take each parameter only one statement gives a value off its join, or
@@ -483,6 +603,13 @@ const Pass = struct {
             BodyClone.forEachStmtDef(store, stmt.*, self, pin);
         } else {
             BodyClone.forEachStmtDef(store, stmt.*, self, define);
+        }
+        switch (stmt.*) {
+            .assign_ref => |assign| if (assign.extra == .none) switch (assign.op.kind) {
+                .local, .field => self.definitions[@backingInt(assign.target)] = .some(@backingInt(stmt_id)),
+                .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
+            },
+            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .set_local, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
         }
         switch (stmt.*) {
             .assign_ref => |assign| if (assign.extra == .none) switch (assign.op.kind) {
