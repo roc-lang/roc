@@ -18,7 +18,8 @@
 //! statement ever gives a value, as when one path enters its join or a loop
 //! hands it on unchanged, merges nothing: it is no parameter but that
 //! statement's definition, and an alias if the statement moves another value
-//! in. Runs in every mode, after
+//! in. Last, each call given a field another call is given too gets its own
+//! read of it (`call_field_reads.zig`). Runs in every mode, after
 //! `ScopedGvn` where that runs, which leaves join parameters' aliases alone.
 
 const std = @import("std");
@@ -26,6 +27,7 @@ const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
+const CallFieldReads = @import("call_field_reads.zig").CallFieldReads;
 const DynOps = core.DynOps;
 const LocalWrites = @import("LocalWrites.zig");
 const UseOrder = @import("use_order.zig").UseOrder;
@@ -55,6 +57,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         .sources = .init(allocator),
         .deleted = .init(allocator),
         .parts = .init(allocator),
+        .call_reads = .init(allocator),
     };
     defer pass.deinit();
     for (0..store.procSpecCount()) |proc_index| {
@@ -89,6 +92,11 @@ const Pass = struct {
     snapshots: std.ArrayList(CFStmtId) = .empty,
     /// How often each such source is read.
     snapshot_reads: collections.DenseMap(LocalId, u32),
+    /// The current procedure's reads of refcounted fields, and its direct
+    /// calls.
+    field_reads: std.ArrayList(CFStmtId) = .empty,
+    calls: std.ArrayList(CFStmtId) = .empty,
+    call_reads: CallFieldReads,
     /// The joins of the current procedure.
     joins: std.ArrayList(CFStmtId) = .empty,
     /// What gives each of their parameters its value.
@@ -110,6 +118,9 @@ const Pass = struct {
         self.aliases.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
         self.snapshot_reads.deinit();
+        self.field_reads.deinit(self.allocator);
+        self.calls.deinit(self.allocator);
+        self.call_reads.deinit();
         self.joins.deinit(self.allocator);
         self.param_writes.deinit();
         self.sources.deinit();
@@ -124,6 +135,8 @@ const Pass = struct {
         self.stmts.clearRetainingCapacity();
         self.aliases.clearRetainingCapacity();
         self.joins.clearRetainingCapacity();
+        self.field_reads.clearRetainingCapacity();
+        self.calls.clearRetainingCapacity();
         var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
         defer walk.deinit();
         const join_points = store.getJoinPointSpan(store.getProcSpecImmediate(proc_id).join_points);
@@ -135,8 +148,6 @@ const Pass = struct {
         self.sources.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
         try self.defineParams(proc_id);
-        if (self.aliases.items.len == 0 and self.deleted.count() == 0) return;
-
         self.snapshots.clearRetainingCapacity();
         for (self.aliases.items) |stmt_id| {
             const alias = store.getCFStmtImmediate(stmt_id).assign_ref;
@@ -149,6 +160,26 @@ const Pass = struct {
         }
         try self.rewrite(proc_id);
         try self.forwardSnapshots(proc_id);
+        try self.readAtCalls(proc_id);
+    }
+
+    /// Give each call that shares a field read with another a read of its own
+    /// (`call_field_reads.zig`).
+    fn readAtCalls(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
+        var kept_reads: usize = 0;
+        for (self.field_reads.items) |stmt_id| {
+            if (self.writes[@backingInt(self.store.getCFStmtImmediate(stmt_id).assign_ref.target)] != .once) continue;
+            self.field_reads.items[kept_reads] = stmt_id;
+            kept_reads += 1;
+        }
+        self.field_reads.shrinkRetainingCapacity(kept_reads);
+        try self.call_reads.run(self.store, self.layouts, proc_id, self.field_reads.items, self.calls.items);
+        if (self.call_reads.dead.items.len == 0) return;
+        self.sources.clearRetainingCapacity();
+        self.deleted.clearRetainingCapacity();
+        for (self.call_reads.dead.items) |read| try self.deleted.put(read, self.store.getCFStmtImmediate(read).assign_ref.next);
+        try self.stmts.appendSlice(self.allocator, self.call_reads.moved.items);
+        try self.rewrite(proc_id);
     }
 
     /// Take each parameter only one statement gives a value off its join, or
@@ -391,9 +422,12 @@ const Pass = struct {
             BodyClone.forEachStmtDef(store, stmt.*, self, define);
         }
         switch (stmt.*) {
-            .assign_ref => |assign| if (assign.op.kind == .local and assign.extra == .none and self.oneValue(assign.target, assign.op.source)) {
-                try self.aliases.append(self.allocator, stmt_id);
+            .assign_ref => |assign| if (assign.extra == .none) switch (assign.op.kind) {
+                .local => if (self.oneValue(assign.target, assign.op.source)) try self.aliases.append(self.allocator, stmt_id),
+                .field => if (self.isCounted(assign.target)) try self.field_reads.append(self.allocator, stmt_id),
+                .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => {},
             },
+            .assign_call => try self.calls.append(self.allocator, stmt_id),
             inline .store_struct, .store_tag => |write| self.pin(write.dest),
             .switch_initialized_payload => |payload| self.pin(payload.payload),
             .join => |join| {
@@ -405,7 +439,6 @@ const Pass = struct {
             },
             .init_uninitialized,
             .assign_literal,
-            .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
             .assign_low_level,
@@ -460,8 +493,12 @@ const Pass = struct {
     fn oneValue(self: *const Pass, target: LocalId, source: LocalId) bool {
         const left = self.store.getLocal(target);
         const right = self.store.getLocal(source);
-        return left.layout_idx == right.layout_idx and left.product == right.product and left.dyn == null and right.dyn == null and
-            self.layouts.layoutContainsRefcounted(self.layouts.getLayout(left.layout_idx));
+        return left.layout_idx == right.layout_idx and left.product == right.product and right.dyn == null and self.isCounted(target);
+    }
+
+    fn isCounted(self: *const Pass, local: LocalId) bool {
+        const value = self.store.getLocal(local);
+        return value.dyn == null and self.layouts.layoutContainsRefcounted(self.layouts.getLayout(value.layout_idx));
     }
 
     /// The first statement at or after `id` that is not a forwarded alias's
