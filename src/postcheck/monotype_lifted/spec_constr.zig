@@ -15403,8 +15403,8 @@ const ProgramProcedureUsage = struct {
     /// The functions reached whatever bodies reference: roots, literal roots
     /// and layout requests.
     seeds: std.DynamicBitSetUnmanaged,
-    /// Scratch for `moveCalledBody`: the functions the moved body
-    /// references, marked while it is counted and cleared afterwards.
+    /// Scratch for `unreachLost`: the functions a body counted while
+    /// `tracking` references, marked as it is counted and cleared afterwards.
     referenced: std.DynamicBitSetUnmanaged,
     referenced_list: std.ArrayList(Ast.FnId),
     /// Functions reached whose bodies are not counted yet. One may have been
