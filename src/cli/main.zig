@@ -21446,7 +21446,7 @@ fn demandCounters(demand: lir.CheckedPipeline.DemandMetrics) [13]progress.Counte
     };
 }
 
-fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [28]progress.Counter {
+fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [29]progress.Counter {
     const counters = diagnostics.specialization;
     return .{
         .{ .name = "Template requests", .count = counters.template_requests },
@@ -21469,6 +21469,7 @@ fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnost
         .{ .name = "Interface replay digest node misses", .count = counters.interface_replay_digest_node_misses },
         .{ .name = "Interface relation requests", .count = counters.interface_relation_requests },
         .{ .name = "Interface replay hits", .count = counters.interface_replay_hits },
+        .{ .name = "Interface signature-decided requests", .count = counters.interface_signature_decided_requests },
         .{ .name = "Interface closed expansions", .count = counters.interface_closed_expansions },
         .{ .name = "Template dispatch relation replays", .count = counters.template_dispatch_relation_replays },
         .{ .name = "Evidence contract relations", .count = counters.evidence_contract_relations },
@@ -22753,6 +22754,7 @@ fn checkFileWithBuildEnvPreserved(
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
     track_watch_inputs: bool,
+    record_derived_needs: bool,
     synthetic_default_app: ?SyntheticDefaultAppMapping,
     reporter: ?*progress.Reporter,
 ) CheckFileWithBuildEnvPreservedError!CheckResultWithBuildEnv {
@@ -22775,6 +22777,7 @@ fn checkFileWithBuildEnvPreserved(
     });
 
     errdefer build_env.deinit();
+    build_env.setRecordDerivedNeeds(record_derived_needs);
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
     buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
@@ -23002,6 +23005,7 @@ fn rocCheckDefaultAppPreserved(
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
         track_watch_inputs,
+        false,
         app.mapping,
         reporter,
     );
@@ -23098,6 +23102,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             resolutionConfigFromLimits(args.resolve_limits),
             null,
             true,
+            false,
             null,
             &reporter,
         ) catch |err| {
@@ -23467,6 +23472,7 @@ fn bumpCheckSide(
         resolutionConfigFromLimits(args.resolve_limits),
         null,
         false,
+        true,
         null,
         null,
     ) catch |err| {
@@ -24067,6 +24073,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         null, // max_threads: use default (single-threaded for now)
         resolutionConfigFromLimits(args.resolve_limits),
         null,
+        false,
         false,
         null,
         null,

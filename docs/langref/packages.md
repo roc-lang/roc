@@ -90,6 +90,27 @@ The `roc bump` command compares a package's public API against a previous versio
 the changes require a major, minor, or patch version bump. If the previous version's source no longer
 compiles, its API can't be compared, so `roc bump` requires a major version bump.
 
+#### Derived Methods and Versions
+
+Changing the internals of an [opaque type](types#opaque-nominal-types) usually isn't a breaking
+change, because code outside the module can't see them. [Derived methods](static-dispatch#compiler-derived-methods)
+are the exception, because what's inside the type decides who can call them:
+
+```roc
+Tagged(a) :: { name : Str }.{
+    encoder_for : _
+}
+```
+
+You can encode a `Tagged(a)` no matter what `a` is, because a `Tagged(a)` doesn't store one. If the next
+version of the package adds an `extra : a` field, then encoding a `Tagged(Token)` needs `Token` to have an
+`encoder_for` method too. Code that worked before might not compile anymore, so `roc bump` calls for a
+major version.
+
+The same goes for what a derived `parser_for` or `encoder_for` needs from the
+[format](parsers). If the type gains its first list, it can't be used anymore with a format that doesn't
+support lists.
+
 URLs without a version number don't participate in this process; each one is treated as a separate package.
 
 ### Path Packages
