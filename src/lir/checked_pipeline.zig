@@ -2322,7 +2322,7 @@ fn finishLoweredOutput(
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
     // Every later pass skips the bodies this drops.
-    if (target.drop_uncalled_callables and target.specialization_strategy == .boxy and std.c.getenv("TMP_KEEP_UNCALLED") == null) {
+    if (target.drop_uncalled_callables and target.specialization_strategy == .boxy) {
         if (frozen.*) |*data| {
             var uncalled_scope = PassStepScope.begin(target.timing, .uncalled_callables);
             try UncalledCallables.run(&lowered.lir_result, data);
