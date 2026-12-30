@@ -17,9 +17,10 @@
 //! the jumps write, or unknown where a jump writes a computed value; the copy
 //! for an unknown discriminant keeps the test. Copies are made only for the
 //! states a jump reaches, found by following the procedure's own control flow
-//! from the loop's entries. A loop is left as it is when its copies would
-//! exceed `max_copies` or `max_added_stmts`, or when no nesting of lexically
-//! scoped joins expresses the jumps between them.
+//! from the loop's entries. LIR joins are lexically scoped, so states whose
+//! copies would jump to each other with no nesting that expresses it share
+//! one copy, which keeps the tests that tell them apart. A loop is left as it
+//! is when its copies would exceed `max_copies` or `max_added_stmts`.
 
 const std = @import("std");
 const core = @import("lir_core");
@@ -92,13 +93,7 @@ pub fn splitRound(
     for (try plan.loops()) |loop| {
         if (progress.copies.contains(loop.id)) continue;
         if (changed.items.len != 0 and changed.items[changed.items.len - 1].holds(loop.scope)) continue;
-        const tags = try plan.stateOf(loop) orelse continue;
-        var region = try Region.init(&plan, loop, tags) orelse continue;
-        if (region.enteredFrom(changed.items)) continue;
-        switch (try region.explore()) {
-            .rejected => continue,
-            .accepted => {},
-        }
+        var region = try plan.placedRegion(loop, changed.items) orelse continue;
         if (region.exit_reached_twice and !progress.shared_exits.contains(loop.id)) {
             try progress.shared_exits.put(loop.id, {});
             if (try shareExits(analysis.store, analysis.body, proc, loop.stmt, allocator, joins, scratch)) {
@@ -107,8 +102,6 @@ pub fn splitRound(
             }
         }
         if (region.added_stmts > max_added_stmts) continue;
-        if (!try region.placeCopies()) continue;
-        if (!try region.assignHomes()) continue;
         try region.rewrite(proc, joins);
         for (region.copies.items) |copy| try progress.copies.put(copy.join_id, {});
         try changed.append(plan.arena, loop.scope);
@@ -346,6 +339,35 @@ const Plan = struct {
             if (self.param_of.get(local).?.join == loop.id) loop_carries = true;
         }
         return if (loop_carries) state.items else null;
+    }
+
+    /// The loop's copies, each with its place, or null when it is not split.
+    /// When copies jump to each other in a way no nesting expresses, the
+    /// parameters that tell those copies apart stop being part of the state,
+    /// so the copies become one that keeps the tests on them, and the loop is
+    /// still split by the rest.
+    fn placedRegion(self: *Plan, loop: Loop, changed: []const Scope) ResourceError!?Region {
+        var state = try self.stateOf(loop) orelse return null;
+        while (true) {
+            var region = try Region.init(self, loop, state) orelse return null;
+            if (region.enteredFrom(changed)) return null;
+            switch (try region.explore()) {
+                .rejected => return null,
+                .accepted => {},
+            }
+            const tangled = try region.placeCopies() orelse {
+                return if (try region.assignHomes()) region else null;
+            };
+            var kept = std.ArrayList(LocalId).empty;
+            var loop_carries = false;
+            for (state) |local| {
+                if (std.mem.findScalar(LocalId, tangled, local) != null) continue;
+                try kept.append(self.arena, local);
+                if (self.param_of.get(local).?.join == loop.id) loop_carries = true;
+            }
+            if (!loop_carries) return null;
+            state = kept.items;
+        }
     }
 
     fn noteTested(self: *Plan, loop: Loop, local: LocalId, tested: *std.ArrayList(LocalId), feeds: *collections.DenseMap(LocalId, std.ArrayList(LocalId))) ResourceError!void {
@@ -832,9 +854,10 @@ const Region = struct {
     /// Nest each declaration's copies so that every jump between them
     /// targets a join around it: a copy is declared in the body of the copy
     /// every path to it runs through last, and beside its siblings in an
-    /// order that puts a jump's target around its source. Returns false when
-    /// siblings jump to each other in a cycle, which no nesting expresses.
-    fn placeCopies(self: *Region) ResourceError!bool {
+    /// order that puts a jump's target around its source. When siblings jump
+    /// to each other in a cycle, which no nesting expresses, returns the
+    /// parameters whose tags tell them apart.
+    fn placeCopies(self: *Region) ResourceError!?[]const LocalId {
         for (self.declarations.items, 0..) |declaration, declaration_index| {
             const copies = declaration.copies.items;
             const count = copies.len + 1;
@@ -881,18 +904,26 @@ const Region = struct {
                 const ordered = try self.arena.alloc(u32, children.items.len);
                 for (ordered) |*slot| {
                     // The outermost of the remaining siblings jumps to none
-                    // of the others.
-                    const chosen = for (children.items, 0..) |child, child_index| {
-                        const blocked = for (children.items) |other| {
+                    // of the others. Following a jump out of each sibling
+                    // finds it, or comes back around a cycle.
+                    var path = std.ArrayList(usize).empty;
+                    var child = children.items[0];
+                    const chosen = while (true) {
+                        try path.append(self.arena, child);
+                        const target = for (children.items) |other| {
                             if (other == child) continue;
                             const jumps = for (1..count) |node| {
                                 if ((node == child or dominated[child * count + node]) and reaches[node * count + other]) break true;
                             } else false;
-                            if (jumps) break true;
-                        } else false;
-                        if (!blocked) break child_index;
-                    } else return false;
-                    slot.* = copies[children.orderedRemove(chosen) - 1];
+                            if (jumps) break other;
+                        } else break child;
+                        if (std.mem.findScalar(usize, path.items, target)) |start| {
+                            return try self.tagsApart(@intCast(declaration_index), path.items[start..]);
+                        }
+                        child = target;
+                    };
+                    _ = children.orderedRemove(std.mem.findScalar(usize, children.items, chosen).?);
+                    slot.* = copies[chosen - 1];
                 }
                 if (parent == 0) {
                     try self.outermost.put(@intCast(declaration_index), ordered);
@@ -901,7 +932,25 @@ const Region = struct {
                 }
             }
         }
-        return true;
+        return null;
+    }
+
+    /// The parameters whose tags differ between the copies of a declaration
+    /// that `nodes`, numbered as in `placeCopies`, stand for.
+    fn tagsApart(self: *const Region, declaration_index: u32, nodes: []const usize) ResourceError![]const LocalId {
+        const declaration = self.declarations.items[declaration_index];
+        const unit = self.units.items[declaration.unit];
+        const params = self.plan.joinOf(unit.id).params;
+        const first = self.copies.items[declaration.copies.items[nodes[0] - 1]].state;
+        var apart = std.ArrayList(LocalId).empty;
+        for (unit.tags.items, first, 0..) |param, tag, position| {
+            for (nodes[1..]) |node| {
+                if (self.copies.items[declaration.copies.items[node - 1]].state[position] == tag) continue;
+                try apart.append(self.arena, GuardedList.at(self.store.getLocalSpan(params), param));
+                break;
+            }
+        }
+        return apart.items;
     }
 
     /// Decide which locals each copy makes its own: a unit's parameters, and
@@ -1295,3 +1344,305 @@ const CopyRewriter = struct {
         return head;
     }
 };
+
+const testing = std.testing;
+const PruneJoinParams = @import("prune_join_params.zig");
+
+/// Runs procedures made of the statements `TestLoop` builds.
+const TestRun = struct {
+    /// What the procedure returned.
+    value: u64,
+    /// Switches it executed.
+    tests: usize,
+
+    const Error = Allocator.Error || error{ ReadsUnwritten, JumpsOutOfScope };
+
+    fn of(store: *const LirStore, proc: LIR.LirProcSpecId) Error!TestRun {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        // The joins around each statement, as the chain of their statements.
+        var scopes = std.AutoHashMap(CFStmtId, ?CFStmtId).init(arena.allocator());
+        var outer = std.AutoHashMap(CFStmtId, ?CFStmtId).init(arena.allocator());
+        const body = store.getProcSpecImmediate(proc).body.get().?;
+        try scopes.put(body, null);
+        var values = std.AutoHashMap(LocalId, u64).init(arena.allocator());
+        var tests: usize = 0;
+        var at = body;
+        while (true) {
+            const scope = scopes.get(at).?;
+            const stmt = store.getCFStmt(at);
+            const next: CFStmtId = switch (stmt) {
+                .assign_literal => |s| blk: {
+                    try values.put(s.target, @intCast(s.value.i64_literal.value));
+                    break :blk s.next;
+                },
+                .assign_tag => |s| blk: {
+                    try values.put(s.target, s.discriminant);
+                    break :blk s.next;
+                },
+                .assign_ref => |s| blk: {
+                    try values.put(s.target, values.get(s.op.source) orelse return error.ReadsUnwritten);
+                    break :blk s.next;
+                },
+                .set_local => |s| blk: {
+                    try values.put(s.target, values.get(s.value) orelse return error.ReadsUnwritten);
+                    break :blk s.next;
+                },
+                .assign_low_level => |s| blk: {
+                    const args = store.getLocalSpan(s.args);
+                    const left = values.get(GuardedList.at(args, 0)) orelse return error.ReadsUnwritten;
+                    const right = values.get(GuardedList.at(args, 1)) orelse return error.ReadsUnwritten;
+                    try values.put(s.target, if (s.op == .num_is_eq) @intFromBool(left == right) else if (s.op == .num_int_mul_wrap) left *% right else left +% right);
+                    break :blk s.next;
+                },
+                .switch_stmt => |s| blk: {
+                    tests += 1;
+                    break :blk KnownTagJump.selectedArmOf(store, s, @intCast(values.get(s.cond) orelse return error.ReadsUnwritten));
+                },
+                .join => |s| {
+                    try outer.put(at, scope);
+                    try scopes.put(s.remainder, at);
+                    at = s.remainder;
+                    continue;
+                },
+                .jump => |s| {
+                    var around = scope;
+                    const join = while (around) |join| : (around = outer.get(join).?) {
+                        if (store.getCFStmt(join).join.id == s.target) break join;
+                    } else return error.JumpsOutOfScope;
+                    at = store.getCFStmt(join).join.body;
+                    try scopes.put(at, join);
+                    continue;
+                },
+                .ret => |s| return .{ .value = values.get(s.value) orelse return error.ReadsUnwritten, .tests = tests },
+                else => unreachable, // `TestLoop` builds no other statement
+            };
+            try scopes.put(next, scope);
+            at = next;
+        }
+    }
+};
+
+/// Builds a random procedure of nested joins that pass tags, a countdown and
+/// a sum to each other. Every join's body returns the sum once the countdown
+/// is over and otherwise lowers it, so every procedure ends.
+const TestLoop = struct {
+    store: *LirStore,
+    joins: *body_clone.JoinParamIndex,
+    random: std.Random,
+    arena: Allocator,
+    pending: std.ArrayList(Hole) = .empty,
+    stmts_left: usize,
+
+    const tag_count = 2;
+    const Params = struct {
+        id: JoinPointId,
+        tags: [tag_count]LocalId,
+        count: LocalId,
+        sum: LocalId,
+        /// Whether the code being built is in the join's body, where a jump
+        /// to it may leave its parameters as they are.
+        inside: bool,
+    };
+    /// What the code being built may read and jump to.
+    const Env = struct {
+        joins: []const Params,
+        tags: []const LocalId,
+        count: LocalId,
+        sum: LocalId,
+    };
+    /// A statement whose code is still to be built.
+    const Hole = struct { stmt: CFStmtId, env: Env, depth: usize };
+
+    /// A program `random` picks.
+    fn build(store: *LirStore, joins: *body_clone.JoinParamIndex, random: std.Random, arena: Allocator) Allocator.Error!LIR.LirProcSpecId {
+        var self: TestLoop = .{ .store = store, .joins = joins, .random = random, .arena = arena, .stmts_left = 24 };
+        const count = try self.local(.u64);
+        const sum = try self.local(.u64);
+        const body = try self.hole();
+        try self.pending.append(arena, .{ .stmt = body, .env = .{ .joins = &.{}, .tags = &.{}, .count = count, .sum = sum }, .depth = 0 });
+        while (self.pending.pop()) |next| try self.fill(next);
+        const entry = try self.literal(sum, 1, try self.literal(count, 12, body));
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(0),
+            .args = .empty(),
+            .body = .some(entry),
+            .ret_layout = .u64,
+        }, .none);
+        store.getProcSpecPtr(proc).shapes.loop = true;
+        return proc;
+    }
+
+    fn local(self: *TestLoop, layout: @import("layout").Idx) Allocator.Error!LocalId {
+        return self.store.addLocal(.{ .layout_idx = layout });
+    }
+
+    fn add(self: *TestLoop, stmt: LIR.CFStmt) Allocator.Error!CFStmtId {
+        return self.store.addCFStmt(stmt, .test_fixture);
+    }
+
+    /// A statement `fill` replaces.
+    fn hole(self: *TestLoop) Allocator.Error!CFStmtId {
+        return self.add(.{ .jump = .{ .target = @fromBackingInt(0) } });
+    }
+
+    fn literal(self: *TestLoop, target: LocalId, value: i64, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.add(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = value, .layout_idx = .u64 } }, .next = next } });
+    }
+
+    fn fill(self: *TestLoop, at: Hole) Allocator.Error!void {
+        const kind = if (at.env.joins.len == 0) 0 else if (at.depth > 7 or self.stmts_left == 0) 9 else self.random.uintLessThan(u32, 10);
+        self.stmts_left -|= 1;
+        const code = switch (kind) {
+            0, 1 => try self.joinAt(at),
+            2, 3, 4, 5 => try self.testAt(at),
+            6, 7 => try self.sumAt(at),
+            else => try self.jumpAt(at),
+        };
+        self.store.getCFStmtPtr(at.stmt).* = self.store.getCFStmt(code);
+    }
+
+    fn joinAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
+        var params: Params = .{ .id = self.joins.freshJoinPoint(), .tags = undefined, .count = try self.local(.u64), .sum = try self.local(.u64), .inside = false };
+        for (&params.tags) |*tag| tag.* = try self.local(.bool);
+        const remainder = try self.hole();
+        try self.pending.append(self.arena, .{ .stmt = remainder, .env = .{
+            .joins = try std.mem.concat(self.arena, Params, &.{ at.env.joins, &.{params} }),
+            .tags = at.env.tags,
+            .count = at.env.count,
+            .sum = at.env.sum,
+        }, .depth = at.depth + 1 });
+        params.inside = true;
+        const lower = try self.local(.u64);
+        const inner = try self.hole();
+        try self.pending.append(self.arena, .{ .stmt = inner, .env = .{
+            .joins = try std.mem.concat(self.arena, Params, &.{ at.env.joins, &.{params} }),
+            .tags = try std.mem.concat(self.arena, LocalId, &.{ at.env.tags, &params.tags }),
+            .count = lower,
+            .sum = params.sum,
+        }, .depth = at.depth + 1 });
+        const minus_one = try self.local(.u64);
+        const running = try self.literal(minus_one, -1, try self.store.addLowLevelStmt(lower, .num_int_add_wrap, &.{ params.count, minus_one }, inner, .test_fixture));
+        const over = try self.add(.{ .ret = .{ .value = params.sum } });
+        const zero = try self.local(.u64);
+        const is_over = try self.local(.bool);
+        const check = try self.add(.{ .switch_stmt = .{ .cond = is_over, .branches = try self.store.addCFSwitchBranches(&.{.{ .value = 1, .body = over }}), .default_branch = running } });
+        const body = try self.literal(zero, 0, try self.store.addLowLevelStmt(is_over, .num_is_eq, &.{ params.count, zero }, check, .test_fixture));
+        return self.add(.{ .join = .{
+            .id = params.id,
+            .params = try self.store.addLocalSpan(&.{ params.tags[0], params.count, params.tags[1], params.sum }),
+            .body = body,
+            .remainder = remainder,
+        } });
+    }
+
+    fn testAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
+        const cond = try self.local(.bool);
+        const arms = [_]CFStmtId{ try self.hole(), try self.hole(), try self.hole() };
+        for (arms) |arm| try self.pending.append(self.arena, .{ .stmt = arm, .env = at.env, .depth = at.depth + 1 });
+        const branches = try self.store.addCFSwitchBranches(&.{ .{ .value = 0, .body = arms[0] }, .{ .value = 2, .body = arms[1] } });
+        const check = try self.add(.{ .switch_stmt = .{ .cond = cond, .branches = branches, .default_branch = arms[2] } });
+        if (at.env.tags.len != 0 and self.random.uintLessThan(u32, 4) != 0) {
+            const tag = at.env.tags[self.random.uintLessThan(usize, at.env.tags.len)];
+            return self.add(.{ .assign_ref = .{ .target = cond, .op = .discriminant(tag), .next = check } });
+        }
+        return self.compareAt(at.env, cond, check);
+    }
+
+    /// Bind `target` to whether the countdown is at some number.
+    fn compareAt(self: *TestLoop, env: Env, target: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+        const number = try self.local(.u64);
+        return self.literal(number, self.random.uintLessThan(u8, 12), try self.store.addLowLevelStmt(target, .num_is_eq, &.{ env.count, number }, next, .test_fixture));
+    }
+
+    fn sumAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
+        const number = try self.local(.u64);
+        const scaled = try self.local(.u64);
+        const sum = try self.local(.u64);
+        const inner = try self.hole();
+        var env = at.env;
+        env.sum = sum;
+        try self.pending.append(self.arena, .{ .stmt = inner, .env = env, .depth = at.depth });
+        const plus = try self.store.addLowLevelStmt(sum, .num_int_add_wrap, &.{ scaled, number }, inner, .test_fixture);
+        return self.literal(number, 3 + @as(i64, self.random.uintLessThan(u8, 90)), try self.store.addLowLevelStmt(scaled, .num_int_mul_wrap, &.{ at.env.sum, number }, plus, .test_fixture));
+    }
+
+    fn jumpAt(self: *TestLoop, at: Hole) Allocator.Error!CFStmtId {
+        const to = at.env.joins[self.random.uintLessThan(usize, at.env.joins.len)];
+        var code = try self.add(.{ .jump = .{ .target = to.id } });
+        code = try self.write(to.count, at.env.count, code);
+        if (!to.inside or at.env.sum != to.sum) code = try self.write(to.sum, at.env.sum, code);
+        for (to.tags) |tag| {
+            switch (self.random.uintLessThan(u32, 10)) {
+                0, 1, 2, 3 => {
+                    const made = try self.local(.bool);
+                    code = try self.write(tag, made, code);
+                    code = try self.add(.{ .assign_tag = .{ .target = made, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, 3), .payload = null, .next = code } });
+                },
+                4, 5 => {
+                    code = try self.add(.{ .assign_tag = .{ .target = tag, .variant_index = 0, .discriminant = self.random.uintLessThan(u16, 3), .payload = null, .next = code } });
+                },
+                6, 7 => {
+                    const read = try self.local(.bool);
+                    code = try self.write(tag, read, code);
+                    code = if (at.env.tags.len == 0)
+                        try self.compareAt(at.env, read, code)
+                    else
+                        try self.add(.{ .assign_ref = .{ .target = read, .op = .local(at.env.tags[self.random.uintLessThan(usize, at.env.tags.len)]), .next = code } });
+                },
+                8 => {
+                    const computed = try self.local(.bool);
+                    code = try self.compareAt(at.env, computed, try self.write(tag, computed, code));
+                },
+                else => if (!to.inside) {
+                    code = try self.add(.{ .assign_tag = .{ .target = tag, .variant_index = 0, .discriminant = 1, .payload = null, .next = code } });
+                },
+            }
+        }
+        return code;
+    }
+
+    fn write(self: *TestLoop, param: LocalId, value: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
+        return self.add(.{ .set_local = .{ .target = param, .value = value, .mode = .initialize_join_param, .next = next } });
+    }
+};
+
+test "splitting and pruning random loops keeps what they compute and tests no more" {
+    var split_count: usize = 0;
+    var tests_before: usize = 0;
+    var tests_after: usize = 0;
+    var scratch = body_clone.AnalysisScratch.init(testing.allocator);
+    defer scratch.deinit();
+    for (0..3000) |seed| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var store = LirStore.init(testing.allocator);
+        defer store.deinit();
+        var joins = body_clone.JoinParamIndex.init(testing.allocator);
+        defer joins.deinit();
+        _ = joins.freshJoinPoint(); // `TestLoop.hole`'s target
+        var prng = std.Random.DefaultPrng.init(seed);
+        const proc = try TestLoop.build(&store, &joins, prng.random(), arena.allocator());
+        const before = try TestRun.of(&store, proc);
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        if (seed % 2 == 0) try PruneJoinParams.runProc(&store, proc, testing.allocator, null);
+        const pruned = try TestRun.of(&store, proc);
+        try testing.expectEqual(before.value, pruned.value);
+        const split = try KnownTagJump.runProcSplittingLoops(&store, proc, testing.allocator, &joins, &scratch);
+        const after = try TestRun.of(&store, proc);
+        try testing.expectEqual(before.value, after.value);
+        try testing.expect(after.tests <= pruned.tests);
+        try PruneJoinParams.runProc(&store, proc, testing.allocator, null);
+        const finished = try TestRun.of(&store, proc);
+        try testing.expectEqual(before.value, finished.value);
+        try testing.expect(finished.tests <= after.tests);
+        if (!split) continue;
+        split_count += 1;
+        tests_before += pruned.tests;
+        tests_after += after.tests;
+    }
+    // Enough of them split, and splitting pays where it happens.
+    try testing.expect(split_count > 300);
+    try testing.expect(tests_after * 10 < tests_before * 9);
+}
