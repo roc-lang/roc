@@ -35612,6 +35612,18 @@ update in a chain, and of every update in a loop whose entry value is proven
 unique. The in-place branch is present at every opt level, as it is for the
 sorts and `List.keep_if`.
 
+`List.update!` is the same body with an effectful updater. `List.update_try`
+and `List.update_try!` take an updater that can return an `Err`, by which time
+the selected item has been moved out and belongs to the updater. A reusable
+list then moves its last item into the vacated slot and cuts its length by one
+with `list_set_len_unsafe` (`list_remove_vacated_unsafe`), so every slot below
+the length holds an item and the list is released like any other; the caller
+only ever sees the `Err`. Because that path assumes a whole allocation, the
+ownership query of these two is never answered from a proof, so each call keeps
+one runtime check, and a unique seamless slice takes the checked set path. A
+shared list is not copied when the updater fails: the copy is made by the
+checked set, which only an `Ok` reaches.
+
 `Dict.update` applies the same protocol to the entry it finds. It locates the
 key with the lookup that threads the dictionary's data through its result
 rather than reading the value, prepares the entries list, and asks
@@ -35713,8 +35725,9 @@ output item, so the input list's item type is what tells Lambda Solved which
 callable set the extracted item has (see Lambda Solving).
 `list_move_out_unsafe` is the same move as an operation of its own, for a list
 whose item type does not change: its result is an item of the list's type.
-`list_move_in_unsafe` declares `list_map_write_unsafe` for such a list. `List.update`
-and the list sort below are built from these two.
+`list_move_in_unsafe` declares `list_map_write_unsafe` for such a list. `List.update`,
+its effectful and fallible variants, and the list sort below are built from
+these two.
 Between the two ops the slot holds stale bytes and the buffer is typed by the
 output item while later slots still hold input items. For
 descriptor-governed items, the descriptor representation condition
