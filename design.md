@@ -39072,6 +39072,10 @@ generation and optimization in the binary writer so values can stay on
 the operand stack across instructions instead of spilling to locals.
 Debug builds retain debugging and target-feature metadata.
 
+`wasm32v1` has no bulk memory. For `--opt=size` it links a separate
+size-built compiler-rt so its memory routines are compact loops, independent
+of how the compiler was built. Speed and dev builds keep their own object.
+
 Validation and metadata stripping are independent of optimization pass
 selection. Both speed and size builds validate the final module, preserve
 the platform's imported-memory initialization contract and target instruction
