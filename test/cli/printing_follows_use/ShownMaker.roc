@@ -18,4 +18,11 @@ ShownMaker := [].{
 	}
 
 	peek_alias = peek
+
+	secrets = |ss| ss.map(|s| "${s.id.to_str()} ${Str.inspect(s)}")
+
+	lights = |cs| cs.map(|c| match c {
+		Red => Str.inspect(c)
+		Blue => Str.inspect(c)
+	})
 }
