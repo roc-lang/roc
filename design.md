@@ -21980,12 +21980,11 @@ both of its own for the same reason, so `List.get : List(a), U64 -> Try(a,
 same variable. `Held(e) := [Held(List(e))]` and `Tree(e) := [Leaf(e),
 Node(Tree(e))]` reach nothing.
 
-So a bounded variable keeps its descriptor when it occurs anywhere outside
-the result's conversion reach: in an argument, including a callback
-parameter's row that polarity also opens, or in the result under a record,
-list, box, function, unreached named-type argument, or row a use gives as a
-whole
-(the result-reach traversal of `SealedSchemeSlots`).
+So a bounded variable keeps its descriptor when it occurs anywhere outside the
+result's conversion reach: in an argument, including a callback parameter's row
+that polarity also opens, or in the result under a record, list, box, function,
+unreached named-type argument, or row a use gives as a whole (the result-reach
+traversal of `SealedSchemeSlots`).
 
 The reach is exactly the set of positions a conversion can rebuild, which is
 what makes the rule sound:
