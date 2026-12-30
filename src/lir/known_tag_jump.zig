@@ -785,7 +785,11 @@ const Analysis = struct {
     fn apply(self: *Analysis, candidate: Candidate, joins: *body_clone.JoinParamIndex) ResourceError!void {
         const exit = switch (candidate.exit) {
             .join => |exit_id| exit_id,
-            .arm => |arm| try self.outlineArm(arm.switch_stmt, arm.arm, joins),
+            .arm => |arm| outlined: {
+                const exit_id = try self.outlineArm(arm.switch_stmt, arm.arm, joins);
+                try self.exit_index.?.addOutlinedExit(self, exit_id, arm.switch_stmt, arm.arm);
+                break :outlined exit_id;
+            },
         };
         const chain = candidate.chain;
         const removed = try self.scratch.alloc(bool, chain.len);
@@ -851,7 +855,6 @@ const Analysis = struct {
         try joins.record(self.store, join);
         try self.joins.put(exit, switch_id);
         try self.outlined_scopes.put(remainder, .{ .parent_scope = switch_id, .arm = arm });
-        try self.exit_index.?.addOutlinedExit(self, exit, switch_id, arm);
         // The arm keeps its predecessor, now the join; the switch's other
         // successors move under the switch's copy.
         try self.single_pred.put(remainder, switch_id);
@@ -2743,9 +2746,10 @@ test "known tag jump leaves what random loops observe unchanged" {
         try runProcWithStats(&program.store, program.proc, testing.allocator, &program.joins, &stats);
         if (stats.rounds > 1) threaded += 1;
         for (before, 0..) |expected, args| {
-            const actual = try program.run(@intCast(args), limit);
-            // Threading skips statements, so a run that never returns may
-            // get further.
+            // Declaring a join for an exit adds statements to the paths that
+            // still run its switch, at most three for each switch, and
+            // threading skips statements on the others.
+            const actual = try program.run(@intCast(args), 4 * limit);
             if (expected.returned) {
                 try testing.expect(actual.returned);
                 try testing.expectEqualSlices(u32, expected.observed, actual.observed);
