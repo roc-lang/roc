@@ -113,7 +113,7 @@ NO CHANGE
 	(s-expect
 		(e-structural-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 252)
+				(e-call (constraint-fn-var 254)
 					(e-lookup-local
 						(p-assign (ident "advance")))
 					(e-record
