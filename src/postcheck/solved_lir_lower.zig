@@ -1264,9 +1264,10 @@ const Lowerer = struct {
         result_ty: Type.TypeId,
         /// Where a `break` delivers the loop's result.
         done: ValueJoin,
-        /// Whether a `break` of this loop has been lowered. Nothing reaches
-        /// what follows a loop that has none.
-        has_break: bool = false,
+        /// Whether anything in the loop delivers its result: a `break`, or a
+        /// body that ends in a value. Nothing reaches what follows a loop
+        /// that has neither.
+        delivers: bool,
     };
 
     const PayloadCondition = struct {
@@ -7949,7 +7950,7 @@ const Lowerer = struct {
             } } },
             .break_ => |value| blk: {
                 const loop = self.currentLoop();
-                self.loop_stack.items[self.loop_stack.items.len - 1].has_break = true;
+                self.loop_stack.items[self.loop_stack.items.len - 1].delivers = true;
                 const expr = value orelse break :blk .{ .ret = try self.assignZst(where, loop.result_target, try self.valueArrival(where, loop.done, loop.result_target)) };
                 break :blk .{ .tail = try self.valueDeliveryTask(where, loop.result_target, expr, loop.result_ty, loop.done) };
             },
@@ -10216,9 +10217,9 @@ const Lowerer = struct {
                 task.maybe_uninitialized_conditions_span = try self.result.store.addLocalSpan(maybe_uninitialized_conditions.items);
                 task.maybe_uninitialized_condition_masks_span = try self.result.store.addU64Span(maybe_uninitialized_condition_masks.items);
                 // What follows the loop is reached only by the jumps its breaks
-                // make. The body never delivers a value, but a form in it
-                // still sees such a jump as its continuation, so it declares
-                // no join of its own around what follows the loop.
+                // make, and by the jump that ends a body delivering a value. A
+                // form ending the body sees that jump as its continuation, so
+                // it declares no join of its own around what follows the loop.
                 task.done = self.valueJoinFor(task.next, task.target);
                 task.consumer_pushed = try self.enterValueJoin(task.done, task.target);
                 task.join_id = self.freshJoinPointId();
@@ -10230,6 +10231,7 @@ const Lowerer = struct {
                     .result_target = task.target,
                     .result_ty = task.result_ty,
                     .done = task.done,
+                    .delivers = !try self.exprDiverges(task.body),
                 });
                 task.loop_pushed = true;
                 frame.cursor = 1;
@@ -10267,11 +10269,12 @@ const Lowerer = struct {
                 const done = task.done;
                 const target = task.target;
                 const next = task.next;
-                // A loop without a `break` never ends, so a join around what
-                // follows it would hold only code that nothing reaches.
-                const has_break = self.currentLoop().has_break;
+                // A loop that never delivers a result never ends, so a join
+                // around what follows it would hold only code that nothing
+                // reaches.
+                const delivers = self.currentLoop().delivers;
                 self.leaveLoop(task);
-                if (!has_break) return .{ .ret = stmt };
+                if (!delivers) return .{ .ret = stmt };
                 return .{ .ret = try self.declareValueJoin(where, done, target, next, stmt) };
             },
         }
