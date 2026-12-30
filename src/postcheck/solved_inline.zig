@@ -9,7 +9,6 @@ const WrapperBody = @import("monotype_lifted/wrapper_body.zig");
 const Solved = @import("lambda_solved/ast.zig");
 const SolvedType = @import("lambda_solved/type.zig");
 const Instances = @import("lambda_solved/instances.zig");
-const SpecConstr = @import("monotype_lifted/spec_constr.zig");
 const SolvedCrossing = @import("solved_crossing.zig");
 const SpecFnId = Instances.SpecFnId;
 const GuardedList = collections.GuardedList;
@@ -176,13 +175,11 @@ pub const OwnedPlan = struct {
 
 /// Analyze a Lambda Solved program and produce explicit inline decisions for
 /// every function at every instance of its group (`Instances.SpecFnId`).
-/// `procedure_usage` is indexed by spec function, and `calls` holds the direct
-/// calls it counts.
+/// `procedure_usage` is indexed by spec function.
 pub fn analyze(
     allocator: std.mem.Allocator,
     mode: Mode,
     procedure_usage: []const Instances.ProcedureUse,
-    calls: []const SpecConstr.DirectCall,
     solved: *const Solved.Program,
 ) std.mem.Allocator.Error!OwnedPlan {
     var plan = switch (mode) {
@@ -194,7 +191,7 @@ pub fn analyze(
     errdefer plan.deinit();
     if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v[0] == '0') return plan;
     plan.whole_program = true;
-    plan.contexts = try SolvedCrossing.run(allocator, solved, plan.kinds, procedure_usage, calls);
+    plan.contexts = try SolvedCrossing.run(allocator, solved, plan.kinds, procedure_usage);
     return plan;
 }
 

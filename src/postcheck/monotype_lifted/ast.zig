@@ -1674,7 +1674,17 @@ pub const Program = struct {
         // not depend on the order its positions are visited in.
         var pending = std.ArrayList(ExprChild).empty;
         defer pending.deinit(allocator);
+        // The initializers of a body's compile-time values, visited after the
+        // rest of it, so whether a call lies in one is known when it is met.
+        var initializers = std.ArrayList(ExprId).empty;
+        defer initializers.deinit(allocator);
+        var calls = std.ArrayList(ExprId).empty;
+        defer calls.deinit(allocator);
+        const call_starts = try allocator.alloc(u32, fn_count + 1);
+        errdefer allocator.free(call_starts);
         for (0..fn_count) |raw| {
+            call_starts[raw] = std.math.cast(u32, calls.items.len) orelse return error.OutOfMemory;
+            var evaluated = true;
             edge_starts[raw] = std.math.cast(u32, edges.items.len) orelse return error.OutOfMemory;
             const fn_id: FnId = @fromBackingInt(@intCast(raw));
             const fn_ = self.getFn(fn_id);
@@ -1692,7 +1702,10 @@ pub const Program = struct {
                     for (0..values.len) |index| try classifier.classify(allocator, GuardedList.at(values, index).ty);
                 }
             }
-            while (pending.pop()) |child| switch (child) {
+            while (true) switch (pending.pop() orelse next: {
+                evaluated = false;
+                break :next ExprChild{ .expr = initializers.pop() orelse break };
+            }) {
                 .stmt => |stmt_id| {
                     if (classes) |known| switch (self.getStmt(stmt_id)) {
                         // No expression need have the type of a `var`
@@ -1723,10 +1736,15 @@ pub const Program = struct {
                         if (classes != null) first_order.unset(@backingInt(data.fn_ref.fn_id));
                     }
                     if (data == .call_proc) switch (data.call_proc.callee) {
-                        .lifted => |callee| try edges.append(allocator, @backingInt(callee)),
+                        .lifted => |callee| {
+                            try edges.append(allocator, @backingInt(callee));
+                            if (evaluated and callee != fn_id) try calls.append(allocator, expr_id);
+                        },
                         .func => Common.invariant("unlifted call target reached Monotype Lifted binding groups"),
                     };
-                    try appendChildren(allocator, self, expr_id, &pending);
+                    if (data == .comptime_value) {
+                        try initializers.append(allocator, data.comptime_value.initializer);
+                    } else try appendChildren(allocator, self, expr_id, &pending);
                 },
             };
             // Only a function whose own types hold no function type keeps
@@ -1734,6 +1752,7 @@ pub const Program = struct {
             if (classes != null and !first_order.isSet(raw)) row_types.shrinkRetainingCapacity(row_type_starts[raw]);
         }
         edge_starts[fn_count] = std.math.cast(u32, edges.items.len) orelse return error.OutOfMemory;
+        call_starts[fn_count] = std.math.cast(u32, calls.items.len) orelse return error.OutOfMemory;
         if (classes != null) row_type_starts[fn_count] = std.math.cast(u32, row_types.items.len) orelse return error.OutOfMemory;
 
         const fns = try allocator.alloc(FnId, fn_count);
@@ -1826,7 +1845,11 @@ pub const Program = struct {
             }
         };
         const owned_row_types = try row_types.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_row_types);
+        const owned_calls = try calls.toOwnedSlice(allocator);
         return .{
+            .calls = owned_calls,
+            .call_starts = call_starts,
             .fns = fns,
             .starts = group_starts,
             .shares_exprs = shares_exprs,
@@ -2867,6 +2890,13 @@ pub const BindingGroups = struct {
     /// every other function's span is empty.
     row_types: []Type.TypeId = &.{},
     row_type_starts: []u32 = &.{},
+    /// The direct calls to other functions each function's body evaluates,
+    /// once for each place that holds one. Function `f`'s are
+    /// `calls[call_starts[f]..call_starts[f + 1]]`. A call inside a
+    /// compile-time value's initializer is not among them, since no lowered
+    /// code evaluates it (`Mono.ComptimeValue`).
+    calls: []ExprId = &.{},
+    call_starts: []u32 = &.{},
 
     pub const empty: BindingGroups = .{};
 
@@ -2878,7 +2908,15 @@ pub const BindingGroups = struct {
         self.row_free.deinit(allocator);
         allocator.free(self.row_types);
         allocator.free(self.row_type_starts);
+        allocator.free(self.calls);
+        allocator.free(self.call_starts);
         self.* = .empty;
+    }
+
+    /// The direct calls to other functions that `fn_id`'s body evaluates.
+    pub fn callsIn(self: BindingGroups, fn_id: FnId) []const ExprId {
+        const raw = @backingInt(fn_id);
+        return self.calls[self.call_starts[raw]..self.call_starts[raw + 1]];
     }
 
     /// The distinct tag-row-bearing types of function `fn_id` (`row_types`).
@@ -3281,6 +3319,62 @@ test "issue 13197: a closure its encloser no longer names shares no local with i
     try std.testing.expectEqualSlices(FnId, &.{closure}, groups.group(1));
     try std.testing.expectEqualSlices(FnId, &.{unrelated}, groups.group(2));
     try std.testing.expectEqual(@as(?SharedLocal, null), try program.localSharedAcrossGroups(std.testing.allocator, groups));
+}
+
+test "a body's direct calls are the evaluated calls of the body lambda solving reads" {
+    const allocator = std.testing.allocator;
+    var symbols: Common.SymbolGen = .{};
+    var program = testLiftedProgram(allocator);
+    defer program.deinit();
+    const ty = try program.types.add(.zst);
+
+    const param = try program.addLocal(symbols.fresh(), ty);
+    const callee_body = try program.addExpr(.{ .ty = ty, .data = .{ .local = param } });
+    const callee = try program.addFn(.{
+        .symbol = symbols.fresh(),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = param, .ty = ty }}),
+        .captures = Span(TypedLocal).empty(),
+        .body = .{ .roc = callee_body },
+        .ret = ty,
+    });
+
+    // The closure calls `callee` with its capture, and reads a compile-time
+    // value whose initializer calls `callee` too.
+    const captured = try program.addLocal(symbols.fresh(), ty);
+    _ = program.ensureLiftCaptureId(captured);
+    const capture_read = try program.addExpr(.{ .ty = ty, .data = .{ .local = captured } });
+    const evaluated = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = callee }, .args = try program.addExprSpan(&.{capture_read}) } } });
+    const unit = try program.addExpr(.{ .ty = ty, .data = .unit });
+    const initializer = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = callee }, .args = try program.addExprSpan(&.{unit}) } } });
+    const root = try program.addComptimeValueRoot(.{
+        .module = .{},
+        .root = .{ .checked = @fromBackingInt(@intCast(1)) },
+        .const_locator = .{
+            .artifact = .{},
+            .owner = .{ .hoisted_root = .{ .module_idx = 0, .root = @fromBackingInt(@intCast(1)) } },
+            .template = @fromBackingInt(@intCast(1)),
+            .source_scheme = @fromBackingInt(@intCast(1)),
+        },
+    });
+    const constant = try program.addExpr(.{ .ty = ty, .data = .{ .comptime_value = .{ .root = root, .initializer = initializer } } });
+    const closure_body = try program.addExpr(.{ .ty = ty, .data = .{ .tuple = try program.addExprSpan(&.{ constant, evaluated }) } });
+    const closure = try program.addFn(.{
+        .symbol = symbols.fresh(),
+        .args = Span(TypedLocal).empty(),
+        .captures = try program.addTypedLocalSpan(&.{.{ .local = captured, .ty = ty }}),
+        .body = .{ .roc = closure_body },
+        .ret = ty,
+    });
+    program.next_symbol = symbols.next;
+
+    try @import("own_captures.zig").run(&program);
+    var groups = try program.bindingGroups(allocator);
+    defer groups.deinit(allocator);
+    const own_body = program.getFn(closure).body.roc;
+    const own_call = GuardedList.at(program.exprSpan(program.getExpr(own_body).data.tuple), 1);
+    try std.testing.expect(own_call != evaluated);
+    try std.testing.expectEqualSlices(ExprId, &.{own_call}, groups.callsIn(closure));
+    try std.testing.expectEqualSlices(ExprId, &.{}, groups.callsIn(callee));
 }
 
 test "a folded match resolves only a layout-resolved site to the branch its answer selects" {

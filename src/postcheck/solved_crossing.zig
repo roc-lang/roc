@@ -18,9 +18,9 @@
 //! `run` explores outward from the functions the program enters other than by
 //! a direct call, following each call that stays a call to its callee, so
 //! only procedures that are lowered are explored. The calls of each body come
-//! from the count of procedure uses SpecConstr ends with, and a body is
-//! indexed for crossing queries only once a query reads it. See design.md
-//! "SpecConstr And Loop Scalarization".
+//! from the walk that finds the binding groups (`BindingGroups.calls`), and a
+//! body is indexed for crossing queries only once a query reads it. See
+//! design.md "SpecConstr And Loop Scalarization".
 
 const std = @import("std");
 const collections = @import("collections");
@@ -28,7 +28,6 @@ const collections = @import("collections");
 const Common = @import("common.zig");
 const Lifted = @import("monotype_lifted/ast.zig");
 const InlineCrossing = @import("monotype_lifted/inline_crossing.zig");
-const SpecConstr = @import("monotype_lifted/spec_constr.zig");
 const Solved = @import("lambda_solved/ast.zig");
 const Instances = @import("lambda_solved/instances.zig");
 const SolvedInline = @import("solved_inline.zig");
@@ -112,30 +111,25 @@ pub const Contexts = struct {
 };
 
 /// Decide the crossing calls of every procedure `solved` lowers. `kinds` holds
-/// what the plan inlines whatever crosses it, `usage` each function's uses,
-/// both by spec function, and `calls` the program's direct calls.
+/// what the plan inlines whatever crosses it and `usage` each function's uses,
+/// both by spec function.
 pub fn run(
     allocator: Allocator,
     solved: *const Solved.Program,
     kinds: []const SolvedInline.InlineKind,
     usage: []const Instances.ProcedureUse,
-    calls: []const SpecConstr.DirectCall,
 ) Allocator.Error!Contexts {
-    if (calls.len == 0) return .{};
+    if (solved.binding_groups.calls.len == 0) return .{};
     const index = try InlineCrossing.Index.initOnDemand(allocator, &solved.lifted, solved.poly.fn_groups.items);
     defer index.deinit();
     var session = try InlineCrossing.Session.initOnDemand(allocator, index, &solved.lifted);
     defer session.deinit();
-    var body_calls = try BodyCalls.init(allocator, solved.lifted.fnCount(), calls);
-    defer body_calls.deinit(allocator);
-
     var explorer = Explorer{
         .allocator = allocator,
         .solved = solved,
         .kinds = kinds,
         .usage = usage,
         .session = &session,
-        .body_calls = body_calls,
         .entered = try std.DynamicBitSetUnmanaged.initEmpty(allocator, kinds.len),
         .query_arena = collections.SingleThreadArena.init(allocator),
     };
@@ -153,52 +147,12 @@ pub fn run(
     return explorer.contexts;
 }
 
-/// The direct calls each lifted body holds.
-const BodyCalls = struct {
-    /// Where each function's calls start in `exprs`, and past the last
-    /// function the end.
-    starts: []u32,
-    exprs: []Lifted.ExprId,
-
-    fn init(allocator: Allocator, fn_count: usize, calls: []const SpecConstr.DirectCall) Allocator.Error!BodyCalls {
-        const starts = try allocator.alloc(u32, fn_count + 1);
-        errdefer allocator.free(starts);
-        @memset(starts, 0);
-        for (calls) |call| starts[@backingInt(call.owner)] += 1;
-        var end: u32 = 0;
-        for (starts) |*start| {
-            end += start.*;
-            start.* = end;
-        }
-        const exprs = try allocator.alloc(Lifted.ExprId, calls.len);
-        // Each start counts down from its function's end as its calls are
-        // placed.
-        for (calls) |call| {
-            const start = &starts[@backingInt(call.owner)];
-            start.* -= 1;
-            exprs[start.*] = call.expr;
-        }
-        return .{ .starts = starts, .exprs = exprs };
-    }
-
-    fn deinit(self: *BodyCalls, allocator: Allocator) void {
-        allocator.free(self.starts);
-        allocator.free(self.exprs);
-    }
-
-    fn of(self: BodyCalls, fn_id: Lifted.FnId) []const Lifted.ExprId {
-        const raw = @backingInt(fn_id);
-        return self.exprs[self.starts[raw]..self.starts[raw + 1]];
-    }
-};
-
 const Explorer = struct {
     allocator: Allocator,
     solved: *const Solved.Program,
     kinds: []const SolvedInline.InlineKind,
     usage: []const Instances.ProcedureUse,
     session: *InlineCrossing.Session,
-    body_calls: BodyCalls,
     contexts: Contexts = .{},
     /// The procedures entered, each once, and those not explored yet.
     entered: std.DynamicBitSetUnmanaged,
@@ -248,7 +202,7 @@ const Explorer = struct {
         const raw = @backingInt(fn_id);
         if (self.entered.isSet(raw)) return;
         self.entered.set(raw);
-        if (self.body_calls.of(self.sourceOf(fn_id)).len != 0) try self.procedures.append(self.allocator, fn_id);
+        if (self.solved.binding_groups.callsIn(self.sourceOf(fn_id)).len != 0) try self.procedures.append(self.allocator, fn_id);
     }
 
     /// Decide every call in `procedure` and in the bodies inlined into it. The
@@ -260,7 +214,7 @@ const Explorer = struct {
         while (self.bodies.items.len != 0) {
             const depth = self.bodies.items.len - 1;
             const body = &self.bodies.items[depth];
-            const calls = self.body_calls.of(self.sourceOf(body.fn_id));
+            const calls = self.solved.binding_groups.callsIn(self.sourceOf(body.fn_id));
             if (body.next_call == calls.len) {
                 try self.popBody();
                 continue;

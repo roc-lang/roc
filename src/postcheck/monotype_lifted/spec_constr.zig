@@ -300,26 +300,17 @@ pub const ProcedureUsage = struct {
     }
 };
 
-/// A direct call to another function, and the function whose body holds it.
-pub const DirectCall = struct {
-    expr: Ast.ExprId,
-    owner: Ast.FnId,
-};
-
 /// Allocator-owned storage for an exact post-SpecConstr procedure-use inventory.
 pub const OwnedProcedureUsage = struct {
     allocator: Allocator,
     items: []ProcedureUse,
-    /// Every direct call to another function that a reached body evaluates.
-    calls: []DirectCall,
 
     pub fn empty(allocator: Allocator) OwnedProcedureUsage {
-        return .{ .allocator = allocator, .items = &.{}, .calls = &.{} };
+        return .{ .allocator = allocator, .items = &.{} };
     }
 
     pub fn deinit(self: *OwnedProcedureUsage) void {
         if (self.items.len != 0) self.allocator.free(self.items);
-        if (self.calls.len != 0) self.allocator.free(self.calls);
         self.* = empty(self.allocator);
     }
 
@@ -465,8 +456,7 @@ pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *As
 pub fn collectProcedureUsage(allocator: Allocator, program: *const Ast.Program) Allocator.Error!OwnedProcedureUsage {
     var usage = try ProgramProcedureUsage.collect(allocator, program);
     defer usage.deinit();
-    const calls = try usage.takeCalls(program);
-    return .{ .allocator = allocator, .items = usage.takeFnUses(program), .calls = calls };
+    return .{ .allocator = allocator, .items = usage.takeFnUses(program) };
 }
 
 const Shape = union(enum) {
@@ -2173,7 +2163,7 @@ const Pass = struct {
         try self.createSpecializations(original_fn_count);
         try self.renormalizeSplitBodies(original_fn_count);
         try self.projectUnusedLoopResults();
-        var worker_calls: std.ArrayList(DirectCall) = .empty;
+        var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
         defer worker_calls.deinit(self.allocator);
         const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
             .beside_original => null,
@@ -2195,17 +2185,9 @@ const Pass = struct {
         try self.verifyRewrittenBodyLocals(original_fn_count);
 
         self.program.next_symbol = self.symbols.next;
-        const calls = try program_usage.takeCalls(self.program);
-        errdefer self.allocator.free(calls);
-        if (builtin.mode == .debug) {
-            var fresh = try collectProcedureUsage(self.allocator, self.program);
-            defer fresh.deinit();
-            if (fresh.calls.len != calls.len) invariant("kept {d} direct calls, a fresh count gives {d}", .{ calls.len, fresh.calls.len });
-        }
         return .{
             .allocator = self.allocator,
             .items = program_usage.takeFnUses(self.program),
-            .calls = calls,
         };
     }
 
@@ -4096,7 +4078,7 @@ const Pass = struct {
     /// already reach, so a kept worker's function stays unreached. A call in
     /// a redirected worker's own body is left as it is, since that body is
     /// left unreached.
-    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage, calls: []const DirectCall) Common.LowerError!void {
+    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage, calls: []const ProgramProcedureUsage.CallSite) Common.LowerError!void {
         const fn_count = self.program.fnCount();
         const sources = try self.allocator.alloc(?WorkerSource, fn_count);
         defer self.allocator.free(sources);
@@ -15419,23 +15401,23 @@ const ProgramProcedureUsage = struct {
     /// While `collectRecordingCalls` counts the program, where it records
     /// the calls it counts to functions from `first` on.
     recording: ?CallRecording = null,
-    /// Every direct call counted into a reached body and lowered with it, once
-    /// for each place that holds it, and those that were removed again.
-    calls: std.ArrayList(DirectCall) = .empty,
-    removed_calls: std.ArrayList(DirectCall) = .empty,
     stack: std.ArrayList(Ast.ExprChild),
-    /// While a body is counted, the witnesses it holds that are not counted
-    /// yet.
-    witnesses: std.ArrayList(Ast.ExprId) = .empty,
 
     const CallSiteSum = struct {
         expr: u32 = 0,
         owner: u32 = 0,
     };
 
+    /// A direct call to another function, and the function whose body holds
+    /// it.
+    const CallSite = struct {
+        expr: Ast.ExprId,
+        owner: Ast.FnId,
+    };
+
     const CallRecording = struct {
         first: usize,
-        calls: *std.ArrayList(DirectCall),
+        calls: *std.ArrayList(CallSite),
     };
 
     const Direction = enum { add, remove };
@@ -15532,9 +15514,6 @@ const ProgramProcedureUsage = struct {
         if (self.scope_uses.len != 0) allocator.free(self.scope_uses);
         self.live.deinit(allocator);
         self.stack.deinit(allocator);
-        self.calls.deinit(allocator);
-        self.removed_calls.deinit(allocator);
-        self.witnesses.deinit(allocator);
         self.* = undefined;
     }
 
@@ -15563,30 +15542,6 @@ const ProgramProcedureUsage = struct {
         return fn_uses;
     }
 
-    /// The direct calls the bodies still reached evaluate, once for each place
-    /// that holds one.
-    fn takeCalls(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error![]DirectCall {
-        var removed: std.AutoHashMapUnmanaged(DirectCall, u32) = .empty;
-        defer removed.deinit(self.allocator);
-        for (self.removed_calls.items) |call| {
-            const gop = try removed.getOrPut(self.allocator, call);
-            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
-        }
-        var kept: usize = 0;
-        for (self.calls.items) |call| {
-            if (!self.reached.isSet(@backingInt(call.owner))) continue;
-            if (removed.getPtr(call)) |count| if (count.* != 0) {
-                count.* -= 1;
-                continue;
-            };
-            if (useOf(program, call.expr, call.owner) != .call) Common.invariant("a counted direct call was no longer a call");
-            self.calls.items[kept] = call;
-            kept += 1;
-        }
-        self.calls.shrinkRetainingCapacity(kept);
-        return self.calls.toOwnedSlice(self.allocator);
-    }
-
     /// Record that the single external call `call_expr` in `caller` of
     /// `callee` now holds `moved`, the body of `callee` copied into `caller`
     /// with no reference to `callee`: `callee` loses its only use and
@@ -15609,7 +15564,6 @@ const ProgramProcedureUsage = struct {
         }
         self.fn_uses[callee_index].external_calls = 0;
         self.call_sites[callee_index] = .{};
-        try self.removed_calls.append(self.allocator, .{ .expr = call_expr, .owner = caller });
 
         // `caller` reached the callee, so a path from a seed to `caller`
         // avoids the callee, and `caller` stays reached.
@@ -15749,7 +15703,7 @@ const ProgramProcedureUsage = struct {
             .stmt => |stmt_id| try Ast.appendStmtChildren(self.allocator, program, stmt_id, stack),
             .expr => |id| {
                 switch (useOf(program, id, owner)) {
-                    .none, .witness => {},
+                    .none => {},
                     .call, .value => |target| try visit(self, context, target),
                 }
                 try Ast.appendChildren(self.allocator, program, id, stack);
@@ -15761,9 +15715,6 @@ const ProgramProcedureUsage = struct {
         none,
         call: Ast.FnId,
         value: Ast.FnId,
-        /// A compile-time value's initializer. It counts as part of the body,
-        /// but no lowered code evaluates it (`Mono.ComptimeValue`).
-        witness: Ast.ExprId,
     };
 
     /// The procedure use expression `id` makes in `owner`'s body, counted as
@@ -15780,8 +15731,7 @@ const ProgramProcedureUsage = struct {
                 (if (callee != owner) .{ .call = callee } else .none)
             else
                 .none,
-            .comptime_value => |value| .{ .witness = value.initializer },
-            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => .none,
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => .none,
         };
     }
 
@@ -15817,23 +15767,12 @@ const ProgramProcedureUsage = struct {
         const stack = &self.stack;
         stack.clearRetainingCapacity();
         try stack.append(allocator, .{ .expr = root });
-        // Witnesses are counted after everything else, so whether a call lies
-        // in one is known when it is met.
-        self.witnesses.clearRetainingCapacity();
-        var in_witness = false;
-        while (true) switch (stack.pop() orelse next: {
-            in_witness = true;
-            break :next Ast.ExprChild{ .expr = self.witnesses.pop() orelse break };
-        }) {
+        while (stack.pop()) |child| switch (child) {
             .stmt => |stmt_id| try Ast.appendStmtChildren(allocator, program, stmt_id, stack),
             .expr => |id| {
                 const target: Ast.FnId, const is_call = switch (useOf(program, id, owner)) {
                     .none => {
                         try Ast.appendChildren(allocator, program, id, stack);
-                        continue;
-                    },
-                    .witness => |initializer| {
-                        try self.witnesses.append(allocator, initializer);
                         continue;
                     },
                     .call => |callee| .{ callee, true },
@@ -15849,7 +15788,6 @@ const ProgramProcedureUsage = struct {
                         if (is_call) {
                             site.expr +%= @backingInt(id);
                             site.owner +%= @backingInt(owner);
-                            if (!in_witness) try self.calls.append(allocator, .{ .expr = id, .owner = owner });
                             if (self.recording) |recording| {
                                 if (index >= recording.first) try recording.calls.append(allocator, .{ .expr = id, .owner = owner });
                             }
@@ -15866,10 +15804,6 @@ const ProgramProcedureUsage = struct {
                         if (is_call) {
                             site.expr -%= @backingInt(id);
                             site.owner -%= @backingInt(owner);
-                            // An unreached owner's calls are not taken.
-                            if (!in_witness and self.reached.isSet(@backingInt(owner))) {
-                                try self.removed_calls.append(allocator, .{ .expr = id, .owner = owner });
-                            }
                         }
                         if (self.tracking) try self.lost.append(allocator, target);
                     },

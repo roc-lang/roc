@@ -13656,14 +13656,21 @@ count, unique call expression and owning function when there is one,
 function-value/root uses, and presence of procedure-relative returns. The
 checked pipeline retains that sidecar across Lambda Solved and supplies it to
 the solved inline analyzer; the analyzer does not rescan the whole program or
-reconstruct uses from emitted code. Lambda Solved does not change the lifted
-expression graph, so function ids and use counts remain exact across that
-boundary. The same count yields every direct call a reached body evaluates,
-with the function that holds it, which the analyzer explores crossing calls
-from. A call inside a compile-time value's initializer is counted but not
-listed, since reading the value evaluates nothing. When a group has a further instance, uses are counted per function
+reconstruct uses from emitted code. The inventory is taken after capture
+finalization, which can drop an operand holding a call. Lambda Solved gives a
+capturing function's body capture locals of its own by adding again the
+expressions that read one, so an expression can change its id there, but no
+use is added or lost: function ids and use counts remain exact across that
+boundary. When a group has a further instance, uses are counted per function
 at each instance instead, and summed over the instances that lower to one
 procedure ("Lambda Set Instances").
+
+The analyzer explores crossing calls from each body's direct calls, which name
+expressions of the program as Lambda Solved leaves it. The walk that finds the
+binding groups already visits every one of those bodies and stops at every
+direct call, so it records them (`BindingGroups.callsIn`). A call inside a
+compile-time value's initializer is an edge between groups but is not among
+them, since reading the value evaluates nothing.
 
 The solved inline plan admits functions with exactly one non-cold external
 direct call and no function-value or root uses. A single call-site proof
