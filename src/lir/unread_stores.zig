@@ -781,7 +781,7 @@ const Pass = struct {
             if (item.use.taken == 0 and !item.is_stored) continue;
             for (0..args.len) |position| {
                 const is_taken = position >= callee_params.len or self.paramUse(callee, position).taken != 0;
-                if (is_taken and try self.shareOf(GuardedList.at(args, position), param, Use.everything) != .nothing) break;
+                if (is_taken and try self.shareOf(GuardedList.at(args, position), param, self.readBy(proc, call, position)) != .nothing) break;
             } else return true;
         }
         return false;

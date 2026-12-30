@@ -35327,8 +35327,7 @@ resources: the RC statements are the ones the container's death would have
 emitted for those fields, moved to where each field's lifetime ends, and join
 normalization settles a field one path released and another did not exactly
 as it settles a take. Points are solved for struct containers that hold
-their unit in every emission and have no view holding slots and no outcome
-receipt. A projected container holds its unit in every emission when its root
+their unit in every emission and have no view holding slots. A projected container holds its unit in every emission when its root
 is solved owned. It has no points when another struct read out of it takes its
 unit in turn, since that one places them, and none when its reads observe no
 stored unit: taking its root's unit only to release it would make its
@@ -35337,10 +35336,14 @@ parameter where a read of it binds an owned value: a field read, or a call that
 lends an owned result out of it (`collectKeepingReads`). A field that dies at
 such a read leaves the binding the field's only unit, so it earns the parameter
 an owned variant as a take does, and its points apply only in the emissions
-that own the parameter. Held views, tag-union payload views and containers with
-an outcome receipt keep their ordinary release, since a receipt's restoring
-edges hide observations that only a committed take makes right. Where the
-container's definition retains the value it reads, a field that dies right
+that own the parameter. Held views and tag-union payload views keep their
+ordinary release. An outcome receipt hides the observations past its restoring
+edges, where the call has refilled the field. That is right only once the
+receipt's projection takes the field, and a solve that declines the projection
+drops the receipt and solves again, so the points that are committed agree with
+the takes they rely on: a field given to a call that can hand it back dies as
+any other does, and the container's other fields still leave before a later
+update. Where the container's definition retains the value it reads, a field that dies right
 there is not raised at all: the definition raises only the fields something
 reads, one by one (`retainBoundTarget`). A container whose only plan is its
 field-death points still commits its field domain, so its eventual death

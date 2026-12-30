@@ -3615,6 +3615,12 @@ const OutcomeSolver = struct {
                                 valid = false;
                                 break;
                             }
+                            // The return behind the jump gives its caller
+                            // everything the returned value holds.
+                            if (!active.consume(&next_state, target_stmt.ret.value)) {
+                                valid = false;
+                                break;
+                            }
                             const stmt_index = statement_indices.get(current) orelse
                                 solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
                             const old = bit_escape_discriminants[stmt_index];
@@ -3637,6 +3643,12 @@ const OutcomeSolver = struct {
                     },
                     .ret => |ret_stmt| {
                         if (next_state.discriminant == .none or @backingInt(ret_stmt.value) != next_state.witness) {
+                            valid = false;
+                            break;
+                        }
+                        // What the returned value holds is the caller's as
+                        // that value, and comes back as nothing else.
+                        if (!active.consume(&next_state, ret_stmt.value)) {
                             valid = false;
                             break;
                         }

@@ -7264,10 +7264,7 @@ fn computeInto(
                     saw_ret = false;
                     death_sites.clearRetainingCapacity();
                     // A view holding its slots reads them itself, so its
-                    // container's observations do not cover them. An outcome
-                    // receipt hides the observations past its restoring
-                    // edges, which only a committed take makes right, so a
-                    // container with one keeps its ordinary release.
+                    // container's observations do not cover them.
                     // A projected container whose reads observe no unit has
                     // nothing to release early: taking its root's unit would
                     // only make its definition keep the root alive.
@@ -7279,7 +7276,7 @@ fn computeInto(
                         break :observes false;
                     };
                     const wants_deaths = death_eligible and held_views.count() == 0 and
-                        field_restitutions.items.len == 0 and read_kinds.count() != 0 and observes_a_unit;
+                        read_kinds.count() != 0 and observes_a_unit;
                     const solved_mask: u64 = solve: {
                         if (candidate_mask == 0 and move_sites.items.len == 0 and !wants_deaths) break :solve 0;
                         var poison: u64 = 0;

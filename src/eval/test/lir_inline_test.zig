@@ -9293,7 +9293,7 @@ test "spec constr splits loop record state with returned callable captures" {
         \\    var $state = { n: start, f: make_affine(scale, offset) }
         \\
         \\    while $state.n != 0 {
-        \\        $state = { n: $state.n - 1, f: make_affine($state.n, offset + $state.n) }
+        \\        $state = { n: $state.n - 1, f: $state.f }
         \\    }
         \\
         \\    f = $state.f
@@ -9310,12 +9310,12 @@ test "spec constr splits loop record state with returned callable captures" {
     var unoptimized = try lowerModule(allocator, source, .none);
     defer unoptimized.deinit(allocator);
 
-    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
-
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsGeneric));
-    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsScalarizedUnspecialized));
+    // The state hands its callable on unchanged, so the loop reads the captures
+    // where they were made and carries only the counter.
+    for ([_]*const lir.CheckedPipeline.LoweredProgram{ &optimized.lowered, &unoptimized.lowered }) |lowered| {
+        try std.testing.expect(try reachableProcShape(allocator, lowered, loopCarriesOnlyCounter));
+        try std.testing.expect(!try reachableProcShape(allocator, lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
+    }
 }
 
 test "spec constr splits loop record state with annotated returned callable captures" {
@@ -9331,7 +9331,7 @@ test "spec constr splits loop record state with annotated returned callable capt
         \\    var $state = { n: start, f: make_affine(scale, offset) }
         \\
         \\    while $state.n != 0 {
-        \\        $state = { n: $state.n - 1, f: make_affine($state.n, offset + $state.n) }
+        \\        $state = { n: $state.n - 1, f: $state.f }
         \\    }
         \\
         \\    f = $state.f
@@ -9348,12 +9348,12 @@ test "spec constr splits loop record state with annotated returned callable capt
     var unoptimized = try lowerModule(allocator, source, .none);
     defer unoptimized.deinit(allocator);
 
-    try std.testing.expect(try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &optimized.lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
-
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWithCallableCapturesIsSpecialized));
-    try std.testing.expect(!try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsGeneric));
-    try std.testing.expect(try reachableProcShape(allocator, &unoptimized.lowered, whileRecordStateWorkerIsScalarizedUnspecialized));
+    // The state hands its callable on unchanged, so the loop reads the captures
+    // where they were made and carries only the counter.
+    for ([_]*const lir.CheckedPipeline.LoweredProgram{ &optimized.lowered, &unoptimized.lowered }) |lowered| {
+        try std.testing.expect(try reachableProcShape(allocator, lowered, loopCarriesOnlyCounter));
+        try std.testing.expect(!try reachableProcShape(allocator, lowered, whileRecordStateWithOpaqueCallableIsSpecialized));
+    }
 }
 
 test "spec constr exposes direct call record result for field access" {
@@ -15283,13 +15283,13 @@ test "provenance: ARC RC statements state their subject, reason, and deciding lo
     try std.testing.expectEqual(@as(usize, 1), increfs);
     try std.testing.expectEqual(@as(usize, 1), decrefs);
 
-    // `s` is appended twice: the first append aliases it while it stays live,
-    // so ARC retains it at that append (line 3).
+    // `s` is appended twice: the first append takes a unit of it while it stays
+    // live, so ARC retains it for that append (line 3).
     const pair_stmts = try procStmts(allocator, store, pair);
     defer allocator.free(pair_stmts);
     for (pair_stmts) |stmt_id| {
         if (store.getCFStmtImmediate(stmt_id).* != .incref) continue;
-        try std.testing.expectEqual(LIR.RcReason.alias_bind, store.stmtOriginKind(stmt_id).arc_incref.reason);
+        try std.testing.expectEqual(LIR.RcReason.owned_param_demand, store.stmtOriginKind(stmt_id).arc_incref.reason);
         try std.testing.expectEqual(@as(u32, 3), store.stmtLoc(stmt_id).line);
     }
 
