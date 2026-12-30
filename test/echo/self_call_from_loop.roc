@@ -46,6 +46,6 @@ main! = |args| {
 		$start = $start + 1
 	}
 
-	echo!($walked.to_str())
+	echo!("${$walked.to_str()}\n")
 	Ok({})
 }

@@ -51,6 +51,6 @@ main! = |args| {
 		$want = $want + 1
 	}
 
-	echo!($found.to_str())
+	echo!("${$found.to_str()}\n")
 	Ok({})
 }
