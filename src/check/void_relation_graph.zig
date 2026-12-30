@@ -42,11 +42,6 @@ pub const Kind = enum {
 
 const Edge = struct { node: Node, source: Node };
 
-pub fn deinit(self: *Self, gpa: Allocator) void {
-    self.kinds.deinit(gpa);
-    self.edges.deinit(gpa);
-}
-
 /// Add a node with no sources.
 pub fn addNode(self: *Self, gpa: Allocator, kind: Kind) Allocator.Error!Node {
     const node: Node = @fromBackingInt(std.math.cast(u32, self.kinds.items.len) orelse return error.OutOfMemory);
