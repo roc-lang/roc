@@ -1480,6 +1480,8 @@ const Pass = struct {
     /// scalarization. Those analyses can all request the same clone, but the
     /// clone is one normalization pass and must run at most once per body.
     whole_body_cloned: []bool,
+    /// Every function `rewriteReachedBodies` reached from the program's roots.
+    reached: std.DynamicBitSetUnmanaged = .{},
     /// One rewritten callable body per stable Monotype template identity,
     /// exact callable-use ABI, and exact capture ABI. Lifted FnIds are transient
     /// products of traversal order; two uses may share a body only when their
@@ -1519,6 +1521,9 @@ const Pass = struct {
     /// Original functions split after their own body was rewritten, whose
     /// rewrite must read the split source.
     prefix_renormalize: std.ArrayList(Ast.FnId) = .empty,
+    /// Workers of a split function whose written bodies copied the whole
+    /// source, so they are written again from the split source.
+    split_workers: std.ArrayList(Ast.FnId) = .empty,
     /// Runs and other data that live as long as the pass.
     prefix_arena: ?collections.SingleThreadArena = null,
     /// Original functions a root, literal root or layout request names.
@@ -2119,11 +2124,13 @@ const Pass = struct {
         self.callable_sources.deinit();
         self.callable_workers.deinit();
         self.allocator.free(self.whole_body_cloned);
+        self.reached.deinit(self.allocator);
         self.allocator.free(self.prefix_splits);
         self.prefix_fns.deinit(self.allocator);
         self.prefix_writes.deinit(self.allocator);
         self.prefix_source_ranges.deinit(self.allocator);
         self.prefix_renormalize.deinit(self.allocator);
+        self.split_workers.deinit(self.allocator);
         if (self.prefix_arena) |*arena| arena.deinit();
         if (self.root_fns) |*roots| roots.deinit(self.allocator);
         for (self.plans) |*plan| plan.deinit(self.allocator);
@@ -2159,9 +2166,7 @@ const Pass = struct {
         try self.reserveSpecIds();
         try self.createSpecializations(original_fn_count);
         try self.rewriteExistingCalls();
-        try self.rewriteAllOriginalBodies(original_fn_count);
-        try self.createSpecializations(original_fn_count);
-        try self.renormalizeSplitBodies(original_fn_count);
+        try self.rewriteReachedBodies(original_fn_count);
         try self.projectUnusedLoopResults();
         var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
         defer worker_calls.deinit(self.allocator);
@@ -2697,23 +2702,6 @@ const Pass = struct {
         }
     }
 
-    /// Rewrite again each original body that a split changed after the body
-    /// was rewritten, so the body holds no copy of the runs its prefix
-    /// functions hold. A rewrite can split further functions and request
-    /// further workers, so this repeats until no split is pending.
-    fn renormalizeSplitBodies(self: *Pass, original_fn_count: usize) Common.LowerError!void {
-        while (self.prefix_renormalize.items.len != 0) {
-            const pending = try self.allocator.dupe(Ast.FnId, self.prefix_renormalize.items);
-            defer self.allocator.free(pending);
-            self.prefix_renormalize.clearRetainingCapacity();
-            for (pending) |fn_id| {
-                self.whole_body_cloned[@backingInt(fn_id)] = false;
-                try self.cloneFnBody(fn_id);
-            }
-            try self.createSpecializations(original_fn_count);
-        }
-    }
-
     // Tag-independent statement runs //
     //
     // A known tag or callable improves only the code that reads it. A run of
@@ -3145,7 +3133,11 @@ const Pass = struct {
             .size = try exprBodySizeWithin(self.allocator, program, new_body, spec_constr_body_expr_threshold),
         };
         self.prefix_splits[raw] = .committed;
-        for (self.plans[raw].specs.items) |*spec| spec.written = false;
+        for (self.plans[raw].specs.items) |*spec| {
+            if (spec.written) try self.split_workers.append(self.allocator, spec.fn_id orelse
+                Common.invariant("call-pattern specialization was written before its id was assigned"));
+            spec.written = false;
+        }
         if (self.whole_body_cloned[raw] or self.normalizing_fn == fn_id) {
             try self.prefix_renormalize.append(self.allocator, fn_id);
         }
@@ -3839,7 +3831,7 @@ const Pass = struct {
         @memset(done, false);
 
         // Original bodies are immutable clone sources. Their output calls are
-        // rewritten when rewriteAllOriginalBodies clones them below; only the
+        // rewritten when rewriteReachedBodies clones them below; only the
         // already-emitted specialization bodies need this in-place update.
         const fn_count = self.program.fnCount();
         for (self.plans.len..fn_count) |index| {
@@ -3858,14 +3850,95 @@ const Pass = struct {
         }
     }
 
-    /// Normalize every original body once through the demand-directed value
-    /// cloner. Structural consumers decide locally which producer calls must be
-    /// exposed, so pass routing never depends on whole-body shape scans.
-    fn rewriteAllOriginalBodies(self: *Pass, original_fn_count: usize) Common.LowerError!void {
+    /// Normalize every original body the rewritten program reaches through the
+    /// demand-directed value cloner, and write every worker those bodies
+    /// request. Structural consumers decide locally which producer calls must
+    /// be exposed, so pass routing never depends on whole-body shape scans.
+    ///
+    /// A body is rewritten once a root or an already-final body names its
+    /// function, so a function whose every use was inlined or redirected to a
+    /// worker keeps its source body and adds no rows. `self.reached` ends as
+    /// the functions the roots reach through final bodies.
+    fn rewriteReachedBodies(self: *Pass, original_fn_count: usize) Common.LowerError!void {
+        var pending: std.ArrayList(Ast.FnId) = .empty;
+        defer pending.deinit(self.allocator);
+        // Reached workers, whose bodies are final once `createSpecializations`
+        // has run.
+        var workers: std.ArrayList(Ast.FnId) = .empty;
+        defer workers.deinit(self.allocator);
+        var stack: std.ArrayList(Ast.ExprChild) = .empty;
+        defer stack.deinit(self.allocator);
+
         for (0..original_fn_count) |index| {
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            try self.cloneFnBody(fn_id);
+            if (try self.isRootFn(fn_id)) try self.reachFn(fn_id, &pending);
         }
+        while (true) {
+            while (pending.pop()) |fn_id| {
+                if (@backingInt(fn_id) >= original_fn_count) {
+                    try workers.append(self.allocator, fn_id);
+                    continue;
+                }
+                try self.cloneFnBody(fn_id);
+                try self.reachBodyUses(fn_id, &pending, &stack);
+            }
+            try self.createSpecializations(original_fn_count);
+            for (workers.items) |fn_id| try self.reachBodyUses(fn_id, &pending, &stack);
+            workers.clearRetainingCapacity();
+            // A worker written again names the prefix functions of the split.
+            for (self.split_workers.items) |fn_id| {
+                const index = @backingInt(fn_id);
+                if (index < self.reached.bit_length and self.reached.isSet(index)) try self.reachBodyUses(fn_id, &pending, &stack);
+            }
+            self.split_workers.clearRetainingCapacity();
+            if (pending.items.len != 0) continue;
+
+            // Rewrite again each original body that a split changed after the
+            // body was rewritten, so the body holds no copy of the runs its
+            // prefix functions hold. A rewrite can split further functions,
+            // request further workers and reach further functions.
+            if (self.prefix_renormalize.items.len == 0) break;
+            const split = try self.allocator.dupe(Ast.FnId, self.prefix_renormalize.items);
+            defer self.allocator.free(split);
+            self.prefix_renormalize.clearRetainingCapacity();
+            for (split) |fn_id| {
+                self.whole_body_cloned[@backingInt(fn_id)] = false;
+                try self.cloneFnBody(fn_id);
+                try self.reachBodyUses(fn_id, &pending, &stack);
+            }
+        }
+    }
+
+    fn reachFn(self: *Pass, fn_id: Ast.FnId, pending: *std.ArrayList(Ast.FnId)) Allocator.Error!void {
+        const index = @backingInt(fn_id);
+        if (index >= self.reached.bit_length) try self.reached.resize(self.allocator, self.program.fnCount(), false);
+        if (self.reached.isSet(index)) return;
+        self.reached.set(index);
+        try pending.append(self.allocator, fn_id);
+    }
+
+    /// Reach every function the body of `fn_id` names.
+    fn reachBodyUses(
+        self: *Pass,
+        fn_id: Ast.FnId,
+        pending: *std.ArrayList(Ast.FnId),
+        stack: *std.ArrayList(Ast.ExprChild),
+    ) Allocator.Error!void {
+        const body = switch (self.program.getFn(fn_id).body) {
+            .roc => |body| body,
+            .hosted => return,
+        };
+        try stack.append(self.allocator, .{ .expr = body });
+        while (stack.pop()) |child| switch (child) {
+            .stmt => |stmt_id| try Ast.appendStmtChildren(self.allocator, self.program, stmt_id, stack),
+            .expr => |id| {
+                switch (ProgramProcedureUsage.useOf(self.program, id, fn_id)) {
+                    .none => {},
+                    .call, .value => |target| try self.reachFn(target, pending),
+                }
+                try Ast.appendChildren(self.allocator, self.program, id, stack);
+            },
+        };
     }
 
     fn aggregateLoopBindingIsPartiallyUsedInBlockTail(
@@ -21315,4 +21388,164 @@ test "moving a body that drops its only reference to a recursive pair unreaches 
 
 test "moving a body that keeps its reference to a recursive pair keeps the pair reached" {
     try movedBodyReachForTest(true);
+}
+
+const CallableSpecializationForTest = struct {
+    /// Expression rows SpecConstr added.
+    added_exprs: usize,
+    /// Of those, the rows no function's body reaches.
+    dead_added_exprs: usize,
+    /// Typed-local rows SpecConstr added, which hold functions' capture slots.
+    added_typed_locals: usize,
+};
+
+/// Run SpecConstr over a program whose one higher-order function, `go`, is
+/// specialized for the callable its root passes it, beside `untouched_count`
+/// pairs of functions with nothing to specialize.
+///
+/// `go(stream)` is `{ (stream.0)(); go(stream) }`, and the root is
+/// `go((step, {}))`. Each untouched pair is `outer(x) = inner()`, where
+/// `inner() = x` captures `x`; no value in either has a callable in its type.
+fn specializeCallableForTest(untouched_count: usize) (Common.LowerError || error{TestExpectedEqual})!CallableSpecializationForTest {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+    const ty = try program.types.add(.zst);
+    const fn_ty = try program.types.add(.{ .func = .{ .args = Type.Span.empty(), .ret = ty } });
+    const stream_ty = try program.types.add(.{ .tuple = try program.types.addSpan(&.{ fn_ty, ty }) });
+    var next_symbol: u32 = 1;
+
+    const Build = struct {
+        program: *Ast.Program,
+        next_symbol: *u32,
+
+        fn symbol(self: @This()) Common.Symbol {
+            defer self.next_symbol.* += 1;
+            return @fromBackingInt(self.next_symbol.*);
+        }
+
+        fn define(self: @This(), id: Ast.FnId, args: []const Ast.TypedLocal, captures: []const Ast.TypedLocal, body: Ast.ExprId) Allocator.Error!void {
+            self.program.setFn(id, .{
+                .shapes = self.program.finishFnShapes(.{}),
+                .symbol = self.symbol(),
+                .args = try self.program.addTypedLocalSpan(args),
+                .captures = try self.program.addTypedLocalSpan(captures),
+                .body = .{ .roc = body },
+                .ret = self.program.getExpr(body).ty,
+            });
+        }
+    };
+    const build = Build{ .program = &program, .next_symbol = &next_symbol };
+
+    const step = try program.reserveFnSlot();
+    const go = try program.reserveFnSlot();
+    const root = try program.reserveFnSlot();
+
+    try build.define(step, &.{}, &.{}, try program.addExpr(.{ .ty = ty, .data = .unit }));
+    program.setFnIdentity(step, .{ .root_identity = names.TypeDigest{} });
+
+    const stream = try program.addLocal(build.symbol(), stream_ty);
+    const step_callee = try program.addExpr(.{ .ty = fn_ty, .data = .{ .tuple_access = .{
+        .tuple = try program.addExpr(.{ .ty = stream_ty, .data = .{ .local = stream } }),
+        .elem_index = 0,
+    } } });
+    const step_call = try program.addExpr(.{ .ty = ty, .data = .{ .call_value = .{ .callee = step_callee, .args = .empty() } } });
+    const same_stream = try program.addExpr(.{ .ty = stream_ty, .data = .{ .local = stream } });
+    const go_again = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = go },
+        .args = try program.addExprSpan(&.{same_stream}),
+    } } });
+    try build.define(go, &.{.{ .local = stream, .ty = stream_ty }}, &.{}, try program.addExpr(.{ .ty = ty, .data = .{ .block = .{
+        .statements = try program.addStmtSpan(&.{try program.addStmt(.{ .expr = step_call })}),
+        .final_expr = go_again,
+    } } }));
+
+    const step_ref = try program.addExpr(.{ .ty = fn_ty, .data = .{ .fn_ref = .{ .fn_id = step, .captures = .empty() } } });
+    const state = try program.addExpr(.{ .ty = ty, .data = .unit });
+    const built_stream = try program.addExpr(.{ .ty = stream_ty, .data = .{ .tuple = try program.addExprSpan(&.{ step_ref, state }) } });
+    try build.define(root, &.{}, &.{}, try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = go },
+        .args = try program.addExprSpan(&.{built_stream}),
+    } } }));
+
+    for (0..untouched_count) |index| {
+        const binder: check.CheckedBodies.BinderId = @fromBackingInt(@intCast(index + 1));
+        const x = try program.addLocalWithBinder(build.symbol(), ty, binder);
+        const inner = try program.reserveFnSlot();
+        const outer = try program.reserveFnSlot();
+        try build.define(inner, &.{}, &.{.{ .local = x, .ty = ty }}, try program.addExpr(.{ .ty = ty, .data = .{ .local = x } }));
+        try build.define(outer, &.{.{ .local = x, .ty = ty }}, &.{}, try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = inner },
+            .args = .empty(),
+            .captures = try program.addCaptureOperandSpan(&.{.{
+                .id = check.CheckedModule.CaptureId.fromBinder(binder),
+                .value = try program.addExpr(.{ .ty = ty, .data = .{ .local = x } }),
+            }}),
+        } } }));
+    }
+    program.next_symbol = next_symbol;
+
+    const source_exprs = program.exprCount();
+    const source_typed_locals = program.view().typed_locals.len;
+
+    var metrics: ParallelMetrics = .{};
+    var usage = try runAndCollectProcedureUsageWithOptions(allocator, &program, .all_calls, .beside_original, .{ .metrics_out = &metrics });
+    defer usage.deinit();
+    // `go` has a worker for the stream holding `step`.
+    try std.testing.expectEqual(@as(u64, 1), metrics.workers_written);
+
+    var reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, program.exprCount());
+    defer reached.deinit(allocator);
+    const Reach = struct {
+        reached: *std.DynamicBitSetUnmanaged,
+
+        pub fn enterExpr(self: @This(), id: Ast.ExprId) Allocator.Error!Ast.ExprWalk {
+            if (self.reached.isSet(@backingInt(id))) return .skip;
+            self.reached.set(@backingInt(id));
+            return .descend;
+        }
+
+        pub fn exitExpr(_: @This(), _: Ast.ExprId) Allocator.Error!void {}
+    };
+    for (0..program.fnCount()) |index| switch (program.getFnAt(index).body) {
+        .roc => |body| try Ast.walkExprs(allocator, &program, .{ .expr = body }, Reach{ .reached = &reached }),
+        .hosted => {},
+    };
+    var dead: usize = 0;
+    for (source_exprs..@max(source_exprs, program.exprCount())) |index| {
+        if (!reached.isSet(index)) dead += 1;
+    }
+
+    return .{
+        .added_exprs = program.exprCount() -| source_exprs,
+        .dead_added_exprs = dead,
+        .added_typed_locals = program.view().typed_locals.len -| source_typed_locals,
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13974
+// Every later stage allocates a column entry for each row SpecConstr leaves in
+// the program, so each expression SpecConstr adds belongs to some function's
+// final body.
+test "issue 13974: callable specialization adds no expression that no function body reaches" {
+    const result = try specializeCallableForTest(0);
+    try std.testing.expectEqual(@as(usize, 0), result.dead_added_exprs);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13974
+// SpecConstr emits only the bodies it rewrites for callable specialization, so
+// functions with no callable to specialize add nothing to what it emits.
+test "issue 13974: functions with nothing to specialize add no SpecConstr expressions" {
+    const alone = try specializeCallableForTest(0);
+    const beside_untouched = try specializeCallableForTest(8);
+    try std.testing.expectEqual(alone.added_exprs, beside_untouched.added_exprs);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13974
+// Capture recomputation after SpecConstr covers only the functions SpecConstr
+// rewrote, so a capturing function it left alone gets no new capture slots.
+test "issue 13974: capture recomputation leaves functions SpecConstr did not rewrite alone" {
+    const alone = try specializeCallableForTest(0);
+    const beside_untouched = try specializeCallableForTest(8);
+    try std.testing.expectEqual(alone.added_typed_locals, beside_untouched.added_typed_locals);
 }

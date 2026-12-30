@@ -282,27 +282,87 @@ fn movedMonoView(source: *const Mono.Program, moved: *const Ast.Program) Mono.Pr
     };
 }
 
-/// Recompute every lifted function's capture span from the current function
-/// bodies, then rebase every reachable function reference/direct-call capture
-/// operand span to the recomputed capture slot order. Transformations that
-/// clone or rewrite lifted bodies must call this after they finish mutating the
-/// program, because substitutions can change the capture shape of the rewritten
-/// functions. A program with `retains_declared_captures` keeps every capture a
-/// function already declares in addition to those its body reads. Replaced
-/// bodies remain in the append-only expression store but are not part of the
-/// executable program and therefore need no capture operands.
+/// Recompute the capture span of every lifted function that takes part in
+/// capturing from the current function bodies, then rebase each function
+/// reference's and direct call's capture operand span to the recomputed capture
+/// slot order. Transformations that clone or rewrite lifted bodies must call
+/// this after they finish mutating the program, because substitutions can drop
+/// the reads that made a function capture. Slots and operand spans that already
+/// hold the recomputed captures stay as they are and add no rows.
+///
+/// Only a function that declares captures or supplies them to another function
+/// (`takesPartInCapturing`) is walked. A rewrite never makes a body read a free
+/// local its function does not declare, so any other function captures nothing
+/// and its references need no operands. A program with
+/// `retains_declared_captures` keeps every capture a function already declares
+/// in addition to those its body reads. Replaced bodies remain in the
+/// append-only expression store but are not part of the executable program and
+/// therefore need no capture operands.
 pub fn recomputeCaptures(allocator: Allocator, program: *Ast.Program) Allocator.Error!void {
+    var fns: std.ArrayList(Ast.FnId) = .empty;
+    defer fns.deinit(allocator);
+    for (0..program.fnCount()) |index| {
+        if (takesPartInCapturing(program.getFnAt(index))) {
+            try fns.append(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+        }
+    }
+    if (fns.items.len != 0) try recomputeCapturesOf(allocator, program, fns.items);
+    try verifyRecomputedCaptures(allocator, program);
+}
+
+/// Solve the captures of `fns` from their bodies, and give each its slots and
+/// each of its references its operands.
+fn recomputeCapturesOf(allocator: Allocator, program: *Ast.Program, fns: []const Ast.FnId) Allocator.Error!void {
     var graph = try CaptureDependencyGraph.init(allocator, program, null);
     defer graph.deinit();
-    try graph.buildPostLift();
+    for (fns) |fn_id| try graph.addPostLiftFn(fn_id);
     try graph.solve();
     try graph.finalizePostLiftOperands();
-
-    for (0..program.fnCount()) |index| {
-        const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        program.setFnCaptures(fn_id, try program.addTypedLocalSpan(graph.states[index].captures.items));
+    for (fns) |fn_id| {
+        const captures = graph.states[@backingInt(fn_id)].captures.items;
+        if (slotsEqual(program.typedLocalSpan(program.getFn(fn_id).captures), captures)) continue;
+        program.setFnCaptures(fn_id, try program.addTypedLocalSpan(captures));
     }
+}
 
+fn slotsEqual(slots: anytype, captures: []const Ast.TypedLocal) bool {
+    if (slots.len != captures.len) return false;
+    for (captures, 0..) |capture, index| {
+        const slot = GuardedList.at(slots, index);
+        if (slot.local != capture.local or slot.ty != capture.ty) return false;
+    }
+    return true;
+}
+
+/// Whether a function declares captures or supplies them to another function.
+/// Nothing else can hold a capture slot or a capture operand.
+fn takesPartInCapturing(fn_: Ast.Fn) bool {
+    return fn_.captures.len != 0 or fn_.shapes.supplies_captures;
+}
+
+/// Debug-only: solve the captures of every function in the program and check
+/// that each function's capture slots are exactly its solved set and that each
+/// active reference's operands match its target's slots, so a function
+/// `recomputeCaptures` left out is proven to capture nothing.
+fn verifyRecomputedCaptures(allocator: Allocator, program: *Ast.Program) Allocator.Error!void {
+    if (@import("builtin").mode != .debug) return;
+    var graph = try CaptureDependencyGraph.init(allocator, program, null);
+    defer graph.deinit();
+    for (0..program.fnCount()) |index| {
+        try graph.addPostLiftFn(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+    }
+    try graph.solve();
+    for (graph.states, 0..) |state, index| {
+        const slots = program.typedLocalSpan(program.getFnAt(index).captures);
+        if (slots.len != state.captures.items.len) {
+            Common.invariantFmt("lifted function {d} has {d} capture slots but captures {d} locals", .{ index, slots.len, state.captures.items.len });
+        }
+        for (state.captures.items, 0..) |capture, slot| {
+            if (GuardedList.at(slots, slot).local != capture.local) {
+                Common.invariantFmt("lifted function {d} capture slot {d} is not the local its body captures", .{ index, slot });
+            }
+        }
+    }
     verifyActiveCaptureInvariants(program, &graph);
 }
 
@@ -1334,10 +1394,16 @@ fn finalizeProgramFunctionReferenceCaptures(
         walker.clear();
         bound.clear();
         const fn_: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-        const body = program.getFn(fn_);
+        var body = program.getFn(fn_);
         try bindTypedLocals(program, &bound, program.typedLocalSpan(body.args));
         switch (body.body) {
-            .roc => |expr| try walker.collectExpr(expr, &bound),
+            .roc => |expr| {
+                // Filling in operands is what makes a reference supply them.
+                const outer_shapes = program.beginFnShapes(fn_);
+                try walker.collectExpr(expr, &bound);
+                body.shapes = program.finishFnShapes(outer_shapes).merged(body.shapes);
+                program.setFn(fn_, body);
+            },
             .hosted => {},
         }
     }
@@ -2171,25 +2237,22 @@ const CaptureDependencyGraph = struct {
         }
     }
 
-    fn buildPostLift(self: *CaptureDependencyGraph) Allocator.Error!void {
+    /// Add one lifted function's body to the graph.
+    fn addPostLiftFn(self: *CaptureDependencyGraph, fn_id: Ast.FnId) Allocator.Error!void {
         if (self.lifter != null) Common.invariant("post-lift capture graph unexpectedly had a lifter");
         var builder = CaptureGraphBuilder.init(self);
         defer builder.deinit();
-        for (0..self.program.fnCount()) |raw| {
-            const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-            const fn_ = self.program.getFn(fn_id);
-            const root = try self.addNode(fn_id);
-            try self.roots.append(self.allocator, root);
-            builder.reset();
-            try builder.bindTypedLocals(self.program.typedLocalSpan(fn_.args));
-            if (self.program.retains_declared_captures) {
-                const declared = self.program.typedLocalSpan(fn_.captures);
-                for (0..declared.len) |index| try builder.addDirect(root, GuardedList.at(declared, index).local);
-            }
-            switch (fn_.body) {
-                .roc => |expr| try builder.collectExpr(expr, root),
-                .hosted => {},
-            }
+        const fn_ = self.program.getFn(fn_id);
+        const root = try self.addNode(fn_id);
+        try self.roots.append(self.allocator, root);
+        try builder.bindTypedLocals(self.program.typedLocalSpan(fn_.args));
+        if (self.program.retains_declared_captures) {
+            const declared = self.program.typedLocalSpan(fn_.captures);
+            for (0..declared.len) |index| try builder.addDirect(root, GuardedList.at(declared, index).local);
+        }
+        switch (fn_.body) {
+            .roc => |expr| try builder.collectExpr(expr, root),
+            .hosted => {},
         }
     }
 
@@ -2324,10 +2387,17 @@ const CaptureDependencyGraph = struct {
         return try self.program.addExpr(.{ .ty = slot.ty, .data = .{ .local = active } });
     }
 
-    fn finalizedSpan(self: *CaptureDependencyGraph, edge_id: CaptureEdgeId, call_expr: Ast.ExprId) Allocator.Error!Ast.Span(Ast.CaptureOperand) {
+    /// The operands that supply the target's solved slots, or null when
+    /// `current`, the site's operands, already are exactly those.
+    fn finalizedSpan(
+        self: *CaptureDependencyGraph,
+        edge_id: CaptureEdgeId,
+        call_expr: Ast.ExprId,
+        current: Ast.Span(Ast.CaptureOperand),
+    ) Allocator.Error!?Ast.Span(Ast.CaptureOperand) {
         const edge = self.edges.items[@backingInt(edge_id)];
         const slots = self.states[@backingInt(edge.target)].captures.items;
-        if (slots.len == 0) return .empty();
+        if (slots.len == 0) return if (current.len == 0) null else .empty();
 
         const saved_loc = self.program.current_loc;
         defer self.program.current_loc = saved_loc;
@@ -2346,6 +2416,12 @@ const CaptureDependencyGraph = struct {
                 .value = try self.resolvedOperandValue(edge_id, slot),
             };
         }
+        const existing = self.program.captureOperandSpan(current);
+        const unchanged = existing.len == operands.len and for (operands, 0..) |operand, index| {
+            const held = GuardedList.at(existing, index);
+            if (held.id != operand.id or held.value != operand.value) break false;
+        } else true;
+        if (unchanged) return null;
         return try self.program.addCaptureOperandSpan(operands);
     }
 
@@ -2359,9 +2435,10 @@ const CaptureDependencyGraph = struct {
                     if (data != .fn_ref) Common.invariant("capture graph function-reference site changed expression kind");
                     const fn_ref = data.fn_ref;
                     if (fn_ref.fn_id != edge.target) Common.invariant("capture graph function-reference target changed");
+                    const captures = try self.finalizedSpan(edge_id, expr_id, fn_ref.captures) orelse continue;
                     try self.program.setExprData(expr_id, .{ .fn_ref = .{
                         .fn_id = fn_ref.fn_id,
-                        .captures = try self.finalizedSpan(edge_id, expr_id),
+                        .captures = captures,
                     } });
                 },
                 .call_proc => |expr_id| {
@@ -2373,10 +2450,11 @@ const CaptureDependencyGraph = struct {
                         .func => Common.invariant("capture graph direct-call site changed target kind"),
                     };
                     if (target != edge.target) Common.invariant("capture graph direct-call target changed");
+                    const captures = try self.finalizedSpan(edge_id, expr_id, call.captures) orelse continue;
                     try self.program.setExprData(expr_id, .{ .call_proc = .{
                         .callee = call.callee,
                         .args = call.args,
-                        .captures = try self.finalizedSpan(edge_id, expr_id),
+                        .captures = captures,
                         .is_cold = call.is_cold,
                         .demand_shaped = call.demand_shaped,
                     } });
@@ -2825,6 +2903,16 @@ test "checkCaptureInvariants accepts a well-formed capture and catches a corrupt
     );
 }
 
+/// Solve every function's captures, for programs whose functions declare no
+/// captures and record no shapes.
+fn recomputeAllCapturesForTest(allocator: Allocator, program: *Ast.Program) Allocator.Error!void {
+    const fns = try allocator.alloc(Ast.FnId, program.fnCount());
+    defer allocator.free(fns);
+    for (fns, 0..) |*fn_id, index| fn_id.* = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+    try recomputeCapturesOf(allocator, program, fns);
+    try verifyRecomputedCaptures(allocator, program);
+}
+
 test "capture finalization supplies the caller's active binder local" {
     const allocator = std.testing.allocator;
     var program = Ast.Program.init(
@@ -2895,7 +2983,7 @@ test "capture finalization supplies the caller's active binder local" {
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     const finalized_data = program.getExpr(call).data;
     if (finalized_data != .call_proc) return error.TestUnexpectedResult;
@@ -2957,7 +3045,7 @@ test "capture finalization preserves explicitly keyed capture permutation" {
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     try std.testing.expectEqual(@as(usize, 0), program.typedLocalSpan(program.getFn(caller).captures).len);
     const finalized_data = program.getExpr(reference).data;
@@ -3092,7 +3180,7 @@ test "capture graph does not activate an operand for a removed target slot" {
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     try std.testing.expectEqual(@as(usize, 0), program.typedLocalSpan(program.getFn(callee).captures).len);
     try std.testing.expectEqual(@as(usize, 0), program.typedLocalSpan(program.getFn(caller).captures).len);
@@ -3140,7 +3228,7 @@ test "a program retaining declared captures keeps a slot its body no longer read
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     const slots = program.typedLocalSpan(program.getFn(callee).captures);
     try std.testing.expectEqual(@as(usize, 1), slots.len);
@@ -3180,7 +3268,7 @@ test "capture recomputation excludes replaced bodies from the active invariant" 
         .captures = supplied_span,
     } } });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     try std.testing.expectEqual(@as(usize, 0), program.typedLocalSpan(program.getFn(callee).captures).len);
     const stale_data = program.getExpr(replaced_reference).data;
@@ -3230,7 +3318,7 @@ test "capture graph propagates recursive captures with a worklist" {
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     try std.testing.expectEqual(@as(usize, 1), program.typedLocalSpan(program.getFn(first).captures).len);
     try std.testing.expectEqual(@as(usize, 1), program.typedLocalSpan(program.getFn(second).captures).len);
@@ -3289,12 +3377,12 @@ fn buildRewrittenCaptureProgram(allocator: Allocator, rewrite: bool) Allocator.E
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
     if (rewrite) {
         var rewritten = program.getFn(callee);
         rewritten.body = .{ .roc = second_value };
         program.setFn(callee, rewritten);
-        try recomputeCaptures(allocator, &program);
+        try recomputeAllCapturesForTest(allocator, &program);
     }
     return .{ program, callee, caller, reference };
 }
@@ -3370,7 +3458,7 @@ test "if_initialized_payload reads its payload as a free local" {
         .ret = ty,
     });
 
-    try recomputeCaptures(allocator, &program);
+    try recomputeAllCapturesForTest(allocator, &program);
 
     const closure_slots = try testCaptureSlots(allocator, &program, closure);
     defer allocator.free(closure_slots);
