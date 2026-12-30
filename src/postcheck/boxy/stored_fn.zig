@@ -174,53 +174,71 @@ const CaptureGraphBuilder = struct {
     scratch: Allocator,
     nodes: std.ArrayList(CaptureNode) = .empty,
     words: std.HashMapUnmanaged(StaticDescs.CaptureWord, u32, StaticDescs.WordContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The nodes `ref` numbered that are not written yet.
+    pending: std.ArrayList(struct { index: u32, value: StaticDescs.CaptureWord }) = .empty,
 
     fn deinit(self: *CaptureGraphBuilder) void {
+        self.pending.deinit(self.retained.allocator);
         self.words.deinit(self.retained.allocator);
         self.nodes.deinit(self.retained.allocator);
     }
 
-    fn word(self: *CaptureGraphBuilder, value: StaticDescs.CaptureWord) Allocator.Error!u32 {
+    /// The nodes of `values`, with every node they reach.
+    fn span(self: *CaptureGraphBuilder, values: []const StaticDescs.CaptureWord) Allocator.Error![]const u32 {
+        const roots = try self.refs(values);
+        while (self.pending.pop()) |next| {
+            // Reading a node can add nodes, which moves the list.
+            const written = try self.node(next.value);
+            self.nodes.items[next.index] = written;
+        }
+        return roots;
+    }
+
+    /// The number of `value`'s node, which `span` writes if it is new.
+    fn ref(self: *CaptureGraphBuilder, value: StaticDescs.CaptureWord) Allocator.Error!u32 {
         const allocator = self.retained.allocator;
-        const scratch = self.scratch;
         const entry = try self.words.getOrPut(allocator, value);
         if (entry.found_existing) return entry.value_ptr.*;
         const index: u32 = @intCast(self.nodes.items.len);
         entry.value_ptr.* = index;
         try self.nodes.append(allocator, undefined);
+        try self.pending.append(allocator, .{ .index = index, .value = value });
+        return index;
+    }
+
+    fn refs(self: *CaptureGraphBuilder, values: []const StaticDescs.CaptureWord) Allocator.Error![]const u32 {
+        const out = try self.scratch.alloc(u32, values.len);
+        for (out, values) |*slot, value| slot.* = try self.ref(value);
+        return out;
+    }
+
+    fn node(self: *CaptureGraphBuilder, value: StaticDescs.CaptureWord) Allocator.Error!CaptureNode {
+        const scratch = self.scratch;
         const producer = &self.retained.program.static_descs;
-        const node: CaptureNode = switch (value) {
+        return switch (value) {
             .desc => |ty| .{ .desc = .{ .ty = ty, .scoped = &.{} } },
             .scoped_desc => |scoped| blk: {
                 const entries = producer.scopeEntries(scoped.scope);
                 const overrides = try scratch.alloc(CaptureOverride, entries.len);
                 for (entries, overrides) |source, *override| {
                     override.* = .{ .nominal = source.nominal, .methods = undefined };
-                    for (source.methods, &override.methods) |method, *out| out.* = if (method) |capture| try self.word(capture) else null;
+                    for (source.methods, &override.methods) |method, *out| out.* = if (method) |capture| try self.ref(capture) else null;
                 }
                 break :blk .{ .desc = .{ .ty = scoped.ty, .scoped = overrides } };
             },
             .callable => |id| blk: {
                 const callable = producer.captured_callables.get(id) orelse invariant("an immutable capture has no callable producer record");
                 const worker = self.retained.workers.get(callable.identity) orelse invariant("an immutable capture has no worker producer record");
-                break :blk .{ .callable = .{ .worker = .{ .local = worker }, .captures = try self.span(callable.words) } };
+                break :blk .{ .callable = .{ .worker = .{ .local = worker }, .captures = try self.refs(callable.words) } };
             },
             .table => |id| blk: {
                 const ordinal = producer.captured_tables.get(id) orelse invariant("an immutable capture has no table producer record");
                 const table = producer.unfilled_tables.items[ordinal];
-                break :blk .{ .table = .{ .worker = .{ .local = table.worker }, .inputs = try self.span(table.inputs) } };
+                break :blk .{ .table = .{ .worker = .{ .local = table.worker }, .inputs = try self.refs(table.inputs) } };
             },
             .zero => .zero,
             .node, .int => invariant("a function table input captures neither a descriptor nor a callable"),
         };
-        self.nodes.items[index] = node;
-        return index;
-    }
-
-    fn span(self: *CaptureGraphBuilder, values: []const StaticDescs.CaptureWord) Allocator.Error![]const u32 {
-        const refs = try self.scratch.alloc(u32, values.len);
-        for (refs, values) |*ref, value| ref.* = try self.word(value);
-        return refs;
     }
 };
 
@@ -329,19 +347,46 @@ const CaptureSelection = struct {
     domain: [32]u8 = @splat(0),
     nodes: std.ArrayList(CaptureNode) = .empty,
     indices: std.AutoHashMapUnmanaged(struct { domain: [32]u8, index: u32 }, u32) = .empty,
+    /// The nodes `ref` numbered that are not written yet, by their number
+    /// here and in `source`.
+    pending: std.ArrayList(struct { index: u32, old: u32 }) = .empty,
 
     fn deinit(self: *CaptureSelection) void {
+        self.pending.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.indices.deinit(self.allocator);
     }
 
+    /// The selected nodes of `source`'s `roots`, with every node they reach.
+    fn span(self: *CaptureSelection, roots: []const u32) Allocator.Error![]const u32 {
+        const selected = try self.refs(roots);
+        while (self.pending.pop()) |next| {
+            // Reading a node can add nodes, which moves the list.
+            const written = try self.node(self.source[next.old]);
+            self.nodes.items[next.index] = written;
+        }
+        return selected;
+    }
+
+    /// The number of `source`'s node `old`, which `span` writes if it is new.
     fn ref(self: *CaptureSelection, old: u32) Allocator.Error!u32 {
         const entry = try self.indices.getOrPut(self.allocator, .{ .domain = self.domain, .index = old });
         if (entry.found_existing) return entry.value_ptr.*;
         const index: u32 = @intCast(self.nodes.items.len);
         entry.value_ptr.* = index;
         try self.nodes.append(self.allocator, undefined);
-        const node: CaptureNode = switch (self.source[old]) {
+        try self.pending.append(self.allocator, .{ .index = index, .old = old });
+        return index;
+    }
+
+    fn refs(self: *CaptureSelection, source_refs: []const u32) Allocator.Error![]const u32 {
+        const out = try self.scratch.alloc(u32, source_refs.len);
+        for (source_refs, out) |old, *new| new.* = try self.ref(old);
+        return out;
+    }
+
+    fn node(self: *CaptureSelection, source_node: CaptureNode) Allocator.Error!CaptureNode {
+        return switch (source_node) {
             .desc => |desc| blk: {
                 const scoped = try self.scratch.dupe(CaptureOverride, desc.scoped);
                 for (scoped) |*override| for (&override.methods) |*method| {
@@ -349,18 +394,10 @@ const CaptureSelection = struct {
                 };
                 break :blk .{ .desc = .{ .ty = desc.ty, .scoped = scoped } };
             },
-            .callable => |callable| .{ .callable = .{ .worker = callable.worker, .captures = try self.span(callable.captures) } },
-            .table => |table| .{ .table = .{ .worker = table.worker, .inputs = try self.span(table.inputs) } },
+            .callable => |callable| .{ .callable = .{ .worker = callable.worker, .captures = try self.refs(callable.captures) } },
+            .table => |table| .{ .table = .{ .worker = table.worker, .inputs = try self.refs(table.inputs) } },
             .zero => .zero,
         };
-        self.nodes.items[index] = node;
-        return index;
-    }
-
-    fn span(self: *CaptureSelection, refs: []const u32) Allocator.Error![]const u32 {
-        const out = try self.scratch.alloc(u32, refs.len);
-        for (refs, out) |old, *new| new.* = try self.ref(old);
-        return out;
     }
 };
 
