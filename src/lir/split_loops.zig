@@ -1772,7 +1772,6 @@ pub const TestRun = struct {
                     continue;
                 },
                 .ret => |s| return .{ .value = values.get(s.value) orelse return error.ReadsUnwritten, .tests = tests, .entry_tests = entry_tests },
-                // The tests that run procedures build no other statement.
                 .init_uninitialized,
                 .assign_call,
                 .assign_call_erased,
@@ -1795,7 +1794,7 @@ pub const TestRun = struct {
                 .str_match,
                 .str_match_set,
                 .crash,
-                => unreachable,
+                => unreachable, // `TestLoop` builds no other statement
             };
             try scopes.put(next, scope);
             at = next;
@@ -1867,7 +1866,7 @@ const TestLoop = struct {
 
     /// A statement `fill` replaces.
     fn hole(self: *TestLoop) Allocator.Error!CFStmtId {
-        return self.add(.{ .jump = .{ .target = undefined } }); // `fill` replaces the statement before anything reads it
+        return self.add(.runtime_error);
     }
 
     fn literal(self: *TestLoop, target: LocalId, value: i64, next: CFStmtId) Allocator.Error!CFStmtId {

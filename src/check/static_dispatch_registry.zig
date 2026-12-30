@@ -1274,6 +1274,14 @@ pub const EvidenceTargetInstantiation = union(enum(u8)) {
     /// unpinned dispatcher. The node carries no substitution; specialization
     /// relates the target's scheme to this callable.
     derived_from_callable: CheckedTypeId,
+
+    /// The target's function type at the edge, where the edge instantiates it.
+    pub fn callableType(self: EvidenceTargetInstantiation) ?CheckedTypeId {
+        return switch (self) {
+            .monomorphic => null,
+            .callable, .alias, .derived_from_callable => |ty| ty,
+        };
+    }
 };
 
 /// Producer-authored source of a target's own evidence vector.
@@ -1376,6 +1384,9 @@ pub const DestructuredUse = extern struct {
     /// use's types, which the use's edge instantiates the lookup's scheme at.
     subst_start: u32 = 0,
     subst_len: u32 = 0,
+    /// The type of the declaration's lookup at the use, with each record or
+    /// tag union of the name's type at the use's own.
+    instance_ty: collections.OptionalId(CheckedTypeId) = .none,
 };
 
 /// Public `SiteEvidenceEntry` declaration.
@@ -2682,6 +2693,14 @@ pub const StaticDispatchPlanTable = struct {
         // A lookup whose scheme has no variable is instantiated as it is.
         if (found.subst_len == 0) return null;
         return self.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
+    }
+
+    /// The type a use `expr` of a destructured name instantiates its
+    /// declaration's lookup at, where that lookup's scheme is one the use
+    /// instantiates.
+    pub fn destructuredUseInstanceType(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(DestructuredUse, u32, self.destructured_uses.items(), @backingInt(expr), destructuredUseOrder) orelse return null;
+        return found.instance_ty.get();
     }
 
     /// The quantified variables of the scheme of the destructured name a
