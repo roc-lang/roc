@@ -13915,8 +13915,10 @@ destination, and `local.dyn == null and local.product == .none`):
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
    `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
-   `join`-parameter collapse, and worklist dead pure-definition / unreachable
-   `join` / dead `join`-parameter elimination (pinning guarded `static_data`
+   `join`-parameter collapse, unreachable-`join` removal, and worklist deletion
+   of the writes of locals nothing reads, however many there are: each `set_local`
+   and pure definition goes, and a `join` parameter goes too when that covers
+   all its writes (pinning guarded `static_data`
    reads, `Local.dyn.?.desc`, `ProductShape.descriptors`, `JoinExtra`,
    `switch_initialized_payload.payload`, and hidden ABI parameters).
 Follow-up rounds repeat strictly when a switch folds, a single-jump join is

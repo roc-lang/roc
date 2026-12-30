@@ -309,11 +309,13 @@ const Scratch = struct {
     param_write_state: collections.DenseMap(LocalId, ParamWriteState),
     collapse_map: collections.DenseMap(LocalId, LocalId),
     read_counts: collections.DenseMap(LocalId, u32),
-    pure_defs: collections.DenseMap(LocalId, collections.OptionalId(CFStmtId)),
+    /// Each written local's latest entry in `writes`, which links to the one
+    /// before it. The chain holds the writes a dead local's deletion removes:
+    /// every `set_local` and every pure definition.
     first_write: collections.DenseMap(LocalId, u32),
     writes: std.ArrayList(WriteLink) = .empty,
     pruned_params: collections.DenseMap(LocalId, void),
-    qualified_params: std.ArrayList(LocalId) = .empty,
+    dead_locals: std.ArrayList(LocalId) = .empty,
     orphans: std.ArrayList(LocalId) = .empty,
     kept_params: std.ArrayList(LocalId) = .empty,
     updated_join_params: collections.DenseMap(JoinPointId, LIR.LocalSpan),
@@ -342,7 +344,6 @@ const Scratch = struct {
             .param_write_state = collections.DenseMap(LocalId, ParamWriteState).init(allocator),
             .collapse_map = collections.DenseMap(LocalId, LocalId).init(allocator),
             .read_counts = collections.DenseMap(LocalId, u32).init(allocator),
-            .pure_defs = collections.DenseMap(LocalId, collections.OptionalId(CFStmtId)).init(allocator),
             .first_write = collections.DenseMap(LocalId, u32).init(allocator),
             .pruned_params = collections.DenseMap(LocalId, void).init(allocator),
             .updated_join_params = collections.DenseMap(JoinPointId, LIR.LocalSpan).init(allocator),
@@ -399,11 +400,10 @@ const Scratch = struct {
         self.param_write_state.deinit();
         self.collapse_map.deinit();
         self.read_counts.deinit();
-        self.pure_defs.deinit();
         self.first_write.deinit();
         self.writes.deinit(alloc);
         self.pruned_params.deinit();
-        self.qualified_params.deinit(alloc);
+        self.dead_locals.deinit(alloc);
         self.orphans.deinit(alloc);
         self.kept_params.deinit(alloc);
         self.updated_join_params.deinit();
@@ -459,11 +459,10 @@ const Scratch = struct {
         self.param_write_state.clearRetainingCapacity();
         self.collapse_map.clearRetainingCapacity();
         self.read_counts.clearRetainingCapacity();
-        self.pure_defs.clearRetainingCapacity();
         self.first_write.clearRetainingCapacity();
         self.writes.clearRetainingCapacity();
         self.pruned_params.clearRetainingCapacity();
-        self.qualified_params.clearRetainingCapacity();
+        self.dead_locals.clearRetainingCapacity();
         self.orphans.clearRetainingCapacity();
         self.kept_params.clearRetainingCapacity();
         self.updated_join_params.clearRetainingCapacity();
@@ -508,8 +507,8 @@ fn runProc(
             }
         }
 
-        // Phase 4: Exact dead unreachable-join, dead pure-def, and dead
-        // join-param worklist elimination + redirect patching.
+        // Phase 4: Exact unreachable-join and dead-local worklist elimination
+        // + redirect patching.
         const pruned_params_in_round = try runDeadCodeAndPatch(s, store, proc_id, guarded_static_slots, stats);
 
         // Strictly monotonic continuation: only repeat when at least one
@@ -1846,8 +1845,9 @@ fn collapseUniformJoinParams(s: *Scratch, store: *LirStore, stats: *Stats) Alloc
     return collapsed;
 }
 
-/// Phase 4: Remove unreachable joins (zero reachable jumps), dead pure
-/// definitions, and dead join parameters (with cascading worklist DCE), then
+/// Phase 4: Remove unreachable joins (zero reachable jumps) and every write of
+/// a local nothing reads, join parameters included (with cascading worklist
+/// DCE), then
 /// redirect surviving edges and synchronize `proc.body` and `proc.join_points`.
 fn runDeadCodeAndPatch(
     s: *Scratch,
@@ -1876,8 +1876,8 @@ fn runDeadCodeAndPatch(
         try collectReachableSuccessors(s, store, stmt_id);
     }
 
-    // Count reachable jumps per join, reads per local, single pure defs, and
-    // join-param `set_local` writes.
+    // Count reachable jumps per join, reads per local, and definitions per
+    // local, and chain each local's deletable writes.
     s.pinned_local.clearRetainingCapacity();
     s.meta_seen.clearRetainingCapacity();
     s.join_params_set.clearRetainingCapacity();
@@ -1913,13 +1913,13 @@ fn runDeadCodeAndPatch(
         BodyClone.forEachStmtRead(store, stmt, &read_ctx, countRead);
         if (read_ctx.failure) |err| return err;
 
-        var def_ctx = PureDefCtx{
+        var def_ctx = DefNoteCtx{
             .s = s,
             .store = store,
             .stmt_id = stmt_id,
             .guarded = guarded_static_slots,
         };
-        BodyClone.forEachStmtDef(store, stmt, &def_ctx, notePureDef);
+        BodyClone.forEachStmtDef(store, stmt, &def_ctx, noteDefinition);
         if (def_ctx.failure) |err| return err;
 
         switch (stmt) {
@@ -1939,17 +1939,10 @@ fn runDeadCodeAndPatch(
                 const gop = try s.jump_counts.getOrPut(j.target);
                 if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
             },
-            .set_local => |sl| {
-                const first = try s.first_write.getOrPut(sl.target);
-                try s.writes.append(s.allocator, .{
-                    .stmt = stmt_id,
-                    .next = if (first.found_existing) .some(first.value_ptr.*) else .none,
-                });
-                first.value_ptr.* = @intCast(s.writes.items.len - 1);
-            },
             .store_struct => |st| try s.pinned_local.put(st.dest, {}),
             .store_tag => |st| try s.pinned_local.put(st.dest, {}),
             .switch_initialized_payload => |sw| try s.pinned_local.put(sw.payload, {}),
+            .set_local,
             .init_uninitialized,
             .assign_ref,
             .assign_literal,
@@ -1996,35 +1989,33 @@ fn runDeadCodeAndPatch(
         }
     }
 
-    // 2. Seed dead pure single-def statements.
-    var pdef_it = s.pure_defs.iterator();
-    while (pdef_it.next()) |entry| {
+    // 2. Seed the locals nothing reads.
+    var written_it = s.first_write.iterator();
+    while (written_it.next()) |entry| {
         const local = entry.key_ptr.*;
-        if ((s.read_counts.get(local) orelse 0) == 0) {
-            try tryDeletePureDef(s, store, local, stats);
-        }
+        if ((s.read_counts.get(local) orelse 0) == 0) try qualifyDeadLocal(s, store, local);
     }
-
-    // 3. Seed dead join parameters (every non-join def is a `set_local`).
     var jp_it = s.join_params_set.iterator();
     while (jp_it.next()) |entry| {
         const param = entry.key_ptr.*;
-        if ((s.read_counts.get(param) orelse 0) == 0) {
-            try qualifyDeadParam(s, store, param);
-        }
+        if (s.first_write.contains(param)) continue;
+        if ((s.read_counts.get(param) orelse 0) == 0) try qualifyDeadLocal(s, store, param);
     }
 
-    // 4. Cascade deletions through `qualified_params` and `orphans`.
+    // 3. Delete each dead local's writes. A read a deleted write made can
+    // leave another local dead.
     while (true) {
-        if (s.qualified_params.pop()) |param| {
-            var cursor = s.first_write.get(param);
+        if (s.dead_locals.pop()) |local| {
+            var cursor = s.first_write.get(local);
             while (cursor) |idx| : (cursor = s.writes.items[idx].next.get()) {
                 const write_id = s.writes.items[idx].stmt;
                 if (s.redirects.contains(write_id)) continue;
-                const sl = store.getCFStmt(write_id).set_local;
-                try s.redirects.put(write_id, sl.next);
+                const write = store.getCFStmt(write_id);
+                try s.redirects.put(write_id, BodyClone.linearNext(write));
                 stats.deleted_stmts += 1;
-                try s.orphans.append(s.allocator, sl.value);
+                var orphan_ctx = OrphanCtx{ .s = s };
+                BodyClone.forEachStmtRead(store, write, &orphan_ctx, appendOrphan);
+                if (orphan_ctx.failure) |err| return err;
             }
             continue;
         }
@@ -2032,16 +2023,10 @@ fn runDeadCodeAndPatch(
         const rc_ptr = s.read_counts.getPtr(local) orelse base.invariant("scoped_gvn: orphan local missing from read_counts", .{});
         if (rc_ptr.* == 0) base.invariant("scoped_gvn: orphan read_counts underflow", .{});
         rc_ptr.* -= 1;
-        if (rc_ptr.* != 0) continue;
-
-        if (s.join_params_set.contains(local)) {
-            try qualifyDeadParam(s, store, local);
-        } else {
-            try tryDeletePureDef(s, store, local, stats);
-        }
+        if (rc_ptr.* == 0) try qualifyDeadLocal(s, store, local);
     }
 
-    // 5. Prune `join.params` on surviving joins and sync `proc.join_points`.
+    // 4. Prune `join.params` on surviving joins and sync `proc.join_points`.
     var pruned_count: usize = 0;
     if (s.pruned_params.count() > 0) {
         for (s.idx_to_id.items) |stmt_id| {
@@ -2068,39 +2053,26 @@ fn runDeadCodeAndPatch(
     return pruned_count;
 }
 
-fn tryDeletePureDef(s: *Scratch, store: *const LirStore, local: LocalId, stats: *Stats) Allocator.Error!void {
-    if (s.pinned_local.contains(local) or s.join_params_set.contains(local)) return;
-    const opt_stmt = s.pure_defs.get(local) orelse return;
-    const def_id = opt_stmt.get() orelse return;
-    if (s.redirects.contains(def_id)) return;
-    const stmt = store.getCFStmt(def_id);
-    const next = BodyClone.linearNext(stmt);
-    try s.redirects.put(def_id, next);
-    stats.deleted_stmts += 1;
-    var orphan_ctx = OrphanCtx{ .s = s };
-    BodyClone.forEachStmtRead(store, stmt, &orphan_ctx, appendOrphan);
-    if (orphan_ctx.failure) |err| return err;
-}
-
-fn qualifyDeadParam(s: *Scratch, store: *const LirStore, param: LocalId) Allocator.Error!void {
-    if (s.pinned_local.contains(param)) return;
-    const binding = s.join_params_set.get(param) orelse return;
-    const join_stmt_id = switch (binding) {
-        .single => |id| id,
-        .multiple => return,
-    };
-    // Every definition other than the `join` itself must be a `set_local`.
-    var write_count: u32 = 0;
-    var cursor = s.first_write.get(param);
-    while (cursor) |idx| : (cursor = s.writes.items[idx].next.get()) {
-        write_count += 1;
+/// Queue a local nothing reads, so its deletable writes go. A `join` parameter
+/// goes with them, so one qualifies only when all its writes are deletable.
+fn qualifyDeadLocal(s: *Scratch, store: *const LirStore, local: LocalId) Allocator.Error!void {
+    if (s.pinned_local.contains(local)) return;
+    if (s.join_params_set.get(local)) |binding| {
+        const join_stmt_id = switch (binding) {
+            .single => |id| id,
+            .multiple => return,
+        };
+        var deletable_defs: u32 = 0;
+        var cursor = s.first_write.get(local);
+        while (cursor) |idx| : (cursor = s.writes.items[idx].next.get()) {
+            deletable_defs += 1;
+        }
+        // The `join` itself contributes one definition.
+        if ((s.def_count.get(local) orelse 0) != 1 + deletable_defs) return;
+        if (store.getCFStmt(join_stmt_id).join.extra != .none) return;
+        try s.pruned_params.put(local, {});
     }
-    const total_defs = s.def_count.get(param) orelse 0;
-    // `join` contributes 1 def; every other def must be accounted for by `set_local`.
-    if (total_defs != 1 + write_count) return;
-    if (store.getCFStmt(join_stmt_id).join.extra != .none) return;
-    if ((try s.pruned_params.getOrPut(param)).found_existing) return;
-    try s.qualified_params.append(s.allocator, param);
+    try s.dead_locals.append(s.allocator, local);
 }
 
 fn patchRedirectsInProc(
@@ -2536,7 +2508,7 @@ fn countRead(ctx: *ReadCountCtx, local: LocalId) void {
     };
 }
 
-const PureDefCtx = struct {
+const DefNoteCtx = struct {
     s: *Scratch,
     store: *const LirStore,
     stmt_id: CFStmtId,
@@ -2544,7 +2516,7 @@ const PureDefCtx = struct {
     failure: ?Allocator.Error = null,
 };
 
-fn notePureDef(ctx: *PureDefCtx, local: LocalId) void {
+fn noteDefinition(ctx: *DefNoteCtx, local: LocalId) void {
     if (ctx.failure != null) return;
     incrementDefOnly(ctx.s, local) catch |err| {
         ctx.failure = err;
@@ -2554,16 +2526,20 @@ fn notePureDef(ctx: *PureDefCtx, local: LocalId) void {
         ctx.failure = err;
         return;
     };
-    const gop = ctx.s.pure_defs.getOrPut(local) catch |err| {
+    const stmt = ctx.store.getCFStmt(ctx.stmt_id);
+    if (stmt != .set_local and !isPureDeletableStmt(ctx.store, stmt, ctx.guarded)) return;
+    noteDeletableWrite(ctx.s, local, ctx.stmt_id) catch |err| {
         ctx.failure = err;
-        return;
     };
-    if (gop.found_existing) {
-        gop.value_ptr.* = .none;
-    } else {
-        const stmt = ctx.store.getCFStmt(ctx.stmt_id);
-        gop.value_ptr.* = if (isPureDeletableStmt(ctx.store, stmt, ctx.guarded)) .some(ctx.stmt_id) else .none;
-    }
+}
+
+fn noteDeletableWrite(s: *Scratch, local: LocalId, stmt_id: CFStmtId) Allocator.Error!void {
+    const first = try s.first_write.getOrPut(local);
+    try s.writes.append(s.allocator, .{
+        .stmt = stmt_id,
+        .next = if (first.found_existing) .some(first.value_ptr.*) else .none,
+    });
+    first.value_ptr.* = @intCast(s.writes.items.len - 1);
 }
 
 const OrphanCtx = struct {
@@ -3094,6 +3070,54 @@ test "ScopedGvn turns a field read into a local written twice into a copy of the
     try testing.expectEqual(read_names, store.getProcSpecImmediate(proc_id).body.get().?);
 
     _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
+}
+
+test "ScopedGvn deletes every write of an unread local written in each switch arm" {
+    // switch x { 0 -> spare = 1; ret x, else -> spare = x + x; ret x }
+    // Nothing reads `spare`, so both writes go. Nothing reads `checked` either,
+    // but its write in one arm can crash, so only its other write goes.
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    const x = try store.addLocal(.{ .layout_idx = .u64 });
+    const spare = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const checked = try store.addLocal(.{ .layout_idx = .i64 });
+
+    const ret_a = try store.addCFStmt(.{ .ret = .{ .value = x } }, .test_fixture);
+    const checked_a = try store.addCFStmt(.{ .assign_literal = .{ .target = checked, .value = .{ .i64_literal = .{ .value = 5, .layout_idx = .i64 } }, .next = ret_a } }, .test_fixture);
+    const spare_a = try store.addCFStmt(.{ .set_local = .{ .target = spare, .value = one, .mode = .replace_existing, .next = checked_a } }, .test_fixture);
+    const one_a = try store.addCFStmt(.{ .assign_literal = .{ .target = one, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = spare_a } }, .test_fixture);
+
+    const ret_b = try store.addCFStmt(.{ .ret = .{ .value = x } }, .test_fixture);
+    const checked_b = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = checked,
+        .op = .num_negate_checked,
+        .rc_effect = try store.addRcEffect(LIR.LowLevel.num_negate_checked.rcEffect()),
+        .args = try store.addLocalSpan(&.{x}),
+        .next = ret_b,
+    } }, .test_fixture);
+    const spare_b = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = spare,
+        .op = .num_int_add_wrap,
+        .rc_effect = try store.addRcEffect(LIR.LowLevel.num_int_add_wrap.rcEffect()),
+        .args = try store.addLocalSpan(&.{ x, x }),
+        .next = checked_b,
+    } }, .test_fixture);
+
+    const branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = one_a }});
+    const sw = try store.addCFStmt(.{ .switch_stmt = .{ .cond = x, .branches = branches, .default_branch = spare_b } }, .test_fixture);
+    _ = try addProc(&store, &.{x}, &.{ x, spare, one, checked }, &.{}, sw, .u64);
+
+    const stats = try run(testing.allocator, &store, &layouts, null);
+    // Both writes of `spare`, the literal only its first write read, and the
+    // write of `checked` that cannot crash.
+    try testing.expectEqual(@as(usize, 4), stats.deleted_stmts);
+    const rewritten = store.getCFStmt(sw).switch_stmt;
+    try testing.expectEqual(ret_a, GuardedList.at(store.getCFSwitchBranches(rewritten.branches), 0).body);
+    try testing.expectEqual(checked_b, rewritten.default_branch);
 }
 
 test "ScopedGvn collapses uniform multi-jump join params and passes ARC certify" {
