@@ -25202,18 +25202,17 @@ measurement seals only finished nodes, and a nominal without arguments has one
 backing cell per graph, so a declaration's own closed types are measured
 before the graph holds the placeholder for the instance they belong to.
 
-Equal closed types in a context are one cell of its leaf scope, and a leaf
-read later reaches its components as cells of that scope. A context that
-starts from another's completed cells shares its leaf scope too, since every
-component of a copied leaf counts as copied with it, whether or not anything
-has read it. Two contexts sharing a scope may therefore share the cell of a
-closed type neither had mentioned when they parted, exactly as if the parent
-had mentioned it first. A context binds a closed type to an explicit cell only
-in a scope of its own; the one exception is a type built only of functions,
-tuples, empty rows and primitives, whose cells are interchangeable because no
-representation evidence can attach to them. A body thus pays for the parts of
-its closed types that it reads or relates to differing evidence, and not for
-their size.
+The leaf is the graph's import of that Monotype, the same cell an import of a
+finished request or local type gives it, so equal closed types are one class in
+every context of a graph and relating them costs nothing. Sharing a cell
+across contexts asserts nothing new: a closed type has no variable an
+instance could decide differently, and its representation follows from the
+type alone. An owned occurrence is a leaf of its own, and its components are
+still the shared cells. A generated-codec contract or structural-evidence
+context instead gives closed types cells in a leaf scope of its own, because
+it binds checked roles to boundary cells and selects generated calls by
+class. A body thus pays for the parts of its closed types that it reads, not
+for their size.
 
 Graph node identities remain append-only, including recursive placeholders and
 all per-node request evidence. As relations are produced, explicit evidence

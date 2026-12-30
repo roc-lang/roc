@@ -851,7 +851,7 @@ pub const InterfaceConstraints = struct {
                 .mono => |source_ty| blk: {
                     const ty = try domain.mapScalar(Type.TypeId, source_ty);
                     break :blk if (owned_backings.bit_length != 0 and owned_backings.isSet(index))
-                        try graph.importOwnedBacking(ty)
+                        try graph.importOwned(ty)
                     else
                         try graph.importMonoIndependent(ty);
                 },
@@ -8078,9 +8078,9 @@ pub const InstGraph = struct {
         return try self.newLeaf(.{ .ty = ty, .origin = .{ .import = .{ .independent_root = true } } });
     }
 
-    /// Import the backing of a nominal occurrence as a cell that the nominal
-    /// owns; see `ImportComponent`.
-    fn importOwnedBacking(self: *InstGraph, ty: Type.TypeId) Allocator.Error!NodeId {
+    /// Import a finished Monotype as a cell its container owns, such as a
+    /// nominal's backing or a row's tail; see `ImportComponent`.
+    pub fn importOwned(self: *InstGraph, ty: Type.TypeId) Allocator.Error!NodeId {
         self.requireRelationProduction();
         return try self.newLeaf(.{ .ty = ty, .origin = .{ .import = .{} } });
     }
