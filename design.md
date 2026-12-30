@@ -34058,15 +34058,17 @@ reads of the container's slots offset by the view's first slot, so a
 consumed read through it takes those slots from the container, and its
 other uses observe its whole range. A borrowed tag union read out of a
 container is a view of its one slot. An owned read of the active variant's
-complete refcounted payload can take that slot at the read. Later reads of
+complete refcounted payload can take that slot at the read, however many
+ownership-complete payloads and fields it goes through below the view: a list
+inside two nested tag unions takes the outer union's slot. Later reads of
 sibling fields need no retain; a later observation of the same slot or intact
 record still needs its unit. The union view itself remains borrowed unless
-it has a separate reason to hold the slot. A borrowed payload view also
-carries the union's whole unit. The union view is
-held when that payload reaches a consuming operand (the closure read out of a
-record of closures, whose captures are unwrapped and passed to the closure
-body), or when it dismantles through that payload view (the held tag-union
-view rule below). A discriminant read of a tag-union view observes none of
+it has a separate reason to hold the slot. A borrowed payload read that owns
+every refcounted byte of the union also carries the union's whole unit. The
+union view is held when that payload reaches a consuming operand (the closure
+read out of a record of closures, whose captures are unwrapped and passed to
+the closure body), or when a container read out of the union dismantles (the
+tag-union view rule below). A discriminant read of a tag-union view observes none of
 the container's slots, so a take of the union's slot can run before the
 view's definition. The definition of either kind of view copies only the
 container's representation, which may name slots the container has already
@@ -34172,35 +34174,48 @@ none. This lets `Dict.remove` take apart the lists of
 `match dict { HashMap(data) => ... }` while another branch, in `Dict.remove`
 or in a caller it was inlined into, passes the whole dictionary on.
 
-A held tag-union view qualifies the same way. A borrowed tag union read out of
-a container (or out of a view the container holds) is solved as a take of its
-one slot at its definition when all of the following hold:
+A tag union read borrowed out of a container dismantles through the containers
+read out of it. When the union's field is not the only field of its product
+holding refcounted data, the read lies on no access path from the product's
+root, so the union roots the ownership-complete reads below it itself
+(`Analysis.union_fields`), however many nested unions and single-field records
+those reads go through. A struct reached that way is a projected container
+whose activation root is the union, exactly as one read out of a parameter has
+the parameter: it is solved before the container the union was read out of, and
+its takes are owned-only, applying wherever it is given the union's unit. A
+struct below a union read that is not a view of a container's slot has no unit
+to receive and is no container.
 
-- the container's takes apply to every emission, so the view holds the
-  union's unit wherever its take is committed. A container whose takes are
-  owned-only leaves the view borrowed
-- every occurrence of the view and of its borrowed pure aliases is a
-  discriminant read or exactly one borrowed `tag_payload_struct` view that
-  owns every refcounted byte of the union. A second payload view, a second
-  variant, a whole use, or any other occurrence leaves the view to the
-  consuming-operand rule above. A discriminant read of a view reads the tag
-  word in the representation the view's definition copied, so it observes
-  none of the container's slots
-- at least one refcounted field read through that payload view binds an owned
-  target, so holding the union can spare a retain
+The container holding the slot is solved next, and gives up the unit in one of
+two places:
 
-Once the container's flow commits that take, the view's binding holds the
-union's unit and is bound once by its field read, so it is a union root: its
-payload view is the struct candidate, solved right after the container, with
-its own takes, use-point takes, and discriminant-dispatched residual release,
-and the field read is the fresh-value boundary of its take-state flow. If the
-container's flow declines the take, the view is a borrowed view again, its
-payload view dismantles nothing, and every read through it observes the
-container's slot. This is what lets a loop over
+- at the union's own read. A view that a committed container is read out of is
+  solved as a take of its slot at its definition. While that take stands, the
+  view holds the union's unit in the emissions the take applies to, and each
+  container below receives it at its own read by an ordinary complete
+  projection move
+- at the payload container's read. When the union's take is declined, because
+  something observes the slot or the whole container after the union is read,
+  each committed container read out of the union is instead solved as a take of
+  the slot at that container's definition. `match s.tree { Has({ xs, ys }) =>
+  ..., Gone => use(s) }` needs this: one arm uses the whole record, so the
+  union cannot leave it before the match, but the record of lists can leave it
+  inside the other arm. Where one such container is read out of another, only
+  the outermost can receive the slot. What is read out of a container holding
+  the slot is no borrow of the union, and its own read is the take rather than
+  an observation
+
+A payload container whose take is declined too holds no unit, so its takes
+apply in no emission, and every read through the union observes the container's
+slot. Both takes follow the container's own applicability: they apply to every
+emission when it holds its unit in every emission, and are owned-only when it
+is a parameter solved borrowed. This is what lets a loop over
 `{ first : Dict(k, v), second : Dict(k, v), writes : U64 }` update both
 dictionaries in place: a `Dict` is a single-tag union around the record of
 its lists, and each list leaves the dying loop state by a take instead of a
-retain that the following `List.set` would have to copy for.
+retain that the following `List.set` would have to copy for. It also lets a
+function that receives such a record update it in place when its caller passes
+its last reference.
 
 A proc parameter solved borrowed qualifies conditionally: its takes are
 solved once against the shared ownership-neutral body but recorded as
@@ -34391,7 +34406,9 @@ A deferred read is settled by the candidate its source resolves to, which is
 the root or any candidate between the root and a projected container below it.
 Candidates are therefore solved representatives first, and each projected
 container before the nearest candidate above it on its access path, which
-precedes the next candidate above it in turn. Both kinds of edge lead from a
+precedes the next candidate above it in turn. A container read out of a
+tag-union view has the container holding the union's slot as the candidate
+above it. All of these edges lead from a
 read to a candidate above it on its access path, so the order is acyclic and
 each deferred read is settled exactly once; debug builds check that no
 access-path mark lands on a representative a deferred read was already

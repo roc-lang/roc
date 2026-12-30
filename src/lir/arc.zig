@@ -13646,8 +13646,10 @@ test "RC owned complete payload takes only the enclosing record slot" {
 
 test "RC record inside a parameter's unions gives up one list and releases the other" {
     // take(p): pick = p.0, a union around a record of two lists, or a union
-    // around that union; list = the record's first list; ret mutate(list)
-    for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |owned| {
+    // around that union; list = the record's first list; ret mutate(list).
+    // With `whole_arm`, that runs only for one tag of pick, and the other tag
+    // passes p whole to a call.
+    for ([_]bool{ false, true }) |whole_arm| for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |owned| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const zst = try f.layouts.ensureZstLayout();
@@ -13672,7 +13674,13 @@ test "RC record inside a parameter's unions gives up one list and releases the o
             .next = read_list,
         } }, .test_fixture);
         const read_inner = if (nested) try f.assignTagPayload(inner, pick, read_pair) else read_pair;
-        const take = try f.addProc(&.{param}, try f.assignRefField(pick, param, 0, read_inner), f.list_i64);
+        const after_pick = if (whole_arm) after_pick: {
+            const tag = try f.local(.u32);
+            const other = try f.local(f.list_i64);
+            const use_param = try f.assignCall(other, &.{param}, try f.ret(other));
+            break :after_pick try f.assignDiscriminant(tag, pick, try f.switchStmt(tag, read_inner, use_param, null));
+        } else read_inner;
+        const take = try f.addProc(&.{param}, try f.assignRefField(pick, param, 0, after_pick), f.list_i64);
         if (owned) f.store.getProcSpecPtr(take).stable_signature = true;
 
         const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
@@ -13683,11 +13691,22 @@ test "RC record inside a parameter's unions gives up one list and releases the o
             var dismantles = try arc_dismantle.compute(testing.allocator, &f.store, &f.layouts, rc, &solution, .{});
             defer dismantles.deinit();
             // The union holds its slot of the parameter, and the record is
-            // the container that its unit moves into.
+            // the container that its unit moves into. Where the parameter is
+            // used whole after the union is read, the record takes the slot
+            // from the parameter itself.
+            const holder = if (whole_arm) pair else pick;
+            const holder_read = if (whole_arm) read_pair else f.store.getProcSpec(take).body.get().?;
+            const holder_take = (if (owned) dismantles.takeAt(holder_read) else dismantles.ownedOnlyTake(holder_read)) orelse return error.TestUnexpectedResult;
             try testing.expectEqual(!owned, solution.isBorrowed(param));
-            try testing.expectEqual(owned, dismantles.isTakeBinding(pick));
-            try testing.expectEqual(@as(?LIR.LocalId, if (owned) null else param), dismantles.ownedOnlyBindingRoot(pick));
-            try testing.expectEqual(@as(?LIR.LocalId, pick), dismantles.ownedOnlyBindingRoot(pair));
+            try testing.expectEqual(param, holder_take.root);
+            try testing.expectEqual(owned, dismantles.isTakeBinding(holder));
+            if (!owned) try testing.expectEqual(@as(?LIR.LocalId, param), dismantles.ownedOnlyBindingRoot(holder));
+            if (whole_arm) {
+                try testing.expect(!dismantles.isTakeBinding(pick));
+                try testing.expectEqual(@as(?LIR.LocalId, null), dismantles.ownedOnlyBindingRoot(pick));
+            } else {
+                try testing.expectEqual(@as(?LIR.LocalId, pick), dismantles.ownedOnlyBindingRoot(pair));
+            }
             try testing.expectEqual(@as(arc_sig.ParamMask, if (owned) 0 else 1), dismantles.ownedOnlyParamBenefits(take));
         }
         if (!owned) continue;

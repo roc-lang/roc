@@ -20,7 +20,12 @@ const fixture = "test/postcheck/issue_15161_append_in_union_record_payloads/app.
 const small_n: u64 = 100;
 const large_n: u64 = 400;
 
-const forms = [_][]const u8{ "record with one list", "record with two lists", "record with two lists in two unions" };
+const forms = [_][]const u8{
+    "record with one list",
+    "record with two lists",
+    "record with two lists in two unions",
+    "record with two lists beside an arm using the whole argument",
+};
 
 /// The host's `{ count : U64, form : U64 }` argument.
 const Input = extern struct {

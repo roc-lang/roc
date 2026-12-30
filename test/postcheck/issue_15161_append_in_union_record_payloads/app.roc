@@ -46,6 +46,30 @@ push_nested = |s, item, k|
 		push_nested(s, item, k - 1)
 	}
 
+# Another arm uses the whole record, so the union cannot leave it before the
+# match.
+push_whole : Two, U64, U64 -> List(U64)
+push_whole = |s, item, k|
+	if k == 0 {
+		match s.tree {
+			Has({ items, other }) => if s.log.len() > other.len() + 1000 [] else items.append(item)
+			Gone => if weigh(s, 1) > 1000 s.log else []
+		}
+	} else {
+		push_whole(s, item, k - 1)
+	}
+
+weigh : Two, U64 -> U64
+weigh = |s, k|
+	if k == 0 {
+		match s.tree {
+			Has({ items, other }) => items.len() + other.len() + s.log.len()
+			Gone => s.log.len()
+		}
+	} else {
+		weigh(s, k - 1)
+	}
+
 run_one : List(U64), U64 -> List(U64)
 run_one = |items, n|
 	if n == 0 items else run_one(push_one({ tree: Has({ items, size: n }), log: [n] }, n, 1), n - 1)
@@ -58,10 +82,15 @@ run_nested : List(U64), U64 -> List(U64)
 run_nested = |items, n|
 	if n == 0 items else run_nested(push_nested({ tree: Has(Has({ items, other: [n] })), log: [n] }, n, 1), n - 1)
 
+run_whole : List(U64), U64 -> List(U64)
+run_whole = |items, n|
+	if n == 0 items else run_whole(push_whole({ tree: Has({ items, other: [n] }), log: [n] }, n, 1), n - 1)
+
 probe : { count : U64, form : U64 } -> U64
 probe = |{ count, form }|
 	match form {
 		0 => run_one([], count).len()
 		1 => run_two([], count).len()
-		_ => run_nested([], count).len()
+		2 => run_nested([], count).len()
+		_ => run_whole([], count).len()
 	}

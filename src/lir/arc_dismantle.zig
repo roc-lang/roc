@@ -607,6 +607,10 @@ const Read = struct {
     /// The view the read's source belongs to, absent for a read of the
     /// container itself or of a transparent alias of it.
     through: OptionalU32 = .none,
+    /// The read binds a container that dismantles out of the tag-union view
+    /// `through`. Where that view does not hold its slot, this container can
+    /// take it here instead (`Analysis.slot_holders`).
+    payload: bool = false,
 };
 
 /// A complete field read of a root that dominance canonicalized to an
@@ -805,6 +809,11 @@ const Analysis = struct {
     /// A committed repeated read is a same-value alias, not a second edge
     /// to the container from which the original LIR read it.
     materialized_lenders: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// While a container is solved, the containers read out of its tag-union
+    /// views that take their union's slot at their own reads. Each holds that
+    /// slot from its read on, so the read consumes the slot, and what is read
+    /// out of the container belongs to no borrow of the union.
+    slot_holders: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Every complete read canonicalized to a dominating representative,
     /// linked per representative from `projection_alias_heads`. A container
     /// whose borrowed read lends to the representative observes its field
@@ -814,6 +823,7 @@ const Analysis = struct {
 
     fn deinit(self: *Analysis) void {
         self.materialized_lenders.deinit(self.gpa);
+        self.slot_holders.deinit(self.gpa);
         self.projection_aliases.deinit(self.gpa);
         self.projection_alias_heads.deinit(self.gpa);
         var it = self.candidates.valueIterator();
@@ -1055,6 +1065,15 @@ const Analysis = struct {
             const entry = try self.unionEntryOf(root_index);
             try entry.whole_uses.append(self.gpa, stmt);
         }
+    }
+
+    /// Whether `stmt` binds a container that takes its union's slot there.
+    fn bindsSlotHolder(self: *const Analysis, stmt: LIR.CFStmtId) bool {
+        if (self.slot_holders.count() == 0) return false;
+        return switch (self.store.getCFStmtImmediate(stmt).*) {
+            .assign_ref => |assign| self.slot_holders.contains(@backingInt(assign.target)),
+            else => false,
+        };
     }
 
     /// The tag-union view whose whole unit `local` denotes: the view `local`
@@ -4436,7 +4455,7 @@ fn collectBorrowForest(
         var child = borrow_child_heads[borrower];
         while (child.get()) |child_index| {
             const child_edge = borrow_child_edges[child_index];
-            if (!forest_mark[child_edge.local]) {
+            if (!forest_mark[child_edge.local] and !(analysis.slot_holders.count() != 0 and analysis.slot_holders.contains(child_edge.local))) {
                 const lender = if (analysis.materialized_lenders.count() == 0) null else analysis.materialized_lenders.get(child_edge.local);
                 if (if (lender) |parent| parent == borrower else !analysis.read_through_view[child_edge.local] or
                     root_container != analysis.resolveRoot(@fromBackingInt(borrower)))
@@ -5440,6 +5459,10 @@ fn computeInto(
     while (own_counts_it.next()) |candidate| {
         candidate.own_read_count = @intCast(candidate.reads.items.len);
     }
+    var own_view_counts_it = analysis.view_candidates.valueIterator();
+    while (own_view_counts_it.next()) |candidate| {
+        candidate.own_read_count = @intCast(candidate.reads.items.len);
+    }
 
     // Classification recorded every occurrence of each borrowed struct
     // parameter on its candidate, which is all its read slots need (design.md
@@ -5615,6 +5638,8 @@ fn computeInto(
     // container its unit.
     var dismantled_unions = std.AutoHashMapUnmanaged(u32, void).empty;
     defer dismantled_unions.deinit(gpa);
+    var payload_walk = std.ArrayList(u32).empty;
+    defer payload_walk.deinit(gpa);
     // Per container: reads solved as owned-demanded takes whose binding is
     // borrowed, and those that turned out not to be takes. A borrowed binding
     // that holds no unit reads the container's slots at every later mention.
@@ -6015,6 +6040,7 @@ fn computeInto(
                 // views nested inside it can hold a read's slots.
                 const reads_stop: OptionalU32 = if (entry.view) .some(candidate_index) else .none;
                 defer {
+                    analysis.slot_holders.clearRetainingCapacity();
                     while (added_alias_parents.pop()) |parent| {
                         const edge = borrow_child_edges.pop().?;
                         _ = analysis.materialized_lenders.remove(edge.local);
@@ -6041,6 +6067,42 @@ fn computeInto(
                         }
                         path_takes.settleUnheld(deferred.representative);
                         try candidate.reads.append(gpa, deferred.read);
+                    }
+
+                    // A committed container read out of one of this
+                    // container's tag-union views is a read of the union's
+                    // slot, by this container and by every view the union was
+                    // read through. Of several on one access path, only the
+                    // outermost can receive the slot from the union.
+                    payload_walk.clearRetainingCapacity();
+                    var next_payload = below_head[candidate_index].get();
+                    while (next_payload) |below| : (next_payload = below_next[below].get()) {
+                        const union_view = projected_root[below].get() orelse continue;
+                        if (!union_fields.isSet(union_view) or analysis.state[union_view] != .view or analysis.alias_root.get(union_view) != candidate_index) continue;
+                        try payload_walk.append(gpa, below);
+                        var next_enclosing = analysis.view_parent.get(union_view).get();
+                        while (next_enclosing) |enclosing| : (next_enclosing = analysis.view_parent.get(enclosing).get()) {
+                            const enclosing_candidate = analysis.view_candidates.getPtr(enclosing).?;
+                            enclosing_candidate.reads.shrinkRetainingCapacity(enclosing_candidate.own_read_count);
+                        }
+                    }
+                    while (payload_walk.pop()) |payload| {
+                        const payload_local: LIR.LocalId = @fromBackingInt(payload);
+                        const union_view = projected_root[payload].get().?;
+                        if (result.owned_only_containers.contains(payload_local)) {
+                            try analysis.recordSlotRead(candidate, .{
+                                .stmt = analysis.candidates.getPtr(payload).?.def_stmt.get().?,
+                                .target = payload_local,
+                                .slots = .{ .first = analysis.view_base[union_view], .count = 1 },
+                                .through = .some(union_view),
+                                .payload = true,
+                            }, analysis.view_parent.get(union_view));
+                            continue;
+                        }
+                        var next_below = below_head[payload].get();
+                        while (next_below) |below| : (next_below = below_next[below].get()) {
+                            if (projected_root[below] == OptionalU32.some(union_view)) try payload_walk.append(gpa, below);
+                        }
                     }
                 }
                 if (candidate.reads.items.len == 0) continue;
@@ -6180,6 +6242,12 @@ fn computeInto(
                     else
                         local);
                 for (candidate.reads.items) |read| {
+                    // A container that dismantles always gains from holding
+                    // its unit.
+                    if (read.payload) {
+                        try view_demand.append(gpa, true);
+                        continue;
+                    }
                     var demanded = false;
                     // An owned emission of a procedure whose parameter
                     // lends its borrowed return owns that return, so a
@@ -6335,6 +6403,7 @@ fn computeInto(
                         try held_views.put(gpa, target_index, {});
                     }
                     deferred_takes.clearRetainingCapacity();
+                    analysis.slot_holders.clearRetainingCapacity();
                     read_kinds.clearRetainingCapacity();
                     field_restitutions.clearRetainingCapacity();
                     for (whole_move_sites.items) |*site| site.mask = 0;
@@ -6352,6 +6421,12 @@ fn computeInto(
                         const demanded = view_demand.items[read_index];
                         const consuming = !solution.isBorrowed(read.target) or (demanded and !declined_takes.contains(target_index));
                         if (demanded and consuming) try deferred_takes.append(gpa, @intCast(read_index));
+                        if (read.payload) {
+                            // One that takes nothing is an ordinary borrow of
+                            // its union, which observes the slot.
+                            if (!consuming) continue;
+                            try analysis.slot_holders.put(gpa, target_index, {});
+                        }
                         // A borrowed view's definition copies only the
                         // representation; its reads and other uses observe the
                         // slots themselves.
@@ -6483,7 +6558,7 @@ fn computeInto(
                         if (reread != .none) continue;
                         if (readsThroughHeldView(&analysis, &held_views, read.through, reads_stop)) continue;
                         const target_index = @backingInt(read.target);
-                        if (!solution.isBorrowed(read.target)) continue;
+                        if (!solution.isBorrowed(read.target) or read.payload) continue;
                         if (demanded and !declined_takes.contains(target_index)) continue;
                         // A later complete read materialized as this read's
                         // alias names the same stored unit, so the mentions of
@@ -6496,6 +6571,7 @@ fn computeInto(
                             for (forest.items) |borrower| {
                                 for (analysis.mentions.group(borrower)) |mention| {
                                     const stmt: LIR.CFStmtId = @fromBackingInt(mention);
+                                    if (analysis.bindsSlotHolder(stmt)) continue;
                                     // An operand whose value reaches it through a
                                     // binding holding a unit of its own consumes
                                     // that unit, so it only observes this field.
@@ -6943,8 +7019,13 @@ fn computeInto(
                         // to owned there; a borrowed binding has exactly one defining
                         // read, so exactly one root authorizes the override.
                         if (!solution.isBorrowed(read.target)) continue;
+                        // A container read out of a tag-union view was bound
+                        // to that view, which holds nothing where the
+                        // container takes the slot itself.
                         const target_index = @backingInt(read.target);
-                        if (result.owned_only_binding_roots.items[target_index].get()) |prior| {
+                        if (read.payload) {
+                            if (result.owned_only_binding_roots.items[target_index] != read.through) dismantleInvariant("ARC payload container activated from another root than its union");
+                        } else if (result.owned_only_binding_roots.items[target_index].get()) |prior| {
                             if (prior != @backingInt(activation_root)) dismantleInvariant("ARC owned-only field binding had conflicting parameter roots");
                         }
                         result.owned_only_binding_roots.items[target_index] = .some(@backingInt(activation_root));
