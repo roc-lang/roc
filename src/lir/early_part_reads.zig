@@ -124,6 +124,10 @@ const Record = struct {
     local: LocalId,
     place: Place,
     taken: u64,
+    /// Whether the record holds every refcounted part of its root, so handing
+    /// it over hands over the root, and what lies beside it in the root is read
+    /// before the call too.
+    holds_root: bool,
 };
 
 const Pass = struct {
@@ -218,6 +222,18 @@ const Pass = struct {
         return place;
     }
 
+    /// Whether the record named `local` holds every refcounted part of the root
+    /// of its place.
+    fn holdsRoot(self: *const Pass, local: LocalId) bool {
+        var part = local;
+        while (self.places.get(part).?.len != 0) {
+            const read = self.readDefining(part).?;
+            if (read.op.kind == .field and !arc_dismantle.projectionOwnsAllRc(self.store, self.layouts, read.op.source, part, arc_dismantle.encodeProjection(read.op).?)) return false;
+            part = read.op.source;
+        }
+        return true;
+    }
+
     fn followsRoot(self: *Pass, root: LocalId, local: LocalId) Allocator.Error!bool {
         for (self.order.topology.defs_of.row(root)) |definition| {
             if (try self.order.usesAfter(definition, local)) return false;
@@ -283,7 +299,7 @@ const Pass = struct {
             // own reads.
             const follows = (try self.placeOf(assign.target)).root == record.place.root;
             switch (self.relate(record, source, field)) {
-                .apart => return .nothing,
+                .apart => return if (record.holds_root and !self.countsValue(assign.target) and self.readDefining(assign.target) != null) .part else .nothing,
                 .around => return if (follows) .nothing else .record,
                 .within => {
                     if (self.readDefining(assign.target) == null) return .record;
@@ -316,7 +332,7 @@ const Pass = struct {
         const store = self.store;
         const value = store.getLocal(call.record);
         if (value.dyn != null or value.product != .none) return false;
-        const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .taken = call.taken };
+        const record = Record{ .local = call.record, .place = try self.placeOf(call.record), .taken = call.taken, .holds_root = self.holdsRoot(call.record) };
         if (self.order.defines(@backingInt(call.call), record.place.root)) return false;
         // Only the call may lead to the switch.
         var between = result_switch;
@@ -495,7 +511,13 @@ const Moved = struct {
     /// The local holding, before the call, what `local` names after it.
     fn readBefore(self: *Moved, local: LocalId) Allocator.Error!LocalId {
         const pass = self.pass;
-        if (pass.places.get(local).?.len <= self.record.place.len) return self.record.local;
+        const place = pass.places.get(local).?;
+        if (pass.relate(self.record, place, null) == .around) {
+            // The record was read out of a local naming the same place.
+            var holder = self.record.local;
+            while (pass.places.get(holder).?.len != place.len) holder = pass.readDefining(holder).?.op.source;
+            return holder;
+        }
         const definition = pass.readDefining(local).?;
         const source = try self.readBefore(definition.op.source);
         if (definition.op.kind == .local) return source;
