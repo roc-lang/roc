@@ -133,6 +133,7 @@ pub fn run(
         .allocator = allocator,
         .solved = solved,
         .kinds = kinds,
+        .usage = usage,
         .session = &session,
         .body_calls = body_calls,
         .entered = try std.DynamicBitSetUnmanaged.initEmpty(allocator, kinds.len),
@@ -195,6 +196,7 @@ const Explorer = struct {
     allocator: Allocator,
     solved: *const Solved.Program,
     kinds: []const SolvedInline.InlineKind,
+    usage: []const Instances.ProcedureUse,
     session: *InlineCrossing.Session,
     body_calls: BodyCalls,
     contexts: Contexts = .{},
@@ -328,7 +330,7 @@ const Explorer = struct {
             .source_single_use => Common.invariant("crossing calls were decided for a program that inlines by its modules' source"),
         };
         if (inlines_always) return self.pushBody(fn_id, .some(call_expr), .some(body), false, copied);
-        if (try self.valueCrosses(call_expr, call, callee, body)) {
+        if (try self.valueCrosses(call_expr, call, callee, fn_id, body)) {
             self.growth -= try self.sizeOf(callee, body);
             if (@import("base").dev_diagnostics.get(.crossing_experiment)) |v| if (v.len > 1) std.debug.print("CROSS depth={d} in={d} call={d} callee={d} size={d}\n", .{ self.bodies.items.len, @backingInt(self.sourceOf(self.bodies.items[self.bodies.items.len - 1].fn_id)), @backingInt(call_expr), @backingInt(callee), try self.sizeOf(callee, body) });
             try self.contexts.crossed.put(self.allocator, fn_id, body);
@@ -341,13 +343,18 @@ const Explorer = struct {
     /// value crosses it: a known part of an operand reaches a `match` or a
     /// loop's state inside the callee, or through its result around the call,
     /// or a part the callee builds reaches one around the call.
-    fn valueCrosses(self: *Explorer, call_expr: Lifted.ExprId, call: @FieldType(Lifted.ExprData, "call_proc"), callee: Lifted.FnId, body: Lifted.ExprId) Allocator.Error!bool {
+    fn valueCrosses(self: *Explorer, call_expr: Lifted.ExprId, call: @FieldType(Lifted.ExprData, "call_proc"), callee: Lifted.FnId, fn_id: SpecFnId, body: Lifted.ExprId) Allocator.Error!bool {
         const program = &self.solved.lifted;
         // A demand-shaped callee's body is typed at its holes and layout
         // representatives (design.md "Specialization By Demand"), and a
         // layout-resolved wrapper stays a call so LIR lowering can fold its
         // `match`.
         if (call.demand_shaped) return false;
+        // A body that uses `?` holds a `return` for each, and is inlined only
+        // where it is the program's one call (`InlineKind.single_use`): such
+        // bodies run in chains, a parser's steps for one, and a copy at every
+        // call that matches a step's result would copy the chain beneath it.
+        if (self.usage[@backingInt(fn_id)].contains_return) return false;
         if (Lifted.layoutResolvedOpOf(program, body) != null) return false;
         if (!try self.session.signatureIsCallableFree(callee)) return false;
         // Recursion stays a call.

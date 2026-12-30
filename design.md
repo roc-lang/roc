@@ -13658,8 +13658,10 @@ checked pipeline retains that sidecar across Lambda Solved and supplies it to
 the solved inline analyzer; the analyzer does not rescan the whole program or
 reconstruct uses from emitted code. Lambda Solved does not change the lifted
 expression graph, so function ids and use counts remain exact across that
-boundary. The same count yields every direct call in a reached body with the
-function that holds it, which the analyzer explores crossing calls from. When a group has a further instance, uses are counted per function
+boundary. The same count yields every direct call a reached body evaluates,
+with the function that holds it, which the analyzer explores crossing calls
+from. A call inside a compile-time value's initializer is counted but not
+listed, since reading the value evaluates nothing. When a group has a further instance, uses are counted per function
 at each instance instead, and summed over the instances that lower to one
 procedure ("Lambda Set Instances").
 
@@ -13685,7 +13687,8 @@ locals; two specializations can read the same lifted binder at different
 callable representations. Only its explicit arguments and captures import
 values from the caller. A body whose loop control is not owned by a loop
 inside it remains a procedure. A body that holds a `return`, as every use of `?` leaves one, inlines like any other: the
-`return` delivers the call's result (`Plan.bodyReturns`, below). A
+`return` delivers the call's result (`Plan.bodyReturns`, below), and lowering
+the body once copies nothing. A
 cycle of direct calls among closed candidate bodies (a strongly connected
 component of that call graph, or a body that calls itself) is kept from
 inlining without bound, decided before lowering: leaving one member a
@@ -13763,8 +13766,8 @@ costs lowering nothing. Functions are named by the procedure they lower to,
 since functions that lower alike keep one procedure.
 
 A crossing call stays a call when it is cold or demand-shaped, when the callee
-is already being inlined around it (recursion), when the callee is a
-layout-resolved Builtin wrapper, when the body has more than `200` lifted
+is already being inlined around it (recursion), when the callee's body holds a
+`return` or is a layout-resolved Builtin wrapper, when the body has more than `200` lifted
 expressions, or when the bodies crossing calls copy into one procedure would
 exceed `65536` expressions together. Both sizes count as the single-use bounds
 do. The body of a crossing call is one of

@@ -292,11 +292,24 @@ fn movedMonoView(source: *const Mono.Program, moved: *const Ast.Program) Mono.Pr
 /// bodies remain in the append-only expression store but are not part of the
 /// executable program and therefore need no capture operands.
 pub fn recomputeCaptures(allocator: Allocator, program: *Ast.Program) Allocator.Error!void {
+    var dropped: std.ArrayList(DroppedOperand) = .empty;
+    defer dropped.deinit(allocator);
+    try recomputeCapturesNotingDropped(allocator, program, &dropped);
+}
+
+/// A capture operand's value that `owner`'s body no longer evaluates, because
+/// the function it was supplied to no longer declares its slot.
+pub const DroppedOperand = struct { owner: Ast.FnId, value: Ast.ExprId };
+
+/// `recomputeCaptures`, appending to `dropped` each operand value it removes
+/// from the program, once for every place that held it. A value inside
+/// another dropped value is listed by itself and no longer lies in that one.
+pub fn recomputeCapturesNotingDropped(allocator: Allocator, program: *Ast.Program, dropped: *std.ArrayList(DroppedOperand)) Allocator.Error!void {
     var graph = try CaptureDependencyGraph.init(allocator, program, null);
     defer graph.deinit();
     try graph.buildPostLift();
     try graph.solve();
-    try graph.finalizePostLiftOperands();
+    try graph.finalizePostLiftOperands(dropped);
 
     for (0..program.fnCount()) |index| {
         const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
@@ -2349,8 +2362,13 @@ const CaptureDependencyGraph = struct {
         return try self.program.addCaptureOperandSpan(operands);
     }
 
-    fn finalizePostLiftOperands(self: *CaptureDependencyGraph) Allocator.Error!void {
+    fn finalizePostLiftOperands(self: *CaptureDependencyGraph, dropped: *std.ArrayList(DroppedOperand)) Allocator.Error!void {
         for (self.edges.items, 0..) |edge, raw| {
+            for (edge.supplies.items) |supply| {
+                if (!self.states[@backingInt(edge.target)].by_id.contains(supply.id)) {
+                    try dropped.append(self.allocator, .{ .owner = edge.owner, .value = supply.value });
+                }
+            }
             const edge_id: CaptureEdgeId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
             switch (edge.site) {
                 .pre_lift => {},
