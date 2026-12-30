@@ -19240,7 +19240,7 @@ const EarlyReleaseFixture = struct {
                 else
                     .{ "", null },
                 .assign_call => |assign| .{ "pass", GuardedList.at(self.f.store.getLocalSpan(assign.args), 0) },
-                else => .{ "", null },
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => .{ "", null },
             };
             if (local) |value| if (self.nameOf(value)) |text| {
                 if (trace.items.len != 0) try trace.appendSlice(testing.allocator, ", ");
@@ -19780,7 +19780,7 @@ fn expectViewOwnedBeforeCall(f: *const ArcTest, body: LIR.CFStmtId, view: LIR.Lo
                 try testing.expectEqual(view, GuardedList.at(f.store.getLocalSpan(call.args), 0));
                 return;
             },
-            else => {},
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
         }
         cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
     }

@@ -5653,7 +5653,7 @@ fn componentLender(solver: *const Solver, binding: *const BindingResult, consume
     const stmt = solver.def_stmt[consumed].get() orelse return null;
     const source = switch (solver.store.getCFStmtImmediate(@fromBackingInt(stmt)).*) {
         .assign_ref => |assign| solver.domain.indexOf(assign.op.source) orelse return null,
-        else => return null,
+        .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return null,
     };
     if (!binding.borrowed.isSet(source)) return null;
     const lender = binding.leader[source];
@@ -5694,7 +5694,7 @@ fn collectHoldingReads(
                 const moved = field.get() orelse break :holds true;
                 break :holds assign.op.kind != .field or assign.op.index == moved;
             },
-            else => true,
+            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => true,
         };
         if (holds) try reads.append(solver.allocator, stmt);
     }
@@ -6132,7 +6132,7 @@ const EarlyReleases = struct {
         const args = switch (store.getCFStmtImmediate(site.stmt).*) {
             .assign_call => |call| store.getLocalSpan(call.args),
             .assign_low_level => |low_level| store.getLocalSpan(low_level.args),
-            else => solveInvariant("ARC checked consume was neither a call nor a low-level operation"),
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => solveInvariant("ARC checked consume was neither a call nor a low-level operation"),
         };
         for (0..GuardedList.borrowLen(args)) |position| {
             if (site.position.get()) |updated| if (updated == position) continue;
@@ -6188,7 +6188,7 @@ const EarlyReleases = struct {
                 const stmt = solver.def_stmt[index].get() orelse solveInvariant("ARC borrow-capable binding had no defining statement");
                 switch (solver.store.getCFStmtImmediate(@fromBackingInt(stmt)).*) {
                     .assign_ref => try self.pushStatementSources(walk, @fromBackingInt(stmt), following),
-                    else => try walk.push(solver.allocator, .{ .index = source }),
+                    .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => try walk.push(solver.allocator, .{ .index = source }),
                 }
             },
         }
@@ -6241,7 +6241,7 @@ const EarlyReleases = struct {
                     .frame_alloc, .erased_slot, .table_entry, .tag_discriminant, .list, .box, .eq, .hash, .inspect, .call_erased, .closure => {},
                 }
             },
-            else => {},
+            .init_uninitialized, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .store_struct, .store_tag, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
         }
     }
 
@@ -6263,7 +6263,7 @@ const EarlyReleases = struct {
                 if (read.index >= GuardedList.borrowLen(fields)) solveInvariant("ARC read a field its struct does not have");
                 return GuardedList.at(fields, read.index);
             },
-            else => return null,
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return null,
         }
     }
 
