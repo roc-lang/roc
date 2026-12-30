@@ -5921,6 +5921,9 @@ fn computeInto(
     while (merge_lenders.next()) |local_index| {
         const local: LIR.LocalId = @fromBackingInt(@intCast(local_index));
         if (!solution.isBorrowed(local)) continue;
+        // A parameter gives up its fields only in the emissions that own it,
+        // where it lends like any other owned container.
+        if (is_param[local_index] and !solution.isJoinParam(local)) continue;
         no_hold[local_index] = true;
         try analysis.touchUnion(local);
         if (analysis.isView(local)) {
