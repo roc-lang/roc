@@ -2064,7 +2064,7 @@ pub const SyntaxChecker = struct {
                 oom.* = error.OutOfMemory;
                 return null;
             },
-            error.NoHomeDirectory => return null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => return null,
         };
         const builtin_cache_path = std.fs.path.join(self.allocator, &.{ cache_dir, "Builtin.roc" }) catch |err| {
             self.allocator.free(cache_dir);
