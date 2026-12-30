@@ -9255,25 +9255,20 @@ are equal keep two ids, and creating a synthesized type computes no key, so
 two synthesized entries may hold one type too. Creation shares an entry only
 by in-workspace identity: an immediate payload over the same child ids, or
 the same imported type (importing module and imported id) projected again.
-A type is *fixed* (`rootIsFixed`) when it reaches no identity variable and no
-uncommitted tag tail a scheme quantifies (Uncommitted Tag Tails). A fixed type
-is one type wherever it occurs, so a consumer that needs one entry per type
-asks the module's view for the one id its key index holds for the type's key
-(`canonicalId`) or compares two ids with `sameType`. A type that reaches an
-identity variable is identified by its id alone, because its key names its
-variables only by position. A type that reaches an uncommitted tag tail is
-closed, but its key does not say which tail each union ends in, and a use may
-lift two unions with one key into two nominal types; so `canonicalId` answers
-its own id, and `sameType` finds two of them to be one type only when their
-unions end in the same tails. Merging them by key would give both uses one
-nominal type. What a type reaches is stored with the type, never read through
-its key: publication marks both facts on each source type when it first
-reaches that type (`SealedVarFacts.identity_variables`,
-`SealedVarFacts.uncommitted_tag_tail`), and a synthesized type settles them
-from its children once its payload is filled (`CheckedTypeRoot.identity`).
-A scheme whose type reaches no variable quantifies nothing and carries no
-dispatch requirement, so evidence publication reads both facts instead of
-walking it.
+A type that reaches no identity variable is one type wherever it occurs, so a
+consumer that needs one entry per type asks the module's view for the one id
+its key index holds for the type's key (`canonicalId`) or compares two ids
+with `sameType`. A type that reaches an identity variable is identified by
+its id alone, because its key names its variables only by position. Whether
+a type reaches an identity variable is stored with the type, never read
+through its key: publication marks it on each source type when it first
+reaches that type (`SealedVarFacts.identity_variables`), and a synthesized
+type settles it from its children once its payload is filled
+(`CheckedTypeRoot.identity`).
+Publication marks in the same pass whether a source type reaches an
+uncommitted tag tail (`SealedVarFacts.uncommitted_tag_tail`). A scheme whose
+type reaches no variable quantifies nothing and carries no dispatch
+requirement, so evidence publication reads both facts instead of walking it.
 
 A synthesized type's key is computed on first demand through its own key
 slot, like a source type's. A synthesized function type records that its key
@@ -25185,8 +25180,8 @@ placeholder; completion joins that placeholder to the built node. Acyclic
 construction caches the built node directly. Checked aliases instantiate their
 parameter cells and cache their explicit backing cell: alias spelling is a
 checked view, never a separate value identity established by a placeholder
-unification. A fixed checked type is cached under its canonical id, so equal
-fixed types in a context share one cell, except in two occurrence roles that
+unification. A closed checked type is cached under its canonical id, so equal
+closed types in a context share one cell, except in two occurrence roles that
 are cells of their own, exactly as in an imported Monotype: a record or tag
 union's row tail, and a nominal's backing. Relating an anonymous structure to a
 nominal lifts the structure's class into the nominal, so a row tail sharing
@@ -25195,13 +25190,10 @@ the nominal it backs. Such an owned occurrence is neither read from nor
 recorded in the cache; its components are. Allocation failure removes active
 entries, and copying completed cells into a child scope skips active entries.
 
-A fixed checked type (Synthesized Types) denotes one Monotype wherever it
-occurs, so every context instantiates it as an unread leaf of that Monotype
-rather than node by node; a primitive or an empty row is one node either way
-and is built directly. A closed type that reaches an uncommitted tag tail is
-built in each context that names it, because a use can lift its union into a
-nominal type, and only that context's cell may become one. The graph remembers,
-per lane, the Monotype each closed checked type
+A closed checked type denotes one Monotype wherever it occurs, so every
+context instantiates it as an unread leaf of that Monotype rather than node by
+node; a primitive or an empty row is one node either way and is built
+directly. The graph remembers, per lane, the Monotype each closed checked type
 denotes. One it does not know is measured: instantiated once, in a context
 with a leaf scope of its own where every known closed type is a leaf and every
 other closed type is built and recorded, then sealed together with everything
@@ -25211,14 +25203,14 @@ has one backing cell per graph, so a declaration's own closed types are
 measured before the graph holds the placeholder for the instance they belong
 to.
 
-A graph has one leaf scope its instantiation contexts share, so equal fixed
+A graph has one leaf scope its instantiation contexts share, so equal closed
 types are one cell in all of them and relating two of them costs nothing.
-Sharing a cell across contexts asserts nothing new: a fixed type has no
-variable an instance could decide differently and no union a use could lift,
-and its representation follows from the type alone. An owned occurrence is a
-leaf of its own, and its components are still the scope's cells. These leaves
-are not imports: an import is a finished snapshot that no representation selection may change,
-and a type that merely mentions a fixed type is not one. A generated-codec
+Sharing a cell across contexts asserts nothing new: a closed type has no
+variable an instance could decide differently, and its representation follows
+from the type alone. An owned occurrence is a leaf of its own, and its
+components are still the scope's cells. These leaves are not imports: an
+import is a finished snapshot that no representation selection may change,
+and a type that merely mentions a closed type is not one. A generated-codec
 contract or structural-evidence context has a leaf scope of its own instead,
 because it binds checked roles to boundary cells and selects generated calls
 by class. A body thus pays for the parts of its closed types that it reads,
@@ -27237,10 +27229,7 @@ its plan:
   the plan closed exactly when it is a decided variable ("Decided
   Variables", below): it has one instantiation, which the closed path gives
   it (`lowerCheckedTypeVariable`). Every other variable the callable reaches
-  makes the plan parametric, and so does a tag union it reaches that a use of
-  an enclosing scheme can lift into a nominal type (Uncommitted Tag Tails):
-  the callable has the nominal type there, which only that specialization
-  knows.
+  makes the plan parametric.
 - `direct_parametric(direct_call)`—checking proved the same exact target, but
   the callable or its nested evidence still consumes an explicit enclosing
   specialization identity.

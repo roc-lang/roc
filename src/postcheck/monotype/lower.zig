@@ -2330,7 +2330,7 @@ fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) Alloca
             hasher.update(std.mem.asBytes(&identity));
             if (target.substitution) |substitution| switch (substitution) {
                 .checked => |checked_subst| for (checked_subst.tys) |ty| {
-                    try checked_subst.view.types.hashType(hasher, ty);
+                    hasher.update(std.mem.asBytes(&try checked_subst.view.types.canonicalId(ty)));
                 },
                 .recorded => |recorded| hasher.update(std.mem.asBytes(&@intFromPtr(recorded))),
             };
@@ -5118,17 +5118,6 @@ const NestedRelationBase = struct {
     /// Every variable node the relations instantiated, in instantiation
     /// order; `ctx` records them through `relation_variables`.
     variables: std.ArrayList(InstantiatedVariable) = .empty,
-
-    /// Give the variables of the scopes enclosing `owner` the nodes its
-    /// evidence binds them to. A binder's type can hold such a variable below
-    /// labels the variable's own row repeats (design.md "Row Union
-    /// Normalization"), and there the binder's local fixes only the labels
-    /// the type does not write itself, never the variable's whole row.
-    fn bindEnclosingVariables(self: *NestedRelationBase, owner: *const BodyContext) void {
-        self.ctx.relation_variables = &self.variables;
-        self.ctx.resolves_enclosing_variables = true;
-        self.ctx.constructing_scheme_vars = owner.constructing_scheme_vars;
-    }
 
     fn relate(self: *NestedRelationBase, entry: BinderMap.Entry) Allocator.Error!void {
         try self.ctx.constrainCheckedInterfaceToCell(checkedBinderType(self.ctx.view, entry.binder), self.ctx.localTypeCell(entry.local));
@@ -29503,7 +29492,7 @@ const BodyContext = struct {
             .related = collections.DenseMap(BinderId, DraftLocalId).init(self.allocator),
         };
         self.nested_relation_base = relation_base;
-        relation_base.bindEnclosingVariables(self);
+        relation_base.ctx.relation_variables = &relation_base.variables;
         const entries = try self.unrelatedBinderEntries(relation_base);
         defer self.allocator.free(entries);
         for (entries) |entry| try relation_base.relate(entry);
@@ -29524,7 +29513,7 @@ const BodyContext = struct {
             relation_base.ctx.deinit();
             relation_base.related.deinit();
         }
-        relation_base.bindEnclosingVariables(self);
+        relation_base.ctx.relation_variables = &relation_base.variables;
         const entries = try self.allocator.alloc(BinderMap.Entry, self.binders.count());
         defer self.allocator.free(entries);
         var filled: usize = 0;
@@ -31387,27 +31376,16 @@ const BodyContext = struct {
     }
 
     /// The leaf a closed checked type instantiates to; null when the type
-    /// builds its structure instead: it is open, a use may still lift a part
-    /// of it, it is still to be measured, or it is a single node a leaf would
-    /// only stand in front of. A shared occurrence is the one cell its context
-    /// gives the Monotype, recorded as the type's node; an owned one is a leaf
-    /// of its own.
+    /// builds its structure instead: it is open, is still to be measured, or
+    /// is a single node, which a leaf would only stand in front of. A shared
+    /// occurrence is the one cell its context gives the Monotype, recorded as
+    /// the type's node; an owned one is a leaf of its own.
     fn closedTypeLeaf(self: *BodyContext, checked_ty: checked.CheckedTypeId, occurrence: InstOccurrence) Allocator.Error!?NodeId {
         if (!try self.checkedTypeIsClosed(checked_ty)) return null;
+        if (self.checkedTypeIsSingleNode(checked_ty)) return null;
         const mono = switch (self.instantiation.closed_types) {
-            // Lifting a cell changes it for everything that shares it, and
-            // every context of the graph shares these.
-            .shared => if (self.view.types.rootIsFixed(checked_ty) and !self.checkedTypeIsSingleNode(checked_ty))
-                try self.closedCheckedMono(checked_ty)
-            else
-                return null,
-            // The scope selects roles by class, so a single node is its cell
-            // as well.
-            .leaves => try self.closedCheckedMono(checked_ty),
-            .measuring => if (self.checkedTypeIsSingleNode(checked_ty))
-                return null
-            else
-                self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null,
+            .shared, .leaves => try self.closedCheckedMono(checked_ty),
+            .measuring => self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null,
         };
         const scope = switch (self.instantiation.closed_types) {
             .shared => try self.graph.sharedLeafScope(),
@@ -32234,10 +32212,11 @@ const BodyContext = struct {
         return scopes[scopes.len - 1];
     }
 
-    /// The id a scope's node map holds `checked_ty` under. A fixed type is
-    /// one type wherever it occurs, whichever ids name it, so it is memoized
-    /// under the one id its module's key index holds for it and instantiates
-    /// once per scope (design.md "Synthesized Types").
+    /// The id a scope's node map holds `checked_ty` under. A type that
+    /// reaches no identity variable is one type wherever it occurs, whichever
+    /// ids name it, so it is memoized under the one id its module's key index
+    /// holds for it and instantiates once per scope (design.md "Synthesized
+    /// Types").
     fn nodeMapType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!checked.CheckedTypeId {
         return try self.view.types.canonicalId(checked_ty);
     }
@@ -51825,18 +51804,18 @@ const BodyContext = struct {
     }
 
     /// Whether lowering `ty` takes no input from the enclosing specialization:
-    /// it is fixed (`CheckedTypeStoreView.rootIsFixed`), or no use can lift a
-    /// union it reaches and every variable it reaches seals without
-    /// specialization (`CheckedTypePayload.variableSealsWithoutSpecialization`),
-    /// an undetermined field kind's variable among them, the same decisions the
-    /// checked artifact's direct-dispatch classification makes. This is the sealing half of the `direct_closed` rule (design.md
+    /// it is closed by digest, or every variable it reaches seals without
+    /// specialization (`CheckedTypePayload.variableSealsWithoutSpecialization`,
+    /// the same variable decision the checked artifact's direct-dispatch
+    /// classification makes), an undetermined field kind's variable among
+    /// them. This is the sealing half of the `direct_closed` rule (design.md
     /// "Decided Variables").
     ///
     /// Trust boundary: the quantification half is not checked here. It is
     /// guaranteed by the two sealed-cell producers—`beginPatternStatementValue`
     /// through `closedDirectGraphFreeResultType`, whose cell only a
     /// `direct_closed` plan's result fills, and `lowerShapeFreePatternAtCell`
-    /// fed by that same cell—together with fixed types, which reach
+    /// fed by that same cell—together with digest-closed types, which reach
     /// no variable at all. A producer pairing a sealed cell with a tail some
     /// enclosing scheme quantifies is a misclassification upstream; this
     /// guard does not detect it.
@@ -51844,7 +51823,7 @@ const BodyContext = struct {
         self: *BodyContext,
         ty: checked.CheckedTypeId,
     ) Allocator.Error!bool {
-        if (self.view.types.rootIsFixed(ty)) return true;
+        if (try self.checkedTypeIsClosed(ty)) return true;
         var visited = collections.DenseMap(checked.CheckedTypeId, void).init(self.allocator);
         defer visited.deinit();
         var pending: std.ArrayListUnmanaged(checked.CheckedTypeId) = .empty;
@@ -51856,8 +51835,7 @@ const BodyContext = struct {
             const payload = checkedPayload(self.view, next);
             switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype sealing scan"),
-                .field_kind, .err, .empty_record => {},
-                .empty_tag_union => if (self.view.types.uncommittedTagTail(next)) return false,
+                .field_kind, .err, .empty_record, .empty_tag_union => {},
                 .flex, .rigid => if (!payload.variableSealsWithoutSpecialization()) return false,
                 .alias => |alias| {
                     try pending.appendSlice(self.allocator, alias.args);
