@@ -30906,7 +30906,8 @@ loop computes nothing: jumps to the outer loop write the inner loop's
 parameters, and jumps to the inner loop go to the outer one's head and leave
 the outer loop's remaining parameters as they are. An outer parameter only the
 inner loop's entry read is gone. An inner loop with a starting value of its own,
-like the index of a nested loop over columns, keeps its head.
+like the index of a nested loop over columns, keeps its head, and so does one
+whose parameters a jump to the outer loop reads after its first write.
 
 The builtins compute an iterator's length with wrapping arithmetic wherever a
 guard or the values' ranges already rule out overflow, because arithmetic that

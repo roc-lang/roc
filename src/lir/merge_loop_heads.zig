@@ -28,7 +28,8 @@ const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
 
 /// Merge the head of every loop among the `join` statements `joins` with the
-/// head of the loop its body starts with.
+/// head of the loop its body starts with. Nothing jumps to a loop that merged
+/// into another, so a later turn of it changes nothing.
 pub fn runJoins(store: *LirStore, proc: LIR.LirProcSpecId, joins: []const CFStmtId, allocator: Allocator) Allocator.Error!void {
     var new_locals = std.ArrayList(LocalId).empty;
     defer new_locals.deinit(allocator);
@@ -89,12 +90,36 @@ const Merge = struct {
         return self.outerIndex(local) != null or std.mem.findScalar(LocalId, self.inner_params, local) != null;
     }
 
-    /// Collect the writes and jumps to rewrite, reached from `start` past the
-    /// inner loop's entry. Returns false when one of them is not a plain write
-    /// of a value.
-    fn collect(self: *Merge, start: CFStmtId, inside: bool, arena: Allocator) Allocator.Error!bool {
-        var walk = try BodyClone.ReachableStmts.initWithAllocator(self.store, start, arena);
-        defer walk.deinit();
+    /// Whether `write`, to a parameter of the outer loop, leads straight to
+    /// the jump, and nothing on the way reads a parameter of the inner loop.
+    /// The merged loop writes those parameters here too, and such a read is of
+    /// the value the parameter had before.
+    fn canWriteInnerAt(self: *Merge, write: CFStmtId) bool {
+        const Reads = struct {
+            inner_params: []const LocalId,
+            found: bool = false,
+
+            fn note(reads: *@This(), local: LocalId) void {
+                if (std.mem.findScalar(LocalId, reads.inner_params, local) != null) reads.found = true;
+            }
+        };
+        var reads: Reads = .{ .inner_params = self.inner_params };
+        var at = self.store.getCFStmt(write).set_local.next;
+        while (true) {
+            const stmt = self.store.getCFStmt(at);
+            at = switch (stmt) {
+                inline .set_local, .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .dyn => |linear| linear.next,
+                .jump => |jump| return jump.target == self.outer_id,
+                .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .ret, .crash => return false,
+            };
+            BodyClone.forEachStmtRead(self.store, stmt, &reads, Reads.note);
+            if (reads.found) return false;
+        }
+    }
+
+    /// Collect the writes and jumps to rewrite that `walk` reaches past the
+    /// inner loop's entry. Returns false when one of them cannot be rewritten.
+    fn collect(self: *Merge, walk: *BodyClone.ReachableStmts, inside: bool, arena: Allocator) Allocator.Error!bool {
         while (try walk.next()) |id| {
             if (std.mem.findScalar(CFStmtId, self.entry.items, id) != null) continue;
             const stmt = self.store.getCFStmt(id);
@@ -103,7 +128,10 @@ const Merge = struct {
                     // One parameter written straight into another would read
                     // what an earlier write of the same jump left there.
                     if (write.mode != .initialize_join_param or self.isParam(write.value)) return false;
-                    if (self.outerIndex(write.target) != null) try self.writes.append(arena, id);
+                    if (self.outerIndex(write.target) != null) {
+                        if (!self.canWriteInnerAt(id)) return false;
+                        try self.writes.append(arena, id);
+                    }
                 },
                 .jump => |jump| if (jump.target == self.inner_id) {
                     try self.inner_jumps.append(arena, id);
@@ -209,9 +237,13 @@ fn mergeHeads(store: *LirStore, outer_stmt: CFStmtId, allocator: Allocator, new_
     };
     for (merge.starts, starts) |*start, param| start.* = param orelse return false;
 
-    if (!try merge.collect(outer.body, true, arena)) return false;
+    var walk = try BodyClone.ReachableStmts.initWithAllocator(store, outer.body, arena);
+    defer walk.deinit();
+    if (!try merge.collect(&walk, true, arena)) return false;
     if (!merge.outer_repeats or merge.inner_jumps.items.len == 0) return false;
-    if (!try merge.collect(outer.remainder, false, arena)) return false;
+    // The same walk goes on, so a statement both share is collected once.
+    try walk.work.append(walk.allocator, outer.remainder);
+    if (!try merge.collect(&walk, false, arena)) return false;
 
     // A parameter only the inner loop's entry read is gone.
     var kept = std.ArrayList(LocalId).empty;
@@ -286,6 +318,9 @@ const TestLoops = struct {
     inner: []LocalId,
     /// What the inner loop's body can read besides its parameters.
     copies: []LocalId,
+    /// Whether a jump computes each value right before writing it, so a value
+    /// can be read after another parameter was written.
+    interleaves: bool,
 
     /// One statement of a straight run of them, in the order they run.
     const Line = union(enum) {
@@ -334,6 +369,13 @@ const TestLoops = struct {
     /// Go back to one of the loops, whose first parameter is the fuel.
     fn again(self: *TestLoops, params: []const LocalId, id: LIR.JoinPointId, fuel: LocalId) Allocator.Error!CFStmtId {
         var lines = std.ArrayList(Line).empty;
+        if (self.interleaves) {
+            for (params, 0..) |param, index| {
+                const given = if (index == 0) fuel else try self.value(&lines);
+                try lines.append(self.arena, .{ .write = .{ .param = param, .value = given } });
+            }
+            return self.run(lines.items, try self.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture));
+        }
         const values = try self.arena.alloc(LocalId, params.len);
         for (values, 0..) |*slot, index| slot.* = if (index == 0) fuel else try self.value(&lines);
         for (params, values) |param, given| try lines.append(self.arena, .{ .write = .{ .param = param, .value = given } });
@@ -342,9 +384,8 @@ const TestLoops = struct {
 
     const Built = struct {
         proc: LIR.LirProcSpecId,
-        /// Whether every parameter of the inner loop starts as one of the
-        /// outer loop's.
-        forwards: bool,
+        /// How many loops there are after merging, when the shape decides it.
+        merged_loops: ?usize,
     };
 
     fn build(store: *LirStore, joins: *BodyClone.JoinParamIndex, random: std.Random, arena: Allocator) Allocator.Error!Built {
@@ -357,6 +398,7 @@ const TestLoops = struct {
             .outer = try arena.alloc(LocalId, 1 + random.uintLessThan(usize, 4)),
             .inner = try arena.alloc(LocalId, 1 + random.uintLessThan(usize, 4)),
             .copies = try arena.alloc(LocalId, random.uintLessThan(usize, 3)),
+            .interleaves = random.uintLessThan(u8, 4) == 0,
         };
         for ([_][]LocalId{ self.outer, self.inner, self.copies }) |locals| for (locals) |*slot| {
             slot.* = try self.local();
@@ -449,7 +491,10 @@ const TestLoops = struct {
             .body = outer_body,
             .remainder = try self.run(start.items, try store.addCFStmt(.{ .jump = .{ .target = self.outer_id } }, .test_fixture)),
         } }, .test_fixture);
-        return .{ .forwards = own == self.inner.len, .proc = try store.addProcSpec(.{
+        // An inner loop with a start of its own keeps its head, and so does one
+        // whose parameters a jump reads between its writes.
+        const merged_loops: ?usize = if (own != self.inner.len) 2 else if (self.interleaves) null else 1;
+        return .{ .merged_loops = merged_loops, .proc = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(0),
             .args = .empty(),
@@ -485,6 +530,6 @@ test "merging random loop heads keeps what the loops compute" {
             const stmt = store.getCFStmt(id);
             if (stmt == .join) loops += @intFromBool(stmt.join.params.len != 0);
         }
-        try testing.expectEqual(@as(usize, if (built.forwards) 1 else 2), loops);
+        if (built.merged_loops) |expected| try testing.expectEqual(expected, loops);
     }
 }
