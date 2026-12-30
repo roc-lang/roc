@@ -8227,14 +8227,17 @@ pub const InstGraph = struct {
             // The one tail makes up for what each row lacks. It holds the
             // tags only one of them names, and its rest is what it was.
             const additions = try self.allTags(add_to_left, add_to_right);
-            const rest = if (left_side == .repeats) rest: {
-                const repeats = left_side.repeats;
-                var undecided: RepeatsBuilder = .{};
-                for (repeats.tags, 0..) |tag, index| if (self.indexOfTag(additions, tag) == null) try undecided.add(self.arena(), tag, repeats.cell(index));
-                break :rest try self.repeatingTail(&undecided, repeats.closed_tail);
-            } else try self.newNode(try self.content(left.ext));
+            if (left_side != .repeats) {
+                const rest = try self.newNode(try self.content(left.ext));
+                try self.solveTail(left.ext, additions, rest);
+                return rest;
+            }
+            const repeats = left_side.repeats;
+            var undecided: RepeatsBuilder = .{};
+            for (repeats.tags, 0..) |tag, index| if (self.indexOfTag(additions, tag) == null) try undecided.add(self.arena(), tag, repeats.cell(index));
+            const rest = try self.repeatingTail(&undecided, repeats.closed_tail);
             try self.solveTail(left.ext, additions, rest);
-            if (left_side == .repeats) try self.decideTags(relate, left_side.repeats, &.{}, additions, row_width, pending);
+            try self.decideTags(relate, repeats, undecided.tags.items, additions, row_width, pending);
             return rest;
         }
         const closed_tail = switch (left_side) {
@@ -13410,6 +13413,27 @@ test "issue 15073: tails that hold one tag together keep their own repeats apart
         try fixture.expectSeals(if (has_a) "AC" else "C", e);
         try fixture.expectSeals(if (has_a) "AB" else "B", f);
     };
+}
+
+test "issue 15073: deciding one tag of a tail leaves its other shared tags open" {
+    // `e` and `f` agree on `A` and on `D`. Relating `[A, ..e]` to `e` decides
+    // `A` alone, for both, and `f` then decides `D` for both.
+    for ([_]bool{ false, true }) |has_d| {
+        var fixture: TagTailFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const graph = fixture.graph;
+        const e = try fixture.openTail();
+        const f = try fixture.openTail();
+        try graph.unify(try fixture.row("ABD", e), try fixture.row("ABCD", null));
+        try graph.unify(try fixture.row("ACD", f), try fixture.row("ABCD", null));
+        try graph.unify(try fixture.row("B", e), try fixture.row("C", f));
+        try graph.unify(try fixture.row("A", e), try fixture.row("", e));
+        try graph.unify(f, try fixture.row(if (has_d) "ABD" else "AB", null));
+        try graph.freezeRelations();
+        try fixture.expectSeals(if (has_d) "ACD" else "AC", e);
+        try fixture.expectSeals(if (has_d) "ABD" else "AB", f);
+    }
 }
 
 test "issue 15073: an instantiated interface keeps which tails hold a tag together" {
