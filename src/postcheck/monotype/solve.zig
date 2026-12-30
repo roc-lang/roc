@@ -8230,7 +8230,7 @@ pub const InstGraph = struct {
             const rest = if (left_side == .repeats) rest: {
                 const repeats = left_side.repeats;
                 var undecided: RepeatsBuilder = .{};
-                for (repeats.tags, 0..) |tag, index| if (indexOfTag(additions, tag) == null) try undecided.add(self.arena(), tag, repeats.cell(index));
+                for (repeats.tags, 0..) |tag, index| if (self.indexOfTag(additions, tag) == null) try undecided.add(self.arena(), tag, repeats.cell(index));
                 break :rest try self.repeatingTail(&undecided, repeats.closed_tail);
             } else try self.newNode(try self.content(left.ext));
             try self.solveTail(left.ext, additions, rest);
@@ -8240,11 +8240,18 @@ pub const InstGraph = struct {
         const closed_tail = switch (left_side) {
             .closed => switch (right_side) {
                 .closed => null,
-                .open, .repeats => left.ext,
+                .open => {
+                    try self.solveTail(right.ext, add_to_right, try self.tailBesideClosed(right, left.ext));
+                    return left.ext;
+                },
+                .repeats => left.ext,
             },
             .repeats => |repeats| repeats.closed_tail,
             .open => switch (right_side) {
-                .closed => right.ext,
+                .closed => {
+                    try self.solveTail(left.ext, add_to_left, try self.tailBesideClosed(left, right.ext));
+                    return right.ext;
+                },
                 .repeats => |repeats| repeats.closed_tail,
                 .open => null,
             },
@@ -8278,9 +8285,9 @@ pub const InstGraph = struct {
             },
         };
         for (possible) |tag| {
-            if (indexOfTag(left.tags, tag) != null or indexOfTag(right.tags, tag) != null) continue;
-            const left_cell = left_side.cellOf(tag) orelse continue;
-            const right_cell = right_side.cellOf(tag) orelse continue;
+            if (self.indexOfTag(left.tags, tag) != null or self.indexOfTag(right.tags, tag) != null) continue;
+            const left_cell = self.repeatCell(left_side, tag) orelse continue;
+            const right_cell = self.repeatCell(right_side, tag) orelse continue;
             const cell: MaybeNodeId = if (left_cell.get()) |in_left| cell: {
                 if (right_cell.get()) |in_right| try self.unifyRepeatCells(in_left, in_right);
                 break :cell left_cell;
@@ -8300,23 +8307,23 @@ pub const InstGraph = struct {
         return joined;
     }
 
-    /// Which tags the tail of a flattened row can hold beyond the row's own.
+    /// Which tags the tail of a flattened row can hold.
     const TagTailSide = union(enum) {
         /// None.
         closed,
         /// Any.
         open,
         repeats: *const TagRepeats,
-
-        /// The cell of a tag this tail can hold, or null when it cannot.
-        fn cellOf(self: TagTailSide, tag: InstTag) ?MaybeNodeId {
-            return switch (self) {
-                .closed => null,
-                .open => .none,
-                .repeats => |repeats| repeats.cell(indexOfTag(repeats.tags, tag) orelse return null),
-            };
-        }
     };
+
+    /// The cell of a tag a tail can hold, or null when it cannot hold it.
+    fn repeatCell(self: *InstGraph, side: TagTailSide, tag: InstTag) ?MaybeNodeId {
+        return switch (side) {
+            .closed => null,
+            .open => .none,
+            .repeats => |repeats| repeats.cell(self.indexOfTag(repeats.tags, tag) orelse return null),
+        };
+    }
 
     fn tagTailSide(self: *InstGraph, row: FlatTagRow) Allocator.Error!TagTailSide {
         return switch (try self.content(row.ext)) {
@@ -8326,8 +8333,15 @@ pub const InstGraph = struct {
         };
     }
 
-    fn indexOfTag(tags: []const InstTag, tag: InstTag) ?usize {
-        for (tags, 0..) |candidate, index| if (candidate.name == tag.name) return index;
+    /// Where the label-sorted `tags` lists `tag`'s label.
+    fn indexOfTag(self: *InstGraph, tags: []const InstTag, tag: InstTag) ?usize {
+        var low: usize = 0;
+        var high = tags.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (tags[middle].name == tag.name) return middle;
+            if (instTagLessThan(self.name_store, tags[middle], tag)) low = middle + 1 else high = middle;
+        }
         return null;
     }
 
@@ -8344,9 +8358,17 @@ pub const InstGraph = struct {
         }
     };
 
+    /// What is left of the open tail of `row` once a closed row settled which
+    /// tags `row` has.
+    fn tailBesideClosed(self: *InstGraph, row: FlatTagRow, closed_tail: NodeId) Allocator.Error!NodeId {
+        // A quantified tag tail is an empty tag union, never a variable that
+        // stands for a row of its own, so it repeats nothing.
+        if (row.tags.len == 0 or (try self.content(row.ext)).unresolved.tag_tail) return closed_tail;
+        return try self.newRepeatingTail(.{ .tags = row.tags, .closed_tail = closed_tail });
+    }
+
     /// The tags `row` names that its tail can repeat: all of them for an open
-    /// tail. A quantified tag tail is an empty tag union, never a variable
-    /// that stands for a row of its own, so it repeats none.
+    /// tail, except a quantified tag tail, which repeats none.
     fn repeatNamedTags(self: *InstGraph, out: *RepeatsBuilder, row: FlatTagRow, side: TagTailSide) Allocator.Error!void {
         switch (side) {
             .closed => {},
@@ -8354,7 +8376,7 @@ pub const InstGraph = struct {
                 for (row.tags) |tag| try out.add(self.arena(), tag, .none);
             },
             .repeats => |repeats| for (repeats.tags, 0..) |tag, index| {
-                if (indexOfTag(row.tags, tag) != null) try out.add(self.arena(), tag, repeats.cell(index));
+                if (self.indexOfTag(row.tags, tag) != null) try out.add(self.arena(), tag, repeats.cell(index));
             },
         }
     }
@@ -8363,12 +8385,16 @@ pub const InstGraph = struct {
     /// any.
     fn repeatingTail(self: *InstGraph, gathered: *const RepeatsBuilder, closed_tail: NodeId) Allocator.Error!NodeId {
         if (gathered.tags.items.len == 0) return closed_tail;
-        const repeats = try self.arena().create(TagRepeats);
-        repeats.* = .{
+        return try self.newRepeatingTail(.{
             .tags = gathered.tags.items,
             .cells = if (gathered.shares) gathered.cells.items else &.{},
             .closed_tail = closed_tail,
-        };
+        });
+    }
+
+    fn newRepeatingTail(self: *InstGraph, tag_repeats: TagRepeats) Allocator.Error!NodeId {
+        const repeats = try self.arena().create(TagRepeats);
+        repeats.* = tag_repeats;
         const tail = try self.newNode(.{ .unresolved = .repeatingTail(repeats) });
         try self.indexRepeatCells(tail, repeats);
         return tail;
@@ -8426,18 +8452,18 @@ pub const InstGraph = struct {
         for (held) |tag| {
             // Not `invariant`, as for a closed row: the tail's row is closed
             // to every other tag.
-            const index = indexOfTag(repeats.tags, tag) orelse Common.compilerBug("instantiation widened a closed tag union");
+            const index = self.indexOfTag(repeats.tags, tag) orelse Common.compilerBug("instantiation widened a closed tag union");
             try self.relateTagPayloads(relate, repeats.tags[index], tag, row_width, pending);
         }
         for (repeats.tags, 0..) |tag, index| {
             const cell = repeats.cell(index).get() orelse continue;
             const root = self.find(cell);
             if (self.nodes.items[@backingInt(root)] != .unresolved) continue;
-            const decided: InstNode = if (indexOfTag(held, tag)) |held_index| .{ .tag_union = .{
+            const decided: InstNode = if (self.indexOfTag(held, tag)) |held_index| .{ .tag_union = .{
                 .tags = try self.arena().dupe(InstTag, held[held_index..][0..1]),
                 .ext = repeats.closed_tail,
                 .tags_sorted = true,
-            } } else if (indexOfTag(undecided, tag) == null) .empty_tag_union else continue;
+            } } else if (self.indexOfTag(undecided, tag) == null) .empty_tag_union else continue;
             try self.setContent(root, decided);
             var member: ?NodeId = self.class_member_head.items[@backingInt(root)];
             while (member) |node| : (member = self.class_member_next.items[@backingInt(node)].get()) {
