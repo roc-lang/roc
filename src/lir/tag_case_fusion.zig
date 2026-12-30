@@ -104,6 +104,8 @@ const Candidate = struct {
     /// jumps to it. Fusion keeps these declarations enclosing the fused arms
     /// and the producers alike, so those jumps stay in scope.
     wrappers: std.ArrayList(LIR.CFStmtId),
+    /// What the union join's body computes before the match, in order.
+    prefix: Prefix,
     /// A structural entry outside the consumer also enters a wrapper. Its
     /// original remainder must survive when this consumer is hoisted.
     shared_wrappers: bool,
@@ -118,6 +120,142 @@ const Candidate = struct {
         self.branch_facts.deinit();
         self.union_locals.deinit(allocator);
         self.wrappers.deinit(allocator);
+        self.prefix.deinit(allocator);
+    }
+};
+
+/// Statements between the head of a union join's body and its match, such as
+/// the constructor of the other operand of a comparison. Each one only builds,
+/// loads or reads a value, so a fused arm runs copies of the ones it reads
+/// before its own statements, exactly where the body ran them. A copy writes
+/// the same local as the original: an arm's statements can be shared between
+/// variants, and one path runs one copy.
+const Prefix = struct {
+    stmts: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// How many of `stmts` run before the innermost wrapper's declaration. The
+    /// others are reached from `Candidate.match_start`.
+    outside_match: usize = 0,
+    /// Results a wrapper's body reads. The wrappers come to enclose the
+    /// producers, so these are computed before the outermost wrapper.
+    hoisted: collections.DenseMap(LIR.LocalId, void),
+
+    fn init(allocator: Allocator) Prefix {
+        return .{ .hoisted = collections.DenseMap(LIR.LocalId, void).init(allocator) };
+    }
+
+    fn deinit(self: *Prefix, allocator: Allocator) void {
+        self.stmts.deinit(allocator);
+        self.hoisted.deinit();
+    }
+
+    /// The local a prefix statement writes, or null for a statement that
+    /// cannot be part of a prefix.
+    fn target(stmt: LIR.CFStmt) ?LIR.LocalId {
+        return switch (stmt) {
+            inline .assign_literal, .assign_ref, .assign_struct, .assign_tag => |assign| assign.target,
+            .init_uninitialized,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .dyn,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => null,
+        };
+    }
+
+    /// Decide what the wrappers' bodies read. Returns false when one reads a
+    /// value that cannot be computed earlier: a reference-counted value would
+    /// be held while the producers run, and a payload read is only valid
+    /// where the body made it.
+    fn placeWrapperReads(self: *Prefix, store: *LirStore, layouts: *const layout_mod.Store, wrappers: []const LIR.CFStmtId, cache: *RegionCache, stats: *WorkStats) ResourceError!bool {
+        if (wrappers.len == 0 or self.outside_match == 0) return true;
+        var index = self.outside_match;
+        while (index > 0) {
+            index -= 1;
+            const stmt = store.getCFStmt(self.stmts.items[index]);
+            const local = target(stmt).?;
+            if (!self.hoisted.contains(local)) {
+                for (wrappers) |wrapper| {
+                    const facts = try cache.get(store, store.getCFStmtImmediate(wrapper).join.body, stats);
+                    if (facts.reads.get(local) != 0) break;
+                } else continue;
+                try self.hoisted.put(local, {});
+            }
+            if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(local).layout_idx))) return false;
+            if (stmt == .assign_ref) switch (stmt.assign_ref.op.kind) {
+                .local, .field, .nominal => {},
+                .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret => return false,
+            };
+            // Its own operands are needed as early as it is.
+            var operands: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(self.hoisted.allocator) };
+            defer operands.deinit();
+            body_clone.forEachStmtRead(store, stmt, &operands, RegionFacts.noteRead);
+            if (operands.failure) |failure| return failure;
+            for (self.stmts.items[0..index]) |earlier| {
+                const operand = target(store.getCFStmt(earlier)).?;
+                if (operands.get(operand) != 0) try self.hoisted.put(operand, {});
+            }
+        }
+        return true;
+    }
+
+    /// Copies of the prefix's first `count` statements that `reads` needs and
+    /// no hoisted copy provides, ending in `next`.
+    fn before(self: *const Prefix, store: *LirStore, count: usize, reads: *const body_clone.ReadCounts, next: LIR.CFStmtId, allocator: Allocator) ResourceError!LIR.CFStmtId {
+        if (count == 0) return next;
+        var needed: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(allocator) };
+        defer needed.deinit();
+        var head = next;
+        var index = count;
+        while (index > 0) {
+            index -= 1;
+            const stmt_id = self.stmts.items[index];
+            var copy = store.getCFStmt(stmt_id);
+            const local = target(copy).?;
+            if (self.hoisted.contains(local)) continue;
+            if (reads.get(local) == 0 and needed.get(local) == 0) continue;
+            body_clone.forEachStmtRead(store, copy, &needed, RegionFacts.noteRead);
+            if (needed.failure) |failure| return failure;
+            body_clone.setLinearNext(&copy, head);
+            head = try store.addCFStmt(copy, store.stmtOrigin(stmt_id));
+        }
+        return head;
+    }
+
+    /// Copies of the hoisted statements, ending in `next`.
+    fn hoistedBefore(self: *const Prefix, store: *LirStore, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        var head = next;
+        var index = self.outside_match;
+        while (index > 0) {
+            index -= 1;
+            const stmt_id = self.stmts.items[index];
+            var copy = store.getCFStmt(stmt_id);
+            if (!self.hoisted.contains(target(copy).?)) continue;
+            body_clone.setLinearNext(&copy, head);
+            head = try store.addCFStmt(copy, store.stmtOrigin(stmt_id));
+        }
+        return head;
     }
 };
 
@@ -849,23 +987,38 @@ const Discovery = struct {
             var wrappers = std.ArrayList(LIR.CFStmtId).empty;
             var keep_wrappers = false;
             defer if (!keep_wrappers) wrappers.deinit(allocator);
+            var prefix = Prefix.init(allocator);
+            var keep_prefix = false;
+            defer if (!keep_prefix) prefix.deinit(allocator);
             var match_start = join.body;
-            while (store.getCFStmtImmediate(match_start).* == .join) {
-                try wrappers.append(allocator, match_start);
-                match_start = store.getCFStmtImmediate(match_start).join.remainder;
-            }
-
             var matched_value = param;
             var match_stmt = match_start;
             var alias_sources = std.ArrayList(LIR.LocalId).empty;
             defer alias_sources.deinit(allocator);
             while (true) {
-                const alias_node = store.getCFStmtImmediate(match_stmt);
-                if (alias_node.* != .assign_ref or alias_node.assign_ref.op.kind != .local) break;
-                if (alias_node.assign_ref.op.source != matched_value) break;
-                try alias_sources.append(allocator, matched_value);
-                matched_value = alias_node.assign_ref.target;
-                match_stmt = alias_node.assign_ref.next;
+                const head = store.getCFStmt(match_stmt);
+                if (head == .join) {
+                    // A wrapper is hoisted around the producers, which run
+                    // before the union the alias names exists.
+                    if (matched_value != param) break;
+                    try wrappers.append(allocator, match_stmt);
+                    match_stmt = head.join.remainder;
+                    match_start = match_stmt;
+                    prefix.outside_match = prefix.stmts.items.len;
+                    continue;
+                }
+                if (head == .assign_ref and head.assign_ref.op.source == matched_value) switch (head.assign_ref.op.kind) {
+                    .local => {
+                        try alias_sources.append(allocator, matched_value);
+                        matched_value = head.assign_ref.target;
+                        match_stmt = head.assign_ref.next;
+                        continue;
+                    },
+                    .discriminant, .tag_payload, .tag_payload_struct, .field, .list_reinterpret, .nominal => break,
+                };
+                if (Prefix.target(head) == null) break;
+                try prefix.stmts.append(allocator, match_stmt);
+                match_stmt = body_clone.linearNext(head);
             }
 
             const match_node = store.getCFStmtImmediate(match_stmt);
@@ -1013,10 +1166,16 @@ const Discovery = struct {
                 union_locals.deinit(allocator);
                 continue;
             };
+            if (!try prefix.placeWrapperReads(store, layouts, wrappers.items, &branch_facts, stats)) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
             const complete = known_edges_cover and !shared_edge and constant_edges == 0;
             const shared_wrappers = wrappers.items.len != 0 and
                 try hasExternalWrapperEntry(store, try self.graph.get(), join_stmt, join.body, wrappers.items, stats, allocator);
             keep_wrappers = true;
+            keep_prefix = true;
             keep_variants = true;
             keep_branch_facts = true;
             return .{
@@ -1029,6 +1188,7 @@ const Discovery = struct {
                 .branch_facts = branch_facts,
                 .union_locals = union_locals,
                 .wrappers = wrappers,
+                .prefix = prefix,
                 .shared_wrappers = shared_wrappers,
                 .match_start = match_start,
                 .complete = complete,
@@ -1629,7 +1789,8 @@ fn applyCandidate(
         for (plan.shared.items) |stmt_id| try cloner.stmt_map.put(stmt_id, stmt_id);
         const body = try cloner.cloneStmt(branch);
         try new_locals.appendSlice(cloner.new_locals.items);
-        store.getCFStmtPtr(join_stmt).join.body = body;
+        const arm_facts = candidate.branch_facts.regions.get(branch).?; // branchesUseOnlyPayloads inventoried every variant's arm
+        store.getCFStmtPtr(join_stmt).join.body = try candidate.prefix.before(store, candidate.prefix.stmts.items.len, &arm_facts.reads, body, allocator);
         try dests.append(allocator, .{
             .payload_param = .of(payload_param),
             .join_id = join_id,
@@ -1662,7 +1823,11 @@ fn applyCandidate(
         join.remainder
     else blk: {
         var kept = join;
-        kept.body = candidate.match_start;
+        kept.body = if (candidate.prefix.outside_match == 0) candidate.match_start else outer: {
+            var match_reads = try body_clone.countReachableReadsWithAllocator(store, candidate.match_start, allocator);
+            defer match_reads.deinit();
+            break :outer try candidate.prefix.before(store, candidate.prefix.outside_match, &match_reads, candidate.match_start, allocator);
+        };
         break :blk try store.addCFStmt(.{ .join = kept }, store.stmtOrigin(candidate.join_stmt));
     };
     var index = dests.items.len;
@@ -1675,9 +1840,11 @@ fn applyCandidate(
     if (candidate.wrappers.items.len == 0) {
         try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(replacement), store.stmtOrigin(replacement));
     } else {
-        const innermost = candidate.wrappers.items[candidate.wrappers.items.len - 1];
-        store.getCFStmtPtr(innermost).join.remainder = replacement;
-        try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(candidate.wrappers.items[0]), store.stmtOrigin(candidate.wrappers.items[0]));
+        for (candidate.wrappers.items, 1..) |wrapper, inner| {
+            store.getCFStmtPtr(wrapper).join.remainder = if (inner == candidate.wrappers.items.len) replacement else candidate.wrappers.items[inner];
+        }
+        const outermost = try candidate.prefix.hoistedBefore(store, candidate.wrappers.items[0]);
+        try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(outermost), store.stmtOrigin(outermost));
     }
 }
 

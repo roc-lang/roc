@@ -33,9 +33,18 @@
 //! call copies one parameter aside to swap it with another, reading the
 //! parameter again would see the other's value.
 //!
+//! A loop often hands its finished state on whole: to a call after the loop,
+//! or into the value it returns. Where the loop cannot be entered again after
+//! such a use, the fields are finished with too, so the parameter still splits
+//! and the use reads a struct rebuilt from the field parameters, which moves
+//! them. The rebuild happens once, and every iteration saves its own. A
+//! whole-value use inside the loop would rebuild on each iteration instead,
+//! and a join that is no loop has no iterations to save in, so both keep the
+//! parameter whole.
+//!
 //! The pass iterates to a fixpoint so nested wrappers dissolve layer by
-//! layer. Parameters with any whole-value use or a shared initializer keep
-//! their shape.
+//! layer. Parameters with any other whole-value use or a shared initializer
+//! keep their shape.
 
 const std = @import("std");
 const base = @import("base");
@@ -350,6 +359,9 @@ const Pass = struct {
     /// Same-layout struct transfers between join parameters. They are broken
     /// by rebuilding from scalar fields while one side of a cycle scalarizes.
     struct_forward_writes: LocalRuns(LIR.CFStmtId),
+    /// Whole-value reads of a struct join parameter through a `ref.local`
+    /// alias, per parameter (`usedOnlyAfterLoop`).
+    whole_reads: LocalRuns(LIR.CFStmtId),
     /// Direct `ref.local` assignments into a join parameter, per parameter.
     /// Lowering initializes a join parameter on some edges this way instead
     /// of with `set_local`; such a statement is an initializer that can seed
@@ -415,6 +427,7 @@ const Pass = struct {
             .tag_sites = LocalRuns(TagBuildSite).init(allocator),
             .tag_forward_writes = LocalRuns(LIR.CFStmtId).init(allocator),
             .struct_forward_writes = LocalRuns(LIR.CFStmtId).init(allocator),
+            .whole_reads = LocalRuns(LIR.CFStmtId).init(allocator),
             .alias_init_writes = LocalRuns(LIR.CFStmtId).init(allocator),
             .alias_defs = collections.DenseMap(LIR.LocalId, AliasDef).init(allocator),
             .join_params = LocalRuns(LIR.CFStmtId).init(allocator),
@@ -477,6 +490,7 @@ const Pass = struct {
         self.tag_sites.deinit();
         self.tag_forward_writes.deinit();
         self.struct_forward_writes.deinit();
+        self.whole_reads.deinit();
         self.alias_init_writes.deinit();
         self.alias_defs.deinit();
         self.join_params.deinit();
@@ -507,6 +521,7 @@ const Pass = struct {
         self.tag_sites.clearRetainingCapacity();
         self.tag_forward_writes.clearRetainingCapacity();
         self.struct_forward_writes.clearRetainingCapacity();
+        self.whole_reads.clearRetainingCapacity();
         self.alias_init_writes.clearRetainingCapacity();
         self.alias_defs.clearRetainingCapacity();
         self.join_params.clearRetainingCapacity();
@@ -552,6 +567,16 @@ const Pass = struct {
     fn noteStructForward(self: *Pass, source: LIR.LocalId, stmt: LIR.CFStmtId) ScalarizeError!void {
         try self.struct_forward_writes.note(source, stmt);
         if (self.struct_builds.getPtr(source)) |build| build.init_uses += 1;
+    }
+
+    /// Note that the alias defined by `stmt` uses `source` whole.
+    fn noteAliasUse(self: *Pass, source: LIR.LocalId, target: LIR.LocalId, stmt: LIR.CFStmtId) ScalarizeError!void {
+        if (!self.join_params.contains(source) or !self.isSameStruct(source, target)) return self.noteUse(source);
+        try self.whole_reads.note(source, stmt);
+        if (self.struct_builds.getPtr(source)) |build| {
+            build.uses += 1;
+            build.whole_uses += 1;
+        }
     }
 
     fn isSameSingleVariantTag(self: *const Pass, lhs: LIR.LocalId, rhs: LIR.LocalId) bool {
@@ -617,7 +642,7 @@ const Pass = struct {
             } else if (def.def_count == 1) {
                 // Seed every initially opaque source before propagation, even
                 // when its alias was excluded because of another definition.
-                try self.noteUse(def.source);
+                try self.noteAliasUse(def.source, target, def.stmt);
                 try self.alias_work.append(self.allocator, def.source);
             }
         }
@@ -626,10 +651,11 @@ const Pass = struct {
         while (self.alias_work.pop()) |target| {
             if (self.metrics) |metrics| metrics.alias_edges += 1;
             if (!self.transparent.remove(target)) continue;
-            const source = self.alias_defs.get(target).?.source;
-            try self.noteUse(source);
-            try self.alias_work.append(self.allocator, source);
+            const def = self.alias_defs.get(target).?;
+            try self.noteAliasUse(def.source, target, def.stmt);
+            try self.alias_work.append(self.allocator, def.source);
         }
+        try self.whole_reads.freeze();
 
         try resolveTransparentRoots(self.allocator, &self.alias_defs, &self.transparent, self.metrics);
 
@@ -1736,7 +1762,8 @@ const Pass = struct {
         const empty_builds: []const BuildSite = &.{};
         const direct_builds: []const BuildSite = self.struct_sites.get(param) orelse empty_builds;
         if (writes.len == 0 and alias_writes.len == 0 and direct_builds.len == 0) return false;
-        if (self.anyRoundClaimed(&.{ direct_reads, closure.reads.items, closure.stmts.items, direct_forwards, closure.struct_forwards.items, writes, alias_writes }) or
+        const whole_reads = self.whole_reads.slice(param);
+        if (self.anyRoundClaimed(&.{ direct_reads, closure.reads.items, closure.stmts.items, whole_reads, direct_forwards, closure.struct_forwards.items, writes, alias_writes }) or
             self.anyRoundClaimedBuild(direct_builds)) return false;
 
         // A directly-built parameter's literals each become per-field
@@ -1767,11 +1794,14 @@ const Pass = struct {
             if (read.op.index >= field_count) return false;
         }
 
+        if (whole_reads.len != 0 and !try self.usedOnlyAfterLoop(listing_joins, whole_reads)) return false;
+
         var claimed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
         defer claimed.deinit();
         if (!try self.claimMutationSites(&claimed, direct_reads) or
             !try self.claimMutationSites(&claimed, closure.reads.items) or
             !try self.claimMutationSites(&claimed, closure.stmts.items) or
+            !try self.claimMutationSites(&claimed, whole_reads) or
             !try self.claimMutationSites(&claimed, direct_forwards) or
             !try self.claimMutationSites(&claimed, closure.struct_forwards.items) or
             !try self.claimMutationSites(&claimed, writes) or
@@ -1796,6 +1826,7 @@ const Pass = struct {
         var locals = std.ArrayList(LIR.LocalId).empty;
         defer locals.deinit(self.allocator);
         try self.rewriteLocals(&locals, param, &closure, writes, alias_writes);
+        for (whole_reads) |stmt| try locals.append(self.allocator, self.store.getCFStmtImmediate(stmt).assign_ref.target);
         if (self.conflictsWithRound(&claimed, listing_joins, extra.items) or self.anyRoundLocal(locals.items)) return false;
         try self.commitRoundClaims(&claimed, listing_joins, extra.items, locals.items);
 
@@ -1856,6 +1887,7 @@ const Pass = struct {
         }
 
         for (direct_forwards) |stmt| try self.rewriteStructForward(stmt, field_locals);
+        for (whole_reads) |stmt| try self.rebuildWholeRead(stmt, field_locals);
         for (closure.struct_forwards.items) |stmt| try self.rewriteStructForward(stmt, snapshots.of(self.forwardSource(stmt)));
 
         // Each jump-site write becomes one snapshotted write per field: a
@@ -1915,6 +1947,80 @@ const Pass = struct {
         // fields in the join's remainder, which runs once before the loop body.
         if (param_is_proc_arg) try self.seedFieldsFromArgStruct(join_id, param, field_locals);
 
+        return true;
+    }
+
+    /// Define the alias at `stmt_id`, which reads a whole join parameter, as a
+    /// struct built from the parameters replacing it. Each field is read
+    /// through a local of its own, as lowering reads a join parameter, so the
+    /// struct holds the value the parameter had here and is no use of the
+    /// parameter itself.
+    fn rebuildWholeRead(self: *Pass, stmt_id: LIR.CFStmtId, field_locals: []const LIR.LocalId) ScalarizeError!void {
+        const origin = scalarizeOrigin(self.store.stmtOrigin(stmt_id));
+        const read = self.store.getCFStmtImmediate(stmt_id).assign_ref;
+        var values_buffer: [max_fields]LIR.LocalId = undefined;
+        const values = values_buffer[0..field_locals.len];
+        for (values, field_locals) |*value, field| {
+            value.* = try self.store.addLocal(.{ .layout_idx = self.store.getLocal(field).layout_idx });
+        }
+        try self.new_locals.appendSlice(self.allocator, values);
+        var next = try self.store.addCFStmt(.{ .assign_struct = .{
+            .target = read.target,
+            .fields = try self.store.addLocalSpan(values),
+            .next = read.next,
+        } }, origin);
+        var index = values.len;
+        while (index > 0) {
+            index -= 1;
+            const definition: LIR.CFStmt = .{ .assign_ref = .{
+                .target = values[index],
+                .op = .local(field_locals[index]),
+                .next = next,
+            } };
+            if (index == 0) {
+                try self.store.replaceCFStmt(stmt_id, definition, origin);
+            } else {
+                next = try self.store.addCFStmt(definition, origin);
+            }
+        }
+    }
+
+    /// Whether `joins` are entered again from their own bodies, but never
+    /// after a statement of `reads`, all of which are in those bodies. A jump
+    /// follows a statement structurally, or through a jump to a join declared
+    /// in the same bodies; a jump to any other join leaves the scope of
+    /// `joins`.
+    fn usedOnlyAfterLoop(self: *Pass, joins: []const LIR.CFStmtId, reads: []const LIR.CFStmtId) ScalarizeError!bool {
+        var entered = collections.DenseMap(LIR.JoinPointId, void).init(self.allocator);
+        defer entered.deinit();
+        var inner_bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(self.allocator);
+        defer inner_bodies.deinit();
+        for (joins) |join_id| try entered.put(self.store.getCFStmtImmediate(join_id).join.id, {});
+        var is_loop = false;
+        for (joins) |join_id| {
+            var scope = try body_clone.ReachableStmts.init(self.store, self.store.getCFStmtImmediate(join_id).join.body);
+            defer scope.deinit();
+            while (try scope.next()) |stmt_id| {
+                const stmt = self.store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .join) try inner_bodies.put(stmt.join.id, stmt.join.body);
+                if (stmt.* == .jump and entered.contains(stmt.jump.target)) is_loop = true;
+            }
+        }
+        if (!is_loop) return false;
+        var followed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
+        defer followed.deinit();
+        var pending = std.ArrayList(LIR.CFStmtId).empty;
+        defer pending.deinit(self.allocator);
+        try pending.appendSlice(self.allocator, reads);
+        while (pending.pop()) |stmt_id| {
+            if ((try followed.getOrPut(stmt_id)).found_existing) continue;
+            const stmt = self.store.getCFStmtImmediate(stmt_id);
+            if (stmt.* == .jump) {
+                if (entered.contains(stmt.jump.target)) return false;
+                if (inner_bodies.get(stmt.jump.target)) |inner| try pending.append(self.allocator, inner);
+            }
+            try body_clone.appendSuccessors(self.store, &pending, stmt_id, self.allocator);
+        }
         return true;
     }
 

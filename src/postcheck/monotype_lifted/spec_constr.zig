@@ -1215,7 +1215,13 @@ const ClonedIfBranches = struct {
 const RecordedValueKey = union(enum) {
     arm_values: Ast.ExprId,
     block_tail: Ast.ExprId,
+    constructor_local: Ast.LocalId,
+    constructor_reads: Ast.ExprId,
 };
+
+/// Whether an expression is a constructor, and if so whether each of its
+/// components may be read again or some component does work.
+const ConstructorReads = enum { not_constructor, again, once };
 
 /// Half-open range of expression ids `[start, end)`.
 const ExprIdRange = struct {
@@ -1495,6 +1501,8 @@ const Pass = struct {
     /// speculative clones' arena rewinds. Binding expressions remain opaque,
     /// so initializer-private locals never become caller-visible leaves.
     static_data_structure: collections.DenseMap(Ast.ExprId, *const Value),
+    /// Whether a type contains a callable, for each type asked about.
+    callable_types: collections.DenseMapUnmanaged(Type.TypeId, bool) = .empty,
     options: Options = .{},
     /// Only symbolic discovery workers have a sink. Its arena survives the
     /// callback; the coordinator alone admits and durably copies requests.
@@ -1586,6 +1594,7 @@ const Pass = struct {
             if (session) |*owned| pass.crossing_session = owned;
             defer pass.arena.deinit();
             defer pass.static_data_structure.deinit();
+            defer pass.callable_types.deinit(scratch);
             defer pass.callable_workers.deinit();
             defer pass.loop_body_contents.deinit(scratch);
             defer pass.releaseSpareClonerScratch();
@@ -2083,6 +2092,16 @@ const Pass = struct {
         return contents;
     }
 
+    /// Whether a value of type `ty` can hold a callable. LIR takes a value
+    /// that cannot apart, so the cloner leaves it as its constructor
+    /// expression (design.md "SpecConstr And Loop Scalarization").
+    fn holdsCallable(self: *Pass, ty: Type.TypeId) Allocator.Error!bool {
+        if (self.callable_types.get(ty)) |known| return known;
+        const holds = try typeHolds(self.allocator, self.program, ty, isCallable);
+        try self.callable_types.put(self.allocator, ty, holds);
+        return holds;
+    }
+
     const max_spare_cloner_scratch = 8;
 
     /// Empty cloner containers, reusing a finished cloner's when one is spare.
@@ -2116,6 +2135,7 @@ const Pass = struct {
         self.releaseSpareClonerScratch();
         self.loop_body_contents.deinit(self.allocator);
         self.static_data_structure.deinit();
+        self.callable_types.deinit(self.allocator);
         self.callable_sources.deinit();
         self.callable_workers.deinit();
         self.allocator.free(self.whole_body_cloned);
@@ -3814,9 +3834,10 @@ const Pass = struct {
         }
 
         const outer_shapes = self.program.beginFnShapes(spec_fn_id);
-        const args = try cloner.buildArgs();
+        var rebuilt: BindingChain = .{};
+        const args = try cloner.buildArgs(&rebuilt);
         const body: Ast.FnBody = switch (self.sourceBody(source_fn_id)) {
-            .roc => |body_expr| .{ .roc = try cloner.cloneExpr(body_expr) },
+            .roc => |body_expr| .{ .roc = try cloner.wrapBindings(rebuilt, try cloner.cloneExpr(body_expr)) },
             .hosted => Common.invariant("hosted function had a call-pattern specialization"),
         };
         const shapes = self.program.finishFnShapes(outer_shapes);
@@ -5084,6 +5105,8 @@ const ClonerScratch = struct {
     arm_values: collections.DenseMap(Ast.ExprId, []const Value),
     block_tail_values: collections.DenseMap(Ast.ExprId, Value),
     recorded_value_keys: std.ArrayList(RecordedValueKey),
+    constructor_locals: collections.DenseMap(Ast.LocalId, Ast.ExprId),
+    constructor_reads: collections.DenseMap(Ast.ExprId, ConstructorReads),
     active_recursive_value_locals: collections.DenseMap(Ast.LocalId, void),
     rebased_inline_scopes: std.AutoHashMap(InlineScopeRebasePair, Ast.InlineScopeId),
     inline_scope_origins: collections.DenseMap(Ast.InlineScopeId, Ast.InlineScopeId),
@@ -5108,6 +5131,8 @@ const ClonerScratch = struct {
             .arm_values = collections.DenseMap(Ast.ExprId, []const Value).init(allocator),
             .block_tail_values = collections.DenseMap(Ast.ExprId, Value).init(allocator),
             .recorded_value_keys = .empty,
+            .constructor_locals = collections.DenseMap(Ast.LocalId, Ast.ExprId).init(allocator),
+            .constructor_reads = collections.DenseMap(Ast.ExprId, ConstructorReads).init(allocator),
             .active_recursive_value_locals = collections.DenseMap(Ast.LocalId, void).init(allocator),
             .rebased_inline_scopes = std.AutoHashMap(InlineScopeRebasePair, Ast.InlineScopeId).init(allocator),
             .inline_scope_origins = collections.DenseMap(Ast.InlineScopeId, Ast.InlineScopeId).init(allocator),
@@ -5133,6 +5158,8 @@ const ClonerScratch = struct {
         self.arm_values.clearRetainingCapacity();
         self.block_tail_values.clearRetainingCapacity();
         self.recorded_value_keys.clearRetainingCapacity();
+        self.constructor_locals.clearRetainingCapacity();
+        self.constructor_reads.clearRetainingCapacity();
         self.active_recursive_value_locals.clearRetainingCapacity();
         self.rebased_inline_scopes.clearRetainingCapacity();
         self.inline_scope_origins.clearRetainingCapacity();
@@ -5150,6 +5177,8 @@ const ClonerScratch = struct {
         self.arm_values.deinit();
         self.block_tail_values.deinit();
         self.recorded_value_keys.deinit(allocator);
+        self.constructor_locals.deinit();
+        self.constructor_reads.deinit();
         self.active_recursive_value_locals.deinit();
         self.rebased_inline_scopes.deinit();
         self.inline_scope_origins.deinit();
@@ -5217,11 +5246,17 @@ const Cloner = struct {
     /// reads an emitted arm's structure looks through such a block to its
     /// tail value while keeping the block's statements as they stand.
     block_tail_values: collections.DenseMap(Ast.ExprId, Value),
-    /// Keys recorded into `arm_values` and `block_tail_values`, in order, for
-    /// rejected loop attempt rollback. The rewind reuses the attempt's
-    /// expression ids, so values recorded during the attempt must not
+    /// Keys recorded into `arm_values`, `block_tail_values` and
+    /// `constructor_locals`, in order, for rejected loop attempt rollback. The
+    /// rewind reuses the attempt's expression and local ids, so values recorded during the attempt must not
     /// outlive it.
     recorded_value_keys: std.ArrayList(RecordedValueKey),
+    /// The constructor each local this clone bound to one holds, for the
+    /// queries that read what a value is known to be (`crossingKnownAt`,
+    /// `takenApart`).
+    constructor_locals: collections.DenseMap(Ast.LocalId, Ast.ExprId),
+    /// `constructorReads` for each emitted constructor asked about.
+    constructor_reads: collections.DenseMap(Ast.ExprId, ConstructorReads),
     /// Fresh output locals bound by the recursive let statement whose value is
     /// currently cloning. A callable worker created while filling such a value
     /// must capture the recursive slot itself, not a field projected from it,
@@ -5331,6 +5366,8 @@ const Cloner = struct {
             .arm_values = scratch.arm_values,
             .block_tail_values = scratch.block_tail_values,
             .recorded_value_keys = scratch.recorded_value_keys,
+            .constructor_locals = scratch.constructor_locals,
+            .constructor_reads = scratch.constructor_reads,
             .active_recursive_value_locals = scratch.active_recursive_value_locals,
             .rebased_inline_scopes = scratch.rebased_inline_scopes,
             .inline_scope_origins = scratch.inline_scope_origins,
@@ -5388,6 +5425,8 @@ const Cloner = struct {
             .arm_values = self.arm_values,
             .block_tail_values = self.block_tail_values,
             .recorded_value_keys = self.recorded_value_keys,
+            .constructor_locals = self.constructor_locals,
+            .constructor_reads = self.constructor_reads,
             .active_recursive_value_locals = self.active_recursive_value_locals,
             .rebased_inline_scopes = self.rebased_inline_scopes,
             .inline_scope_origins = self.inline_scope_origins,
@@ -5442,6 +5481,61 @@ const Cloner = struct {
         }
         try self.block_tail_values.putNoClobber(emitted, value);
         try self.recorded_value_keys.append(self.pass.allocator, .{ .block_tail = emitted });
+    }
+
+    /// Remember the constructor `local` is bound to, when `value` is one
+    /// whose every component may be read again.
+    fn recordConstructorLocal(self: *Cloner, local: Ast.LocalId, value: Ast.ExprId) Allocator.Error!void {
+        if (try self.constructorReads(value) != .again) return;
+        try self.constructor_locals.putNoClobber(local, value);
+        try self.recorded_value_keys.append(self.pass.allocator, .{ .constructor_local = local });
+    }
+
+    /// Whether `expr_id` is a constructor, and if so whether each component
+    /// may be read again or some component does work.
+    fn constructorReads(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!ConstructorReads {
+        const program = self.pass.program;
+        switch (program.getExpr(expr_id).data) {
+            .static_data_candidate => return .again,
+            .tag, .record, .tuple, .nominal => {},
+            else => return .not_constructor,
+        }
+        if (self.constructor_reads.get(expr_id)) |known| return known;
+        const reads: ConstructorReads = if (try self.componentsReadAgain(expr_id)) .again else .once;
+        try self.constructor_reads.putNoClobber(expr_id, reads);
+        try self.recorded_value_keys.append(self.pass.allocator, .{ .constructor_reads = expr_id });
+        return reads;
+    }
+
+    fn componentsReadAgain(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!bool {
+        const program = self.pass.program;
+        var pending = std.ArrayList(Ast.ExprId).empty;
+        defer pending.deinit(self.pass.allocator);
+        try pending.append(self.pass.allocator, expr_id);
+        while (pending.pop()) |id| {
+            if (self.constructor_reads.get(id)) |known| switch (known) {
+                .not_constructor => unreachable, // only constructors are recorded
+                .again => continue,
+                .once => return false,
+            };
+            switch (program.getExpr(id).data) {
+                .tag => |tag| {
+                    const payloads = program.exprSpan(tag.payloads);
+                    for (0..payloads.len) |index| try pending.append(self.pass.allocator, GuardedList.at(payloads, index));
+                },
+                .tuple => |span| {
+                    const items = program.exprSpan(span);
+                    for (0..items.len) |index| try pending.append(self.pass.allocator, GuardedList.at(items, index));
+                },
+                .record => |span| {
+                    const fields = program.fieldExprSpan(span);
+                    for (0..fields.len) |index| try pending.append(self.pass.allocator, GuardedList.at(fields, index).value);
+                },
+                .nominal => |backing| try pending.append(self.pass.allocator, backing),
+                else => if (!try exprIsSubstitutable(program, self.pass.allocator, id)) return false,
+            }
+        }
+        return true;
     }
 
     /// The structure an emitted arm contributes to a rewrite: its recorded
@@ -5938,6 +6032,17 @@ const Cloner = struct {
         binding_mark: ?*BindingNode = null,
     };
 
+    /// The cursor of a constructor whose value waits for its expression.
+    const constructed_expr_cursor: u8 = std.math.maxInt(u8);
+
+    /// Finish a constructor. A value that can hold no callable is its
+    /// constructor expression.
+    fn finishConstructor(self: *Cloner, frame: *CloneFrame, task: *ExprValueTask, value: Value) Allocator.Error!CloneStep {
+        if (try self.pass.holdsCallable(valueType(self.pass.program, value))) return self.finishExprValue(task, value);
+        frame.cursor = constructed_expr_cursor;
+        return .{ .call = .{ .materialize = .{ .value = value } } };
+    }
+
     fn finishExprValue(self: *Cloner, task: *ExprValueTask, value: Value) CloneStep {
         task.saved.restore(self);
         return retValue(value);
@@ -5950,6 +6055,7 @@ const Cloner = struct {
             self.assertSourceExpr(expr_id);
             task.saved = try self.enterExprSource(expr_id);
         }
+        if (frame.cursor == constructed_expr_cursor) return self.finishExprValue(task, .{ .expr = input.?.get(.expr) });
         const expr = self.pass.program.getExpr(expr_id);
         switch (expr.data) {
             .local => |local| {
@@ -5980,7 +6086,7 @@ const Cloner = struct {
                 frame.cursor = 1;
                 return .{ .call = .{ .callable_from_function_value = .{ .ty = expr.ty, .fn_ref = fn_ref, .bindings = bindings } } };
             },
-            .static_data_candidate => return self.finishExprValue(task, (try self.pass.staticDataStructure(expr_id)).*),
+            .static_data_candidate => return try self.finishConstructor(frame, task, (try self.pass.staticDataStructure(expr_id)).*),
             .comptime_value => return self.finishExprValue(task, .{ .expr = expr_id }),
             .typed_boundary => |boundary| switch (frame.cursor) {
                 0 => {
@@ -6020,7 +6126,7 @@ const Cloner = struct {
                 if (frame.index < task.sources.len) {
                     return .{ .call = .{ .demanding = .{ .expr = task.sources[frame.index], .bindings = bindings } } };
                 }
-                return self.finishExprValue(task, try tagValue(self.pass.program, self.pass.allocator, expr.ty, tag.name, task.values));
+                return try self.finishConstructor(frame, task, try tagValue(self.pass.program, self.pass.allocator, expr.ty, tag.name, task.values));
             },
             .record => |fields_span| {
                 if (frame.cursor == 0) {
@@ -6038,7 +6144,7 @@ const Cloner = struct {
                 if (frame.index < task.source_fields.len) {
                     return .{ .call = .{ .demanding = .{ .expr = task.source_fields[frame.index].value, .bindings = bindings } } };
                 }
-                return self.finishExprValue(task, try recordValue(self.pass.program, self.pass.allocator, expr.ty, task.fields));
+                return try self.finishConstructor(frame, task, try recordValue(self.pass.program, self.pass.allocator, expr.ty, task.fields));
             },
             .record_update => |update| return try self.stepRecordUpdateValue(frame, task, expr, update, input),
             .tuple => |items_span| {
@@ -6054,14 +6160,14 @@ const Cloner = struct {
                 if (frame.index < task.sources.len) {
                     return .{ .call = .{ .demanding = .{ .expr = task.sources[frame.index], .bindings = bindings } } };
                 }
-                return self.finishExprValue(task, try tupleValue(self.pass.program, self.pass.allocator, expr.ty, task.values));
+                return try self.finishConstructor(frame, task, try tupleValue(self.pass.program, self.pass.allocator, expr.ty, task.values));
             },
             .nominal => |backing| {
                 if (frame.cursor == 0) {
                     frame.cursor = 1;
                     return .{ .call = .{ .demanding = .{ .expr = backing, .bindings = bindings } } };
                 }
-                return self.finishExprValue(task, try nominalValue(self.pass.program, self.pass.allocator, expr.ty, try self.copyValue(input.?.get(.value))));
+                return try self.finishConstructor(frame, task, try nominalValue(self.pass.program, self.pass.allocator, expr.ty, try self.copyValue(input.?.get(.value))));
             },
             .let_ => |let_| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
@@ -6352,9 +6458,9 @@ const Cloner = struct {
         if (nominalConstructionLayer(self.pass.program, expr.ty) != null) {
             const backing = try self.arena.allocator().create(Value);
             backing.* = record_value;
-            return self.finishExprValue(task, try nominalValue(self.pass.program, self.pass.allocator, expr.ty, backing));
+            return try self.finishConstructor(frame, task, try nominalValue(self.pass.program, self.pass.allocator, expr.ty, backing));
         }
-        return self.finishExprValue(task, record_value);
+        return try self.finishConstructor(frame, task, record_value);
     }
 
     const DemandingTask = struct {
@@ -6373,8 +6479,22 @@ const Cloner = struct {
                     frame.cursor = 1;
                     return .{ .call = .{ .expr_value = .{ .expr = expr_id, .bindings = bindings } } };
                 },
+                2 => {
+                    frame.cursor = 3;
+                    return .{ .call = .{ .materialize = .{ .value = input.?.get(.value) } } };
+                },
+                3 => return retValue(.{ .expr = input.?.get(.expr) }),
                 else => {
                     const value = input.?.get(.value);
+                    // A constructor's strict work is in its components.
+                    if (value == .expr) switch (try self.constructorReads(value.expr)) {
+                        .not_constructor => {},
+                        .again => return retValue(value),
+                        .once => {
+                            frame.cursor = 2;
+                            return .{ .call = try self.makeReusableTask(try self.openedDeep(value, .unnamed), bindings) };
+                        },
+                    };
                     // Finish a constructor child's strict work before visiting the
                     // next child, whose block may contribute its own binding chain.
                     // A typed runtime anchor must also keep its boundary evaluation.
@@ -7479,6 +7599,16 @@ const Cloner = struct {
                 if (try valueIsSubstitutable(self.pass.program, self.pass.allocator, value)) return retValue(value);
                 switch (value) {
                     .expr => |expr| {
+                        // A constructor is named with the work in it named
+                        // first, so its components can be read again.
+                        if (try self.constructorReads(expr) == .once) {
+                            frame.cursor = 3;
+                            return .{ .call = .{ .make_reusable = .{
+                                .value = try self.openedDeep(value, .unnamed),
+                                .budget = task.budget,
+                                .bindings = bindings,
+                            } } };
+                        }
                         const ty = self.pass.program.getExpr(expr).ty;
                         const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
                         try bindings.appendBinding(self.arena.allocator(), .{
@@ -7486,6 +7616,7 @@ const Cloner = struct {
                             .ty = ty,
                             .value = expr,
                         });
+                        try self.recordConstructorLocal(local, expr);
                         return retValue(.{ .expr = try self.addExpr(.{
                             .ty = ty,
                             .data = .{ .local = local },
@@ -7513,7 +7644,15 @@ const Cloner = struct {
                     .ty = task.ty,
                     .value = input.?.get(.expr),
                 });
+                try self.recordConstructorLocal(task.local, input.?.get(.expr));
                 return retValue(.{ .expr = try self.addExpr(.{ .ty = task.ty, .data = .{ .local = task.local } }) });
+            },
+            // A constructor whose components are named, to be named itself.
+            3 => {
+                task.ty = valueType(self.pass.program, value);
+                task.local = try self.pass.program.addLocal(self.pass.symbols.fresh(), task.ty);
+                frame.cursor = 1;
+                return .{ .call = .{ .materialize = .{ .value = input.?.get(.value) } } };
             },
             else => {
                 const child = input.?.get(.value);
@@ -9365,6 +9504,10 @@ const Cloner = struct {
             const callee_uses = self.pass.plans[raw].used_args;
             return .{ .call = .{ .expr_value_owned = .{ .expr = task.args[frame.index], .demand_shape = callee_uses[frame.index] } } };
         }
+        for (task.values) |*value| {
+            var budget: u32 = Pass.shape_work_budget;
+            value.* = try self.openedDeep(value.*, .{ .named = &budget });
+        }
         try self.pass.ensureCallPatternForValues(Ast.localDirectCallee(call).?, task.values);
 
         // Every outcome below reads the argument values produced above
@@ -9392,6 +9535,7 @@ const Cloner = struct {
         }
 
         // No specialization matched, so the call stays residual.
+        for (task.values, task.analyzed) |*value, analyzed| value.* = analyzed.value;
         try task.out.resize(self.pass.allocator, task.values.len);
         frame.index = 0;
         return try self.nextResidualCallArg(frame, task);
@@ -9846,21 +9990,27 @@ const Cloner = struct {
         branches: Ast.Span(Ast.Branch),
         bindings: *BindingChain,
         change_start: usize = 0,
+        open: bool = false,
     };
 
     fn stepSelectKnownMatch(self: *Cloner, frame: *CloneFrame, task: *SelectKnownMatchTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const branches_span = task.branches;
         switch (frame.cursor) {
             0 => {
-                if (task.scrutinee == .expr) return .{ .ret = .{ .maybe_value = null } };
                 if (branches_span.len == 0) return .{ .ret = .{ .maybe_value = null } };
+                task.open = try self.opensForMatch(task.scrutinee, branches_span);
+                if (task.scrutinee == .expr) {
+                    if (!task.open) return .{ .ret = .{ .maybe_value = null } };
+                    task.scrutinee = try self.opened(task.scrutinee);
+                    if (task.scrutinee == .expr) return .{ .ret = .{ .maybe_value = null } };
+                }
                 // Read each branch by stable index rather than holding a `branchSpan`
                 // borrow: cloning a branch body can append to `branches` through a
                 // nested match, which would invalidate a live borrow.
                 while (frame.index < branches_span.len) : (frame.index += 1) {
                     const branch = self.pass.program.branchAt(branches_span, frame.index);
                     const match_change_start = self.subst.watermark();
-                    const verdict = try self.bindPatToValue(branch.pat, task.scrutinee);
+                    const verdict = try self.bindPatToValue(branch.pat, task.scrutinee, task.open);
                     self.subst.restore(match_change_start);
                     switch (verdict) {
                         // This branch can be neither ruled in nor ruled out
@@ -9874,7 +10024,7 @@ const Cloner = struct {
 
                     task.change_start = self.subst.watermark();
                     frame.cursor = 1;
-                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = branch.pat, .value = task.scrutinee, .body = branch.body, .bindings = task.bindings } } };
+                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = branch.pat, .value = task.scrutinee, .body = branch.body, .bindings = task.bindings, .open = task.open } } };
                 }
                 return .{ .ret = .{ .maybe_value = null } };
             },
@@ -9899,6 +10049,8 @@ const Cloner = struct {
         value: Value,
         body: Ast.ExprId,
         bindings: *BindingChain,
+        /// Whether each constructor the pattern reads is taken into view.
+        open: bool,
         /// How this frame finishes with its child's result.
         mode: enum {
             /// The child's value is bound to `pat`'s local.
@@ -9933,6 +10085,7 @@ const Cloner = struct {
     fn stepBindPatToMatchValue(self: *Cloner, frame: *CloneFrame, task: *BindPatToMatchValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const arena = self.arena.allocator();
         const pat = self.pass.program.getPat(task.pat);
+        if (frame.cursor == 0 and task.open and self.patternReadsConstructor(task.pat)) task.value = try self.opened(task.value);
         const value = task.value;
         const bindings = task.bindings;
         if (frame.cursor != 0) {
@@ -9952,10 +10105,10 @@ const Cloner = struct {
                         frame.cursor = 2;
                         if (task.base == .runtime_anchor) {
                             task.mode = .as_anchor;
-                            return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = pat.data.as.pattern, .value = task.base.runtime_anchor.structure.*, .body = task.body, .bindings = bindings } } };
+                            return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = pat.data.as.pattern, .value = task.base.runtime_anchor.structure.*, .body = task.body, .bindings = bindings, .open = task.open } } };
                         }
                         task.mode = .as_base;
-                        return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = pat.data.as.pattern, .value = task.base, .body = task.body, .bindings = bindings } } };
+                        return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = pat.data.as.pattern, .value = task.base, .body = task.body, .bindings = bindings, .open = task.open } } };
                     }
                     const inner = child.get(.maybe_value) orelse return .{ .ret = .{ .maybe_value = null } };
                     const prepared = if (task.mode == .as_anchor)
@@ -10029,12 +10182,13 @@ const Cloner = struct {
                     // The base is the value itself.
                     return self.stepBindPatToMatchValue(frame, task, .{ .value = value });
                 }
-                return .{ .call = try self.makeReusableTask(value, bindings) };
+                // The inner pattern may read a constructor in it.
+                return .{ .call = try self.makeReusableTask(if (task.open) try self.openedDeep(value, .unnamed) else value, bindings) };
             },
             .record => switch (value) {
                 .runtime_anchor => |anchor| {
                     task.mode = .anchored;
-                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = task.pat, .value = anchor.structure.*, .body = task.body, .bindings = bindings } } };
+                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = task.pat, .value = anchor.structure.*, .body = task.body, .bindings = bindings, .open = task.open } } };
                 },
                 .static_data_candidate => |candidate| return self.bindStaticCandidateToMatchValue(task, candidate),
                 .record => |record| {
@@ -10053,7 +10207,7 @@ const Cloner = struct {
             .tuple => |items_span| switch (value) {
                 .runtime_anchor => |anchor| {
                     task.mode = .anchored;
-                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = task.pat, .value = anchor.structure.*, .body = task.body, .bindings = bindings } } };
+                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = task.pat, .value = anchor.structure.*, .body = task.body, .bindings = bindings, .open = task.open } } };
                 },
                 .static_data_candidate => |candidate| return self.bindStaticCandidateToMatchValue(task, candidate),
                 .tuple => |tuple| {
@@ -10094,7 +10248,7 @@ const Cloner = struct {
                 if (self.wrapper_strip_depth >= value_wrapper_strip_cap) return .{ .ret = .{ .maybe_value = null } };
                 self.wrapper_strip_depth += 1;
                 task.mode = .nominal;
-                return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = backing_pat, .value = structure.nominal.backing.*, .body = task.body, .bindings = bindings } } };
+                return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = backing_pat, .value = structure.nominal.backing.*, .body = task.body, .bindings = bindings, .open = task.open } } };
             },
             // List patterns are not statically destructured during
             // specialization; use the runtime match.
@@ -10129,7 +10283,7 @@ const Cloner = struct {
         if (self.wrapper_strip_depth >= value_wrapper_strip_cap) return .{ .ret = .{ .maybe_value = null } };
         self.wrapper_strip_depth += 1;
         task.mode = mode;
-        return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = pat, .value = value, .body = task.body, .bindings = task.bindings } } };
+        return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = pat, .value = value, .body = task.body, .bindings = task.bindings, .open = task.open } } };
     }
 
     fn nextMatchValueChild(self: *Cloner, frame: *CloneFrame, task: *BindPatToMatchValueTask) Common.LowerError!CloneStep {
@@ -10144,7 +10298,7 @@ const Cloner = struct {
                     const field = GuardedList.at(fields, index);
                     const field_ty = self.pass.program.getPat(field.pattern).ty;
                     const field_expr = try self.addFieldAccessExpr(field_ty, task.value.expr, field.name);
-                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = field.pattern, .value = .{ .expr = field_expr }, .body = task.body, .bindings = bindings } } };
+                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = field.pattern, .value = .{ .expr = field_expr }, .body = task.body, .bindings = bindings, .open = task.open } } };
                 }
                 const record = task.value.record;
                 if (index >= record.fields.len) {
@@ -10152,7 +10306,7 @@ const Cloner = struct {
                 }
                 const field = record.fields[index];
                 if (recordPatField(self.pass.program, fields, field.name)) |field_pat| {
-                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = field_pat, .value = field.value, .body = task.body, .bindings = bindings } } };
+                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = field_pat, .value = field.value, .body = task.body, .bindings = bindings, .open = task.open } } };
                 }
                 return .{ .call = try self.makeReusableTask(field.value, bindings) };
             },
@@ -10166,13 +10320,13 @@ const Cloner = struct {
                         .tuple = task.value.expr,
                         .elem_index = @as(u32, @intCast(index)),
                     } } });
-                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = child_pat, .value = .{ .expr = item_expr }, .body = task.body, .bindings = bindings } } };
+                    return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = child_pat, .value = .{ .expr = item_expr }, .body = task.body, .bindings = bindings, .open = task.open } } };
                 }
                 const tuple = task.value.tuple;
                 if (index >= pats.len) {
                     return .{ .ret = .{ .maybe_value = try tupleValue(self.pass.program, self.pass.allocator, tuple.ty, task.values) } };
                 }
-                return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = GuardedList.at(pats, index), .value = tuple.items[index], .body = task.body, .bindings = bindings } } };
+                return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = GuardedList.at(pats, index), .value = tuple.items[index], .body = task.body, .bindings = bindings, .open = task.open } } };
             },
             .tag => |tag_pat| {
                 const pats = self.pass.program.patSpan(tag_pat.payloads);
@@ -10180,7 +10334,7 @@ const Cloner = struct {
                 if (index >= pats.len) {
                     return .{ .ret = .{ .maybe_value = try tagValue(self.pass.program, self.pass.allocator, tag.ty, tag.name, task.values) } };
                 }
-                return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = GuardedList.at(pats, index), .value = tag.payloads[index], .body = task.body, .bindings = bindings } } };
+                return .{ .call = .{ .bind_pat_to_match_value = .{ .pat = GuardedList.at(pats, index), .value = tag.payloads[index], .body = task.body, .bindings = bindings, .open = task.open } } };
             },
             .bind, .wildcard, .as, .list, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => unreachable, // the children modes are set only for record, tuple, and tag patterns
         }
@@ -10540,10 +10694,11 @@ const Cloner = struct {
 
     /// The branch `stepSelectKnownMatch` selects for a known value.
     fn selectedBranch(self: *Cloner, branches: Ast.Span(Ast.Branch), value: Value) Common.LowerError!?usize {
+        const open = try self.opensForMatch(value, branches);
         for (0..branches.len) |index| {
             const branch = self.pass.program.branchAt(branches, index);
             const change_start = self.subst.watermark();
-            const verdict = try self.bindPatToValue(branch.pat, value);
+            const verdict = try self.bindPatToValue(branch.pat, value, open);
             self.subst.restore(change_start);
             switch (verdict) {
                 .unknown, .unknown_budget_exhausted => return null,
@@ -12135,7 +12290,10 @@ const Cloner = struct {
         }
     }
 
-    fn buildArgs(self: *Cloner) Allocator.Error!Ast.Span(Ast.TypedLocal) {
+    /// Bind the source function's arguments to the values the pattern
+    /// describes, over fresh locals for its leaves. `rebuilt` receives the
+    /// bindings of constructors that hold no callable (`namedConstructors`).
+    fn buildArgs(self: *Cloner, rebuilt: *BindingChain) Common.LowerError!Ast.Span(Ast.TypedLocal) {
         const source_fn = self.pass.program.getFn(self.source_fn);
         const source_body = self.pass.sourceBody(self.source_fn);
         const source_args_rows = try ownedWalkRows(self.pass.program, self.pass.allocator, Ast.TypedLocal, source_fn.args);
@@ -12159,11 +12317,78 @@ const Cloner = struct {
         defer args.deinit(self.pass.allocator);
 
         for (source_args, self.pattern.args) |source_arg, shape| {
-            const value = try self.valueFromShape(shape, .{ .fresh_args = &args });
+            const value = try self.namedConstructors(try self.valueFromShape(shape, .{ .fresh_args = &args }), rebuilt);
             try self.subst.put(self.pass.program, source_arg.local, value);
         }
 
         return try self.pass.program.addTypedLocalSpan(args.items);
+    }
+
+    /// `root` with each constructor in it that holds no callable bound to a
+    /// local, since LIR takes such a value apart. Every leaf of `root` is a
+    /// substitutable read.
+    fn namedConstructors(self: *Cloner, root: Value, bindings: *BindingChain) Common.LowerError!Value {
+        const Pending = struct { value: Value, target: *Value };
+        const arena = self.arena.allocator();
+        var result = root;
+        var pending = std.ArrayList(Pending).empty;
+        defer pending.deinit(self.pass.allocator);
+        var filled = std.ArrayList(*Value).empty;
+        defer filled.deinit(self.pass.allocator);
+        try pending.append(self.pass.allocator, .{ .value = root, .target = &result });
+        while (pending.pop()) |item| {
+            item.target.* = item.value;
+            switch (item.value) {
+                .expr, .runtime_anchor, .static_data_candidate => continue,
+                .tag, .record, .tuple, .nominal, .callable => {},
+            }
+            const ty = valueType(self.pass.program, item.value);
+            if (!try self.pass.holdsCallable(ty)) {
+                const constructor = try self.materialize(item.value);
+                const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
+                try bindings.appendBinding(arena, .{ .local = local, .ty = ty, .value = constructor });
+                try self.recordConstructorLocal(local, constructor);
+                item.target.* = .{ .expr = try self.addExpr(.{ .ty = ty, .data = .{ .local = local } }) };
+                continue;
+            }
+            switch (item.value) {
+                .expr, .runtime_anchor, .static_data_candidate => unreachable, // the switch above continues for each
+                .tag => |tag| {
+                    const payloads = try arena.alloc(Value, tag.payloads.len);
+                    for (payloads, tag.payloads) |*target, payload| try pending.append(self.pass.allocator, .{ .value = payload, .target = target });
+                    item.target.tag.payloads = payloads;
+                },
+                .record => |record| {
+                    const fields = try arena.alloc(FieldValue, record.fields.len);
+                    for (fields, record.fields) |*target, field| {
+                        target.name = field.name;
+                        try pending.append(self.pass.allocator, .{ .value = field.value, .target = &target.value });
+                    }
+                    item.target.record.fields = fields;
+                },
+                .tuple => |tuple| {
+                    const items = try arena.alloc(Value, tuple.items.len);
+                    for (items, tuple.items) |*target, component| try pending.append(self.pass.allocator, .{ .value = component, .target = target });
+                    item.target.tuple.items = items;
+                },
+                .nominal => |nominal| {
+                    const backing = try arena.create(Value);
+                    try pending.append(self.pass.allocator, .{ .value = nominal.backing.*, .target = backing });
+                    item.target.nominal.backing = backing;
+                },
+                .callable => |callable| {
+                    const captures = try arena.alloc(CaptureValue, callable.captures.len);
+                    for (captures, callable.captures) |*target, capture| {
+                        target.id = capture.id;
+                        try pending.append(self.pass.allocator, .{ .value = capture.value, .target = &target.value });
+                    }
+                    item.target.callable.captures = captures;
+                },
+            }
+            try filled.append(self.pass.allocator, item.target);
+        }
+        try self.sealFilled(filled.items);
+        return result;
     }
 
     /// Where `valueFromShape` gets the value of each `.any` position.
@@ -12174,6 +12399,194 @@ const Cloner = struct {
         /// shape order, read from `next` on.
         exprs: struct { items: []const Ast.ExprId, next: *usize },
     };
+
+    /// The value `value` with its constructor in view, or `value` itself when
+    /// this clone knows no constructor for it. The result takes the place of
+    /// `value` once: an unnamed constructor's components are evaluated where
+    /// it was, and a named one's components are all readable again
+    /// (`recordConstructorLocal`).
+    fn opened(self: *Cloner, value: Value) Allocator.Error!Value {
+        if (value != .expr) return value;
+        const program = self.pass.program;
+        var accessors = std.ArrayList(Ast.ExprId).empty;
+        defer accessors.deinit(self.pass.allocator);
+        var base = value.expr;
+        while (true) switch (program.getExpr(base).data) {
+            .field_access => |field| {
+                try accessors.append(self.pass.allocator, base);
+                base = field.receiver;
+            },
+            .tuple_access => |access| {
+                try accessors.append(self.pass.allocator, base);
+                base = access.tuple;
+            },
+            .local, .static_data_candidate => break,
+            else => if (accessors.items.len == 0) break else return value,
+        };
+        var current = try self.openedConstructor(base) orelse return value;
+        while (accessors.pop()) |accessor| switch (program.getExpr(accessor).data) {
+            .field_access => |field| for (0..field.segments.len) |index| {
+                const record = recordFromValue(current) orelse return value;
+                const component = fieldFromRecord(program, record, program.fieldAccessSegmentAt(field.segments, @intCast(index)).field) orelse return value;
+                current = if (component == .expr) try self.openedConstructor(component.expr) orelse component else component;
+            },
+            .tuple_access => |access| {
+                const component = itemFromValue(current, access.elem_index) orelse return value;
+                current = if (component == .expr) try self.openedConstructor(component.expr) orelse component else component;
+            },
+            else => unreachable, // accessors collects only field and tuple accesses
+        };
+        return current;
+    }
+
+    /// The constructor `expr_id` is, or is a local bound to, with each
+    /// component as its own value. A nominal is opened with its backing, which
+    /// field and item reads look through.
+    fn openedConstructor(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!?Value {
+        const program = self.pass.program;
+        const arena = self.arena.allocator();
+        var nominals = std.ArrayList(Type.TypeId).empty;
+        defer nominals.deinit(self.pass.allocator);
+        var constructor = expr_id;
+        var result: Value = while (true) {
+            const expr = program.getExpr(constructor);
+            switch (expr.data) {
+                .local => |local| constructor = self.constructor_locals.get(local) orelse {
+                    if (nominals.items.len == 0) return null;
+                    break .{ .expr = constructor };
+                },
+                .static_data_candidate => break (try self.pass.staticDataStructure(constructor)).*,
+                .nominal => |backing| {
+                    try nominals.append(self.pass.allocator, expr.ty);
+                    constructor = backing;
+                },
+                .tag => |tag| {
+                    const payloads = try arena.alloc(Value, tag.payloads.len);
+                    const sources = program.exprSpan(tag.payloads);
+                    for (payloads, 0..) |*target, index| target.* = .{ .expr = GuardedList.at(sources, index) };
+                    break try tagValue(program, self.pass.allocator, expr.ty, tag.name, payloads);
+                },
+                .record => |span| {
+                    const fields = try arena.alloc(FieldValue, span.len);
+                    const sources = program.fieldExprSpan(span);
+                    for (fields, 0..) |*target, index| {
+                        const source = GuardedList.at(sources, index);
+                        target.* = .{ .name = source.name, .value = .{ .expr = source.value } };
+                    }
+                    break try recordValue(program, self.pass.allocator, expr.ty, fields);
+                },
+                .tuple => |span| {
+                    const items = try arena.alloc(Value, span.len);
+                    const sources = program.exprSpan(span);
+                    for (items, 0..) |*target, index| target.* = .{ .expr = GuardedList.at(sources, index) };
+                    break try tupleValue(program, self.pass.allocator, expr.ty, items);
+                },
+                else => {
+                    if (nominals.items.len == 0) return null;
+                    break .{ .expr = constructor };
+                },
+            }
+        };
+        while (nominals.pop()) |ty| result = try nominalValue(program, self.pass.allocator, ty, try self.copyValue(result));
+        return result;
+    }
+
+    /// Record the substitutability and expanded size of composite values
+    /// listed before the components they hold.
+    fn sealFilled(self: *Cloner, filled: []const *Value) Allocator.Error!void {
+        // Components were filled after what holds them.
+        var index = filled.len;
+        while (index > 0) {
+            index -= 1;
+            const target = filled[index];
+            const program = self.pass.program;
+            const allocator = self.pass.allocator;
+            target.* = switch (target.*) {
+                .expr, .runtime_anchor, .static_data_candidate => unreachable, // only composites are recorded as filled
+                .tag => |tag| try tagValue(program, allocator, tag.ty, tag.name, tag.payloads),
+                .record => |record| try recordValue(program, allocator, record.ty, record.fields),
+                .tuple => |tuple| try tupleValue(program, allocator, tuple.ty, tuple.items),
+                .nominal => |nominal| try nominalValue(program, allocator, nominal.ty, nominal.backing),
+                .callable => |callable| try callableValue(program, allocator, callable.ty, callable.fn_id, callable.captures),
+            };
+        }
+    }
+
+    /// Whether choosing a branch for `scrutinee` here, rather than in LIR,
+    /// can put a callable in view: the scrutinee holds one, or the chosen
+    /// branch's body may be one. `ty` is the type of the match.
+    fn opensForMatch(self: *Cloner, scrutinee: Value, branches: Ast.Span(Ast.Branch)) Allocator.Error!bool {
+        if (branches.len == 0) return false;
+        return try self.pass.holdsCallable(valueType(self.pass.program, scrutinee)) or
+            try self.pass.holdsCallable(self.pass.program.getExpr(self.pass.program.branchAt(branches, 0).body).ty);
+    }
+
+    /// `root` with the constructors in it in view at every depth, which takes
+    /// the place of `root` once. With `named`, a constructor bound to a local
+    /// is in view too; it may be read from many places, so the budget bounds
+    /// that walk, and a value past it stays opaque. Without it, the walk
+    /// visits each expression in `root` once.
+    fn openedDeep(self: *Cloner, root: Value, reach: union(enum) { unnamed, named: *u32 }) Allocator.Error!Value {
+        const Pending = struct { value: Value, target: *Value };
+        var result: Value = root;
+        const arena = self.arena.allocator();
+        var pending = std.ArrayList(Pending).empty;
+        defer pending.deinit(self.pass.allocator);
+        var filled = std.ArrayList(*Value).empty;
+        defer filled.deinit(self.pass.allocator);
+        try pending.append(self.pass.allocator, .{ .value = root, .target = &result });
+        while (pending.pop()) |item| {
+            item.target.* = item.value;
+            switch (reach) {
+                .unnamed => if (item.value == .expr) switch (self.pass.program.getExpr(item.value.expr).data) {
+                    .tag, .record, .tuple, .nominal => {},
+                    else => continue,
+                },
+                .named => |budget| {
+                    if (budget.* == 0) continue;
+                    budget.* -= 1;
+                },
+            }
+            const value = try self.opened(item.value);
+            switch (value) {
+                .expr, .static_data_candidate, .runtime_anchor => continue,
+                .tag => |tag| {
+                    const payloads = try arena.alloc(Value, tag.payloads.len);
+                    for (payloads, tag.payloads) |*target, payload| try pending.append(self.pass.allocator, .{ .value = payload, .target = target });
+                    item.target.* = .{ .tag = .{ .ty = tag.ty, .name = tag.name, .payloads = payloads, .substitutable = true, .expanded_size = 0 } };
+                },
+                .record => |record| {
+                    const fields = try arena.alloc(FieldValue, record.fields.len);
+                    for (fields, record.fields) |*target, field| {
+                        target.name = field.name;
+                        try pending.append(self.pass.allocator, .{ .value = field.value, .target = &target.value });
+                    }
+                    item.target.* = .{ .record = .{ .ty = record.ty, .fields = fields, .substitutable = true, .expanded_size = 0 } };
+                },
+                .tuple => |tuple| {
+                    const items = try arena.alloc(Value, tuple.items.len);
+                    for (items, tuple.items) |*target, component| try pending.append(self.pass.allocator, .{ .value = component, .target = target });
+                    item.target.* = .{ .tuple = .{ .ty = tuple.ty, .items = items, .substitutable = true, .expanded_size = 0 } };
+                },
+                .nominal => |nominal| {
+                    const backing = try arena.create(Value);
+                    try pending.append(self.pass.allocator, .{ .value = nominal.backing.*, .target = backing });
+                    item.target.* = .{ .nominal = .{ .ty = nominal.ty, .backing = backing, .substitutable = true, .expanded_size = 0 } };
+                },
+                .callable => |callable| {
+                    const captures = try arena.alloc(CaptureValue, callable.captures.len);
+                    for (captures, callable.captures) |*target, capture| {
+                        target.id = capture.id;
+                        try pending.append(self.pass.allocator, .{ .value = capture.value, .target = &target.value });
+                    }
+                    item.target.* = .{ .callable = .{ .ty = callable.ty, .fn_id = callable.fn_id, .captures = captures, .substitutable = true, .expanded_size = 0 } };
+                },
+            }
+            try filled.append(self.pass.allocator, item.target);
+        }
+        try self.sealFilled(filled.items);
+        return result;
+    }
 
     /// The value a shape describes, with each `.any` position's value taken
     /// from `leaves` in shape order. Shapes nest as deeply as their
@@ -12614,6 +13027,8 @@ const Cloner = struct {
         const Item = union(enum) {
             expr: struct { id: Ast.ExprId, steps: []const Step },
             value: struct { value: Value, steps: []const Step },
+            /// An expression this clone emitted, whose locals are its own.
+            emitted: struct { id: Ast.ExprId, steps: []const Step },
         };
         const program = self.pass.program;
         const session = self.crossingSession();
@@ -12660,9 +13075,52 @@ const Cloner = struct {
                         }
                     },
                     .callable => if (steps.len == 0 and known_callable) return true,
-                    .expr => {},
+                    .expr => |expr| try work.append(self.pass.allocator, .{ .emitted = .{ .id = expr, .steps = steps } }),
                     .runtime_anchor, .static_data_candidate => Common.invariant("structuralValue returned a value wrapper"),
                 }
+            },
+            .emitted => |known| {
+                const steps = known.steps;
+                const component: ?Ast.ExprId, const rest: []const Step = switch (program.getExpr(known.id).data) {
+                    .local => |local| .{ self.constructor_locals.get(local), steps },
+                    .typed_boundary => |boundary| .{ boundary.value, steps },
+                    .row_widen => |widen| .{ widen.value, steps },
+                    .nominal => |backing| .{ backing, steps },
+                    .static_data_candidate => |candidate| .{ candidate.value.subexpression(), steps },
+                    .tag => |tag| blk: {
+                        if (steps.len == 0) {
+                            if (known_tag) return true;
+                            continue;
+                        }
+                        const payloads = program.exprSpan(tag.payloads);
+                        break :blk .{ for (0..payloads.len) |index| {
+                            if (steps[0].isPayload(tag.name, @intCast(index))) break GuardedList.at(payloads, index);
+                        } else null, steps[1..] };
+                    },
+                    .record => |span| blk: {
+                        if (steps.len == 0) {
+                            if (known_constructor) return true;
+                            continue;
+                        }
+                        const fields = program.fieldExprSpan(span);
+                        break :blk .{ for (0..fields.len) |index| {
+                            const field = GuardedList.at(fields, index);
+                            if (steps[0].isField(field.name)) break field.value;
+                        } else null, steps[1..] };
+                    },
+                    .tuple => |span| blk: {
+                        if (steps.len == 0) {
+                            if (known_constructor) return true;
+                            continue;
+                        }
+                        const items = program.exprSpan(span);
+                        break :blk .{ for (0..items.len) |index| {
+                            if (steps[0].isItem(@intCast(index))) break GuardedList.at(items, index);
+                        } else null, steps[1..] };
+                    },
+                    else => continue,
+                };
+                if (component) |id| try work.append(self.pass.allocator, .{ .emitted = .{ .id = id, .steps = rest } });
             },
             .expr => |known| {
                 const steps = known.steps;
@@ -12686,14 +13144,16 @@ const Cloner = struct {
                     .field_access => |field| {
                         const receiver_local = localExpr(program, field.receiver) orelse continue;
                         const receiver = self.subst.getExact(receiver_local) orelse continue;
-                        const value = fieldPathFromValue(program, receiver, program.fieldAccessSegmentSpan(field.segments)) orelse continue;
-                        try work.append(self.pass.allocator, .{ .value = .{ .value = value, .steps = steps } });
+                        const path = try arena.alloc(Step, field.segments.len + steps.len);
+                        for (path[0..field.segments.len], 0..) |*step, index| step.* = Step.field(program.fieldAccessSegmentAt(field.segments, @intCast(index)).field);
+                        @memcpy(path[field.segments.len..], steps);
+                        try work.append(self.pass.allocator, .{ .value = .{ .value = receiver, .steps = path } });
                     },
                     .tuple_access => |access| {
                         const tuple_local = localExpr(program, access.tuple) orelse continue;
                         const tuple = self.subst.getExact(tuple_local) orelse continue;
-                        const value = itemFromValue(tuple, access.elem_index) orelse continue;
-                        try work.append(self.pass.allocator, .{ .value = .{ .value = value, .steps = steps } });
+                        const path = try std.mem.concat(arena, Step, &.{ &.{Step.item(access.elem_index)}, steps });
+                        try work.append(self.pass.allocator, .{ .value = .{ .value = tuple, .steps = path } });
                     },
                     .fn_ref => if (steps.len == 0 and known_callable) return true,
                     .tag => |tag| {
@@ -13106,6 +13566,8 @@ const Cloner = struct {
             const removed = switch (key) {
                 .arm_values => |emitted| self.arm_values.remove(emitted),
                 .block_tail => |emitted| self.block_tail_values.remove(emitted),
+                .constructor_local => |local| self.constructor_locals.remove(local),
+                .constructor_reads => |expr| self.constructor_reads.remove(expr),
             };
             if (!removed) Common.invariant("recorded value change had no map entry");
         }
@@ -13749,6 +14211,7 @@ const Cloner = struct {
         comptime mode: PatValueMode,
         pat_id: Ast.PatId,
         value: Value,
+        open: bool,
     ) Common.LowerError!PatValueAnswer(mode) {
         var frames = std.ArrayList(PatValueFrame).empty;
         defer {
@@ -13762,6 +14225,7 @@ const Cloner = struct {
         var input: ?PatValueAnswer(mode) = null;
         while (true) {
             const frame = &frames.items[frames.items.len - 1];
+            if (open and input == null and self.patternReadsConstructor(frame.pat_id)) frame.value = try self.opened(frame.value);
             const next = try self.stepBindPat(mode, frame, input);
             input = null;
             switch (next) {
@@ -13775,8 +14239,18 @@ const Cloner = struct {
         }
     }
 
-    fn bindPatToValue(self: *Cloner, pat_id: Ast.PatId, value: Value) Common.LowerError!MatchVerdict {
-        return try self.runPatValue(.match, pat_id, value);
+    /// Whether a pattern reads the constructor of the value it matches.
+    fn patternReadsConstructor(self: *const Cloner, pat_id: Ast.PatId) bool {
+        return switch (self.pass.program.getPat(pat_id).data) {
+            .record, .tuple, .tag, .nominal => true,
+            .bind, .wildcard, .as, .list, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => false,
+        };
+    }
+
+    /// Match `value` against a pattern, taking each constructor the pattern
+    /// reads into view when `open`.
+    fn bindPatToValue(self: *Cloner, pat_id: Ast.PatId, value: Value, open: bool) Common.LowerError!MatchVerdict {
+        return try self.runPatValue(.match, pat_id, value, open);
     }
 
     fn stepBindPat(
@@ -14022,7 +14496,7 @@ const Cloner = struct {
     /// may project a value of a statically known record or tuple type and
     /// simply reports whether all required substitutions could be formed.
     fn bindPatToFlowValue(self: *Cloner, pat_id: Ast.PatId, value: Value) Common.LowerError!bool {
-        return try self.runPatValue(.flow, pat_id, value);
+        return try self.runPatValue(.flow, pat_id, value, try self.pass.holdsCallable(valueType(self.pass.program, value)));
     }
 
     /// Record an identity substitution for a local bound by an already-emitted
@@ -16553,6 +17027,16 @@ fn appendPrefixRead(arena: Allocator, reads: *std.ArrayList(Ast.LocalId), seen: 
 /// visible, anywhere in the type.
 fn typeHoldsTagOrFunction(allocator: Allocator, program: *const Ast.Program, root: Type.TypeId) Allocator.Error!bool {
     return typeHolds(allocator, program, root, isTagOrFunction);
+}
+
+/// Whether `content` is a function, or a named type whose backing is not
+/// visible and so may be one.
+fn isCallable(content: Type.Content) bool {
+    return switch (content) {
+        .func, .erased => true,
+        .named => |named| named.backing.get() == null,
+        .tag_union, .primitive, .record, .tuple, .list, .box, .zst, .hole => false,
+    };
 }
 
 fn isTagOrFunction(content: Type.Content) bool {
@@ -19882,11 +20366,11 @@ test "static match verdicts separate definite no-match from statically undecidab
     } } });
 
     // Same tag name matches; a different tag name is a definite no-match.
-    try std.testing.expectEqual(MatchVerdict.match, try cloner.bindPatToValue(foo_pat, foo_value));
-    try std.testing.expectEqual(MatchVerdict.no_match, try cloner.bindPatToValue(bar_pat, foo_value));
+    try std.testing.expectEqual(MatchVerdict.match, try cloner.bindPatToValue(foo_pat, foo_value, false));
+    try std.testing.expectEqual(MatchVerdict.no_match, try cloner.bindPatToValue(bar_pat, foo_value, false));
 
     // A tag pattern probing an opaque expression component is undecidable.
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_pat, opaque_value));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_pat, opaque_value, false));
 
     // List, string, and numeric-literal patterns have no symbolic value
     // representation, so they are undecidable even against known components.
@@ -19909,9 +20393,9 @@ test "static match verdicts separate definite no-match from statically undecidab
         .name = foo,
         .payloads = try program.addPatSpan(&.{int_pat}),
     } } });
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_list_pat, foo_value));
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_str_pat, foo_value));
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_int_pat, foo_value));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_list_pat, foo_value, false));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_str_pat, foo_value, false));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_int_pat, foo_value, false));
 
     // Tuple patterns: a definite no-match on any element decides the whole
     // pattern even when another element is undecidable; otherwise an
@@ -19922,24 +20406,24 @@ test "static match verdicts separate definite no-match from statically undecidab
     const both_undecidable = try program.addPat(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addPatSpan(&.{ foo_list_pat, list_pat }) } });
     const excluded_and_undecidable = try program.addPat(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addPatSpan(&.{ bar_pat, list_pat }) } });
     const matched_and_undecidable = try program.addPat(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addPatSpan(&.{ foo_pat, list_pat }) } });
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(both_undecidable, tuple_value));
-    try std.testing.expectEqual(MatchVerdict.no_match, try cloner.bindPatToValue(excluded_and_undecidable, tuple_value));
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(matched_and_undecidable, tuple_value));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(both_undecidable, tuple_value, false));
+    try std.testing.expectEqual(MatchVerdict.no_match, try cloner.bindPatToValue(excluded_and_undecidable, tuple_value, false));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(matched_and_undecidable, tuple_value, false));
 
     // Nominal patterns delegate to the backing; probing an opaque value is
     // undecidable.
     const nominal_pat = try program.addPat(.{ .ty = union_ty, .data = .{ .nominal = foo_pat } });
     const backing = try tagValue(&program, allocator, union_ty, foo, &opaque_payloads);
     const nominal_value = try nominalValue(&program, allocator, union_ty, &backing);
-    try std.testing.expectEqual(MatchVerdict.match, try cloner.bindPatToValue(nominal_pat, nominal_value));
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(nominal_pat, opaque_value));
+    try std.testing.expectEqual(MatchVerdict.match, try cloner.bindPatToValue(nominal_pat, nominal_value, false));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(nominal_pat, opaque_value, false));
 
     // A structured wrapper does not make its opaque backing statically known.
     const wrapped_opaque = try nominalValue(&program, allocator, union_ty, &opaque_value);
     const record_pat = try program.addPat(.{ .ty = u8_ty, .data = .{ .record = Ast.Span(Ast.RecordDestruct).empty() } });
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_pat, wrapped_opaque));
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(both_undecidable, wrapped_opaque));
-    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(record_pat, wrapped_opaque));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(foo_pat, wrapped_opaque, false));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(both_undecidable, wrapped_opaque, false));
+    try std.testing.expectEqual(MatchVerdict.unknown, try cloner.bindPatToValue(record_pat, wrapped_opaque, false));
 }
 
 test "value substitutability is exact at any depth" {
@@ -20097,7 +20581,7 @@ test "static value matchers bound wrapper strips over a cyclic value" {
     // (`.unknown`) and to a declined flow binding (`false`) rather than hanging.
     const wildcard_pat = try program.addPat(.{ .ty = u8_ty, .data = .wildcard });
     const nominal_pat = try program.addPat(.{ .ty = union_ty, .data = .{ .nominal = wildcard_pat } });
-    try std.testing.expectEqual(MatchVerdict.unknown_budget_exhausted, try cloner.bindPatToValue(nominal_pat, cyclic));
+    try std.testing.expectEqual(MatchVerdict.unknown_budget_exhausted, try cloner.bindPatToValue(nominal_pat, cyclic, false));
     try std.testing.expectEqual(false, try cloner.bindPatToFlowValue(nominal_pat, cyclic));
 }
 
