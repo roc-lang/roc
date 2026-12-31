@@ -8477,7 +8477,9 @@ fn withdrawUnsupportedConditionWarnings(self: *Self) Allocator.Error!void {
 ///   type with its own methods.
 ///
 /// A value that merely has such a type, like the `[]` of a `List(a)`, is the
-/// same for every caller.
+/// same for every caller. Only what the condition reads counts: after
+/// `(found, extra) = (contains("99"), "free")`, a condition on `found` does
+/// not depend on what `"free"` converts to.
 ///
 /// Checking has settled and this writes no type, so one set of answers serves
 /// every condition of the module: each expression and each type is expanded
@@ -8492,17 +8494,27 @@ const CallerDependence = struct {
     /// the one they state: a lookup that instantiated a requirement, and an
     /// expression whose selected method has one.
     evidence_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+    /// The value of each name a local destructuring binds, collected when a
+    /// condition first reads such a name.
+    destructured: ?collections.DenseMapUnmanaged(CIR.Pattern.Idx, Node) = null,
 
     const Walk = checked_reachability.AnyReachable(Node, CallerDependence);
 
     const Node = union(enum) {
         expr: CIR.Expr.Idx,
+        /// One item or field of an expression's value.
+        part: struct { of: CIR.Expr.Idx, at: Part },
         /// A type a dispatch selects its method on.
         dispatched: Var,
         /// The type of a function the condition reads. The requirements it
         /// was instantiated with are `evidence_exprs`, so only its tails
         /// matter here.
         function: Var,
+    };
+
+    const Part = union(enum) {
+        item: u32,
+        field: Ident.Idx,
     };
 
     const TypeRole = enum { dispatched, function };
@@ -8515,6 +8527,7 @@ const CallerDependence = struct {
         if (self.scheme_vars) |*vars| self.check.reach_marks.release(vars);
         self.scheme_tails.deinit();
         self.evidence_exprs.deinit(self.check.gpa);
+        if (self.destructured) |*names| names.deinit(self.check.gpa);
     }
 
     /// Find each expression that supplies a caller's evidence to a
@@ -8543,6 +8556,10 @@ const CallerDependence = struct {
     pub fn visit(self: *CallerDependence, children: Walk.Children, node: Node) Allocator.Error!?bool {
         return switch (node) {
             .expr => |expr| try self.visitExpr(children, expr),
+            .part => |part| {
+                try children.add(try self.partValue(part.of, part.at));
+                return null;
+            },
             .dispatched => |var_| try self.visitType(children, .dispatched, var_),
             .function => |var_| try self.visitType(children, .function, var_),
         };
@@ -8556,13 +8573,7 @@ const CallerDependence = struct {
             .e_lookup_local => {
                 const pattern = store.exprView(expr).e_lookup_local.get(.pattern_idx);
                 if (check.varIsFunctionType(ModuleEnv.varFrom(expr))) try children.add(self.typeNode(.function, ModuleEnv.varFrom(expr)));
-                if (check.patternIsTopLevel(pattern)) return null;
-                const source = check.binder_source_exprs.get(pattern) orelse
-                    try check.localDeclExprForPattern(pattern) orelse return null;
-                // A local function a condition reads was promoted, so it takes
-                // nothing from the function around it, and its body dispatches
-                // on what its own uses supply.
-                if (!isFunctionDef(store, source)) try children.add(.{ .expr = source });
+                if (try self.localValue(pattern)) |value| try children.add(value);
                 return null;
             },
             .e_lookup_external,
@@ -8599,13 +8610,22 @@ const CallerDependence = struct {
             .e_block => {
                 const block = store.exprView(expr).e_block.decode();
                 for (store.sliceStatements(block.stmts)) |statement| {
-                    // As for a lookup, a function's body is not this
-                    // condition's own evaluation.
-                    if (store.statementKind(statement) == .s_decl and
-                        isFunctionDef(store, store.statementView(statement).s_decl.decode().expr)) continue;
+                    // A declaration matters only where its name is read.
+                    if (store.statementKind(statement) == .s_decl) continue;
                     try check.visitStatementChildrenIn(.checked, statement, ExprChildren{ .children = children });
                 }
                 try children.add(.{ .expr = block.final_expr });
+                return null;
+            },
+            .e_tuple_access => {
+                const access = store.exprView(expr).e_tuple_access.decode();
+                try children.add(.{ .part = .{ .of = access.tuple, .at = .{ .item = access.elem_index } } });
+                return null;
+            },
+            .e_field_access => {
+                const access = store.exprView(expr).e_field_access.decode();
+                const first = store.getFieldAccessSegment(access.segments.start);
+                try children.add(.{ .part = .{ .of = access.receiver, .at = .{ .field = first.name } } });
                 return null;
             },
             .e_bytes_literal,
@@ -8626,10 +8646,8 @@ const CallerDependence = struct {
             .e_lambda,
             .e_binop,
             .e_unary_minus,
-            .e_field_access,
             .e_method_call,
             .e_type_method_call,
-            .e_tuple_access,
             .e_runtime_error,
             .e_crash,
             .e_dbg,
@@ -8647,6 +8665,135 @@ const CallerDependence = struct {
         }
         try check.visitExprChildren(expr, ExprChildren{ .children = children });
         return null;
+    }
+
+    /// The value a local name is bound to, or null when nothing the name
+    /// reads can depend on a caller. A top-level name has one value. A local
+    /// function a condition reads was promoted, so it takes nothing from the
+    /// function around it, and its body dispatches on what its own uses
+    /// supply. A name a `match` inside the condition binds is part of a
+    /// scrutinee the condition holds.
+    fn localValue(self: *CallerDependence, pattern: CIR.Pattern.Idx) Allocator.Error!?Node {
+        const check = self.check;
+        if (check.patternIsTopLevel(pattern)) return null;
+        if (try check.localDeclExprForPattern(pattern)) |source| {
+            return if (isFunctionDef(&check.cir.store, source)) null else .{ .expr = source };
+        }
+        if (self.destructured == null) {
+            self.destructured = .empty;
+            var decls = check.local_decl_by_pattern.constIterator();
+            while (decls.next()) |entry| {
+                const source = try check.localDeclExprForPattern(entry.key_ptr.*) orelse continue;
+                if (check.cir.store.patternKind(entry.key_ptr.*) == .assign) continue;
+                try self.bindDestructured(entry.key_ptr.*, source);
+            }
+        }
+        return self.destructured.?.get(pattern);
+    }
+
+    /// Record the value of each name a destructuring of `source` binds: the
+    /// part of it the name's position selects through tuples and records, and
+    /// otherwise the whole of the value the pattern around the name matches.
+    fn bindDestructured(self: *CallerDependence, root: CIR.Pattern.Idx, source: CIR.Expr.Idx) Allocator.Error!void {
+        const check = self.check;
+        const store = &check.cir.store;
+        const names = &self.destructured.?;
+        const Match = struct { pattern: CIR.Pattern.Idx, value: Node };
+        var pending: std.ArrayListUnmanaged(Match) = .empty;
+        defer pending.deinit(check.gpa);
+        var bindings: std.ArrayList(PatternBinding) = .empty;
+        defer bindings.deinit(check.gpa);
+        try pending.append(check.gpa, .{ .pattern = root, .value = .{ .expr = source } });
+        while (pending.pop()) |match| {
+            switch (store.patternKind(match.pattern)) {
+                .assign, .var_assign => try names.put(check.gpa, match.pattern, match.value),
+                .as => {
+                    try names.put(check.gpa, match.pattern, match.value);
+                    try pending.append(check.gpa, .{
+                        .pattern = store.patternView(match.pattern).as.get(.pattern),
+                        .value = match.value,
+                    });
+                },
+                .tuple => for (store.slicePatterns(store.patternView(match.pattern).tuple.get(.patterns)), 0..) |item, index| {
+                    try pending.append(check.gpa, .{
+                        .pattern = item,
+                        .value = self.partOf(match.value, .{ .item = @intCast(index) }),
+                    });
+                },
+                .record_destructure => for (store.sliceRecordDestructs(store.patternView(match.pattern).record_destructure.get(.destructs))) |destruct_idx| {
+                    const destruct = store.getRecordDestruct(destruct_idx);
+                    try pending.append(check.gpa, .{
+                        .pattern = destruct.kind.toPatternIdx(),
+                        .value = switch (destruct.kind) {
+                            .Required, .SubPattern => self.partOf(match.value, .{ .field = destruct.label }),
+                            .Rest => match.value,
+                        },
+                    });
+                },
+                .applied_tag,
+                .nominal,
+                .nominal_external,
+                .list,
+                .str_interpolation,
+                .num_literal,
+                .num_from_numeral_literal,
+                .small_dec_literal,
+                .dec_literal,
+                .frac_f32_literal,
+                .frac_f64_literal,
+                .str_literal,
+                .underscore,
+                .runtime_error,
+                => {
+                    bindings.clearRetainingCapacity();
+                    try check.collectPatternBindings(match.pattern, &bindings);
+                    for (bindings.items) |binding| try names.put(check.gpa, binding.pattern_idx, match.value);
+                },
+                .deferred_import_ref => base.invariant("check invariant violated: deferred import reference pattern reached checking", .{}),
+            }
+        }
+    }
+
+    /// The part of `value` at `at`, or a value holding it: a part of a part
+    /// is found only where the outer one is written out.
+    fn partOf(self: *CallerDependence, value: Node, at: Part) Node {
+        return switch (value) {
+            .expr => |expr| self.writtenPart(expr, at) orelse .{ .part = .{ .of = expr, .at = at } },
+            .part, .dispatched, .function => value,
+        };
+    }
+
+    /// The expression a tuple or record expression writes for its part at
+    /// `at`, or the same part of the record it extends.
+    fn writtenPart(self: *CallerDependence, expr: CIR.Expr.Idx, at: Part) ?Node {
+        const store = &self.check.cir.store;
+        switch (at) {
+            .item => |index| {
+                const tuple = store.exprAs(expr, .e_tuple) orelse return null;
+                const items = store.sliceExpr(tuple.elems);
+                return if (index < items.len) .{ .expr = items[index] } else null;
+            },
+            .field => |name| {
+                const record = store.exprAs(expr, .e_record) orelse return null;
+                for (store.sliceRecordFields(record.fields)) |field_idx| {
+                    const field = store.getRecordField(field_idx);
+                    if (field.name.eql(name)) return .{ .expr = field.value };
+                }
+                return if (record.ext) |ext| .{ .part = .{ .of = ext, .at = at } } else null;
+            },
+        }
+    }
+
+    /// What the part of `expr`'s value at `at` is read from: the narrowest
+    /// value the source names, or all of `expr`.
+    fn partValue(self: *CallerDependence, expr: CIR.Expr.Idx, at: Part) Allocator.Error!Node {
+        const store = &self.check.cir.store;
+        if (self.writtenPart(expr, at)) |value| return value;
+        if (store.exprAs(expr, .e_block)) |block| return .{ .part = .{ .of = block.final_expr, .at = at } };
+        if (store.exprAs(expr, .e_lookup_local)) |lookup| {
+            if (try self.localValue(lookup.pattern_idx)) |value| return self.partOf(value, at);
+        }
+        return .{ .expr = expr };
     }
 
     const ExprChildren = struct {

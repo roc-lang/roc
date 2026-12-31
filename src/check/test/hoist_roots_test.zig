@@ -2734,6 +2734,24 @@ test "issue 15297 - condition depending on a type the caller chooses does not wa
         \\    }
         \\}
         ,
+        // Through the part of a tuple and a record that holds it.
+        \\parse_into = |fallback| {
+        \\    held = (1.U8, { parsed: Json.parse("5") })
+        \\    (_, { parsed }) = held
+        \\    match parsed {
+        \\        Ok(value) => value
+        \\        Err(_) => fallback
+        \\    }
+        \\}
+        ,
+        \\parse_into = |fallback| {
+        \\    held = { n: 1.U8, parsed: Json.parse("5") }
+        \\    match held.parsed {
+        \\        Ok(value) => value
+        \\        Err(_) => fallback
+        \\    }
+        \\}
+        ,
         // The condition's own type is `Bool` for every caller.
         \\label : a -> Str where [a.Json.Parseable([InvalidJson(Str)])]
         \\label = |_| {
@@ -2820,6 +2838,23 @@ test "issue 15297 - condition with one value for every caller still warns" {
         \\label = |text| {
         \\    read = |t| Json.parse(t)
         \\    if read("5") == Ok(5.U8) { text } else { "other" }
+        \\}
+        ,
+        // `free` converts to the caller's type, and the condition does not
+        // read it.
+        \\pick = |x| {
+        \\    { found, free } = { found: Str.contains("999", "99"), free: 5 }
+        \\    if found { x } else { free }
+        \\}
+        ,
+        \\pick = |x| {
+        \\    pair = (Str.contains("999", "99"), 5)
+        \\    if pair.0 { x } else { pair.1 }
+        \\}
+        ,
+        \\pick = |x| {
+        \\    both = { found: Str.contains("999", "99"), free: 5 }
+        \\    if both.found { x } else { both.free }
         \\}
         ,
         \\label = |text| if 1 == 2 { text } else { "x" }

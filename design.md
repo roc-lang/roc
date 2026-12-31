@@ -10843,7 +10843,10 @@ ending in an uncommitted tail a scheme copies. In
 `parse_into = |fallback| match Json.parse("5") { ... }`, where `fallback` has
 the parsed type, one caller can see `Ok` and another `Err`. A value that merely
 has such a type keeps its warning: the `[]` of a `List(a)` is empty for every
-caller. The question is asked once checking has settled, about only the
+caller. Only what the condition reads counts, followed through local names and
+the parts of tuples and records: after
+`(found, extra) = (contains("99"), "free")`, a condition on `found` does not
+depend on what `"free"` converts to. The question is asked once checking has settled, about only the
 conditions already warned about, so a module with no condition warning does no
 work for it. Pinned by the issue 15297 tests in
 `src/check/test/hoist_roots_test.zig`.
