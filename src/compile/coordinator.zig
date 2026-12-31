@@ -1263,13 +1263,27 @@ const PreparedModuleEntry = struct {
     mod: *ModuleState,
 };
 
-/// The dependency edges between the modules one evaluation finalizes: each
-/// module's direct imports, then the app values its platform requirements
-/// bind, in declaration order. Edges to modules outside the evaluation are
-/// absent.
+/// Each import or platform requirement names an identity, not a particular
+/// artifact's constant store. Point it at the last prepared artifact of that
+/// identity and chain each artifact to its predecessor in package order.
+/// Post-order then completes all their stores before any importer, without
+/// expanding every incoming edge once per copy.
 const PreparedModuleGraph = struct {
     entries: []const PreparedModuleEntry,
     by_key: *const std.AutoHashMap([32]u8, usize),
+    previous: []const ?usize,
+
+    fn orderModules(gpa: Allocator, entries: []const PreparedModuleEntry, order: []usize) Allocator.Error!void {
+        var indices = std.AutoHashMap([32]u8, usize).init(gpa);
+        defer indices.deinit();
+        const previous = try gpa.alloc(?usize, entries.len);
+        defer gpa.free(previous);
+        for (entries, 0..) |entry, index| {
+            const key = entry.mod.checkedArtifact().?.key.bytes;
+            previous[index] = if (try indices.fetchPut(key, index)) |prior| prior.value else null;
+        }
+        try dependencyPostOrder(gpa, PreparedModuleGraph{ .entries = entries, .by_key = &indices, .previous = previous }, order);
+    }
 
     fn nodeCount(self: PreparedModuleGraph) usize {
         return self.entries.len;
@@ -1277,17 +1291,18 @@ const PreparedModuleGraph = struct {
 
     fn edgeCount(self: PreparedModuleGraph, node: usize) usize {
         const artifact = self.entries[node].mod.checkedArtifact().?;
-        return artifact.direct_import_module_keys.items().len + artifact.platform_required_bindings.bindings.items().len;
+        const dependencies = artifact.direct_import_module_keys.items().len + artifact.platform_required_bindings.bindings.items().len;
+        return dependencies + @intFromBool(self.previous[node] != null);
     }
 
     fn edge(self: PreparedModuleGraph, node: usize, edge_index: usize) ?usize {
         const artifact = self.entries[node].mod.checkedArtifact().?;
         const imports = artifact.direct_import_module_keys.items();
-        const key = if (edge_index < imports.len)
-            imports[edge_index].bytes
-        else
-            artifact.platform_required_bindings.bindings.items()[edge_index - imports.len].app_value.artifact.bytes;
-        return self.by_key.get(key);
+        if (edge_index < imports.len) return self.by_key.get(imports[edge_index].bytes);
+        const bindings = artifact.platform_required_bindings.bindings.items();
+        const binding_index = edge_index - imports.len;
+        if (binding_index < bindings.len) return self.by_key.get(bindings[binding_index].app_value.artifact.bytes);
+        return self.previous[node];
     }
 };
 
@@ -1365,6 +1380,38 @@ test "dependency post-order follows edges in order and emits each node after its
     var order: [edges.len]usize = undefined;
     try dependencyPostOrder(gpa, DependencyPostOrderTestGraph{ .edges = &edges }, &order);
     try std.testing.expectEqualSlices(usize, &.{ 2, 3, 1, 0, 4, 5 }, &order);
+}
+
+test "issue 13662: every artifact precedes importers and platform requirements of its identity" {
+    const gpa = std.testing.allocator;
+    // Both packages have Reader and Tables. A imports Reader (and an
+    // already completed module X); B reaches Reader through a binding.
+    const keys = "artbrt";
+    const imports = [_][]const u8{ "xr", "t", "", "", "t", "" };
+    var entries: [keys.len]PreparedModuleEntry = undefined;
+    var modules: [keys.len]ModuleState = undefined;
+    var artifacts: [keys.len]CheckedModuleArtifact = undefined;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for (keys, imports, &entries, &modules, &artifacts) |key, deps, *entry, *mod, *artifact| {
+        artifact.key = .{ .bytes = @splat(key) };
+        artifact.direct_import_module_keys = .{};
+        artifact.platform_required_bindings = .{};
+        for (deps) |dep| _ = try artifact.direct_import_module_keys.append(arena.allocator(), .{ .bytes = @splat(dep) });
+        mod.semantic = .{ .module_env = undefined, .checked_artifact = artifact };
+        entry.* = .{ .pkg = undefined, .mod = mod };
+    }
+    var binding: CheckedArtifact.PlatformRequiredBinding = undefined;
+    binding.app_value.artifact = artifacts[1].key.digest();
+    _ = try artifacts[3].platform_required_bindings.bindings.append(arena.allocator(), binding);
+
+    var order: [keys.len]usize = undefined;
+    try PreparedModuleGraph.orderModules(gpa, &entries, &order);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 1, 4, 0, 3 }, &order);
+    // Visit the platform binding before either reader has been reached.
+    std.mem.swap(PreparedModuleEntry, &entries[0], &entries[3]);
+    try PreparedModuleGraph.orderModules(gpa, &entries, &order);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 1, 4, 0, 3 }, &order);
 }
 
 fn dependencyPostOrderOnSmallStack(edges: []const []const ?usize, order: []usize, result: *Allocator.Error!void) void {
@@ -3681,7 +3728,27 @@ pub const Coordinator = struct {
     }
 
     fn unregisterCheckedArtifact(self: *Coordinator, mod: *ModuleState) void {
-        if (mod.checkedArtifact()) |artifact| {
+        const artifact = mod.checkedArtifact() orelse return;
+        const owner = self.checked_artifact_index.getPtr(artifact.key.bytes) orelse return;
+        if (owner.module() != mod) return;
+
+        // The module name participates in the checked identity and is
+        // unique within each package. Only its namesakes can still own it.
+        var replacement: ?ModuleRef = null;
+        var packages = self.packages.valueIterator();
+        while (packages.next()) |package| {
+            const pkg = package.*;
+            if (pkg == owner.pkg) continue;
+            const id = pkg.getModuleId(mod.name) orelse continue;
+            const candidate = pkg.getModule(id).?.checkedArtifact() orelse continue;
+            if (!candidate.key.eql(artifact.key)) continue;
+            if (replacement == null or std.mem.lessThan(u8, pkg.name, replacement.?.pkg.name)) {
+                replacement = .{ .pkg = pkg, .module_id = id };
+            }
+        }
+        if (replacement) |ref| {
+            owner.* = ref;
+        } else {
             _ = self.checked_artifact_index.remove(artifact.key.bytes);
         }
     }
@@ -3691,31 +3758,23 @@ pub const Coordinator = struct {
         pkg: *PackageState,
         mod: *ModuleState,
     ) Allocator.Error!void {
-        const artifact = mod.checkedArtifact() orelse return;
-        const module_id = moduleIdForPtr(pkg, mod) orelse base.invariant("compile.coordinator could not locate checked artifact module {s} in package {s}", .{ mod.name, pkg.name });
-        try self.checked_artifact_index.put(artifact.key.bytes, .{
-            .pkg = pkg,
-            .module_id = module_id,
-        });
+        if (mod.checkedArtifact() == null) return;
+        try self.checked_artifact_index.ensureUnusedCapacity(1);
+        self.registerReservedCheckedArtifact(pkg, mod);
     }
 
     /// `registerCheckedArtifact` for a module that has an artifact, after the
-    /// index reserved room for it.
+    /// index reserved room for it. The first package in finalization order
+    /// supplies the view, regardless of worker completion or cache hits.
     fn registerReservedCheckedArtifact(self: *Coordinator, pkg: *PackageState, mod: *ModuleState) void {
         const artifact = mod.checkedArtifact().?;
-        const module_id = moduleIdForPtr(pkg, mod) orelse
-            coordinatorInvariant("could not locate checked artifact module {s} in package {s}", .{ mod.name, pkg.name });
-        self.checked_artifact_index.putAssumeCapacity(artifact.key.bytes, .{
-            .pkg = pkg,
-            .module_id = module_id,
-        });
-    }
-
-    fn moduleIdForPtr(pkg: *PackageState, mod: *ModuleState) ?ModuleId {
-        for (pkg.modules.items, 0..) |*candidate, raw| {
-            if (@intFromPtr(candidate) == @intFromPtr(mod)) return @intCast(raw);
+        const entry = self.checked_artifact_index.getOrPutAssumeCapacity(artifact.key.bytes);
+        if (!entry.found_existing or std.mem.lessThan(u8, pkg.name, entry.value_ptr.pkg.name)) {
+            const module_id = pkg.getModuleId(mod.name) orelse
+                coordinatorInvariant("could not locate checked artifact module {s} in package {s}", .{ mod.name, pkg.name });
+            std.debug.assert(pkg.getModule(module_id).? == mod);
+            entry.value_ptr.* = .{ .pkg = pkg, .module_id = module_id };
         }
-        return null;
     }
 
     fn appendImportedArtifactViewIfMissing(
@@ -4077,12 +4136,9 @@ pub const Coordinator = struct {
                 return std.mem.lessThan(u8, a.mod.name, b.mod.name);
             }
         }.lessThan);
-        var indices = std.AutoHashMap([32]u8, usize).init(self.gpa);
-        defer indices.deinit();
-        for (entries.items, 0..) |entry, index| try indices.put(entry.mod.checkedArtifact().?.key.bytes, index);
         const order = try self.gpa.alloc(usize, entries.items.len);
         defer self.gpa.free(order);
-        try dependencyPostOrder(self.gpa, PreparedModuleGraph{ .entries = entries.items, .by_key = &indices }, order);
+        try PreparedModuleGraph.orderModules(self.gpa, entries.items, order);
         var ordered_modules = std.ArrayList(eval.CompileTimeFinalization.ProgramModule).empty;
         defer ordered_modules.deinit(self.gpa);
         try ordered_modules.ensureTotalCapacity(self.gpa, order.len);
@@ -16342,6 +16398,53 @@ test "aborting compile-time preparation joins submitted tasks and drops queued p
     try std.testing.expectEqual(@as(usize, 0), objects.programs.items.len);
     try std.testing.expectEqual(@as(usize, 0), objects.program_ids.count());
     try std.testing.expectEqual(@as(usize, 0), objects.program_completions.items.len);
+}
+
+test "issue 13662: checked artifact registration and replacement preserve the lowest live owner" {
+    const gpa = std.testing.allocator;
+    var coord = try Coordinator.init(
+        gpa,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(gpa, gpa, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+
+    const one = try coord.ensurePackage("one", "/test/one");
+    const two = try coord.ensurePackage("two", "/test/two");
+    const first = one.getModule(try one.ensureModule(gpa, "Tables", "/test/one/Tables.roc")).?;
+    const second = two.getModule(try two.ensureModule(gpa, "Tables", "/test/two/Tables.roc")).?;
+    const key: [32]u8 = @splat(0xab);
+    var a: CheckedModuleArtifact = undefined;
+    var b: CheckedModuleArtifact = undefined;
+    a.key = .{ .bytes = key };
+    b.key = a.key;
+    first.semantic = .{ .module_env = undefined, .checked_artifact = &a };
+    defer first.semantic = null;
+    second.semantic = .{ .module_env = undefined, .checked_artifact = &b };
+    defer second.semantic = null;
+
+    try coord.registerCheckedArtifact(two, second);
+    try coord.registerCheckedArtifact(one, first);
+    try std.testing.expectEqual(first, coord.checked_artifact_index.get(key).?.module());
+    coord.unregisterCheckedArtifact(second);
+    try std.testing.expectEqual(first, coord.checked_artifact_index.get(key).?.module());
+    try coord.checked_artifact_index.ensureUnusedCapacity(1);
+    coord.registerReservedCheckedArtifact(two, second);
+    try std.testing.expectEqual(first, coord.checked_artifact_index.get(key).?.module());
+    try coord.registerCheckedArtifact(two, second);
+    try std.testing.expectEqual(first, coord.checked_artifact_index.get(key).?.module());
+
+    coord.unregisterCheckedArtifact(first);
+    first.semantic = null;
+    try std.testing.expectEqual(second, coord.checked_artifact_index.get(key).?.module());
+    coord.unregisterCheckedArtifact(second);
+    try std.testing.expect(!coord.checked_artifact_index.contains(key));
 }
 
 // repro for https://github.com/roc-lang/roc/issues/13519

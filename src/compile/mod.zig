@@ -470,6 +470,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/cyclic_types_between_uses_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13419_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13429_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13662_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13530_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13316_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13427_test.zig"));

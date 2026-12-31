@@ -2896,8 +2896,15 @@ after the readers it reads (`valueFormReaderOrder`); across modules it
 completes a module after its imports, whose roots finalization completes
 first in either order it runs modules in (a module's evaluation during
 checking starts once its imports are complete, and a program's finalization
-takes its modules in dependency order). Like every evaluation's output, the
-writer's records no root reads ("Every Requested Root Is Evaluated"): the
+takes its modules in dependency order). When several packages hold the same
+checked identity, program finalization orders every prepared artifact of that
+identity before its importers (`PreparedModuleGraph`). The constant is then
+complete in whichever store the schema sees. The coordinator indexes the
+first live artifact in package name order, so worker completion order cannot
+change the chosen view and replacing one artifact cannot hide its siblings.
+
+Like every evaluation’s output, the writer’s output records no root reads
+("Every Requested Root Is Evaluated"): the
 read root is complete whenever the reader is. The checked artifact still carries each such root's
 request, entry wrapper template, and const template: the root graph walks no
 wrapper of a completed root, but a module's object defines the wrapper of a
