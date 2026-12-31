@@ -4914,6 +4914,283 @@ test "spec constr runs the parts of a let's only arm value once, before the rest
     , &.{ "\"part\"", "\"rest\"", "\"part\"", "\"rest\"" });
 }
 
+// Repro for https://github.com/roc-lang/roc/issues/14426
+// Reading one part of a record or tuple evaluates every part, in source order,
+// before the read produces its value.
+
+test "issue 14426: reading a tuple item runs the calls in the unread items" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    n
+        \\}
+        \\
+        \\pick : I64 -> I64
+        \\pick = |n| {
+        \\    first = (n, tap(n)).0
+        \\    dbg "rest"
+        \\    first
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(1)
+    , &.{ "\"part\"", "\"rest\"" });
+}
+
+test "issue 14426: reading a record field runs the calls in the unread fields" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    n
+        \\}
+        \\
+        \\pick : I64 -> I64
+        \\pick = |n| {
+        \\    first = { a: n, b: tap(n) }.a
+        \\    dbg "rest"
+        \\    first
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(1)
+    , &.{ "\"part\"", "\"rest\"" });
+}
+
+test "issue 14426: reading a nominal record field runs the calls in the unread fields" {
+    try expectOptimizedDbgEvents(
+        \\P := { a : I64, b : I64 }
+        \\
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    n
+        \\}
+        \\
+        \\pick : I64 -> I64
+        \\pick = |n| {
+        \\    first = P.{ a: n, b: tap(n) }.a
+        \\    dbg "rest"
+        \\    first
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(1)
+    , &.{ "\"part\"", "\"rest\"" });
+}
+
+test "issue 14426: reading a nested record field runs the calls in the unread fields of both records" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\pick : I64 -> I64
+        \\pick = |n| {
+        \\    first = { x: { a: n, b: tap(n + 1) }, y: tap(n + 2) }.x.a
+        \\    dbg "rest"
+        \\    first
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(1)
+    , &.{ "2", "3", "\"rest\"" });
+}
+
+test "issue 14426: reading a field of a record update runs the calls in the updated fields" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    n
+        \\}
+        \\
+        \\pick : { a : I64, b : I64 } -> I64
+        \\pick = |r| {
+        \\    first = { ..r, b: tap(r.b) }.a
+        \\    dbg "rest"
+        \\    first
+        \\}
+        \\
+        \\main : I64
+        \\main = pick({ a: 1, b: 2 })
+    , &.{ "\"part\"", "\"rest\"" });
+}
+
+test "issue 14426: reading a record field runs a crash in an unread field" {
+    try expectOptimizedHostEvents(
+        \\check : I64 -> I64
+        \\check = |n| if n < 100 { crash "too small" } else { n }
+        \\
+        \\pick : I64 -> I64
+        \\pick = |n| {
+        \\    first = { a: n, b: check(n) }.a
+        \\    dbg "rest"
+        \\    first
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(1)
+    , .crashed, &.{.{ .crashed = "too small" }});
+}
+
+test "issue 14426: reading a tuple item takes the early return in an unread item" {
+    try expectOptimizedDbgEvents(
+        \\bad : I64 -> Try(I64, [Small])
+        \\bad = |n| if n < 100 { Err(Small) } else { Ok(n) }
+        \\
+        \\pick : I64 -> Try(I64, [Small])
+        \\pick = |n| Ok((n, bad(n)?).0)
+        \\
+        \\main : I64
+        \\main = match pick(1) {
+        \\    Ok(n) => {
+        \\        dbg "ok"
+        \\        n
+        \\    }
+        \\    Err(Small) => {
+        \\        dbg "small"
+        \\        0
+        \\    }
+        \\}
+    , &.{"\"small\""});
+}
+
+// A part of a record or tuple that comes after the part being read holds work
+// too, so the read part keeps its place among them.
+test "spec constr runs the unread items on both sides of a read item in order" {
+    try expectOptimizedDbgEvents(
+        \\trace : I64 -> I64
+        \\trace = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\main : I64
+        \\main = {
+        \\    second = (trace(1), trace(2), trace(3)).1
+        \\    dbg "rest"
+        \\    second
+        \\}
+    , &.{ "1", "2", "3", "\"rest\"" });
+}
+
+// Inlining `adder` puts its binding ahead of the expression that uses its
+// result, so an earlier operand's work has to be named ahead of that binding.
+test "spec constr keeps tuple items in order when a later item inlines" {
+    try expectOptimizedDbgEvents(
+        \\trace : I64 -> I64
+        \\trace = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\adder : I64 -> (I64 -> I64)
+        \\adder = |n| {
+        \\    base = trace(n)
+        \\    |extra| base + extra
+        \\}
+        \\
+        \\main : I64
+        \\main = {
+        \\    pair = (trace(1), adder(2))
+        \\    add = pair.1
+        \\    pair.0 + add(3)
+        \\}
+    , &.{ "1", "2" });
+}
+
+test "spec constr keeps record fields in order when a later field inlines" {
+    try expectOptimizedDbgEvents(
+        \\trace : I64 -> I64
+        \\trace = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\adder : I64 -> (I64 -> I64)
+        \\adder = |n| {
+        \\    base = trace(n)
+        \\    |extra| base + extra
+        \\}
+        \\
+        \\main : I64
+        \\main = {
+        \\    pair = { a: trace(1), b: adder(2) }
+        \\    add = pair.b
+        \\    pair.a + add(3)
+        \\}
+    , &.{ "1", "2" });
+}
+
+test "spec constr keeps tag payloads in order when a later payload inlines" {
+    try expectOptimizedDbgEvents(
+        \\trace : I64 -> I64
+        \\trace = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\adder : I64 -> (I64 -> I64)
+        \\adder = |n| {
+        \\    base = trace(n)
+        \\    |extra| base + extra
+        \\}
+        \\
+        \\main : I64
+        \\main = match Two(trace(1), adder(2)) {
+        \\    Two(n, add) => n + add(3)
+        \\}
+    , &.{ "1", "2" });
+}
+
+test "spec constr keeps an inlined call's arguments in order when a later argument inlines" {
+    try expectOptimizedDbgEvents(
+        \\trace : I64 -> I64
+        \\trace = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\adder : I64 -> (I64 -> I64)
+        \\adder = |n| {
+        \\    base = trace(n)
+        \\    |extra| base + extra
+        \\}
+        \\
+        \\use : I64, (I64 -> I64) -> I64
+        \\use = |n, add| n + add(3)
+        \\
+        \\main : I64
+        \\main = use(trace(1), adder(2))
+    , &.{ "1", "2" });
+}
+
+test "spec constr keeps an inlined closure's arguments in order when a later argument inlines" {
+    try expectOptimizedDbgEvents(
+        \\trace : I64 -> I64
+        \\trace = |n| {
+        \\    dbg n
+        \\    n
+        \\}
+        \\
+        \\adder : I64 -> (I64 -> I64)
+        \\adder = |n| {
+        \\    base = trace(n)
+        \\    |extra| base + extra
+        \\}
+        \\
+        \\main : I64
+        \\main = {
+        \\    use = |n, add| n + add(3)
+        \\    use(trace(1), adder(2))
+        \\}
+    , &.{ "1", "2" });
+}
+
 test "spec constr writes dynamically discovered workers once" {
     const allocator = std.testing.allocator;
     const source =

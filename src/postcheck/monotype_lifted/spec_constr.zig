@@ -1092,6 +1092,15 @@ const BindingChain = struct {
         }
     }
 
+    /// Detach and return the bindings after `saved_last`.
+    fn splitAfter(self: *BindingChain, saved_last: ?*BindingNode) BindingChain {
+        const first = if (saved_last) |last| last.next else self.first;
+        const later = BindingChain{ .first = first, .last = if (first != null) self.last else null };
+        if (first) |node| node.previous = null;
+        self.rewind(saved_last);
+        return later;
+    }
+
     fn appendBinding(self: *BindingChain, arena: Allocator, binding: StrictBinding) Allocator.Error!void {
         const node = try arena.create(BindingNode);
         node.* = .{ .binding = .{ .strict = binding }, .previous = self.last };
@@ -5587,7 +5596,7 @@ const Cloner = struct {
                 task.scopes.deinit(allocator);
                 task.scopes = .empty;
             },
-            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
+            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .name_operands, .select_part, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access_value, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
         }
     }
 
@@ -5708,6 +5717,10 @@ const Cloner = struct {
         selected_loop_exit: SelectedLoopExitTask,
         /// `makeReusableForMatch`
         make_reusable: MakeReusableTask,
+        /// Name the work of operands ahead of a later operand's bindings.
+        name_operands: NameOperandsTask,
+        /// One part of a value, with its unread siblings' work named.
+        select_part: SelectPartTask,
         let_of_case: LetOfCaseTask,
         let_of_case_shared: LetOfCaseSharedTask,
         let_case_arm_body: LetCaseArmBodyTask,
@@ -5727,7 +5740,7 @@ const Cloner = struct {
         append_exprs_from_value: AppendExprsTask,
         supply_loop_slot: SupplyLoopSlotTask,
         field_access_value: FieldAccessValueTask,
-        tuple_access: TupleAccessTask,
+        tuple_access_value: TupleAccessValueTask,
         match: MatchTask,
         select_known_match: SelectKnownMatchTask,
         bind_pat_to_match_value: BindPatToMatchValueTask,
@@ -5779,6 +5792,8 @@ const Cloner = struct {
             .loop_body => |*task| self.stepLoopBody(frame, task, input),
             .selected_loop_exit => |*task| self.stepSelectedLoopExit(frame, task, input),
             .make_reusable => |*task| self.stepMakeReusable(frame, task, input),
+            .name_operands => |*task| self.stepNameOperands(frame, task, input),
+            .select_part => |*task| self.stepSelectPart(frame, task, input),
             .let_of_case => |*task| self.stepLetOfCase(frame, task, input),
             .let_of_case_shared => |*task| self.stepLetOfCaseShared(frame, task, input),
             .let_case_arm_body => |*task| self.stepLetCaseArmBody(frame, task, input),
@@ -5796,7 +5811,7 @@ const Cloner = struct {
             .append_exprs_from_value => |*task| self.stepAppendExprs(frame, task, input),
             .supply_loop_slot => |*task| self.stepSupplyLoopSlot(frame, task, input),
             .field_access_value => |*task| self.stepFieldAccessValue(frame, task, input),
-            .tuple_access => |*task| self.stepTupleAccess(frame, task, input),
+            .tuple_access_value => |*task| self.stepTupleAccessValue(frame, task, input),
             .match => |*task| self.stepMatch(frame, task, input),
             .select_known_match => |*task| self.stepSelectKnownMatch(frame, task, input),
             .bind_pat_to_match_value => |*task| self.stepBindPatToMatchValue(frame, task, input),
@@ -5935,7 +5950,7 @@ const Cloner = struct {
         value: Value = undefined,
         other: Value = undefined,
         expr_out: Ast.ExprId = undefined,
-        binding_mark: ?*BindingNode = null,
+        order: OperandOrder = .{},
     };
 
     fn finishExprValue(self: *Cloner, task: *ExprValueTask, value: Value) CloneStep {
@@ -5957,7 +5972,7 @@ const Cloner = struct {
                 if (self.subst.getForClone(self.pass.program, local)) |value| {
                     if (!sameType(self.pass.program, expr.ty, valueType(self.pass.program, value))) {
                         frame.cursor = 1;
-                        return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = expr.ty, .structure = value } } };
+                        return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = expr.ty, .structure = value, .bindings = bindings } } };
                     }
                     const resolved_local = switch (value) {
                         .expr => |resolved| localExpr(self.pass.program, resolved),
@@ -5988,15 +6003,10 @@ const Cloner = struct {
                     return .{ .call = .{ .demanding = .{ .expr = boundary.value, .bindings = bindings } } };
                 },
                 1 => {
-                    task.value = input.?.get(.value);
                     frame.cursor = 2;
-                    return .{ .call = .{ .materialize = .{ .value = task.value } } };
+                    return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = expr.ty, .structure = input.?.get(.value), .bindings = bindings } } };
                 },
-                else => {
-                    const source = input.?.get(.expr);
-                    const runtime = try self.addExpr(.{ .ty = expr.ty, .data = .{ .typed_boundary = .{ .value = source } } });
-                    return self.finishExprValue(task, try self.typedBoundaryValue(task.value, runtime));
-                },
+                else => return self.finishExprValue(task, input.?.get(.value)),
             },
             // A row coercion changes no value, so the child's known structure
             // carries across it at the coercion's type (`widenedValue`).
@@ -6014,10 +6024,18 @@ const Cloner = struct {
                     task.values = try self.arena.allocator().alloc(Value, task.sources.len);
                     frame.cursor = 1;
                 } else {
-                    task.values[frame.index] = input.?.get(.value);
+                    if (frame.cursor == 1) {
+                        task.values[frame.index] = input.?.get(.value);
+                        if (try self.nameEarlierOperands(&task.order, .{ .values = task.values }, frame.index, bindings)) |naming| {
+                            frame.cursor = 2;
+                            return .{ .call = naming };
+                        }
+                    }
+                    frame.cursor = 1;
                     frame.index += 1;
                 }
                 if (frame.index < task.sources.len) {
+                    task.order.start(bindings);
                     return .{ .call = .{ .demanding = .{ .expr = task.sources[frame.index], .bindings = bindings } } };
                 }
                 return self.finishExprValue(task, try tagValue(self.pass.program, self.pass.allocator, expr.ty, tag.name, task.values));
@@ -6029,13 +6047,21 @@ const Cloner = struct {
                     task.fields = try self.arena.allocator().alloc(FieldValue, task.source_fields.len);
                     frame.cursor = 1;
                 } else {
-                    task.fields[frame.index] = .{
-                        .name = task.source_fields[frame.index].name,
-                        .value = input.?.get(.value),
-                    };
+                    if (frame.cursor == 1) {
+                        task.fields[frame.index] = .{
+                            .name = task.source_fields[frame.index].name,
+                            .value = input.?.get(.value),
+                        };
+                        if (try self.nameEarlierOperands(&task.order, .{ .fields = task.fields }, frame.index, bindings)) |naming| {
+                            frame.cursor = 2;
+                            return .{ .call = naming };
+                        }
+                    }
+                    frame.cursor = 1;
                     frame.index += 1;
                 }
                 if (frame.index < task.source_fields.len) {
+                    task.order.start(bindings);
                     return .{ .call = .{ .demanding = .{ .expr = task.source_fields[frame.index].value, .bindings = bindings } } };
                 }
                 return self.finishExprValue(task, try recordValue(self.pass.program, self.pass.allocator, expr.ty, task.fields));
@@ -6048,10 +6074,18 @@ const Cloner = struct {
                     task.values = try self.arena.allocator().alloc(Value, task.sources.len);
                     frame.cursor = 1;
                 } else {
-                    task.values[frame.index] = input.?.get(.value);
+                    if (frame.cursor == 1) {
+                        task.values[frame.index] = input.?.get(.value);
+                        if (try self.nameEarlierOperands(&task.order, .{ .values = task.values }, frame.index, bindings)) |naming| {
+                            frame.cursor = 2;
+                            return .{ .call = naming };
+                        }
+                    }
+                    frame.cursor = 1;
                     frame.index += 1;
                 }
                 if (frame.index < task.sources.len) {
+                    task.order.start(bindings);
                     return .{ .call = .{ .demanding = .{ .expr = task.sources[frame.index], .bindings = bindings } } };
                 }
                 return self.finishExprValue(task, try tupleValue(self.pass.program, self.pass.allocator, expr.ty, task.values));
@@ -6084,30 +6118,11 @@ const Cloner = struct {
                 frame.cursor = 1;
                 return .{ .call = .{ .field_access_value = .{ .original_expr = expr_id, .ty = expr.ty, .field = field, .bindings = bindings } } };
             },
-            .tuple_access => |access| switch (frame.cursor) {
-                0 => {
-                    if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
-                    if (self.selectedTupleItem(access)) |item| return self.finishExprValue(task, .{ .expr = item });
-                    task.binding_mark = bindings.mark();
-                    frame.cursor = 1;
-                    return .{ .call = .{ .demanding = .{ .expr = access.tuple, .bindings = bindings } } };
-                },
-                1 => {
-                    const receiver = input.?.get(.value);
-                    if (itemFromValue(receiver, access.elem_index)) |value| return self.finishExprValue(task, value);
-                    if (bindings.mark() == task.binding_mark and
-                        valueRetainsExpr(receiver, access.tuple) and
-                        self.canReuseOriginalExpr(expr_id))
-                    {
-                        return self.finishExprValue(task, .{ .expr = expr_id });
-                    }
-                    frame.cursor = 2;
-                    return .{ .call = .{ .materialize = .{ .value = receiver } } };
-                },
-                else => return self.finishExprValue(task, .{ .expr = try self.addExpr(.{ .ty = expr.ty, .data = .{ .tuple_access = .{
-                    .tuple = input.?.get(.expr),
-                    .elem_index = access.elem_index,
-                } } }) }),
+            .tuple_access => |access| {
+                if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
+                if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
+                frame.cursor = 1;
+                return .{ .call = .{ .tuple_access_value = .{ .original_expr = expr_id, .ty = expr.ty, .access = access, .bindings = bindings } } };
             },
             .match_ => |match| switch (frame.cursor) {
                 0 => {
@@ -6330,11 +6345,19 @@ const Cloner = struct {
                 }
                 frame.cursor = 2;
             },
-            else => {
+            2 => {
                 task.fields[frame.index] = .{
                     .name = GuardedList.at(self.pass.program.types.fieldSpan(task.result_type_fields), frame.index).name,
                     .value = input.?.get(.value),
                 };
+                if (try self.nameEarlierOperands(&task.order, .{ .fields = task.fields }, frame.index, bindings)) |naming| {
+                    frame.cursor = 3;
+                    return .{ .call = naming };
+                }
+                frame.index += 1;
+            },
+            else => {
+                frame.cursor = 2;
                 frame.index += 1;
             },
         }
@@ -6346,6 +6369,7 @@ const Cloner = struct {
                 frame.index += 1;
                 continue;
             };
+            task.order.start(bindings);
             return .{ .call = .{ .demanding = .{ .expr = updated, .bindings = bindings } } };
         }
         const record_value = try recordValue(self.pass.program, self.pass.allocator, recordUpdateBackingType(self.pass.program, expr.ty), task.fields);
@@ -6499,6 +6523,7 @@ const Cloner = struct {
         fn_ref: @import("../monotype/ast.zig").LiftedFunctionValue,
         bindings: *BindingChain,
         captures: []CaptureValue = &.{},
+        order: OperandOrder = .{},
     };
 
     fn stepCallableFromFunctionValue(self: *Cloner, frame: *CloneFrame, task: *CallableFromFunctionValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -6519,15 +6544,24 @@ const Cloner = struct {
                 .fn_id = fn_ref.fn_id,
                 .captures = input.?.get(.capture_span),
             } } }) }),
-            else => {
+            2 => {
                 task.captures[frame.index] = .{
                     .id = self.pass.program.captureOperandAt(fn_ref.captures, frame.index).id,
                     .value = input.?.get(.value),
                 };
+                if (try self.nameEarlierOperands(&task.order, .{ .captures = task.captures }, frame.index, task.bindings)) |naming| {
+                    frame.cursor = 3;
+                    return .{ .call = naming };
+                }
+                frame.index += 1;
+            },
+            else => {
+                frame.cursor = 2;
                 frame.index += 1;
             },
         }
         if (frame.index < task.captures.len) {
+            task.order.start(task.bindings);
             const operand = self.pass.program.captureOperandAt(fn_ref.captures, frame.index);
             return .{ .call = .{ .expr_value = .{ .expr = operand.value, .bindings = task.bindings } } };
         }
@@ -6788,7 +6822,13 @@ const Cloner = struct {
             .tuple_access => |access| {
                 if (cursor == 0) {
                     if (try self.partRead(expr_id)) |read| return self.finishPlainExpr(task, read);
-                    return .{ .call = .{ .tuple_access = .{ .original_expr = expr_id, .ty = expr.ty, .access = access } } };
+                    const chain = try self.newChain();
+                    return .{ .call = try self.wrappedValueTask(.{ .tuple_access_value = .{
+                        .original_expr = expr_id,
+                        .ty = expr.ty,
+                        .access = access,
+                        .bindings = chain,
+                    } }, chain) };
                 }
                 return self.finishPlainExpr(task, input.?.get(.expr));
             },
@@ -7442,6 +7482,170 @@ const Cloner = struct {
         return try self.wrapBindings(task.chain.*, projected);
     }
 
+    /// The cloned operands of one expression, in evaluation order.
+    const OperandValues = union(enum) {
+        values: []Value,
+        fields: []FieldValue,
+        captures: []CaptureValue,
+
+        fn at(self: OperandValues, index: usize) *Value {
+            return switch (self) {
+                .values => |values| &values[index],
+                .fields => |fields| &fields[index].value,
+                .captures => |captures| &captures[index].value,
+            };
+        }
+    };
+
+    /// Keeps the operands of one expression in evaluation order while they
+    /// clone into one chain. An operand's value can hold work that nothing
+    /// names yet; that work runs where the value is placed, after the whole
+    /// chain. When a later operand adds bindings to the chain, the earlier
+    /// operands' work is named ahead of those bindings (design.md "SpecConstr
+    /// And Loop Scalarization").
+    const OperandOrder = struct {
+        /// The end of the chain before the operand being cloned.
+        before: ?*BindingNode = null,
+        /// The operands before this index hold no work that nothing names.
+        named: usize = 0,
+
+        /// Note that the next operand is about to clone into `bindings`.
+        fn start(self: *OperandOrder, bindings: *const BindingChain) void {
+            self.before = bindings.mark();
+        }
+    };
+
+    /// The task that names the operands before `index` ahead of the bindings
+    /// operand `index` just added, or null when their order already holds.
+    fn nameEarlierOperands(
+        self: *Cloner,
+        order: *OperandOrder,
+        operands: OperandValues,
+        index: usize,
+        bindings: *BindingChain,
+    ) Allocator.Error!?CloneTask {
+        if (bindings.mark() == order.before) return null;
+        const start = order.named;
+        order.named = index;
+        for (start..index) |earlier| {
+            if (!try self.valueHoldsWork(operands.at(earlier).*)) continue;
+            return .{ .name_operands = .{
+                .operands = operands,
+                .next = earlier,
+                .end = index,
+                .bindings = bindings,
+                .later = bindings.splitAfter(order.before),
+            } };
+        }
+        return null;
+    }
+
+    /// Whether placing `value` evaluates something: it is neither a
+    /// substitutable read nor a marker, which is meaningful only where it
+    /// stands and evaluates nothing.
+    fn valueHoldsWork(self: *Cloner, value: Value) Allocator.Error!bool {
+        if (value == .expr and readDependency(self.pass.program, value.expr) == .marker) return false;
+        return !try valueIsSubstitutable(self.pass.program, self.pass.allocator, value);
+    }
+
+    const NameOperandsTask = struct {
+        operands: OperandValues,
+        next: usize,
+        end: usize,
+        bindings: *BindingChain,
+        /// The bindings that follow the named operands.
+        later: BindingChain,
+    };
+
+    fn stepNameOperands(self: *Cloner, frame: *CloneFrame, task: *NameOperandsTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        if (frame.cursor == 1) {
+            task.operands.at(task.next).* = input.?.get(.value);
+            task.next += 1;
+        }
+        frame.cursor = 1;
+        while (task.next < task.end) : (task.next += 1) {
+            const value = task.operands.at(task.next).*;
+            if (try self.valueHoldsWork(value)) return .{ .call = try self.makeReusableTask(value, task.bindings) };
+        }
+        task.bindings.appendChain(task.later);
+        return .{ .ret = .none };
+    }
+
+    /// The part of a record or tuple an access reads.
+    const PartSelector = union(enum) {
+        field: names.RecordFieldNameId,
+        item: u32,
+    };
+
+    /// Read one part of a known value, or answer null when the value has no
+    /// known part there. The access evaluates every part of its receiver, so
+    /// the work of each unread part is named in the chain. When an unread part
+    /// after the read part holds work, the read part is named too, at its own
+    /// position; otherwise it keeps its value unchanged.
+    const SelectPartTask = struct {
+        value: Value,
+        selector: PartSelector,
+        bindings: *BindingChain,
+        /// The record or tuple the part is read from.
+        composite: Value = undefined,
+        part: Value = undefined,
+        selected: usize = undefined,
+        /// One past the last unread part that holds work.
+        end: usize = 0,
+    };
+
+    /// The value of the record field or tuple item at `index`.
+    fn partAt(composite: Value, index: usize) Value {
+        return switch (composite) {
+            .record => |record| record.fields[index].value,
+            .tuple => |tuple| tuple.items[index],
+            .expr, .runtime_anchor, .static_data_candidate, .tag, .nominal, .callable => unreachable, // a part is read only from a record or tuple
+        };
+    }
+
+    fn stepSelectPart(self: *Cloner, frame: *CloneFrame, task: *SelectPartTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        if (frame.cursor == 0) {
+            const program = self.pass.program;
+            task.part = switch (task.selector) {
+                .field => |name| fieldFromValue(program, task.value, name),
+                .item => |index| itemFromValue(task.value, index),
+            } orelse return .{ .ret = .{ .maybe_value = null } };
+            // Reading the part above bounded this chain of nominal backings.
+            task.composite = task.value;
+            while (task.composite == .nominal) task.composite = task.composite.nominal.backing.*;
+            const count: usize = switch (task.composite) {
+                // An anchor's structure holds no work (`typedBoundaryValue`),
+                // and a static data candidate is closed.
+                .runtime_anchor, .static_data_candidate => return .{ .ret = .{ .maybe_value = task.part } },
+                .record => |record| count: {
+                    if (record.substitutable) return .{ .ret = .{ .maybe_value = task.part } };
+                    task.selected = for (record.fields, 0..) |field, index| {
+                        if (program.names.recordFieldLabelTextEql(field.name, task.selector.field)) break index;
+                    } else unreachable; // `fieldFromValue` found this field
+                    break :count record.fields.len;
+                },
+                .tuple => |tuple| count: {
+                    if (tuple.substitutable) return .{ .ret = .{ .maybe_value = task.part } };
+                    task.selected = task.selector.item;
+                    break :count tuple.items.len;
+                },
+                .expr, .tag, .nominal, .callable => unreachable, // the part was read from a record or tuple
+            };
+            for (0..count) |index| {
+                if (index != task.selected and try self.valueHoldsWork(partAt(task.composite, index))) task.end = index + 1;
+            }
+            frame.cursor = 1;
+        } else {
+            if (frame.index == task.selected) task.part = input.?.get(.value);
+            frame.index += 1;
+        }
+        while (frame.index < task.end) : (frame.index += 1) {
+            const part = partAt(task.composite, frame.index);
+            if (try self.valueHoldsWork(part)) return .{ .call = try self.makeReusableTask(part, task.bindings) };
+        }
+        return .{ .ret = .{ .maybe_value = task.part } };
+    }
+
     fn makeReusableTask(self: *Cloner, value: Value, bindings: *BindingChain) Allocator.Error!CloneTask {
         const budget = try self.arena.allocator().create(u32);
         budget.* = make_reusable_work_budget;
@@ -7484,7 +7688,7 @@ const Cloner = struct {
                         try bindings.appendBinding(self.arena.allocator(), .{
                             .local = local,
                             .ty = ty,
-                            .value = expr,
+                            .value = try self.placeSourceExpr(expr),
                         });
                         return retValue(.{ .expr = try self.addExpr(.{
                             .ty = ty,
@@ -8063,6 +8267,7 @@ const Cloner = struct {
         args: []const Ast.ExprId = &.{},
         values: []Value = &.{},
         chain: *BindingChain = undefined,
+        order: OperandOrder = .{},
     };
 
     fn stepCaptureLetCaseJump(self: *Cloner, frame: *CloneFrame, task: *CaptureLetCaseJumpTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -8073,10 +8278,18 @@ const Cloner = struct {
             task.chain = try self.newChain();
             frame.cursor = 1;
         } else {
-            task.values[frame.index] = input.?.get(.value);
+            if (frame.cursor == 1) {
+                task.values[frame.index] = input.?.get(.value);
+                if (try self.nameEarlierOperands(&task.order, .{ .values = task.values }, frame.index, task.chain)) |naming| {
+                    frame.cursor = 2;
+                    return .{ .call = naming };
+                }
+            }
+            frame.cursor = 1;
             frame.index += 1;
         }
         if (frame.index < task.args.len) {
+            task.order.start(task.chain);
             return .{ .call = .{ .demanding = .{ .expr = task.args[frame.index], .bindings = task.chain } } };
         }
         const placeholder = try self.addExpr(.{ .ty = task.ty, .data = .{ .jump = .{
@@ -8516,12 +8729,14 @@ const Cloner = struct {
         forward_finals: std.ArrayList(Ast.LocalId) = .empty,
         initial_exprs: []Ast.ExprId = &.{},
         whole_params: []Ast.TypedLocal = &.{},
+        order: OperandOrder = .{},
     };
 
     /// Cursor states of a loop-value clone.
     const LoopValueCursor = enum(u8) {
         start,
         initial_value,
+        initial_named,
         split_initials,
         split_body,
         whole_initial,
@@ -8564,19 +8779,15 @@ const Cloner = struct {
                 frame.cursor = @backingInt(LoopValueCursor.initial_value);
             },
             LoopValueCursor.initial_value => {
-                const index = frame.index;
-                task.values[index] = input.?.get(.value);
-                if (self.purpose == .loop_exit_selection) {
-                    task.shapes[index] = .{ .any = task.params[index].ty };
-                } else switch (try self.pass.shapeFromValue(task.values[index])) {
-                    .proven => |shape| {
-                        task.shapes[index] = shape;
-                        task.has_constructor = true;
-                    },
-                    .disproven, .unknown_budget_exhausted => {
-                        task.shapes[index] = .{ .any = valueType(self.pass.program, task.values[index]) };
-                    },
+                task.values[frame.index] = input.?.get(.value);
+                if (try self.nameEarlierOperands(&task.order, .{ .values = task.values }, frame.index, task.bindings)) |naming| {
+                    frame.cursor = @backingInt(LoopValueCursor.initial_named);
+                    return .{ .call = naming };
                 }
+                frame.index += 1;
+            },
+            LoopValueCursor.initial_named => {
+                frame.cursor = @backingInt(LoopValueCursor.initial_value);
                 frame.index += 1;
             },
             LoopValueCursor.split_initials => {
@@ -8628,6 +8839,7 @@ const Cloner = struct {
             },
         }
         if (frame.index < task.initial_values.len) {
+            task.order.start(task.bindings);
             const initial = task.initial_values[frame.index];
             // An `uninitialized_payload` initializer is not a value: it marks
             // this slot empty under a sibling param's flag, and lowering reads
@@ -8639,6 +8851,17 @@ const Cloner = struct {
                 return .{ .call = .{ .expr_value = .{ .expr = initial, .bindings = task.bindings } } };
             }
             return .{ .call = .{ .demanding = .{ .expr = initial, .bindings = task.bindings } } };
+        }
+        for (task.values, task.shapes, task.params) |value, *shape, param| {
+            if (self.purpose == .loop_exit_selection) {
+                shape.* = .{ .any = param.ty };
+            } else switch (try self.pass.shapeFromValue(value)) {
+                .proven => |proven| {
+                    shape.* = proven;
+                    task.has_constructor = true;
+                },
+                .disproven, .unknown_budget_exhausted => shape.* = .{ .any = valueType(self.pass.program, value) },
+            }
         }
         self.subst.restore(task.forward_start);
 
@@ -9189,9 +9412,11 @@ const Cloner = struct {
         values: Ast.Span(Ast.ExprId),
         frame_count: usize = 0,
         source_values: []const Ast.ExprId = &.{},
+        cloned_values: []Value = &.{},
         new_values: *std.ArrayList(Ast.ExprId) = undefined,
         new_values_owned: bool = false,
         chain: *BindingChain = undefined,
+        order: OperandOrder = .{},
     };
 
     fn stepContinue(self: *Cloner, frame: *CloneFrame, task: *ContinueTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -9208,6 +9433,7 @@ const Cloner = struct {
                 if (task.source_values.len != loop.values.len) {
                     Common.invariantFmt("continue value count differed from specialized loop pattern: continue has {d} values, {d} frames with innermost expecting {d}", .{ task.source_values.len, task.frame_count, loop.values.len });
                 }
+                task.cloned_values = try arena.alloc(Value, task.source_values.len);
                 task.new_values = try arena.create(std.ArrayList(Ast.ExprId));
                 task.new_values.* = self.spare_lists.exprs.take();
                 task.new_values_owned = true;
@@ -9216,12 +9442,20 @@ const Cloner = struct {
             },
             // A slot's back-edge value.
             1 => {
-                const shape = self.loop_stack.items[task.frame_count - 1].values[frame.index];
-                frame.cursor = 2;
-                return .{ .call = .{ .supply_loop_slot = .{ .shape = shape, .value = input.?.get(.value), .out = task.new_values } } };
+                task.cloned_values[frame.index] = input.?.get(.value);
+                if (try self.nameEarlierOperands(&task.order, .{ .values = task.cloned_values }, frame.index, task.chain)) |naming| {
+                    frame.cursor = 2;
+                    return .{ .call = naming };
+                }
+                frame.index += 1;
+            },
+            // The earlier back-edge values, with their work named.
+            2 => {
+                frame.cursor = 1;
+                frame.index += 1;
             },
             // A slot's supplied leaves.
-            2 => {
+            3 => {
                 const supplied = input.?.get(.supplied);
                 if (supplied.demoted) {
                     // This back edge could not supply some of the slot's entry-shape
@@ -9233,14 +9467,22 @@ const Cloner = struct {
                     self.loop_stack.items[task.frame_count - 1].any_demoted = true;
                 }
                 frame.index += 1;
-                frame.cursor = 1;
             },
             else => return retExpr(try self.addExpr(.{ .ty = task.ty, .data = .{ .continue_ = .{
                 .values = input.?.get(.expr_span),
             } } })),
         }
-        if (frame.index < task.source_values.len) {
-            return .{ .call = .{ .expr_value = .{ .expr = task.source_values[frame.index], .bindings = task.chain } } };
+        if (frame.cursor == 1) {
+            if (frame.index < task.source_values.len) {
+                task.order.start(task.chain);
+                return .{ .call = .{ .expr_value = .{ .expr = task.source_values[frame.index], .bindings = task.chain } } };
+            }
+            frame.index = 0;
+            frame.cursor = 3;
+        }
+        if (frame.index < task.cloned_values.len) {
+            const shape = self.loop_stack.items[task.frame_count - 1].values[frame.index];
+            return .{ .call = .{ .supply_loop_slot = .{ .shape = shape, .value = task.cloned_values[frame.index], .out = task.new_values } } };
         }
         const continued = try self.addExpr(.{ .ty = task.ty, .data = .{ .continue_ = .{
             .values = try self.pass.program.addExprSpan(task.new_values.items),
@@ -9678,6 +9920,8 @@ const Cloner = struct {
         field: @FieldType(Ast.ExprData, "field_access"),
         bindings: *BindingChain,
         binding_mark: ?*BindingNode = null,
+        /// The receiver read through the segments consumed so far.
+        prefix: Value = undefined,
         consumed: u32 = 0,
     };
 
@@ -9685,32 +9929,29 @@ const Cloner = struct {
         const field = task.field;
         switch (frame.cursor) {
             0 => {
+                if (field.segments.len == 0) Common.invariant("field access path had no segments");
                 task.binding_mark = task.bindings.mark();
                 frame.cursor = 1;
                 return .{ .call = .{ .demanding = .{ .expr = field.receiver, .bindings = task.bindings } } };
             },
             1 => {
-                const receiver = input.?.get(.value);
-                if (field.segments.len == 0) Common.invariant("field access path had no segments");
-
-                var prefix = receiver;
-                var consumed: u32 = 0;
-                while (consumed < field.segments.len) : (consumed += 1) {
-                    const segment = self.pass.program.fieldAccessSegmentAt(field.segments, consumed);
-                    prefix = fieldFromValue(self.pass.program, prefix, segment.field) orelse break;
-                }
-                if (consumed == field.segments.len) return retValue(prefix);
-
-                if (consumed == 0 and
+                task.prefix = input.?.get(.value);
+                frame.cursor = 2;
+            },
+            2 => if (input.?.get(.maybe_value)) |part| {
+                task.prefix = part;
+                task.consumed += 1;
+                if (task.consumed == field.segments.len) return retValue(part);
+            } else {
+                if (task.consumed == 0 and
                     task.bindings.mark() == task.binding_mark and
-                    valueRetainsExpr(prefix, field.receiver) and
+                    valueRetainsExpr(task.prefix, field.receiver) and
                     self.canReuseOriginalExpr(task.original_expr))
                 {
                     return retValue(.{ .expr = task.original_expr });
                 }
-                task.consumed = consumed;
-                frame.cursor = 2;
-                return .{ .call = .{ .materialize = .{ .value = prefix } } };
+                frame.cursor = 3;
+                return .{ .call = .{ .materialize = .{ .value = task.prefix } } };
             },
             else => {
                 const residual_segments: Ast.Span(Ast.FieldAccessSegment) = .{
@@ -9723,49 +9964,48 @@ const Cloner = struct {
                 } } }) });
             },
         }
+        const segment = self.pass.program.fieldAccessSegmentAt(field.segments, task.consumed);
+        return .{ .call = .{ .select_part = .{ .value = task.prefix, .selector = .{ .field = segment.field }, .bindings = task.bindings } } };
     }
 
-    const TupleAccessTask = struct {
+    const TupleAccessValueTask = struct {
         original_expr: Ast.ExprId,
         ty: Type.TypeId,
         access: @FieldType(Ast.ExprData, "tuple_access"),
-        receiver: ClonedValue = undefined,
-        reuses_item: bool = false,
+        bindings: *BindingChain,
+        binding_mark: ?*BindingNode = null,
+        receiver: Value = undefined,
     };
 
-    fn stepTupleAccess(self: *Cloner, frame: *CloneFrame, task: *TupleAccessTask, input: ?CloneResult) Common.LowerError!CloneStep {
+    fn stepTupleAccessValue(self: *Cloner, frame: *CloneFrame, task: *TupleAccessValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const access = task.access;
         switch (frame.cursor) {
             0 => {
-                if (self.selectedTupleItem(access)) |item| return retExpr(item);
+                if (self.selectedTupleItem(access)) |item| return retValue(.{ .expr = item });
+                task.binding_mark = task.bindings.mark();
                 frame.cursor = 1;
-                return .{ .call = .{ .expr_value_owned = .{ .expr = access.tuple, .demand_shape = true } } };
+                return .{ .call = .{ .demanding = .{ .expr = access.tuple, .bindings = task.bindings } } };
             },
             1 => {
-                task.receiver = input.?.get(.cloned);
-                if (itemFromValue(task.receiver.value, access.elem_index)) |value| {
-                    task.reuses_item = true;
-                    frame.cursor = 2;
-                    return .{ .call = .{ .materialize = .{ .value = value } } };
-                }
-                if (task.receiver.bindings.isEmpty() and
-                    valueRetainsExpr(task.receiver.value, access.tuple) and
+                task.receiver = input.?.get(.value);
+                frame.cursor = 2;
+                return .{ .call = .{ .select_part = .{ .value = task.receiver, .selector = .{ .item = access.elem_index }, .bindings = task.bindings } } };
+            },
+            2 => {
+                if (input.?.get(.maybe_value)) |item| return retValue(item);
+                if (task.bindings.mark() == task.binding_mark and
+                    valueRetainsExpr(task.receiver, access.tuple) and
                     self.canReuseOriginalExpr(task.original_expr))
                 {
-                    return retExpr(task.original_expr);
+                    return retValue(.{ .expr = task.original_expr });
                 }
-                frame.cursor = 2;
-                return .{ .call = .{ .materialize = .{ .value = task.receiver.value } } };
+                frame.cursor = 3;
+                return .{ .call = .{ .materialize = .{ .value = task.receiver } } };
             },
-            else => {
-                const materialized = input.?.get(.expr);
-                if (task.reuses_item) return retExpr(try self.wrapBindings(task.receiver.bindings, materialized));
-                const item = try self.addExpr(.{ .ty = task.ty, .data = .{ .tuple_access = .{
-                    .tuple = materialized,
-                    .elem_index = access.elem_index,
-                } } });
-                return retExpr(try self.wrapBindings(task.receiver.bindings, item));
-            },
+            else => return retValue(.{ .expr = try self.addExpr(.{ .ty = task.ty, .data = .{ .tuple_access = .{
+                .tuple = input.?.get(.expr),
+                .elem_index = access.elem_index,
+            } } }) }),
         }
     }
 
@@ -10719,7 +10959,6 @@ const Cloner = struct {
         source_captures: []const Ast.TypedLocal = &.{},
         change_start: usize = 0,
         prepared_captures: []Value = &.{},
-        arg_values: []Value = &.{},
         prepared_args: []Value = &.{},
         saved_inline_scope: Ast.InlineScopeId = undefined,
         callee_expr: Ast.ExprId = undefined,
@@ -10792,7 +11031,6 @@ const Cloner = struct {
 
                 task.change_start = self.subst.watermark();
                 task.prepared_captures = try arena.alloc(Value, task.source_captures.len);
-                task.arg_values = try arena.alloc(Value, task.args.len);
                 task.prepared_args = try arena.alloc(Value, task.args.len);
                 frame.cursor = @backingInt(InlineCallableCursor.capture);
             },
@@ -10809,19 +11047,22 @@ const Cloner = struct {
                 task.prepared_captures[frame.index] = input.?.get(.value);
                 frame.index += 1;
             },
+            // Each argument's work is named before the next argument clones
+            // into the same chain, which keeps the arguments in order.
             InlineCallableCursor.arg => {
-                task.arg_values[frame.index] = input.?.get(.value);
-                frame.index += 1;
+                frame.cursor = @backingInt(InlineCallableCursor.prepared_arg);
+                return .{ .call = .{ .local_value = .{ .value = input.?.get(.value), .bindings = task.bindings } } };
             },
             InlineCallableCursor.prepared_arg => {
                 task.prepared_args[frame.index] = input.?.get(.value);
                 frame.index += 1;
+                frame.cursor = @backingInt(InlineCallableCursor.arg);
             },
             InlineCallableCursor.body => {
                 const inlined = input.?.get(.value);
                 if (task.needs_typed_boundary) {
                     frame.cursor = @backingInt(InlineCallableCursor.boundary);
-                    return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = task.ty, .structure = inlined } } };
+                    return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = task.ty, .structure = inlined, .bindings = task.bindings } } };
                 }
                 return self.finishInlinedCall(task, inlined, callable.fn_id);
             },
@@ -10837,19 +11078,12 @@ const Cloner = struct {
             frame.index = 0;
             frame.cursor = @backingInt(InlineCallableCursor.arg);
         }
-        if (frame.cursor == @backingInt(InlineCallableCursor.arg)) {
-            if (frame.index < task.args.len) {
-                const callee_raw = @backingInt(callable.fn_id);
-                const demand_arg_shape = task.result_shape_demanded and
-                    callee_raw < self.pass.plans.len and
-                    self.pass.plans[callee_raw].used_args[frame.index];
-                return .{ .call = .{ .inline_value = .{ .expr = task.args[frame.index], .demand_shape = demand_arg_shape, .bindings = task.bindings } } };
-            }
-            frame.index = 0;
-            frame.cursor = @backingInt(InlineCallableCursor.prepared_arg);
-        }
-        if (frame.index < task.arg_values.len) {
-            return .{ .call = .{ .local_value = .{ .value = task.arg_values[frame.index], .bindings = task.bindings } } };
+        if (frame.index < task.args.len) {
+            const callee_raw = @backingInt(callable.fn_id);
+            const demand_arg_shape = task.result_shape_demanded and
+                callee_raw < self.pass.plans.len and
+                self.pass.plans[callee_raw].used_args[frame.index];
+            return .{ .call = .{ .inline_value = .{ .expr = task.args[frame.index], .demand_shape = demand_arg_shape, .bindings = task.bindings } } };
         }
 
         try self.inline_stack.append(self.pass.allocator, .{
@@ -10896,9 +11130,7 @@ const Cloner = struct {
         captures: []const Ast.TypedLocal = &.{},
         operands: []const Ast.CaptureOperand = &.{},
         change_start: usize = 0,
-        capture_values: []CaptureValue = &.{},
-        arg_values: []Value = &.{},
-        prepared_captures: []Value = &.{},
+        prepared_captures: []CaptureValue = &.{},
         prepared_args: []Value = &.{},
         saved_inline_scope: Ast.InlineScopeId = undefined,
     };
@@ -10908,8 +11140,8 @@ const Cloner = struct {
         start,
         plain,
         capture_value,
-        arg_value,
         prepared_capture,
+        arg_value,
         prepared_arg,
         body,
         boundary,
@@ -10969,34 +11201,36 @@ const Cloner = struct {
                 if (task.captures.len != task.operands.len) {
                     Common.invariant("direct call capture count differed from lifted function capture count");
                 }
-                task.capture_values = try arena.alloc(CaptureValue, task.operands.len);
-                task.arg_values = try arena.alloc(Value, task.args.len);
-                task.prepared_captures = try arena.alloc(Value, task.captures.len);
+                task.prepared_captures = try arena.alloc(CaptureValue, task.operands.len);
                 task.prepared_args = try arena.alloc(Value, task.args.len);
                 frame.cursor = @backingInt(InlineDirectCursor.capture_value);
             },
             InlineDirectCursor.plain => return retValue(.{ .expr = input.?.get(.expr) }),
+            // Each operand's work is named before the next operand clones into
+            // the same chain, which keeps the operands in order.
             InlineDirectCursor.capture_value => {
-                task.capture_values[frame.index] = .{ .id = task.operands[frame.index].id, .value = input.?.get(.value) };
-                frame.index += 1;
-            },
-            InlineDirectCursor.arg_value => {
-                task.arg_values[frame.index] = input.?.get(.value);
-                frame.index += 1;
+                frame.cursor = @backingInt(InlineDirectCursor.prepared_capture);
+                return .{ .call = .{ .local_value = .{ .value = input.?.get(.value), .bindings = task.bindings } } };
             },
             InlineDirectCursor.prepared_capture => {
-                task.prepared_captures[frame.index] = input.?.get(.value);
+                task.prepared_captures[frame.index] = .{ .id = task.operands[frame.index].id, .value = input.?.get(.value) };
                 frame.index += 1;
+                frame.cursor = @backingInt(InlineDirectCursor.capture_value);
+            },
+            InlineDirectCursor.arg_value => {
+                frame.cursor = @backingInt(InlineDirectCursor.prepared_arg);
+                return .{ .call = .{ .local_value = .{ .value = input.?.get(.value), .bindings = task.bindings } } };
             },
             InlineDirectCursor.prepared_arg => {
                 task.prepared_args[frame.index] = input.?.get(.value);
                 frame.index += 1;
+                frame.cursor = @backingInt(InlineDirectCursor.arg_value);
             },
             InlineDirectCursor.body => {
                 const inlined = input.?.get(.value);
                 if (task.needs_typed_boundary) {
                     frame.cursor = @backingInt(InlineDirectCursor.boundary);
-                    return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = task.result_ty, .structure = inlined } } };
+                    return .{ .call = .{ .wrap_typed_boundary = .{ .target_ty = task.result_ty, .structure = inlined, .bindings = task.bindings } } };
                 }
                 return self.finishInlinedCall(task, inlined, callee);
             },
@@ -11009,28 +11243,11 @@ const Cloner = struct {
             frame.index = 0;
             frame.cursor = @backingInt(InlineDirectCursor.arg_value);
         }
-        if (frame.cursor == @backingInt(InlineDirectCursor.arg_value)) {
-            if (frame.index < task.args.len) {
-                const demand_arg_shape = task.result_shape_demanded and
-                    @backingInt(callee) < self.pass.plans.len and
-                    self.pass.plans[@backingInt(callee)].used_args[frame.index];
-                return .{ .call = .{ .inline_value = .{ .expr = task.args[frame.index], .demand_shape = demand_arg_shape, .bindings = task.bindings } } };
-            }
-            frame.index = 0;
-            frame.cursor = @backingInt(InlineDirectCursor.prepared_capture);
-        }
-        if (frame.cursor == @backingInt(InlineDirectCursor.prepared_capture)) {
-            if (frame.index < task.captures.len) {
-                const id = self.pass.program.captureIdOfLocal(task.captures[frame.index].local);
-                const capture_value = callableCaptureValueForId(task.capture_values, id) orelse
-                    Common.invariant("direct call had no value for a source capture slot");
-                return .{ .call = .{ .local_value = .{ .value = capture_value, .bindings = task.bindings } } };
-            }
-            frame.index = 0;
-            frame.cursor = @backingInt(InlineDirectCursor.prepared_arg);
-        }
-        if (frame.index < task.arg_values.len) {
-            return .{ .call = .{ .local_value = .{ .value = task.arg_values[frame.index], .bindings = task.bindings } } };
+        if (frame.index < task.args.len) {
+            const demand_arg_shape = task.result_shape_demanded and
+                @backingInt(callee) < self.pass.plans.len and
+                self.pass.plans[@backingInt(callee)].used_args[frame.index];
+            return .{ .call = .{ .inline_value = .{ .expr = task.args[frame.index], .demand_shape = demand_arg_shape, .bindings = task.bindings } } };
         }
 
         try self.inline_stack.append(self.pass.allocator, .{
@@ -11040,7 +11257,10 @@ const Cloner = struct {
             .copies_shared = task.copies_shared,
             .call_expr = task.original_expr,
         });
-        for (task.captures, task.prepared_captures) |capture, capture_value| {
+        for (task.captures) |capture| {
+            const id = self.pass.program.captureIdOfLocal(capture.local);
+            const capture_value = callableCaptureValueForId(task.prepared_captures, id) orelse
+                Common.invariant("direct call had no value for a source capture slot");
             try self.subst.put(self.pass.program, capture.local, capture_value);
         }
         for (task.source_args, task.prepared_args) |source_arg, arg_value| {
@@ -11052,17 +11272,35 @@ const Cloner = struct {
         return .{ .call = try self.withoutReuseTask(.{ .expr_value = .{ .expr = task.source_expr, .bindings = task.bindings } }) };
     }
 
-    const WrapTypedBoundaryTask = struct { target_ty: Type.TypeId, structure: Value };
+    const WrapTypedBoundaryTask = struct { target_ty: Type.TypeId, structure: Value, bindings: *BindingChain };
 
     fn stepWrapTypedBoundary(self: *Cloner, frame: *CloneFrame, task: *WrapTypedBoundaryTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        if (frame.cursor == 0) {
-            frame.cursor = 1;
-            return .{ .call = .{ .materialize = .{ .value = task.structure } } };
+        switch (frame.cursor) {
+            0 => if (try self.boundaryStructureHoldsWork(task.structure)) {
+                frame.cursor = 1;
+                return .{ .call = try self.makeReusableTask(task.structure, task.bindings) };
+            },
+            1 => task.structure = input.?.get(.value),
+            else => {
+                const runtime = try self.addExpr(.{ .ty = task.target_ty, .data = .{ .typed_boundary = .{
+                    .value = input.?.get(.expr),
+                } } });
+                return retValue(try self.typedBoundaryValue(task.structure, runtime));
+            },
         }
-        const runtime = try self.addExpr(.{ .ty = task.target_ty, .data = .{ .typed_boundary = .{
-            .value = input.?.get(.expr),
-        } } });
-        return retValue(try self.typedBoundaryValue(task.structure, runtime));
+        frame.cursor = 2;
+        return .{ .call = .{ .materialize = .{ .value = task.structure } } };
+    }
+
+    /// Whether the work in `structure` must be named before a typed boundary
+    /// pairs the structure with the runtime value built from it: both views
+    /// would hold that work. A boundary keeps no structure for an opaque value.
+    fn boundaryStructureHoldsWork(self: *Cloner, structure: Value) Allocator.Error!bool {
+        return switch (structure) {
+            // The runtime of an anchor converts parts that are already named.
+            .expr, .runtime_anchor => false,
+            .static_data_candidate, .tag, .record, .tuple, .nominal, .callable => try self.valueHoldsWork(structure),
+        };
     }
 
     /// Clone one statement. A binding statement whose value's opaque leaves
@@ -14538,6 +14776,8 @@ const Cloner = struct {
         return results.items[0];
     }
 
+    /// The value of a typed boundary around `structure`, whose work is already
+    /// named: the structure and the runtime value both hold its parts.
     fn typedBoundaryValue(self: *Cloner, structure: Value, runtime: Ast.ExprId) Allocator.Error!Value {
         if (std.debug.runtime_safety) {
             const boundary = self.pass.program.getExpr(runtime).data;
