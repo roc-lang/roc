@@ -3,7 +3,7 @@ Loops :: [].{
 	count = |n| {
 		var $i = n
 		while $i > 0 {
-			$i = $i - 1
+			$i = $i.minus_wrap(1)
 		}
 		$i
 	}
