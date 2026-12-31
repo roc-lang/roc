@@ -257,6 +257,10 @@ const RenderContext = struct {
     /// When set, a "Language Reference" section is added to the sidebar and the
     /// articles are rendered as additional pages under `langref/`.
     langref: ?*const render_markdown.LangRef = null,
+    /// When rendering a language-reference page, identifies the active article
+    /// (or the section index) so the sidebar can mark it `.active`.
+    current_langref_slug: ?[]const u8 = null,
+    current_langref_is_index: bool = false,
     /// Sidebar and search fragments shared by every page with the same
     /// relative path prefix. Set only while writing a package's pages, after
     /// `single_module_at_root` is final; renders without it build the
@@ -713,9 +717,12 @@ fn writeLangRefArticlePage(
     // directory, for links to sibling articles.
     const base = if (article.is_index) "../" else "../../";
     const langref_base = if (article.is_index) "" else "../";
+    var page_ctx = ctx.*;
+    page_ctx.current_langref_slug = article.slug;
+    page_ctx.current_langref_is_index = article.is_index;
     try writeHtmlHead(w, title, base);
     try writeBodyOpen(w, false);
-    try renderSidebar(w, ctx, gpa, base);
+    try renderSidebar(w, &page_ctx, gpa, base);
 
     try writeMainOpen(w, ctx, gpa, base);
     const article_links = ArticleLinks{ .ctx = ctx, .article = article };
@@ -1639,17 +1646,17 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
     // langref's own "Platforms" article, so they need no separate link here.
     if (ctx.langref != null) {
         try w.writeAll("                <li class=\"sidebar-entry\">\n");
-        try w.writeAll("                    <a class=\"sidebar-module-link active prose-label\" href=\"");
+        try w.writeAll("                    <a class=\"sidebar-module-link prose-label\" href=\"");
         try w.writeAll(examples_url);
         try w.writeAll("\"><span>Examples</span></a>\n");
         try w.writeAll("                </li>\n");
         try w.writeAll("                <li class=\"sidebar-entry\">\n");
-        try w.writeAll("                    <a class=\"sidebar-module-link active prose-label\" href=\"");
+        try w.writeAll("                    <a class=\"sidebar-module-link prose-label\" href=\"");
         try w.writeAll(tutorial_url);
         try w.writeAll("\"><span>Tutorial</span></a>\n");
         try w.writeAll("                </li>\n");
         try w.writeAll("                <li class=\"sidebar-entry\">\n");
-        try w.writeAll("                    <a class=\"sidebar-module-link active prose-label\" href=\"");
+        try w.writeAll("                    <a class=\"sidebar-module-link prose-label\" href=\"");
         try w.writeAll(faq_url);
         try w.writeAll("\"><span>FAQ</span></a>\n");
         try w.writeAll("                </li>\n");
@@ -1664,7 +1671,7 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
         if (mod.builtin_derived and !rendered_builtin_group) {
             rendered_builtin_group = true;
             try w.writeAll("                <li class=\"sidebar-entry\">\n");
-            try w.writeAll("                    <a class=\"sidebar-module-link active prose-label\" data-module-name=\"__builtin_types__\" href=\"");
+            try w.writeAll("                    <a class=\"sidebar-module-link prose-label\" data-module-name=\"__builtin_types__\" href=\"");
             try reporting.writeEscapedHtml(w, base);
             try w.writeAll("\"><span>Builtin Types</span></a>\n");
             try w.writeAll("                    <details open>\n");
@@ -1682,7 +1689,7 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
     }
 
     if (ctx.langref) |lr| {
-        try renderLangRefSidebar(w, gpa, lr, base);
+        try renderLangRefSidebar(w, ctx, gpa, lr, base);
     }
 
     try w.writeAll("            </ul>\n");
@@ -1695,6 +1702,7 @@ fn renderSidebar(w: Writer, ctx: *const RenderContext, gpa: Allocator, base: []c
 /// sub-entries link to each article page.
 fn renderLangRefSidebar(
     w: Writer,
+    ctx: *const RenderContext,
     gpa: Allocator,
     langref: *const render_markdown.LangRef,
     base: []const u8,
@@ -1703,7 +1711,9 @@ fn renderLangRefSidebar(
     // resolves to the site root from the current page and every langref page
     // lives directly under `langref/`.
     try w.writeAll("                <li class=\"sidebar-entry\">\n");
-    try w.writeAll("                    <a class=\"sidebar-module-link active prose-label\" data-module-name=\"");
+    try w.writeAll("                    <a class=\"sidebar-module-link");
+    if (ctx.current_langref_is_index) try w.writeAll(" active");
+    try w.writeAll(" prose-label\" data-module-name=\"");
     try w.writeAll(langref_sidebar_id);
     try w.writeAll("\" href=\"");
     try reporting.writeEscapedHtml(w, base);
@@ -1715,7 +1725,11 @@ fn renderLangRefSidebar(
     for (langref.articles) |*article| {
         if (article.is_index) continue; // the README is the section landing page
 
-        try w.writeAll("                        <li><a href=\"");
+        const is_active = !ctx.current_langref_is_index and
+            if (ctx.current_langref_slug) |slug| std.mem.eql(u8, slug, article.slug) else false;
+        try w.writeAll("                        <li><a");
+        if (is_active) try w.writeAll(" class=\"active\"");
+        try w.writeAll(" href=\"");
         try reporting.writeEscapedHtml(w, base);
         try w.writeAll("langref/");
         // Slugs contain only filename-safe characters, but escape defensively.
