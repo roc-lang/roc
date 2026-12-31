@@ -37317,7 +37317,18 @@ measure, and so does a write in the other direction: each direction is
 checked as its own measure, and a variable that rises on one path and falls
 on another satisfies neither.
 
-All three rules also apply to `while True` loops, which canonicalization
+A path also leaves the loop by failing the loop's own condition. When a
+conjunct of the condition is exactly a `Bool` variable or its negation, an
+assignment of the literal that fails that conjunct counts as an exit for every
+measure, like `break`, provided every write of that variable anywhere in the
+loop is such an assignment. The condition is then false the next time it is
+evaluated, whatever runs in between. An assignment of anything else, including
+the passing literal or a computed value, disqualifies the variable, and a
+variable tested only under `or` is never one of these.
+
+A loop needs no measure at all when every path through its body leaves it.
+
+All of these rules also apply to `while True` loops, which canonicalization
 classifies separately.
 
 Recursive data must be strictly positive. A cycle through a function

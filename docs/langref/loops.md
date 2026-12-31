@@ -229,6 +229,37 @@ integers but doesn't count as progress, because `step` could be zero. The wrappi
 operations, like `plus_wrap`, are never allowed here: they don't crash at the
 limit, so nothing stops them from going around again.
 
+### Leaving a `while` Loop Through Its Condition
+
+Setting a variable that the condition tests is another way to leave a loop:
+
+```roc
+var $searching = True
+var $i = 0
+while $searching {
+    if is_match($i) {
+        $searching = False
+    } else {
+        $i = $i + 1
+    }
+}
+```
+
+With `--experimental-terminator`, a path that sets `$searching` to `False` here
+counts as leaving the loop, the same as `break`, so it doesn't have to spend
+fuel, grow a list, or move a counter. The rest of that trip through the body
+still runs, and then the condition is false.
+
+This applies to a `Bool` variable that the condition tests directly, as `$flag`
+or `!$flag`, on its own or joined to other tests with `and`. Every assignment
+to the variable inside the loop has to be the literal that makes its test fail:
+`False` for `$flag`, and `True` for `!$flag`. A loop that also sets it back, or
+sets it to a computed value like `$searching = is_match($i)`, doesn't qualify.
+A variable tested with `or` doesn't qualify either, because the other test can
+keep the loop going.
+
+A loop where every path through the body leaves it needs nothing else.
+
 ## `break` Statement
 
 `break` exits the innermost loop immediately:

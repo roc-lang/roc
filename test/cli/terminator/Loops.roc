@@ -8,10 +8,13 @@ Loops :: [].{
 		$i
 	}
 
-	stop : () -> {}
-	stop = || {
+	stop : U64 -> {}
+	stop = |n| {
 		while True {
-			break
+			if n > 3 {
+				break
+			} else {
+			}
 		}
 	}
 

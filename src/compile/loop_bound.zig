@@ -4,6 +4,10 @@
 //! grows, or an integer variable that only rises or only falls through checked
 //! arithmetic: a list has a maximum length and an integer has a largest and a
 //! smallest value, and passing either crashes.
+//! A path also counts as leaving the loop when it sets a `Bool` variable the
+//! condition tests to the value that fails the test, provided the loop never
+//! sets that variable any other way: the condition is then false the next
+//! time it is evaluated.
 //! No counter or check is added by the compiler. Only the checked builtin
 //! operations on the exact binder establish progress, never a name or a value
 //! of the same type.
@@ -45,7 +49,12 @@ pub const Verdict = enum { bounded, unguarded, fuel_write, fuel_progress, list_w
 /// growth, so the family is chosen by the measure rather than by the call.
 /// An integer measure also fixes a direction: a variable that rises on one
 /// path and falls on another can move forever.
-const Measure = enum { fuel, list, int_up, int_down };
+/// `exits` measures nothing: the loop is bounded only if every path leaves it.
+const Measure = enum { exits, fuel, list, int_up, int_down };
+
+/// A `Bool` variable that a conjunct of the loop condition requires to equal
+/// `required`.
+const Flag = struct { binder: Binder, required: bool };
 
 const Outcome = enum { bounded, unsafe_write, no_progress };
 
@@ -102,6 +111,8 @@ pub const Analysis = struct {
     guards: std.ArrayList(Expr) = .empty,
     binders: std.ArrayList(Binder) = .empty,
     candidates: std.ArrayList(Binder) = .empty,
+    // The condition's flags that the loop only ever sets to the failing value.
+    flags: std.ArrayList(Flag) = .empty,
     // An operation of the measure was applied to the binder.
     recognized: bool = false,
 
@@ -180,7 +191,12 @@ pub const Analysis = struct {
         self.guards.clearRetainingCapacity();
         try self.guards.append(self.arena, parts.cond);
         var verdict: Verdict = .unguarded;
+        self.flags.clearRetainingCapacity();
         while (self.guards.pop()) |guard| {
+            if (self.variable(guard)) |binder| {
+                try self.flags.append(self.arena, .{ .binder = binder, .required = true });
+                continue;
+            }
             if (store.exprKind(guard) == .e_if) {
                 const if_ = store.exprView(guard).e_if.decode();
                 if (if_.origin == .short_circuit_and) {
@@ -191,16 +207,22 @@ pub const Analysis = struct {
             }
             const negation = self.builtinCall(guard) orelse continue;
             if (negation.def != self.ops.not) continue;
+            if (self.variable(negation.first)) |binder| {
+                try self.flags.append(self.arena, .{ .binder = binder, .required = false });
+                continue;
+            }
             const empty = self.builtinCall(negation.first) orelse continue;
-            if (empty.def != self.ops.is_empty or store.exprKind(empty.first) != .e_lookup_local) continue;
-            const binder = store.exprView(empty.first).e_lookup_local.get(.pattern_idx);
-            if (store.patternKind(binder) != .var_assign) continue;
+            if (empty.def != self.ops.is_empty) continue;
+            const binder = self.variable(empty.first) orelse continue;
             verdict = switch (try self.verifyBinder(parts, binder, .fuel)) {
                 .bounded => return .bounded,
                 .unsafe_write => .fuel_write,
                 .no_progress => .fuel_progress,
             };
         }
+
+        try self.keepExitFlags();
+        if (try self.verifyBinder(parts, null, .exits) == .bounded) return .bounded;
 
         // A growing list or a rising or falling integer needs no guard: any
         // variable declared outside the loop and written inside it is a
@@ -232,6 +254,59 @@ pub const Analysis = struct {
         return failure orelse .unguarded;
     }
 
+    /// The `var` an expression reads, if it is exactly that.
+    fn variable(self: *const Analysis, expr: Expr) ?Binder {
+        const store = &self.artifact.moduleEnvConst().store;
+        if (store.exprKind(expr) != .e_lookup_local) return null;
+        const binder = store.exprView(expr).e_lookup_local.get(.pattern_idx);
+        return if (store.patternKind(binder) == .var_assign) binder else null;
+    }
+
+    /// Drops every flag the loop sets to anything but the literal that fails
+    /// its test. A flag that can be set back would let the loop go on.
+    fn keepExitFlags(self: *Analysis) Allocator.Error!void {
+        const bodies = self.artifact.bodies();
+        for (self.order.items) |raw| {
+            if (self.flags.items.len == 0) return;
+            if (bodies.index().nodeKind(raw) != .statement) continue;
+            const update = switch (bodies.statementData(@fromBackingInt(raw))) {
+                .reassign => |update| update,
+                else => continue,
+            };
+            self.binders.clearRetainingCapacity();
+            try bodies.appendReassignedBinders(self.arena, update.pattern, &self.binders);
+            var i = self.flags.items.len;
+            while (i != 0) {
+                i -= 1;
+                const flag = self.flags.items[i];
+                if (std.mem.findScalar(Binder, self.binders.items, flag.binder) == null) continue;
+                if (update.pattern != flag.binder or !self.isBoolLiteral(update.expr, !flag.required)) _ = self.flags.swapRemove(i);
+            }
+        }
+    }
+
+    /// The tag `True` or `False`, written out. Only called for a value
+    /// assigned to a `Bool` variable.
+    fn isBoolLiteral(self: *const Analysis, expr: Expr, value: bool) bool {
+        const bodies = self.artifact.bodies();
+        const idents = &self.artifact.moduleEnvConst().idents;
+        var data = bodies.exprData(expr);
+        if (data == .nominal) data = bodies.exprData(data.nominal.backing_expr);
+        const name = switch (data) {
+            .tag => |tag| if (tag.args.len == 0) tag.name else return false,
+            .zero_argument_tag => |tag| tag.name,
+            else => return false,
+        };
+        return name.eql(if (value) idents.true_tag else idents.false_tag);
+    }
+
+    fn exitsByFlag(self: *const Analysis, pattern: Binder) bool {
+        for (self.flags.items) |flag| {
+            if (flag.binder == pattern) return true;
+        }
+        return false;
+    }
+
     /// Whether a `var` statement within the loop declares the binder. A
     /// reassignment shares its pattern node with the declaration, so the
     /// pattern's parent does not locate the declaration.
@@ -248,7 +323,7 @@ pub const Analysis = struct {
         return false;
     }
 
-    fn verifyBinder(self: *Analysis, parts: check.CheckedBodies.ConditionLoop, binder: Binder, measure: Measure) Allocator.Error!Outcome {
+    fn verifyBinder(self: *Analysis, parts: check.CheckedBodies.ConditionLoop, binder: ?Binder, measure: Measure) Allocator.Error!Outcome {
         const bodies = self.artifact.bodies();
         const index = bodies.index();
         self.recognized = false;
@@ -266,13 +341,15 @@ pub const Analysis = struct {
             switch (index.nodeKind(raw)) {
                 .statement => switch (bodies.statementData(@fromBackingInt(raw))) {
                     .reassign => |update| {
+                        // The condition is false the next time it is evaluated.
+                        if (self.exitsByFlag(update.pattern)) result.progress = true;
                         self.binders.clearRetainingCapacity();
                         try bodies.appendReassignedBinders(self.arena, update.pattern, &self.binders);
-                        if (std.mem.findScalar(Binder, self.binders.items, binder) != null) {
+                        if (binder != null and std.mem.findScalar(Binder, self.binders.items, binder.?) != null) {
                             const value = self.summary(update.expr).value;
                             // A nested write can change the current version after
                             // the receiver has already been read.
-                            if (update.pattern != binder or result.writes or value.in_ok) {
+                            if (update.pattern != binder.? or result.writes or value.in_ok) {
                                 unsafe = true;
                             } else switch (value.level) {
                                 .unknown => unsafe = true,
@@ -306,7 +383,7 @@ pub const Analysis = struct {
                 .expr => {
                     const expr: Expr = @fromBackingInt(raw);
                     switch (bodies.exprData(expr)) {
-                        .lookup_local => |pattern| if (pattern == binder) {
+                        .lookup_local => |pattern| if (binder != null and pattern == binder.?) {
                             result.value = .{ .level = .original };
                         },
                         .break_, .return_, .crash, .ellipsis, .runtime_error => {
@@ -391,6 +468,7 @@ pub const Analysis = struct {
     /// binder at `source`.
     fn apply(self: *const Analysis, measure: Measure, call: Call, source: Level) Value {
         switch (measure) {
+            .exits => {},
             .fuel => {
                 if (call.def == self.ops.decrement or call.def == self.ops.consume_at_least_one) return .{ .level = .strict };
                 if (call.def == self.ops.consume) return .{ .level = if (source == .strict) .strict else .weak };
