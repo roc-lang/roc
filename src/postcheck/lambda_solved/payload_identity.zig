@@ -43,9 +43,20 @@ pub fn staticTagPayloads(types: MonoType.Store.View, mono_ty: MonoType.TypeId, n
     }
 }
 
+/// `ty` without the transparent aliases around it: an alias is its backing.
+fn withoutAliases(types: MonoType.Store.View, ty: MonoType.TypeId) MonoType.TypeId {
+    var current = ty;
+    while (true) {
+        const content = types.get(current);
+        if (content != .named or content.named.kind != .alias) return current;
+        current = (content.named.backing.get() orelse Common.invariant("a transparent alias had no backing type")).ty;
+    }
+}
+
 /// Payload identities of one Monotype store, each computed once.
 pub const Identities = struct {
-    /// Null while a type waits on its children's identities.
+    /// Null while a type waits on its children's identities. No key is a
+    /// transparent alias.
     known: collections.DenseMap(MonoType.TypeId, ?Identity),
     /// Types whose identities are being computed, each below the types it
     /// waits on, so type nesting never becomes native call depth.
@@ -99,8 +110,9 @@ pub const Identities = struct {
         self: *Identities,
         types: MonoType.Store.View,
         name_store: *const names.NameStore,
-        ty: MonoType.TypeId,
+        start: MonoType.TypeId,
     ) Allocator.Error!Identity {
+        const ty = withoutAliases(types, start);
         if (self.known.get(ty)) |identity| return identity.?;
         // An allocation failure part way leaves no type waiting.
         errdefer self.known.clearRetainingCapacity();
@@ -132,7 +144,8 @@ pub const Identities = struct {
         identities: *Identities,
         hasher: base.TypeDigestHasher,
 
-        fn child(self: *Walk, ty: MonoType.TypeId) Allocator.Error!void {
+        fn child(self: *Walk, types: MonoType.Store.View, start: MonoType.TypeId) Allocator.Error!void {
+            const ty = withoutAliases(types, start);
             if (self.identities.known.get(ty)) |identity| {
                 // A type reaches itself only through a named type's backing
                 // or a tag union's payloads, and an identity reads neither.
@@ -145,16 +158,10 @@ pub const Identities = struct {
 
         fn children(self: *Walk, types: MonoType.Store.View, span: MonoType.Span) Allocator.Error!void {
             writeU32(&self.hasher, span.len);
-            for (types.span(span)) |ty| try self.child(ty);
+            for (types.span(span)) |ty| try self.child(types, ty);
         }
 
         fn node(self: *Walk, types: MonoType.Store.View, name_store: *const names.NameStore, content: MonoType.Content) Allocator.Error!void {
-            // An alias is its backing.
-            if (content == .named and content.named.kind == .alias) {
-                const backing = content.named.backing.get() orelse Common.invariant("a transparent alias had no backing type");
-                writeBytes(&self.hasher, "alias");
-                return self.child(backing.ty);
-            }
             writeBytes(&self.hasher, @tagName(content));
             switch (content) {
                 .primitive => |primitive| writeBytes(&self.hasher, @tagName(primitive)),
@@ -162,20 +169,20 @@ pub const Identities = struct {
                 // A join can give any tag union any tags.
                 .tag_union => {},
                 .erased => |source| self.hasher.update(&source.bytes),
-                .list, .box => |elem| try self.child(elem),
+                .list, .box => |elem| try self.child(types, elem),
                 .tuple => |items| try self.children(types, items),
                 .func => |func| {
                     try self.children(types, func.args);
-                    try self.child(func.ret);
+                    try self.child(types, func.ret);
                 },
                 .record => |fields| {
                     writeU32(&self.hasher, fields.len);
                     for (types.fieldSpan(fields)) |field| {
                         writeBytes(&self.hasher, name_store.recordFieldLabelText(field.name));
-                        try self.child(field.ty);
+                        try self.child(types, field.ty);
                         const value_ty = field.value_ty.get();
                         writeU32(&self.hasher, @intFromBool(value_ty != null));
-                        if (value_ty) |ty| try self.child(ty);
+                        if (value_ty) |ty| try self.child(types, ty);
                     }
                 },
                 // The nominal and opaque views of one declaration are one

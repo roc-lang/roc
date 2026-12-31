@@ -336,7 +336,7 @@ test "Lambda Solved unify joins tag rows and never proves an uninhabited shape" 
     // empty row takes its populated peer's row (design.md "Row Joins"). No
     // other uninhabited shape yields to its peer: every other uninhabited type
     // unifies structurally.
-    const unify_roots = sourceSliceBetween(solve_source, "fn unifyRoots(", "fn joinsTypeRoots(");
+    const unify_roots = sourceSliceBetween(solve_source, "fn unifyRoots(", "fn setMergedLinkRight(");
     try expectNotContains(unify_roots, "typeIsProvenUninhabited");
     try expectContains(unify_roots, "(design.md \"Row Joins\")");
     try expectNotContains(unify_roots, "empty tag row failed Lambda Solved unification");

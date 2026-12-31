@@ -7647,6 +7647,7 @@ test "a constant read shares callables with its root without joining a lifted pa
     defer program.deinit();
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
+    solver.row_joined.setUnion(solver.contains_tag_row);
 
     const read = try solver.lowerTypeFresh(read_mono);
     const root = try solver.lowerTypeFresh(root_mono);
@@ -8333,6 +8334,7 @@ test "lambda solved row joins keep one label at two payload types as two variant
     defer program.deinit();
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
+    solver.row_joined.setUnion(solver.contains_tag_row);
 
     const shared = try solver.lowerTypeFresh(shared_row);
     const a = try solver.lowerTypeFresh(a_row);
@@ -8394,6 +8396,7 @@ test "issue 15270: a repeated label's variants do not depend on the order their 
         defer program.deinit();
         var solver = try Solver.init(allocator, &program);
         defer solver.deinit();
+        solver.row_joined.setUnion(solver.contains_tag_row);
 
         const value = try solver.lowerTypeFresh(forwarded);
         for (order) |index| try solver.unify(value, try solver.lowerTypeFresh(rows[index]));
@@ -8450,6 +8453,7 @@ test "lambda solved row joins keep one label apart when one payload names an opa
     defer program.deinit();
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
+    solver.row_joined.setUnion(solver.contains_tag_row);
 
     const shared = try solver.lowerTypeFresh(shared_row);
     for (rows) |row| try solver.unify(shared, try solver.lowerTypeFresh(row));
