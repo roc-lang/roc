@@ -5,7 +5,10 @@
 
 const std = @import("std");
 const base = @import("base");
+const eval = @import("eval");
 const roc_target = @import("roc_target");
+const CoreCtx = @import("ctx").CoreCtx;
+const CacheManager = @import("../cache_manager.zig").CacheManager;
 
 const compile_build = @import("../compile_build.zig");
 const compile_package = @import("../compile_package.zig");
@@ -207,4 +210,114 @@ test "issue 13662: an app and platform import the same files from their shared d
         ,
     });
     try checkSharedModules(tmp.dir, .{ null, "pf" }, .multi_threaded, 2, .boxy);
+}
+
+test "issue 13662: shared roots report once across logical paths, early evaluation and cache replay" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folders = .{ "Left", "Middle", "Right" };
+    inline for (folders) |folder| {
+        try tmp.dir.createDirPath(io, folder);
+        try tmp.dir.writeFile(io, .{ .sub_path = folder ++ "/Tables.roc", .data = shared_modules[0].source });
+        try tmp.dir.writeFile(io, .{ .sub_path = folder ++ "/Reader.roc", .data =
+            \\import Tables
+            \\Reader := [].{
+            \\    computed : List(U8)
+            \\    computed = {
+            \\        dbg 1.U8
+            \\        dbg 1.U8
+            \\        dbg 2.U8
+            \\        List.concat(Tables.table, [4])
+            \\    }
+            \\}
+        });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\app [main] { pf: platform "./platform.roc" }
+        \\import Right/Reader as R
+        \\import Middle/Reader as M
+        \\import Left/Reader as L
+        \\main : U64 -> U64
+        \\main = |n| n + List.len(R.computed) + List.len(M.computed) + List.len(L.computed)
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "platform.roc", .data =
+        \\platform ""
+        \\    requires { main : U64 -> U64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_main": main_for_host }
+        \\main_for_host : U64 -> U64
+        \\main_for_host = |n| main(n)
+    });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
+    defer gpa.free(path);
+    const Capture = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, _: std.Io, bytes: []const u8) CoreCtx.StdioError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.bytes.appendSlice(std.testing.allocator, bytes) catch return error.IoError;
+        }
+    };
+    const Cache = enum { disabled, cold, warm };
+    const target = roc_target.RocTarget.detectNative();
+    for ([_]base.SpecializationStrategy{ .boxy, .lss }) |strategy| {
+        const cache_dir = try std.fs.path.join(gpa, &.{ cwd, @tagName(strategy) });
+        defer gpa.free(cache_dir);
+        for ([_]Cache{ .disabled, .cold, .warm }) |cache| {
+            var capture = Capture{};
+            defer capture.bytes.deinit(gpa);
+            var build = try BuildEnv.init(gpa, .multi_threaded, 2, target, cwd, io, strategy);
+            defer build.deinit();
+            build.filesystem.ctx = &capture;
+            build.filesystem.vtable.writeStderr = Capture.write;
+            if (cache != .disabled) {
+                const manager = try gpa.create(CacheManager);
+                manager.* = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = cache_dir }, build.filesystem);
+                build.setCacheManager(manager);
+                if (strategy == .boxy) build.boxy_object_lowering = .{
+                    .target = target,
+                    .config = .{
+                        .specialization_strategy = .boxy,
+                        .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
+                        .owned_proc_signatures = true,
+                    },
+                    .opt = "dev",
+                    .inline_expects = false,
+                };
+            }
+            build.defer_post_check = true;
+            try build.build(path);
+            const coord = build.coordinator.?;
+            try std.testing.expect(!coord.hasUserErrors());
+            const pkg = coord.packages.get(build.discovered_pkg_name.?).?;
+            if (strategy == .boxy and cache == .cold and !eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) {
+                // Early evaluation writes eligible value-form roots immediately.
+                // The shared Tables must instead wait for program finalization.
+                try std.testing.expect(coord.early_evaluation != null);
+                inline for (folders) |folder| {
+                    const tables = build.findModuleByNameInPackage(pkg, folder ++ "/Tables").?;
+                    try std.testing.expect(tables.checkedArtifact().?.hasUnevaluatedRequests(.boxy));
+                }
+            }
+            try build.finishCheckedProgram();
+            const drained = try build.drainReports();
+            defer build.freeDrainedReports(drained);
+            for (drained) |mod| try std.testing.expectEqual(@as(usize, 0), mod.reports.len);
+            try std.testing.expectEqualStrings("[dbg] 1\n[dbg] 1\n[dbg] 2\n", capture.bytes.items);
+            const owner = build.findModuleByNameInPackage(pkg, "Left/Reader").?.checkedArtifact().?;
+            try std.testing.expectEqual(owner, coord.checkedArtifactByKey(owner.key.digest()).?);
+            inline for (folders) |folder| {
+                const module = build.findModuleByNameInPackage(pkg, folder ++ "/Reader").?;
+                const artifact = module.checkedArtifact().?;
+                try std.testing.expect(artifact.key.eql(owner.key));
+                try std.testing.expect(!artifact.hasUnevaluatedRequests(strategy));
+                try std.testing.expectEqual(cache == .warm, artifact.serialized_backing != null);
+                try std.testing.expectEqual(@as(usize, 3), artifact.compile_time_debug.entries.items().len);
+            }
+        }
+    }
 }

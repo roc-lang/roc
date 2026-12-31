@@ -122,7 +122,9 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// `valueless`, and resolves its body against no evidence chain.
 /// Version 73 stores each capture of a stored function at the capture's own
 /// Monotype type, never at a row its program joined it to.
-const checked_envelope_version: u32 = 73;
+/// Version 74 stores one debug transcript per checked root, irrespective
+/// of how many artifacts shared its identity when the entry was written.
+const checked_envelope_version: u32 = 74;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import

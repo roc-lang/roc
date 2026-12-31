@@ -210,49 +210,45 @@ const DebugEvents = struct {
         sequence: usize,
         is_repl: bool,
         message: []const u8,
-        /// Observed by this compilation's evaluation, rather than replayed
-        /// from a root an earlier compilation evaluated.
-        fresh: bool = true,
     };
     const EventRoot = struct { module: [32]u8, root: checked.ComptimeRootId };
     allocator: Allocator,
     events: std.ArrayList(Event) = .empty,
-    /// A newly produced representation replaces this root's previous
-    /// observations; replay must not append both copies of the same dbg.
-    fresh_roots: std.AutoHashMapUnmanaged(EventRoot, void) = .empty,
+    /// Each checked root contributes one transcript: a fresh evaluation
+    /// takes precedence over any copies restored from checked artifacts.
+    observed_roots: std.AutoHashMapUnmanaged(EventRoot, void) = .empty,
 
     fn deinit(self: *DebugEvents) void {
         for (self.events.items) |event| self.allocator.free(event.message);
         self.events.deinit(self.allocator);
-        self.fresh_roots.deinit(self.allocator);
+        self.observed_roots.deinit(self.allocator);
     }
 
     fn append(self: *DebugEvents, module: checked.ModuleId, root: checked.CompileTimeRoot, message: []const u8) Allocator.Error!void {
-        return self.appendEvent(module, root, message, true);
+        try self.observed_roots.put(self.allocator, .{ .module = module.bytes, .root = root.id }, {});
+        try self.appendEvent(module, root, message);
     }
 
-    fn appendEvent(self: *DebugEvents, module: checked.ModuleId, root: checked.CompileTimeRoot, message: []const u8, fresh: bool) Allocator.Error!void {
+    fn appendEvent(self: *DebugEvents, module: checked.ModuleId, root: checked.CompileTimeRoot, message: []const u8) Allocator.Error!void {
         const owned = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(owned);
-        if (fresh) try self.fresh_roots.ensureUnusedCapacity(self.allocator, 1);
-        try self.events.append(self.allocator, .{ .module = module, .root = root.id, .sequence = self.events.items.len, .is_repl = root.kind == .repl_expr, .message = owned, .fresh = fresh });
-        if (fresh) self.fresh_roots.putAssumeCapacity(.{ .module = module.bytes, .root = root.id }, {});
+        try self.events.append(self.allocator, .{ .module = module, .root = root.id, .sequence = self.events.items.len, .is_repl = root.kind == .repl_expr, .message = owned });
     }
 
     /// Take every observation of `other`, after this one's, in its order.
     fn adopt(self: *DebugEvents, other: *DebugEvents) Allocator.Error!void {
         try self.events.ensureUnusedCapacity(self.allocator, other.events.items.len);
-        try self.fresh_roots.ensureUnusedCapacity(self.allocator, other.fresh_roots.count());
+        try self.observed_roots.ensureUnusedCapacity(self.allocator, other.observed_roots.count());
         const base_sequence = self.events.items.len;
         for (other.events.items) |event| {
             var moved = event;
             moved.sequence = base_sequence + event.sequence;
             self.events.appendAssumeCapacity(moved);
         }
-        var roots = other.fresh_roots.keyIterator();
-        while (roots.next()) |root| self.fresh_roots.putAssumeCapacity(root.*, {});
+        var roots = other.observed_roots.keyIterator();
+        while (roots.next()) |root| self.observed_roots.putAssumeCapacity(root.*, {});
         other.events.clearRetainingCapacity();
-        other.fresh_roots.clearRetainingCapacity();
+        other.observed_roots.clearRetainingCapacity();
     }
 
     fn lessThan(_: void, a: Event, b: Event) bool {
@@ -262,50 +258,38 @@ const DebugEvents = struct {
         return a.sequence < b.sequence;
     }
 
-    /// Replay the observations an earlier compilation stored for the roots
-    /// this compilation restores.
+    /// Mark restored roots only after taking all their messages, including
+    /// intentional repeats. Another reopened artifact can hold the same roots.
     fn appendStored(self: *DebugEvents, module: *const checked.CheckedModuleArtifact) Allocator.Error!void {
+        const start = self.events.items.len;
         for (module.compile_time_debug.entries.items()) |entry| {
-            if (self.fresh_roots.contains(.{ .module = module.key.digest().bytes, .root = entry.root })) continue;
-            try self.appendEvent(module.key.digest(), module.compile_time_roots.root(entry.root), module.compile_time_debug.message(entry), false);
+            if (self.observed_roots.contains(.{ .module = module.key.bytes, .root = entry.root })) continue;
+            try self.appendEvent(module.key.digest(), module.compile_time_roots.root(entry.root), module.compile_time_debug.message(entry));
+        }
+        for (self.events.items[start..]) |event| {
+            try self.observed_roots.put(self.allocator, .{ .module = event.module.bytes, .root = event.root }, {});
         }
     }
 
-    fn appendCached(self: *DebugEvents, modules: []const *const checked.CheckedModuleArtifact) Allocator.Error!void {
-        for (modules) |module| try self.appendStored(module);
-    }
-
-    /// Store each finalized module's observations: those it already held
-    /// for roots an earlier compilation evaluated, and this compilation's.
-    fn persist(self: *DebugEvents, modules: []const ProgramModule) Allocator.Error!void {
+    /// Both evaluators persist and replay the same ordered transcript.
+    fn finish(self: *DebugEvents, modules: []const ProgramModule, options: Options) Allocator.Error!void {
+        for (options.cached_debug_modules) |module| try self.appendStored(module);
+        for (modules) |entry| try self.appendStored(entry.module);
         std.mem.sort(Event, self.events.items, {}, lessThan);
         var inputs = std.ArrayList(checked.CompileTimeDebugStore.Input).empty;
         defer inputs.deinit(self.allocator);
         for (modules) |entry| {
             inputs.clearRetainingCapacity();
-            const previous = entry.module.compile_time_debug;
-            for (previous.entries.items()) |stored| {
-                if (self.fresh_roots.contains(.{ .module = entry.module.key.digest().bytes, .root = stored.root })) continue;
-                try inputs.append(self.allocator, .{ .root = stored.root, .message = previous.message(stored) });
-            }
             for (self.events.items) |event| {
-                if (event.fresh and entry.module.key.digest().eql(event.module)) try inputs.append(self.allocator, .{ .root = event.root, .message = event.message });
+                if (entry.module.key.digest().eql(event.module)) try inputs.append(self.allocator, .{ .root = event.root, .message = event.message });
             }
-            std.mem.sort(checked.CompileTimeDebugStore.Input, inputs.items, {}, struct {
-                fn lessThan(_: void, a: checked.CompileTimeDebugStore.Input, b: checked.CompileTimeDebugStore.Input) bool {
-                    return @backingInt(a.root) < @backingInt(b.root);
-                }
-            }.lessThan);
             // The artifact owns these bytes for cache publication and replay.
             const artifact_allocator = entry.module.evaluationAllocator();
             const stored = try checked.CompileTimeDebugStore.init(artifact_allocator, inputs.items);
             if (entry.module.freesReplacedEvaluationColumns()) entry.module.compile_time_debug.deinit(artifact_allocator);
             entry.module.compile_time_debug = stored;
         }
-    }
-
-    fn replay(self: *DebugEvents, options: Options) Allocator.Error!void {
-        std.mem.sort(Event, self.events.items, {}, lessThan);
+        if (options.defer_debug_replay) return;
         for (self.events.items) |event| try emitDebugMessage(self.allocator, options, event.is_repl, event.message);
     }
 };
@@ -362,7 +346,8 @@ const ModuleOwners = struct {
     positions: ModulePositionColumn,
     /// Independently owned artifacts with the same checked identity.
     next_alias: ModulePositionColumn,
-    /// Site observations apply once to every artifact of the declared owner.
+    /// Only the first artifact reports shared sites and records `dbg`.
+    /// Each alias still stores its own values and root-local diagnostics.
     report_sites: bool = true,
     /// The lowering's module table, by `LIR.LoweringModuleId`.
     lowering_modules: []const checked.ModuleId,
@@ -1140,11 +1125,7 @@ pub fn finalizeProgram(
     const runtime_positions = try runtimeRootPositions(allocator, program_roots, runtime_roots, lss_runtime);
     var positions_owned = true;
     errdefer if (positions_owned) allocator.free(runtime_positions);
-    // Observations replay in sorted order once every root has evaluated.
-    try debug_events.appendCached(options.cached_debug_modules);
-    for (modules) |entry| try debug_events.appendStored(entry.module);
-    try debug_events.persist(modules);
-    if (!options.defer_debug_replay) try debug_events.replay(options);
+    try debug_events.finish(modules, options);
     var retained_root = lowering_modules.root;
     retained_root.relation_modules = owned_relations;
     positions_owned = false;
@@ -2192,10 +2173,7 @@ fn finalizeProgramBoxy(
     const runtime_positions = try runtimeRootPositions(allocator, program_roots, runtime_roots, false);
     var positions_owned = true;
     errdefer if (positions_owned) allocator.free(runtime_positions);
-    try debug_events.appendCached(options.cached_debug_modules);
-    for (modules) |entry| try debug_events.appendStored(entry.module);
-    try debug_events.persist(modules);
-    if (!options.defer_debug_replay) try debug_events.replay(options);
+    try debug_events.finish(modules, options);
     var retained_root = lowering_modules.root;
     retained_root.relation_modules = owned_relations;
     positions_owned = false;
@@ -4448,12 +4426,7 @@ fn Evaluation(comptime ProgramPtr: type) type {
                 const alias_entry = self.modules[index];
                 const alias_state = &self.states[index];
                 const alias_requests = self.published.by_module[index];
-                // Each artifact owns its ConstStore and diagnostics, but debug
-                // observations persist and replay once per checked identity.
-                var alias_events = DebugEvents{ .allocator = self.allocator };
-                defer alias_events.deinit();
                 var evaluation_options = self.options;
-                evaluation_options.debug_events = &alias_events;
                 evaluation_options.publish_shared_slots = false;
                 evaluation_options.retry = null;
                 const previous_report_sites = self.owners.report_sites;
@@ -5295,7 +5268,7 @@ fn evalInterpreterProgramRoots(
             &lowered.lir_result.store,
             interpreter.getExpectFailures(),
         )) had_problem = true;
-        try reportInterpreterDebugMessages(
+        if (owners.report_sites) try reportInterpreterDebugMessages(
             allocator,
             options,
             module.key.digest(),
@@ -7454,7 +7427,7 @@ fn evalDevProgramRoots(
         }
         if (publishes) try native.publishFailure(lowered, job.root.owner, .{ .checked = job.root_id }, if (failure_message) |message| .{ .message = message, .kind = RootFailure.ofPayload(module, payload) } else null);
 
-        if (try reportDevHostEvents(allocator, options, problem_store, module, job.compile_time_root, native, &lowered.lir_result.store, job.host.events.items)) {
+        if (try reportDevHostEvents(allocator, options, owners, problem_store, module, job.compile_time_root, native, &lowered.lir_result.store, job.host.events.items)) {
             had_problem = true;
         }
 
@@ -7757,6 +7730,7 @@ fn devCrashedRootPayload(
 fn reportDevHostEvents(
     allocator: Allocator,
     options: Options,
+    owners: *const ModuleOwners,
     maybe_problem_store: ?*check.problem.Store,
     module: *const checked.CheckedModuleArtifact,
     root: checked.CompileTimeRoot,
@@ -7769,7 +7743,7 @@ fn reportDevHostEvents(
     const root_source = RootSource.of(module, root);
     for (events) |event| {
         switch (event) {
-            .dbg => |msg| try reportDebugMessage(allocator, options, module.key.digest(), root, msg),
+            .dbg => |msg| if (owners.report_sites) try reportDebugMessage(allocator, options, module.key.digest(), root, msg),
             .expect_failed => |failure| if (maybe_problem_store) |store| {
                 const message_idx = try store.putExtraString(failure.message);
                 const failed_at = native.failedAt(failure.point);
@@ -9083,6 +9057,34 @@ test "CTFE native emission uses worker callbacks and retains reusable code witho
     }
 }
 
+test "shared compile-time debug replay takes one transcript per root from reopened artifacts" {
+    const allocator = std.testing.allocator;
+    var events = DebugEvents{ .allocator = allocator };
+    defer events.deinit();
+    var roots: [2]checked.CompileTimeRoot = undefined;
+    for (&roots, 0..) |*root, i| {
+        root.id = @fromBackingInt(@as(u32, @intCast(i)));
+        root.kind = .constant;
+    }
+    var module: checked.CheckedModuleArtifact = undefined;
+    module.key = .{ .bytes = @splat(1) };
+    module.compile_time_roots = .{ .roots = .fromBorrowedSlice(&roots) };
+    module.compile_time_debug = try checked.CompileTimeDebugStore.init(allocator, &.{
+        .{ .root = roots[0].id, .message = "repeat" },
+        .{ .root = roots[0].id, .message = "repeat" },
+        .{ .root = roots[1].id, .message = "superseded" },
+    });
+    defer module.compile_time_debug.deinit(allocator);
+    const sibling = module;
+    try events.append(module.key.digest(), roots[1], "new");
+    try events.appendStored(&module);
+    try events.appendStored(&sibling);
+    try std.testing.expectEqual(@as(usize, 3), events.events.items.len);
+    try std.testing.expectEqualStrings("new", events.events.items[0].message);
+    try std.testing.expectEqualStrings("repeat", events.events.items[1].message);
+    try std.testing.expectEqualStrings("repeat", events.events.items[2].message);
+}
+
 test "shared compile-time debug replay sorts module root and event identities" {
     const allocator = std.testing.allocator;
     var events = DebugEvents{ .allocator = allocator };
@@ -9108,7 +9110,7 @@ test "shared compile-time debug replay sorts module root and event identities" {
         }
     };
     var output = Output{};
-    try events.replay(.{ .strategy = .lss, .stderr = .{ .context = &output, .write = Output.write } });
+    try events.finish(&.{}, .{ .strategy = .lss, .stderr = .{ .context = &output, .write = Output.write } });
     try std.testing.expectEqualStrings("[dbg] first\n[dbg] second\n[dbg] third\n[dbg] last\n", output.bytes[0..output.len]);
 }
 

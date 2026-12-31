@@ -2734,11 +2734,13 @@ and may complete it immediately when they have no frontend coordinator.
 Frontend workers must never wait for nested specialization work on their own
 occupied worker pool. Dependency completion and deterministic module/root
 replay order are explicit coordinator responsibilities. Successful compile-time
-`dbg` observations are durable checked output keyed by root id, with owned
-message bytes. Cache hits replay that output for the roots the compilation
-demands alongside newly evaluated roots, sorted by module and root id; they do
-not rerun cached expressions. Cache
-validation checks the recorded root ids and message ranges before replay.
+`dbg` observations are durable checked output keyed by checked module identity
+and root id, with owned message bytes. Each artifact stores the root's full
+transcript, including repeated messages, but the compilation reports it once
+regardless of the number of artifacts. Cache hits replay that output for the
+roots the compilation demands alongside newly evaluated roots, sorted by
+module and root id; they do not rerun cached expressions. Cache validation
+checks the recorded root ids and message ranges before replay.
 
 Checking must evaluate every checked top-level expression and every selected
 compile-time root that can be evaluated without effectful calls or runtime
@@ -2896,12 +2898,12 @@ after the readers it reads (`valueFormReaderOrder`); across modules it
 completes a module after its imports, whose roots finalization completes
 first in either order it runs modules in (a module's evaluation during
 checking starts once its imports are complete, and a program's finalization
-takes its modules in dependency order). When several packages hold the same
-checked identity, program finalization orders every prepared artifact of that
-identity before its importers (`PreparedModuleGraph`). The constant is then
-complete in whichever store the schema sees. The coordinator indexes the
-first live artifact in package name order, so worker completion order cannot
-change the chosen view and replacing one artifact cannot hide its siblings.
+takes its modules in dependency order). Program finalization orders every
+prepared artifact of a checked identity before its importers
+(`PreparedModuleGraph`). The constant is then complete in whichever store
+the schema sees. Different logical paths, even in one package, can have the
+same checked identity. The coordinator indexes the first live artifact by
+package name and then logical path, independent of worker completion order.
 
 Like every evaluation’s output, the writer’s output records no root reads
 ("Every Requested Root Is Evaluated"): the
@@ -24127,10 +24129,10 @@ the one the program evaluation would run:
 
 - it is not the root module of the root package or of the platform;
 - neither it nor a module its lowering sees has platform requirements;
-- no other module of the build shares its name or the name of a module its
-  lowering sees, and none of those is named like the Builtin module: modules
-  sharing a name can be one checked identity under two packages, whose roots
-  the first artifact evaluates for both, or be named in the link by their
+- no other module of the build shares its source-visible basename or that of
+  a module its lowering sees, and none of those is named like the Builtin
+  module: modules sharing a basename can be one checked identity, whose roots
+  the first artifact evaluates for all, or be named in the link by their
   content identities, which only the finished link shows
   (`BoxyObjects.settleNames`);
 - when the build pairs an app with its platform and it, or a module its
