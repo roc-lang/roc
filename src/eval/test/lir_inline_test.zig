@@ -7634,11 +7634,12 @@ fn expectRangeMapCollectUsesDirectListLoop(source: []const u8) TestError!void {
     // it is not, and each appends at two sites: for an item with a next one,
     // and for a last item whose next would overflow. Promotion uses the list
     // length as its fill cursor: it reads the length on entry to each loop, and
-    // at each site at the grow guard and after reserve to establish the new
-    // fill limit. The known-length append bumps the cursor and keeps the limit.
-    // Scoped GVN deletes the lengths each loop's exit writes for a cursor
-    // nothing reads after the loop.
-    try std.testing.expectEqual(@as(usize, 2 + 4 * 2), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_len_count"));
+    // at each site at the grow guard. A site that is followed by another append
+    // also reads it after reserve, to establish the new fill limit. No append
+    // follows a last item, so scoped GVN deletes that read there, along with
+    // the lengths each loop's exit writes. The known-length append bumps the
+    // cursor and keeps the limit.
+    try std.testing.expectEqual(@as(usize, 2 + 4 + 2), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_len_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_get_unsafe_count"));
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_with_capacity_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "list_reserve_count"));
