@@ -711,6 +711,7 @@ const CustomCase = enum {
     issue_14418_percent_in_output_folder_arm64musl,
     issue_14418_percent_in_output_folder_x64win,
     issue_14418_percent_in_output_folder_x64mac,
+    issue_14418_percent_in_output_folder_wasm32_archive,
     issue_14418_percent_in_output_folder_builds,
     issue_14415_signal_ends_app_dev,
     issue_14415_signal_ends_app_speed,
@@ -1067,6 +1068,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_14418_percent_in_output_folder_arm64musl => .{ .target = .arm64musl },
         .issue_14418_percent_in_output_folder_x64win => .{ .target = .x64win },
         .issue_14418_percent_in_output_folder_x64mac => .{ .target = .x64mac },
+        .issue_14418_percent_in_output_folder_wasm32_archive => .{ .target = .wasm32 },
         .issue_12569_wasm_callables,
         .default_platform_build_wasm32,
         .default_platform_wasm32_archive_reproducible,
@@ -4289,6 +4291,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=arm64musl reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_arm64musl } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=x64win reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_x64win } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=x64mac reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_x64mac } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc writes a wasm32 archive to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_wasm32_archive } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc writes its own outputs to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_builds } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (dev)", .backend = .dev, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
@@ -9056,6 +9059,7 @@ fn runCustomCase(
         .issue_14418_percent_in_output_folder_arm64musl => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, .arm64musl),
         .issue_14418_percent_in_output_folder_x64win => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, .x64win),
         .issue_14418_percent_in_output_folder_x64mac => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, .x64mac),
+        .issue_14418_percent_in_output_folder_wasm32_archive => customIssue14418PercentInOutputFolderWasm32Archive(io, allocator, &env, &timer, timeout_ms),
         .issue_14418_percent_in_output_folder_builds => customIssue14418PercentInOutputFolderBuilds(io, allocator, &env, &timer, timeout_ms),
         .issue_14415_signal_ends_app_dev => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=dev" }),
         .issue_14415_signal_ends_app_speed => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=speed" }),
@@ -9985,6 +9989,29 @@ fn customIssue14418PercentInOutputFolderRejected(
 }
 
 // Repro for https://github.com/roc-lang/roc/issues/14418
+// Where roc itself writes the output, a build into a folder with a `%` in its
+// name must work.
+fn customIssue14418PercentInOutputFolderWasm32Archive(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const folder = createWorkSubdir(io, allocator, env, "p%c") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create output folder: {}", .{err});
+
+    // The default platform's wasm32 output is a static archive.
+    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=speed", .wasm32, issue_14418_builds)) |failure| return failure;
+    const archive_path = std.fs.path.join(allocator, &.{ folder, "app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate archive path: {}", .{err});
+    const archive = std.Io.Dir.cwd().readFileAlloc(io, archive_path, allocator, .unlimited) catch |err|
+        return customFailure(allocator, timer, "roc build did not write {s}: {}", .{ archive_path, err });
+    if (!std.mem.startsWith(u8, archive, "!<arch>\n")) return customFailure(allocator, timer, "{s} is not an archive", .{archive_path});
+    return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14418
 // Where roc itself writes the output, or the linker is given a path without
 // the folder's name, a build into a folder with a `%` in its name must work.
 fn customIssue14418PercentInOutputFolderBuilds(
@@ -9996,22 +10023,16 @@ fn customIssue14418PercentInOutputFolderBuilds(
 ) ?TestResult {
     const folder = createWorkSubdir(io, allocator, env, "p%c") catch |err|
         return customInfraFailure(allocator, timer, "failed to create output folder: {}", .{err});
-    const builds: CommandCase = .{ .args = &.{}, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }} };
 
-    // The default platform's wasm32 output is a static archive.
-    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=speed", .wasm32, builds)) |failure| return failure;
-    const archive_path = std.fs.path.join(allocator, &.{ folder, "app" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate archive path: {}", .{err});
-    const archive = std.Io.Dir.cwd().readFileAlloc(io, archive_path, allocator, .unlimited) catch |err|
-        return customFailure(allocator, timer, "roc build did not write {s}: {}", .{ archive_path, err });
-    if (!std.mem.startsWith(u8, archive, "!<arch>\n")) return customFailure(allocator, timer, "{s} is not an archive", .{archive_path});
-
-    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=dev", null, builds)) |failure| return failure;
+    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=dev", null, issue_14418_builds)) |failure| return failure;
     if (issue14418RunBuilt(io, allocator, env, timer, timeout_ms, folder, "app")) |failure| return failure;
 
-    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ roc_binary_path, "build", "--opt=speed", "--no-cache", "--output=inside", "../app.roc" }, folder, builds)) |failure| return failure;
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ roc_binary_path, "build", "--opt=speed", "--no-cache", "--output=inside", "../app.roc" }, folder, issue_14418_builds)) |failure| return failure;
     return issue14418RunBuilt(io, allocator, env, timer, timeout_ms, folder, "inside");
 }
+
+/// What a successful build of the cases above prints.
+const issue_14418_builds: CommandCase = .{ .args = &.{}, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }} };
 
 /// Write `app.roc` in the case's folder and build it to `app` in `folder`.
 fn issue14418Build(
