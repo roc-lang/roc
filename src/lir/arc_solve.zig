@@ -2606,12 +2606,20 @@ const OutcomeParam = struct {
     /// back the parameter, or a part of it, the procedure would have to hold a
     /// further unit through the call, and the callee would copy what it changes.
     fn lend(self: *const OutcomeParam, state: *OutcomeWalkState, local: LIR.LocalId) void {
-        if (state.unit != .present) return;
         const origin = self.origins.originOf(local);
-        if (origin == self.local) {
-            state.unit = .spent;
-        } else if (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin) or self.isLentOut(origin)) {
-            state.unit = .components_spent;
+        const is_param = origin == self.local;
+        const in_param = !is_param and (self.origins.isComponentOf(origin, self.local) or self.isNamedPart(origin) or self.isLentOut(origin));
+        switch (state.unit) {
+            .present => if (is_param) {
+                state.unit = .spent;
+            } else if (in_param) {
+                state.unit = .components_spent;
+            },
+            .carried => if (in_param or self.reads(state, origin)) {
+                state.unit = .spent;
+                state.record = .none;
+            },
+            .components_spent, .spent => {},
         }
     }
 

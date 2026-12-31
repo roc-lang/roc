@@ -1160,8 +1160,8 @@ const Analysis = struct {
         const view = self.unionViewOf(op.source) orelse return false;
         if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, encodeProjection(op).?)) return false;
         // If the view itself takes the union, the ordinary complete-projection
-        // move applies instead. It cannot also dismantle via a borrowed payload.
-        try self.touchUnion(op.source);
+        // move applies instead, and is a whole use of the union.
+        try (try self.unionEntryOf(view)).whole_uses.append(self.gpa, stmt);
         // The local the view was read out of can itself be borrowed from an
         // enclosing container, whose stored unit this read observes through
         // it.
