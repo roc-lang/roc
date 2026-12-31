@@ -37305,7 +37305,19 @@ so its payload is only not shorter; it is a permitted write but never
 progress on its own. Leaving the list unchanged is likewise permitted but
 not progress. Any other write of the variable, anywhere in the loop or its
 condition, rejects it as a measure. The condition need not mention the list.
-Both rules also apply to `while True` loops, which canonicalization
+
+An integer variable is a measure in the same way, in one of two directions.
+Checked `plus` of a literal greater than zero is strictly further upward and
+checked `minus` of one is strictly further downward; passing the type's
+largest or smallest value crashes. An unsigned amount that is not such a
+literal cannot move the value backwards but may be zero, so it is a permitted
+write and never progress. A signed amount that is not a literal, a wrapping
+or saturating operation, and any other write reject the variable as a
+measure, and so does a write in the other direction: each direction is
+checked as its own measure, and a variable that rises on one path and falls
+on another satisfies neither.
+
+All three rules also apply to `while True` loops, which canonicalization
 classifies separately.
 
 Recursive data must be strictly positive. A cycle through a function

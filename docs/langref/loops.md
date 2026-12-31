@@ -198,6 +198,37 @@ An assignment that could make the list shorter, like `$out = []` or
 grew it. Otherwise the loop could empty the list every few iterations and never
 reach the limit.
 
+### Bounding a `while` Loop by Counting
+
+A loop that moves an integer variable in one direction every time around doesn't
+need fuel either. An integer has a largest and a smallest value, and going past
+either with `+` or `-` crashes the program, so a loop like this one can't run
+forever:
+
+```roc
+var $i = 0
+while $i < n {
+    total = total_so_far($i)
+    $i = $i + 1
+}
+```
+
+With `--experimental-terminator`, this is allowed when there's an integer variable,
+declared with `var` outside the loop, that every path back to the condition either
+adds a literal greater than zero to, or subtracts one from. The condition doesn't
+have to mention the variable. `break`, `return`, and `crash` don't have to move it,
+a `continue` has to come after the update, and updates inside a nested loop or a
+function don't count.
+
+Every update of the variable in the loop has to go the same way. A variable that
+goes up on one path and down on another could move back and forth forever, and so
+could one that's ever set to something else, like `$i = 0`.
+
+Adding an amount that isn't a literal, like `$i = $i + step`, is allowed for unsigned
+integers but doesn't count as progress, because `step` could be zero. The wrapping
+operations, like `plus_wrap`, are never allowed here: they don't crash at the
+limit, so nothing stops them from going around again.
+
 ## `break` Statement
 
 `break` exits the innermost loop immediately:

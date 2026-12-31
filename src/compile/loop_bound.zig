@@ -1,7 +1,9 @@
 //! A `while` loop is bounded when every path back to its condition strictly
-//! changes a measure that cannot change forever. The measure is either a
-//! `Fuel` variable the condition requires to be nonempty, or a list variable
-//! that only grows: a list has a maximum length, and exceeding it crashes.
+//! changes a measure that cannot change forever. The measure is a `Fuel`
+//! variable the condition requires to be nonempty, a list variable that only
+//! grows, or an integer variable that only rises or only falls through checked
+//! arithmetic: a list has a maximum length and an integer has a largest and a
+//! smallest value, and passing either crashes.
 //! No counter or check is added by the compiler. Only the checked builtin
 //! operations on the exact binder establish progress, never a name or a value
 //! of the same type.
@@ -28,21 +30,30 @@ pub const Operations = struct {
     append: Def,
     append_range_within: Def,
     append_nonempty_range_within: Def,
+    /// Checked addition and subtraction of each builtin integer type.
+    plus: [int_count]Def,
+    minus: [int_count]Def,
+    /// Whether the integer type at the same index has no negative values.
+    pub const int_unsigned = [int_count]bool{ true, false, true, false, true, false, true, false, true, false };
+    pub const int_count = 10;
 };
 
-pub const Verdict = enum { bounded, unguarded, fuel_write, fuel_progress, list_write, list_progress };
+pub const Verdict = enum { bounded, unguarded, fuel_write, fuel_progress, list_write, list_progress, int_write, int_progress };
 
 /// Which builtin operations change the measured binder. The binder's type
 /// admits only one family, but a fuel operation must never count as list
 /// growth, so the family is chosen by the measure rather than by the call.
-const Measure = enum { fuel, list };
+/// An integer measure also fixes a direction: a variable that rises on one
+/// path and falls on another can move forever.
+const Measure = enum { fuel, list, int_up, int_down };
 
 const Outcome = enum { bounded, unsafe_write, no_progress };
 
 // Ordered by the guarantee common to all paths returning a value. An exit
 // (break, return, crash) imposes no obligation on a continuing path. For
 // fuel, `strict` is smaller and `weak` is not larger; for a list, `strict`
-// is longer and `weak` is not shorter.
+// is longer and `weak` is not shorter; for an integer, `strict` is further in
+// the measure's direction and `weak` is not behind.
 const Level = enum(u8) { unknown, original, weak, strict, exits };
 
 const Value = struct {
@@ -105,10 +116,11 @@ pub const Analysis = struct {
         };
     }
 
-    const Call = struct { def: Def, first: Expr };
+    const Call = struct { def: Def, first: Expr, second: ?Expr };
 
     fn builtinCall(self: *const Analysis, expr: Expr) ?Call {
         const store = &self.artifact.moduleEnvConst().store;
+        var second: ?Expr = null;
         const first = switch (store.getExpr(expr)) {
             .e_call => |call| {
                 const args = store.sliceExpr(call.args);
@@ -118,13 +130,22 @@ pub const Analysis = struct {
                 if (ref != .imported_proc) return null;
                 const imported = ref.imported_proc.binding.imported;
                 if (!imported.artifact.eql(self.ops.builtin)) return null;
-                return .{ .def = imported.def, .first = args[0] };
+                return .{ .def = imported.def, .first = args[0], .second = if (args.len > 1) args[1] else null };
             },
-            .e_dispatch_call => |call| call.receiver,
+            .e_dispatch_call => |call| blk: {
+                const args = store.sliceExpr(call.args);
+                second = if (args.len > 0) args[0] else null;
+                break :blk call.receiver;
+            },
             .e_type_dispatch_call => |call| blk: {
                 const args = store.sliceExpr(call.args);
                 if (args.len == 0) return null;
+                second = if (args.len > 1) args[1] else null;
                 break :blk args[0];
+            },
+            .e_binop => |binop| blk: {
+                second = binop.rhs;
+                break :blk binop.lhs;
             },
             else => return null,
         };
@@ -135,7 +156,7 @@ pub const Analysis = struct {
             else => return null,
         };
         if (target.alias != null or target.kind != .procedure or !target.kind.procedure.proc.artifact.eql(self.ops.builtin)) return null;
-        return .{ .def = target.def_idx, .first = first };
+        return .{ .def = target.def_idx, .first = first, .second = second };
     }
 
     /// A fuel guard takes precedence in the report: a loop that names one
@@ -181,8 +202,9 @@ pub const Analysis = struct {
             };
         }
 
-        // A growing list needs no guard: any variable declared outside the
-        // loop and written inside it is a candidate.
+        // A growing list or a rising or falling integer needs no guard: any
+        // variable declared outside the loop and written inside it is a
+        // candidate.
         self.candidates.clearRetainingCapacity();
         for (self.order.items) |raw| {
             if (bodies.index().nodeKind(raw) != .statement) continue;
@@ -194,18 +216,20 @@ pub const Analysis = struct {
             if (std.mem.findScalar(Binder, self.candidates.items, update.pattern) != null or self.declaredInLoop(update.pattern)) continue;
             try self.candidates.append(self.arena, update.pattern);
         }
-        var list_failure: ?Verdict = null;
+        var failure: ?Verdict = null;
         for (self.candidates.items) |binder| {
-            const outcome = try self.verifyBinder(parts, binder, .list);
-            if (outcome == .bounded) return .bounded;
-            if (self.recognized and list_failure == null) list_failure = switch (outcome) {
-                .bounded => unreachable, // Returned above.
-                .unsafe_write => .list_write,
-                .no_progress => .list_progress,
-            };
+            for ([_]Measure{ .list, .int_up, .int_down }) |measure| {
+                const outcome = try self.verifyBinder(parts, binder, measure);
+                if (outcome == .bounded) return .bounded;
+                if (self.recognized and failure == null) failure = switch (outcome) {
+                    .bounded => unreachable, // Returned above.
+                    .unsafe_write => if (measure == .list) .list_write else .int_write,
+                    .no_progress => if (measure == .list) .list_progress else .int_progress,
+                };
+            }
         }
         if (verdict != .unguarded) return verdict;
-        return list_failure orelse .unguarded;
+        return failure orelse .unguarded;
     }
 
     /// Whether a `var` statement within the loop declares the binder. A
@@ -377,8 +401,24 @@ pub const Analysis = struct {
                 // A zero count returns the list unchanged.
                 if (call.def == self.ops.append_range_within) return .{ .level = if (source == .strict) .strict else .weak, .in_ok = true };
             },
+            .int_up, .int_down => {
+                const steps = if (measure == .int_up) &self.ops.plus else &self.ops.minus;
+                const int = std.mem.findScalar(Def, steps, call.def) orelse return .{};
+                const amount = call.second orelse return .{};
+                if (self.isPositiveLiteral(amount)) return .{ .level = .strict };
+                // An unsigned amount cannot move the value backwards, and may be zero.
+                if (Operations.int_unsigned[int]) return .{ .level = if (source == .strict) .strict else .weak };
+            },
         }
         return .{};
+    }
+
+    /// An integer literal greater than zero.
+    fn isPositiveLiteral(self: *const Analysis, expr: Expr) bool {
+        const env = self.artifact.moduleEnvConst();
+        const literal = env.numeralLiteralForNode(@fromBackingInt(@backingInt(expr))) orelse return false;
+        if (literal.isNegative() or literal.isFractional()) return false;
+        return std.mem.findNone(u8, env.numeralDigitsBefore(literal), &.{0}) != null;
     }
 
     /// A match branch `Ok(payload) => payload` with no guard.

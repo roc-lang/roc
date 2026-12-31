@@ -75,6 +75,8 @@ const Graph = struct {
                         .fuel_progress => .fuel_progress,
                         .list_write => .list_write,
                         .list_progress => .list_progress,
+                        .int_write => .int_write,
+                        .int_progress => .int_progress,
                     };
                     try self.program.report(self.module, raw, problem);
                 },
@@ -259,6 +261,8 @@ const Problem = enum {
     fuel_progress,
     list_write,
     list_progress,
+    int_write,
+    int_progress,
     recursion,
     inspection,
     negative_type,
@@ -274,6 +278,8 @@ const Problem = enum {
             .fuel_progress => "Every path back to the while condition must decrease the fuel. Use Fuel.decrement or Fuel.consume_at_least_one. Fuel.consume alone can spend zero.",
             .list_write => "This loop grows a list but may also set it to something else. Every update of the list must append to its current value using List.append or List.append_nonempty_range_within.",
             .list_progress => "Every path back to the while condition must grow the list. Use List.append or List.append_nonempty_range_within. List.append_range_within alone can append nothing.",
+            .int_write => "This loop counts with an integer variable but may also set it to something else. Every update of the variable must add to its current value, or every update must subtract from it, using + or - so that going past the largest or smallest value crashes.",
+            .int_progress => "Every path back to the while condition must move the counter. Add or subtract a literal greater than zero using + or -. An amount that could be zero is not enough.",
             .recursion => "This reference can lead back to its own definition. Try a fold or a bounded iteration instead.",
             .inspection => "Inspection can call this to_inspect method again. Return a string without invoking inspection.",
             .negative_type => "This recursive type occurs inside a function argument. That lets a function receive itself through a value of this type.",
@@ -342,6 +348,16 @@ fn builtinDef(env: *const can.ModuleEnv, owner: CIR.Statement.Idx, name: []const
     return env.lookupMethodBindingForOwnerConst(owner, ident).?.def_idx;
 }
 
+fn intDefs(env: *const can.ModuleEnv, indices: anytype, name: []const u8) [loop_bound.Operations.int_count]CIR.Def.Idx {
+    return .{
+        builtinDef(env, indices.u8_type, name),   builtinDef(env, indices.i8_type, name),
+        builtinDef(env, indices.u16_type, name),  builtinDef(env, indices.i16_type, name),
+        builtinDef(env, indices.u32_type, name),  builtinDef(env, indices.i32_type, name),
+        builtinDef(env, indices.u64_type, name),  builtinDef(env, indices.i64_type, name),
+        builtinDef(env, indices.u128_type, name), builtinDef(env, indices.i128_type, name),
+    };
+}
+
 /// Returns true if the compilation must stop before compile-time evaluation.
 pub fn checkProgram(coord: *coordinator.Coordinator) Allocator.Error!bool {
     var scratch = std.heap.ArenaAllocator.init(coord.gpa);
@@ -364,6 +380,8 @@ pub fn checkProgram(coord: *coordinator.Coordinator) Allocator.Error!bool {
             .append = builtinDef(env, indices.list_type, "append"),
             .append_range_within = builtinDef(env, indices.list_type, "append_range_within"),
             .append_nonempty_range_within = builtinDef(env, indices.list_type, "append_nonempty_range_within"),
+            .plus = intDefs(env, indices, "plus"),
+            .minus = intDefs(env, indices, "minus"),
         },
         .inspect = builtinDef(env, indices.str_type, "inspect"),
         .blocked = .{
