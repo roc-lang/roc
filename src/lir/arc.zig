@@ -23773,6 +23773,7 @@ test "ARC outcome capability spends a record that moves after one of its fields"
     try testing.expectEqualSlices(arc_sig.Outcome, &.{
         .{ .discriminant = 0, .restituted_params = 1 },
         .{ .discriminant = 2, .restituted_params = 0 },
+        .{ .discriminant = arc_sig.Outcome.never_returned, .restituted_params = 1 },
     }, rows.items);
 }
 
@@ -24018,10 +24019,11 @@ test "RC outcome restitution refuses transfer when success still uses the old in
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee.proc, callee.changed));
 }
 
-test "RC outcome restitution refuses transfer when an arm no outcome reaches still uses the old input" {
+test "RC outcome restitution holds an argument again on an arm no outcome reaches" {
     // The callee returns only discriminants 0 and 1. The caller also reads
     // `input` on an arm for discriminant 2: an explicit one, then the default
-    // one left over once every returned discriminant is named.
+    // one left over once every returned discriminant is named. That arm never
+    // runs, so its read keeps nothing the callee could not hand back.
     for ([_]bool{ true, false }) |explicit_arm| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
@@ -24064,9 +24066,53 @@ test "RC outcome restitution refuses transfer when an arm no outcome reaches sti
         const base_proc_count = f.store.procSpecCount();
         _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 
-        try testing.expectEqual(base_proc_count, f.store.procSpecCount());
-        try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
+        try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+        try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
     }
+}
+
+test "RC outcome restitution hands an argument back from a callee that never fails" {
+    // `change = |xs| Ok(reversed(xs))`, whose result type also has a failure.
+    // The caller reads `input` again only where the call failed, so the callee
+    // gets the only reference to it.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_i64 });
+    const param = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    const result = try f.local(outcome_layout);
+    const change = try f.addProc(&.{param}, try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = changed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+        .args = try f.span(&.{param}),
+        .next = try f.assignTag(result, 1, changed, try f.ret(result)),
+    } }, .test_fixture), outcome_layout);
+
+    const input = try f.local(f.list_i64);
+    const call_result = try f.local(outcome_layout);
+    const discriminant = try f.local(.u8);
+    const done = try f.local(.i64);
+    const success = try f.assignI64(done, 1, try f.ret(done));
+    const failure = try f.expectStmt(input, try f.assignI64(done, 0, try f.ret(done)));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = change,
+        .args = try f.span(&.{input}),
+        .next = try f.assignDiscriminant(discriminant, call_result, try f.switchStmt(discriminant, success, failure, null)),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignList(input, &.{}, call), .i64);
+
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try solvedOutcomeRows(&f, change, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = arc_sig.Outcome.never_returned, .restituted_params = 1 },
+    }, rows.items);
+
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+    try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
 }
 
 test "RC unrefined outcome uses the unconditional base ownership schedule" {
@@ -28264,7 +28310,7 @@ test "ARC descriptor-backed outcome publishes only instantiation-independent dis
         spec.exported = true;
         spec.module_worker = true;
         try d.run(&.{});
-        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, if (fixed) &.{ 0, 1, 1, 0 } else &.{});
+        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, if (fixed) &.{ 0, 1, 1, 0, arc_sig.Outcome.never_returned, 1 } else &.{});
     }
 }
 
@@ -28413,8 +28459,9 @@ test "ARC descriptor-backed outcome spends an erased call's closure and argument
         spec.module_worker = true;
         try d.run(&.{});
         // Rows are (discriminant, restituted parameter mask): failure hands
-        // back the input (position 0) and the closure (position 1).
-        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, &.{ 0, 0b11, 1, 0 });
+        // back the input (position 0) and the closure (position 1), as does
+        // any other result the type may have, which is never returned.
+        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, &.{ 0, 0b11, 1, 0, arc_sig.Outcome.never_returned, 0b11 });
     }
 }
 

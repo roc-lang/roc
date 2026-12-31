@@ -6405,8 +6405,8 @@ const Certifier = struct {
         try arc_solve.collectProcStatements(self.allocator, self.store, body, &proc_stmts);
         try self.collectInlineViews(proc_stmts.items);
         try self.certifyReadSlotRows(proc, proc_stmts.items);
-        const published_outcomes = arc_sig.returnedOutcomes(self.sigs.outcomesOf(self.current_sig));
-        if (published_outcomes.len != 0) {
+        const published_rows = self.sigs.outcomesOf(self.current_sig);
+        if (published_rows.len != 0) {
             self.current_stmt = body;
             const returns_tag_union = self.layouts.getLayout(proc.ret_layout).tag == .tag_union;
             for (proc_stmts.items) |stmt_id| {
@@ -6421,7 +6421,7 @@ const Certifier = struct {
             try arc_solve.followReturnedCopies(self.allocator, self.store, proc_stmts.items, &self.returned_locals);
             const params = self.store.getLocalSpan(proc.args);
             var previous: ?u32 = null;
-            for (published_outcomes) |outcome| {
+            for (published_rows) |outcome| {
                 if (previous != null and outcome.discriminant <= previous.?) {
                     return self.fail("outcome signature rows were not strictly discriminant-sorted", .{});
                 }
@@ -6500,7 +6500,7 @@ const Certifier = struct {
                 .replay => |replay| try self.runReplay(&work, replay),
             }
         }
-        for (published_outcomes) |outcome| {
+        for (arc_sig.returnedOutcomes(published_rows)) |outcome| {
             if (!self.has_vacant_arm and !self.seen_outcomes.contains(outcome.discriminant)) {
                 return self.fail("published outcome discriminant {d} was not reached by emitted control flow", .{outcome.discriminant});
             }
@@ -13384,6 +13384,71 @@ test "certify rejects an arm whose outcomes disagree on returning an argument" {
     };
     try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs, .outcomes = &outcomes }));
     try testing.expect(std.mem.find(u8, f.diag.message(), "disagree on returning argument position 0") != null);
+}
+
+test "certify holds a procedure to the variants its signature never returns" {
+    // `keep` takes a string and returns it in variant 1. Its signature says
+    // that it returns no other variant, and a caller releases the string itself
+    // on the arm for variant 0.
+    const Case = enum { as_declared, returns_the_other, borrows_its_argument };
+    for ([_]Case{ .as_declared, .returns_the_other, .borrows_its_argument }) |case| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const result_layout = try f.layouts.putTagUnion(&.{ .str, .str });
+        const text = try f.local(.str);
+        const returned = try f.local(result_layout);
+        const variant: u16 = if (case == .returns_the_other) 0 else 1;
+        const keep = try f.addProc(&.{text}, try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = returned,
+            .variant_index = variant,
+            .discriminant = variant,
+            .payload = text,
+            .next = try f.ret(returned),
+        } }, .test_fixture), result_layout);
+
+        const argument = try f.local(.str);
+        const result = try f.local(result_layout);
+        const discriminant = try f.local(.u8);
+        const output = try f.local(.i64);
+        const kept = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+        const other = try f.decrefStmt(argument, .str, try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output))));
+        const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = discriminant,
+            .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = kept }}),
+            .default_branch = other,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{argument}, try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = keep,
+            .args = try f.store.addLocalSpan(&.{argument}),
+            .next = try f.store.addCFStmt(.{ .assign_ref = .{
+                .target = discriminant,
+                .op = .discriminant(result),
+                .next = refine,
+            } }, .test_fixture),
+        } }, .test_fixture), .i64);
+
+        const text_bit = arc_sig.paramBit(0).?;
+        const sigs = [_]arc_sig.RcSig{ .{
+            .outcomes = .{ .start = 0, .len = 2 },
+            .borrowed_params = if (case == .borrows_its_argument) text_bit else 0,
+        }, .{} };
+        const outcomes = [_]arc_sig.Outcome{
+            .{ .discriminant = 1, .restituted_params = 0 },
+            .{ .discriminant = arc_sig.Outcome.never_returned, .restituted_params = text_bit },
+        };
+        const checked = f.certifyWith(.{ .sigs = &sigs, .outcomes = &outcomes });
+        const message = switch (case) {
+            .as_declared => {
+                try checked;
+                continue;
+            },
+            .returns_the_other => "returned discriminant 0 was absent from the proc's complete ARC outcome signature",
+            .borrows_its_argument => "outcome signature named unavailable owned parameter position 0",
+        };
+        try testing.expectError(error.Certification, checked);
+        try testing.expect(std.mem.find(u8, f.diag.message(), message) != null);
+    }
 }
 
 // Outcome reachability is checked per procedure: a discriminant returned by an

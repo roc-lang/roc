@@ -16656,7 +16656,11 @@ wrapper; such a value produces nothing, so the join has nothing to relate.
   and declared backings. Records, lists, boxes, and function values are
   outside the reach and copy as they are. The
   conversion is elided when the two types are one or have one committed
-  layout. A dictionary of a method whose signature holds a row its consumers'
+  layout. A coerced `if` or `match` that is a procedure's result, and that its
+  destination does not convert again, stays in tail position: each branch
+  returns its own value, so a call ending a branch is a tail call and each
+  return names one variant (Outcome-Conditioned Argument Restitution).
+  A dictionary of a method whose signature holds a row its consumers'
   type widens is wrapped in an adapter that converts the method's result the
   same way; the adapter, like the dictionary it wraps, is an immortal
   callable over the entry chain, static data or a type table word. The same rule lowers a `?` return and a
@@ -34206,7 +34210,8 @@ one committed top-level result discriminant and a mask of owned parameter
 positions whose exact entry units are present again after that outcome. The
 rows cover every normally returned discriminant admitted by the signature;
 an absent or incomplete span means that the procedure has no restitution
-capability. Pinned, hosted, erased, dictionary-dispatched, bodyless, and
+capability. One last row (`arc_sig.Outcome.never_returned`) stands for every
+other variant the result type may have ("Variants Never Returned" below). Pinned, hosted, erased, dictionary-dispatched, bodyless, and
 address-escaping procedures never solve restitution rows, except a procedure
 pinned only because it is stable (`LIR.LirProcSpec.stable_signature`): its
 body is the program's, so callers compiled with that body, which are exactly
@@ -34359,6 +34364,29 @@ however many locals the procedure returns. A `ret`, or a jump to one, has a
 witness only when the witness names the local it returns. A descriptor-backed
 result has one storage local, so every `ret` of such a procedure names it.
 
+#### Variants Never Returned
+
+A helper's result type can name variants that its body never returns: a helper
+declared to return a `Try` that always succeeds, or one of three declared tags
+that no path builds. A caller still has to match on them, and an arm for one can
+use the old value, as in `match add(xs) { Ok(ys) => ys, Err(_) => xs }`. That
+arm never runs, because the rows name every variant that does come back. So the
+last row says that such a variant hands back every parameter the procedure owns,
+and the use on that arm keeps nothing alive at the call. The row is exact: the
+certifier checks that no return of the procedure has a variant without a row of
+its own. It is needed in every build that leaves unreachable arms in place, and
+for every procedure a separately compiled object defines, whose callers see its
+published rows and not its body.
+
+A result with a layout of its own gets the row when the procedure returns fewer
+variants than the layout has. A result known only by its descriptor always gets
+it, since the descriptor does not say how many variants its type has.
+
+Only code that places or releases units on a caller's arms reads the row
+(`arc_sig.heldAtValue`, `heldAtDefault`). A procedure that returns its callee's
+result as its own, and the certifier, which follows the outcomes that do come
+back, read the rows of the returned variants alone (`returnedOutcomes`).
+
 #### What Says Which Outcome It Is
 
 Every write to the witnessed local first kills the current witness. These
@@ -34487,9 +34515,6 @@ convention. These cases follow from that and are not gaps in the rules above:
   tag first and passing the helper the part copies nothing.
 - A retry passes the lists it was given in each other's places, so each
   parameter's unit lies in another parameter on the next round.
-- A helper is declared to fail but never does, its caller keeps the old value on
-  the failing arm, and the build does not delete unreachable arms ("Optional tag
-  reachability" runs only for `--opt=size` and `--opt=speed`).
 - A helper calls a method through a dictionary. That is an erased call, which owns
   its arguments and has no outcome rows. An unannotated helper whose method calls
   no type decides is compiled this way when the build does not specialize it.
@@ -34511,13 +34536,14 @@ A join declaration executes only its remainder, so the walk continues there; a
 statement `match` over a call result declares its merge join before switching.
 Until the switch, a path does not know whether it holds the argument. The certifier
 therefore follows the outcomes that hand it back and those that do not separately
-from the call on, and each reaches only the arms its outcomes name. An arm for an
-outcome the callee never returns is reached by neither.
+from the call on, and each reaches only the arms its outcomes name. An arm for a
+variant the callee never returns is reached by neither.
 Each explicit switch arm is
 matched by its integer value; the default arm denotes exactly the signature's
 outcome rows not named by explicit arms. For an argument position, an arm may
 restore the unit only when every outcome reaching that arm carries the bit,
-and an arm no outcome reaches restores nothing.
+and an arm no outcome reaches restores what the row for the variants never
+returned carries.
 The caller proves that no occurrence of the argument's ownership place exists
 between the call and refinement or on an arm where the bit is absent. Uses
 after a shared continuation therefore reject the transfer unless every outcome

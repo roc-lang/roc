@@ -351,6 +351,29 @@ test "outcome spans expose exact restitution rows" {
     try std.testing.expectEqual(@as(u32, 1), rows[1].discriminant);
 }
 
+test "a caller holds every argument again where the callee never returns" {
+    const outcomes = [_]Outcome{
+        .{ .discriminant = 0, .restituted_params = 0b01 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+        .{ .discriminant = Outcome.never_returned, .restituted_params = 0b11 },
+    };
+    const Branch = struct { value: u64 };
+    const every: []const Branch = &.{ .{ .value = 0 }, .{ .value = 2 } };
+    const first = every[0..1];
+    try std.testing.expectEqualSlices(Outcome, outcomes[0..2], returnedOutcomes(&outcomes));
+    for ([_]ParamMask{ 0b01, 0b11, 0 }, 0..) |held, value| try std.testing.expectEqual(held, heldAtValue(&outcomes, value));
+    // The default arm runs for whichever returned variants no arm names.
+    try std.testing.expectEqual(@as(ParamMask, 0), heldAtDefault(&outcomes, first));
+    try std.testing.expectEqual(@as(ParamMask, 0b11), heldAtDefault(&outcomes, every));
+    try std.testing.expectEqual(@as(ParamMask, 0b01), defaultOutcomeConflict(&outcomes, every[0..0]));
+
+    // A procedure that returns every variant has no row for the others.
+    const all = outcomes[0..2];
+    try std.testing.expectEqualSlices(Outcome, all, returnedOutcomes(all));
+    try std.testing.expectEqual(@as(ParamMask, 0), heldAtValue(all, 1));
+    try std.testing.expectEqual(@as(ParamMask, 0), heldAtDefault(all, every));
+}
+
 test "return-condition spans expose their rows" {
     const sigs = [_]RcSig{.{ .ret_conditions = .{ .start = 1, .len = 1 } }};
     const rows = [_]RetCondition{
