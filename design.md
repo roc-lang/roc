@@ -15024,10 +15024,22 @@ important distinction between purity and speculatability: knowing that an
 expression has no language-level effect does not prove that evaluating it early
 or not at all preserves strict source evaluation behavior.
 
-A direct call's arguments are one such sequence. When a later argument's clone
-produces strict bindings, they are placed ahead of the call, so every earlier
-argument's own work is first named in the chain at its position; left in the
-argument list it would run after them.
+The operands of one expression are one such sequence: a constructor's parts, a
+record update's fields, a function value's captures, a call's arguments, a
+jump's arguments, and a loop's initial and `continue` values. When a later
+operand's clone produces strict bindings, they are placed ahead of the
+expression, so every earlier operand's own work is first named in the chain at
+its position; left in the operand it would run after them. When no later
+operand produces bindings, nothing is named and each operand keeps its known
+structure.
+
+Reading a field or an item evaluates every part of its receiver. When the
+receiver is a known record or tuple, the read takes the selected part directly
+and names the work of each unread part in the chain. When an unread part after
+the selected one holds work, the selected part is named too, at its own
+position; otherwise it keeps its known structure. A typed boundary pairs a
+known structure with a runtime value built from the same parts, so work in the
+structure is named before the boundary: neither view then evaluates it again.
 
 This strict chain is the ordering proof. SpecConstr does not count effectful
 expressions, record emission windows, recover ordering from expression ids, or

@@ -5596,7 +5596,7 @@ const Cloner = struct {
                 task.scopes.deinit(allocator);
                 task.scopes = .empty;
             },
-            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .name_operands, .select_part, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access_value, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
+            .expr, .keeping, .parts, .without_reuse, .expr_value_owned, .expr_value, .demanding, .callable_from_function_value, .wrapped_value, .plain, .join_point, .let_value, .let_with_value, .bind_let_value, .positioned_reusable, .loop_exit_values, .loop_body, .selected_loop_exit, .make_reusable, .name_operands, .name_unread_parts, .let_of_case, .let_of_case_shared, .divergent_tail, .capture_let_case_jump, .inline_let_case_join, .finalize_let_case_join, .rebuild_let_case_join_value, .emit_block_with_tail, .append_exprs_from_value, .supply_loop_slot, .field_access_value, .tuple_access_value, .match, .select_known_match, .bind_pat_to_match_value, .local_value, .inline_value, .case_of_case, .distribute_value, .inline_callable, .inline_direct, .wrap_typed_boundary, .stmt, .expr_span, .capture_span, .field_span, .span, .branch_span, .if_branch_span, .materialize, .materialize_callable, .materialize_worker, .materialize_with_captures, .value_flow_bind => {},
         }
     }
 
@@ -5719,8 +5719,8 @@ const Cloner = struct {
         make_reusable: MakeReusableTask,
         /// Name the work of operands ahead of a later operand's bindings.
         name_operands: NameOperandsTask,
-        /// One part of a value, with its unread siblings' work named.
-        select_part: SelectPartTask,
+        /// Name the work of the parts an access does not read.
+        name_unread_parts: NameUnreadPartsTask,
         let_of_case: LetOfCaseTask,
         let_of_case_shared: LetOfCaseSharedTask,
         let_case_arm_body: LetCaseArmBodyTask,
@@ -5793,7 +5793,7 @@ const Cloner = struct {
             .selected_loop_exit => |*task| self.stepSelectedLoopExit(frame, task, input),
             .make_reusable => |*task| self.stepMakeReusable(frame, task, input),
             .name_operands => |*task| self.stepNameOperands(frame, task, input),
-            .select_part => |*task| self.stepSelectPart(frame, task, input),
+            .name_unread_parts => |*task| self.stepNameUnreadParts(frame, task, input),
             .let_of_case => |*task| self.stepLetOfCase(frame, task, input),
             .let_of_case_shared => |*task| self.stepLetOfCaseShared(frame, task, input),
             .let_case_arm_body => |*task| self.stepLetCaseArmBody(frame, task, input),
@@ -5948,7 +5948,6 @@ const Cloner = struct {
         /// can grow the type store.
         result_type_fields: Type.Span = Type.Span.empty(),
         value: Value = undefined,
-        other: Value = undefined,
         expr_out: Ast.ExprId = undefined,
         order: OperandOrder = .{},
     };
@@ -7577,22 +7576,58 @@ const Cloner = struct {
         item: u32,
     };
 
-    /// Read one part of a known value, or answer null when the value has no
-    /// known part there. The access evaluates every part of its receiver, so
-    /// the work of each unread part is named in the chain. When an unread part
-    /// after the read part holds work, the read part is named too, at its own
-    /// position; otherwise it keeps its value unchanged.
-    const SelectPartTask = struct {
-        value: Value,
-        selector: PartSelector,
-        bindings: *BindingChain,
-        /// The record or tuple the part is read from.
-        composite: Value = undefined,
-        part: Value = undefined,
-        selected: usize = undefined,
-        /// One past the last unread part that holds work.
-        end: usize = 0,
+    /// What reading one part of a value takes.
+    const PartRead = union(enum) {
+        /// The value has no known part there.
+        unknown,
+        /// The read produces this part and leaves no work behind.
+        part: Value,
+        /// An unread part holds work; this task names it and returns the part.
+        naming: CloneTask,
     };
+
+    /// Read one part of a value. The access evaluates every part of its
+    /// receiver, so the work of each unread part is named in the chain. When
+    /// an unread part after the read part holds work, the read part is named
+    /// too, at its own position; otherwise it keeps its value unchanged.
+    fn readPart(self: *Cloner, value: Value, selector: PartSelector, bindings: *BindingChain) Allocator.Error!PartRead {
+        const program = self.pass.program;
+        const part = switch (selector) {
+            .field => |name| fieldFromValue(program, value, name),
+            .item => |index| itemFromValue(value, index),
+        } orelse return .unknown;
+        // Reading the part above bounded this chain of nominal backings.
+        var composite = value;
+        while (composite == .nominal) composite = composite.nominal.backing.*;
+        const count: usize, const selected: usize = switch (composite) {
+            // An anchor's structure holds no work (`typedBoundaryValue`), and
+            // a static data candidate is closed.
+            .runtime_anchor, .static_data_candidate => return .{ .part = part },
+            .record => |record| read: {
+                if (record.substitutable) return .{ .part = part };
+                const index = for (record.fields, 0..) |field, index| {
+                    if (program.names.recordFieldLabelTextEql(field.name, selector.field)) break index;
+                } else unreachable; // `fieldFromValue` found this field
+                break :read .{ record.fields.len, index };
+            },
+            .tuple => |tuple| read: {
+                if (tuple.substitutable) return .{ .part = part };
+                break :read .{ tuple.items.len, selector.item };
+            },
+            .expr, .tag, .nominal, .callable => unreachable, // the part was read from a record or tuple
+        };
+        var end = count;
+        while (end > 0) : (end -= 1) {
+            if (end - 1 != selected and try self.valueHoldsWork(partAt(composite, end - 1))) break;
+        } else return .{ .part = part };
+        return .{ .naming = .{ .name_unread_parts = .{
+            .composite = composite,
+            .part = part,
+            .selected = selected,
+            .end = end,
+            .bindings = bindings,
+        } } };
+    }
 
     /// The value of the record field or tuple item at `index`.
     fn partAt(composite: Value, index: usize) Value {
@@ -7603,47 +7638,27 @@ const Cloner = struct {
         };
     }
 
-    fn stepSelectPart(self: *Cloner, frame: *CloneFrame, task: *SelectPartTask, input: ?CloneResult) Common.LowerError!CloneStep {
-        if (frame.cursor == 0) {
-            const program = self.pass.program;
-            task.part = switch (task.selector) {
-                .field => |name| fieldFromValue(program, task.value, name),
-                .item => |index| itemFromValue(task.value, index),
-            } orelse return .{ .ret = .{ .maybe_value = null } };
-            // Reading the part above bounded this chain of nominal backings.
-            task.composite = task.value;
-            while (task.composite == .nominal) task.composite = task.composite.nominal.backing.*;
-            const count: usize = switch (task.composite) {
-                // An anchor's structure holds no work (`typedBoundaryValue`),
-                // and a static data candidate is closed.
-                .runtime_anchor, .static_data_candidate => return .{ .ret = .{ .maybe_value = task.part } },
-                .record => |record| count: {
-                    if (record.substitutable) return .{ .ret = .{ .maybe_value = task.part } };
-                    task.selected = for (record.fields, 0..) |field, index| {
-                        if (program.names.recordFieldLabelTextEql(field.name, task.selector.field)) break index;
-                    } else unreachable; // `fieldFromValue` found this field
-                    break :count record.fields.len;
-                },
-                .tuple => |tuple| count: {
-                    if (tuple.substitutable) return .{ .ret = .{ .maybe_value = task.part } };
-                    task.selected = task.selector.item;
-                    break :count tuple.items.len;
-                },
-                .expr, .tag, .nominal, .callable => unreachable, // the part was read from a record or tuple
-            };
-            for (0..count) |index| {
-                if (index != task.selected and try self.valueHoldsWork(partAt(task.composite, index))) task.end = index + 1;
-            }
-            frame.cursor = 1;
-        } else {
-            if (frame.index == task.selected) task.part = input.?.get(.value);
+    const NameUnreadPartsTask = struct {
+        /// The record or tuple the part is read from.
+        composite: Value,
+        /// The read part, which is this task's result.
+        part: Value,
+        selected: usize,
+        /// One past the last unread part that holds work.
+        end: usize,
+        bindings: *BindingChain,
+    };
+
+    fn stepNameUnreadParts(self: *Cloner, frame: *CloneFrame, task: *NameUnreadPartsTask, input: ?CloneResult) Common.LowerError!CloneStep {
+        if (input) |named| {
+            if (frame.index == task.selected) task.part = named.get(.value);
             frame.index += 1;
         }
         while (frame.index < task.end) : (frame.index += 1) {
             const part = partAt(task.composite, frame.index);
             if (try self.valueHoldsWork(part)) return .{ .call = try self.makeReusableTask(part, task.bindings) };
         }
-        return .{ .ret = .{ .maybe_value = task.part } };
+        return retValue(task.part);
     }
 
     fn makeReusableTask(self: *Cloner, value: Value, bindings: *BindingChain) Allocator.Error!CloneTask {
@@ -9934,24 +9949,11 @@ const Cloner = struct {
                 frame.cursor = 1;
                 return .{ .call = .{ .demanding = .{ .expr = field.receiver, .bindings = task.bindings } } };
             },
-            1 => {
+            1 => task.prefix = input.?.get(.value),
+            // The part the last segment read, with its unread siblings named.
+            2 => {
                 task.prefix = input.?.get(.value);
-                frame.cursor = 2;
-            },
-            2 => if (input.?.get(.maybe_value)) |part| {
-                task.prefix = part;
                 task.consumed += 1;
-                if (task.consumed == field.segments.len) return retValue(part);
-            } else {
-                if (task.consumed == 0 and
-                    task.bindings.mark() == task.binding_mark and
-                    valueRetainsExpr(task.prefix, field.receiver) and
-                    self.canReuseOriginalExpr(task.original_expr))
-                {
-                    return retValue(.{ .expr = task.original_expr });
-                }
-                frame.cursor = 3;
-                return .{ .call = .{ .materialize = .{ .value = task.prefix } } };
             },
             else => {
                 const residual_segments: Ast.Span(Ast.FieldAccessSegment) = .{
@@ -9964,8 +9966,28 @@ const Cloner = struct {
                 } } }) });
             },
         }
-        const segment = self.pass.program.fieldAccessSegmentAt(field.segments, task.consumed);
-        return .{ .call = .{ .select_part = .{ .value = task.prefix, .selector = .{ .field = segment.field }, .bindings = task.bindings } } };
+        while (task.consumed < field.segments.len) : (task.consumed += 1) {
+            const segment = self.pass.program.fieldAccessSegmentAt(field.segments, task.consumed);
+            switch (try self.readPart(task.prefix, .{ .field = segment.field }, task.bindings)) {
+                .unknown => break,
+                .part => |part| task.prefix = part,
+                .naming => |naming| {
+                    frame.cursor = 2;
+                    return .{ .call = naming };
+                },
+            }
+        }
+        if (task.consumed == field.segments.len) return retValue(task.prefix);
+
+        if (task.consumed == 0 and
+            task.bindings.mark() == task.binding_mark and
+            valueRetainsExpr(task.prefix, field.receiver) and
+            self.canReuseOriginalExpr(task.original_expr))
+        {
+            return retValue(.{ .expr = task.original_expr });
+        }
+        frame.cursor = 3;
+        return .{ .call = .{ .materialize = .{ .value = task.prefix } } };
     }
 
     const TupleAccessValueTask = struct {
@@ -9974,7 +9996,6 @@ const Cloner = struct {
         access: @FieldType(Ast.ExprData, "tuple_access"),
         bindings: *BindingChain,
         binding_mark: ?*BindingNode = null,
-        receiver: Value = undefined,
     };
 
     fn stepTupleAccessValue(self: *Cloner, frame: *CloneFrame, task: *TupleAccessValueTask, input: ?CloneResult) Common.LowerError!CloneStep {
@@ -9987,20 +10008,20 @@ const Cloner = struct {
                 return .{ .call = .{ .demanding = .{ .expr = access.tuple, .bindings = task.bindings } } };
             },
             1 => {
-                task.receiver = input.?.get(.value);
-                frame.cursor = 2;
-                return .{ .call = .{ .select_part = .{ .value = task.receiver, .selector = .{ .item = access.elem_index }, .bindings = task.bindings } } };
-            },
-            2 => {
-                if (input.?.get(.maybe_value)) |item| return retValue(item);
+                const receiver = input.?.get(.value);
+                switch (try self.readPart(receiver, .{ .item = access.elem_index }, task.bindings)) {
+                    .unknown => {},
+                    .part => |item| return retValue(item),
+                    .naming => |naming| return .{ .tail = naming },
+                }
                 if (task.bindings.mark() == task.binding_mark and
-                    valueRetainsExpr(task.receiver, access.tuple) and
+                    valueRetainsExpr(receiver, access.tuple) and
                     self.canReuseOriginalExpr(task.original_expr))
                 {
                     return retValue(.{ .expr = task.original_expr });
                 }
-                frame.cursor = 3;
-                return .{ .call = .{ .materialize = .{ .value = task.receiver } } };
+                frame.cursor = 2;
+                return .{ .call = .{ .materialize = .{ .value = receiver } } };
             },
             else => return retValue(.{ .expr = try self.addExpr(.{ .ty = task.ty, .data = .{ .tuple_access = .{
                 .tuple = input.?.get(.expr),
