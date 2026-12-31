@@ -17852,10 +17852,15 @@ Five consumers keep the rule exact, and instances keep it after checking:
   chain is rescanned until none remain, and each pass removes a label.
 - The type-key writer reports a repeated label to the checker
   instead of keying it, in the requests the checker makes while inference is
-  still running (dispatch-state keys, generalized callable shapes, and
-  dispatch-requirement identities). The checker normalizes the reported row
-  and asks again. Every other request, including all post-check consumers,
-  treats a repeated label as an invariant violation.
+  still running (dispatch-state keys, generalized callable shapes,
+  dispatch-requirement identities, the shapes of the relations a recursive
+  group shares, and whether a recursive dispatch's types hold an error). The
+  checker normalizes the reported row and asks again. Every
+  other request, including all post-check consumers, treats a repeated label
+  as an invariant violation. Judging whether a recursive dispatch is settled
+  (`settleDispatchRepeats`) normalizes the rows of its receiver and its
+  callable before it reads either, because relating the occurrences in one can
+  solve a variable of the other.
 - `?` return-row composition (Inferred Try Return-Row Composition) gathers a
   source row's heads into one projected row, so it normalizes every source
   row whose chain repeats a label before inventorying the batch, and every

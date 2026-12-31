@@ -55952,6 +55952,14 @@ const RequirementSharing = struct {
         try self.pending.append(gpa, .{ .requirement = @intCast(requirement), .member = @intCast(member) });
     }
 
+    /// Forget each relation's shape, because variables a shape names merged.
+    fn forgetShapes(self: *RequirementSharing) void {
+        for (self.shared.items) |*entry| switch (entry.kind) {
+            .explicit => |*explicit| explicit.shape = null,
+            .attached => {},
+        };
+    }
+
     fn leaveToReference(self: *RequirementSharing, gpa: Allocator, reference: u32, requirement: SchemeDispatchRequirement) Allocator.Error!void {
         const slot = try self.own_copies.getOrPutValue(gpa, reference, .empty);
         for (slot.value_ptr.items) |existing| {
@@ -56066,10 +56074,10 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
 
-    try self.followRequirementNeeds(&sharing);
+    try self.followRequirementNeeds(&sharing, env);
     sharing.following = .validation;
     for (sharing.validating.items) |holder| try sharing.need(self.gpa, holder.requirement, holder.member);
-    try self.followRequirementNeeds(&sharing);
+    try self.followRequirementNeeds(&sharing, env);
 
     for (sharing.shared.items, 0..) |shared, requirement| {
         for (sharing.members.keys(), 0..) |member, member_index| {
@@ -56126,11 +56134,11 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
 }
 
 /// Carry each pending need of a member to the members that refer to it.
-fn followRequirementNeeds(self: *Self, sharing: *RequirementSharing) Allocator.Error!void {
+fn followRequirementNeeds(self: *Self, sharing: *RequirementSharing, env: *Env) Allocator.Error!void {
     while (sharing.pending.pop()) |needed| {
         var reference = sharing.first_to_target[needed.member];
         while (reference != RequirementSharing.no_reference) : (reference = sharing.next_to_target[reference]) {
-            try self.shareAcrossReference(sharing, needed.requirement, reference);
+            try self.shareAcrossReference(sharing, needed.requirement, reference, env);
         }
     }
 }
@@ -56233,6 +56241,7 @@ fn shareAcrossReference(
     sharing: *RequirementSharing,
     requirement: u32,
     reference_index: u32,
+    env: *Env,
 ) Allocator.Error!void {
     const reference = sharing.references[reference_index];
     // A name nothing looks up needs nothing.
@@ -56266,7 +56275,7 @@ fn shareAcrossReference(
     }
 
     const needed: SharedImage = if (sharing.changes_types[reference_index])
-        try self.sharedRequirementImage(sharing, requirement, reference_index)
+        try self.sharedRequirementImage(sharing, requirement, reference_index, env)
     else
         .itself;
     const user_requirement: u32 = switch (needed) {
@@ -56385,6 +56394,7 @@ fn sharedRequirementImage(
     sharing: *RequirementSharing,
     requirement: u32,
     reference_index: u32,
+    env: *Env,
 ) Allocator.Error!SharedImage {
     const shared = sharing.shared.items[requirement];
     var relation = self.reach_sets.acquire();
@@ -56428,16 +56438,27 @@ fn sharedRequirementImage(
         .structural_origin = copy.structural_origin,
     };
 
-    const shape = try self.sharedRequirementShape(copied);
-    for (sharing.shared.items, 0..) |*existing, index| {
-        const known = switch (existing.kind) {
-            .explicit => |*explicit| explicit,
-            .attached => continue,
+    // Normalizing a row can merge variables that other relations' shapes name,
+    // so every shape is taken again after it.
+    const shape = shape: while (true) {
+        const shape = try self.sharedRequirementShape(copied, env) orelse {
+            sharing.forgetShapes();
+            continue :shape;
         };
-        if (!existing.requirement.constraint.fn_name.eql(copied.constraint.fn_name)) continue;
-        if (known.shape == null) known.shape = try self.sharedRequirementShape(existing.requirement);
-        if (std.meta.eql(known.shape.?, shape)) return .{ .relation = @intCast(index) };
-    }
+        for (sharing.shared.items, 0..) |*existing, index| {
+            const known = switch (existing.kind) {
+                .explicit => |*explicit| explicit,
+                .attached => continue,
+            };
+            if (!existing.requirement.constraint.fn_name.eql(copied.constraint.fn_name)) continue;
+            if (known.shape == null) known.shape = try self.sharedRequirementShape(existing.requirement, env) orelse {
+                sharing.forgetShapes();
+                continue :shape;
+            };
+            if (std.meta.eql(known.shape.?, shape)) return .{ .relation = @intCast(index) };
+        }
+        break :shape shape;
+    };
 
     // A recursion passes each of its type variables through unchanged or
     // replaces it with a type that has none, so a relation carried around it
@@ -56463,8 +56484,10 @@ fn generalizedIdentityCount(self: *const Self, vars: *const collections.EpochBit
     var count: u32 = 0;
     var iter = vars.constKeyIterator();
     while (iter.next()) |var_| {
-        const desc = self.types.resolveVar(var_).desc;
-        if (desc.rank == .generalized and canonical_type_keys.isIdentityVariable(desc)) count += 1;
+        // A merge since `vars` was collected leaves one class two members.
+        const resolved = self.types.resolveVar(var_);
+        if (!resolved.isRootedAt(var_)) continue;
+        if (resolved.desc.rank == .generalized and canonical_type_keys.isIdentityVariable(resolved.desc)) count += 1;
     }
     return count;
 }
@@ -56478,8 +56501,11 @@ fn reachesGeneralizedIdentity(self: *Self, var_: Var) Allocator.Error!bool {
 }
 
 /// A key two explicit relations of one method share exactly when they are the
-/// same relation of the same variables.
-fn sharedRequirementShape(self: *Self, requirement: SchemeDispatchRequirement) Allocator.Error![32]u8 {
+/// same relation of the same variables. A reference's types can give a row of
+/// the relation a tag it already lists. Such a row is normalized, a conflict
+/// is reported at the expression the relation is for, and the answer is null:
+/// the caller asks again.
+fn sharedRequirementShape(self: *Self, requirement: SchemeDispatchRequirement, env: *Env) Allocator.Error!?[32]u8 {
     var relation = self.reach_sets.acquire();
     defer self.reach_sets.release(&relation);
     try self.collectReachableVars(requirement.constraint.fn_var, &relation);
@@ -56489,7 +56515,12 @@ fn sharedRequirementShape(self: *Self, requirement: SchemeDispatchRequirement) A
     while (vars.next()) |var_| {
         if (canonical_type_keys.isIdentityVariable(self.types.resolveVar(var_).desc)) try identities.put(var_, {});
     }
-    return (try self.canonical_key_writer.fromVarWithAnchoredIdentities(requirement.constraint.fn_var, &identities)).bytes;
+    self.canonical_key_writer.setReportDuplicateRows(true);
+    defer self.canonical_key_writer.setReportDuplicateRows(false);
+    const key = try self.canonical_key_writer.fromVarWithAnchoredIdentities(requirement.constraint.fn_var, &identities);
+    const value: ?Var = if (requirement.failure_expr.get()) |expr_idx| ModuleEnv.varFrom(expr_idx) else null;
+    if (try self.normalizeReportedDuplicateRow(value, env)) return null;
+    return key.bytes;
 }
 
 /// Find the record of every reference to a member and the types it gives the
@@ -65338,6 +65369,7 @@ fn resolveDispatchTargetMethodVar(
                 ancestor_idx,
                 state_type_key,
                 failure_expr,
+                env,
             )) |method_var| return method_var;
             try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, null);
             return null;
@@ -65401,6 +65433,18 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 28);
 }
 
+/// Whether `var_`, or a type a method requirement of its variables names, is
+/// erroneous. Inference is still running, so a row that repeats a label is
+/// normalized and the question asked again. A conflict is reported at `value`.
+fn inferredTypeContainsError(self: *Self, var_: Var, value: ?Var, env: *Env) Allocator.Error!bool {
+    self.canonical_key_writer.setReportDuplicateRows(true);
+    defer self.canonical_key_writer.setReportDuplicateRows(false);
+    while (true) {
+        const contains_error = try self.canonical_key_writer.containsError(var_);
+        if (!try self.normalizeReportedDuplicateRow(value, env)) return contains_error;
+    }
+}
+
 /// POLICY: recursive dispatch (design.md). A state that restates its
 /// ancestor's obligation over the same variables, and whose callable evidence
 /// is determined, is an implementation backedge, not another scheme
@@ -65416,9 +65460,12 @@ fn closeRecursiveDispatch(
     ancestor_idx: u32,
     state_type_key: [32]u8,
     failure_expr: ?CIR.Expr.Idx,
+    env: *Env,
 ) Allocator.Error!?Var {
-    if (try self.canonical_key_writer.containsError(dispatcher_var) or
-        try self.canonical_key_writer.containsError(constraint.fn_var)) return null;
+    const dispatch_expr = failure_expr orelse constraintIntroExpr(constraint);
+    const dispatch_value: ?Var = if (dispatch_expr) |expr_idx| ModuleEnv.varFrom(expr_idx) else null;
+    if (try self.inferredTypeContainsError(dispatcher_var, dispatch_value, env) or
+        try self.inferredTypeContainsError(constraint.fn_var, dispatch_value, env)) return null;
 
     const scheme_root = if (method_lookup.is_this_module)
         predeclared_scheme_for_method orelse ModuleEnv.varFrom(method_lookup.binding.type_node_idx)
