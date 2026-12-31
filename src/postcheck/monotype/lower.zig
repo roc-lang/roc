@@ -67959,17 +67959,16 @@ const BodyContext = struct {
         return true;
     }
 
+    /// Graph counterpart to `typeIsExactUnitTagUnion`.
     fn graphErrorIsExactUnitTag(
         self: *BodyContext,
         node: NodeId,
         tag_text: []const u8,
     ) Allocator.Error!bool {
-        switch ((try self.graph.content(node))) {
-            .tag_union, .named => {},
-            .unresolved, .empty_tag_union, .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .record, .empty_record, .erased, .zst, .hole => return false,
-        }
-        if (!try self.graph.tagRowIsClosed(node)) return false;
-        const tags = (try self.graph.tagRowNodes(node)).tags;
+        const row = try self.constructorRepresentationNode(node);
+        if ((try self.graph.content(row)) != .tag_union) return false;
+        if (!try self.graph.tagRowIsClosed(row)) return false;
+        const tags = (try self.graph.tagRowNodes(row)).tags;
         if (tags.len != 1 or tags[0].payloads.len != 0) return false;
         return Ident.textEql(self.nameStore().tagLabelText(tags[0].name), tag_text);
     }
@@ -68936,10 +68935,22 @@ const BodyContext = struct {
         });
     }
 
+    /// Whether `ty` is the closed union of the one payload-free tag `tag_text`,
+    /// the error of a codec convention `Try`. As in checking, an alias names
+    /// that union, but a nominal or opaque type is an error type of its own.
     fn typeIsExactUnitTagUnion(self: *BodyContext, ty: Type.TypeId, tag_text: []const u8) bool {
-        const tags = switch (shapeContent(self.typeStore(), ty)) {
-            .tag_union => |span| self.typeStore().tagSpan(span),
-            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => return false,
+        var current = ty;
+        const tags = while (true) {
+            switch (self.typeStore().get(current)) {
+                .tag_union => |span| break self.typeStore().tagSpan(span),
+                .named => |named| {
+                    if (named.kind != .alias) return false;
+                    const backing = named.backing.get() orelse
+                        Common.invariant("transparent alias type had no explicit backing");
+                    current = backing.ty;
+                },
+                .primitive, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => return false,
+            }
         };
         if (tags.len != 1) return false;
         const tag = GuardedList.at(tags, 0);
