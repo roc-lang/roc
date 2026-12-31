@@ -682,7 +682,6 @@ pub const MonoLlvmCodeGen = struct {
 
     const JoinInfo = struct {
         block: LlvmBuilder.Function.Block.Index,
-        params: LocalSpan,
         body: CFStmtId,
     };
 
@@ -4140,6 +4139,7 @@ pub const MonoLlvmCodeGen = struct {
                         try self.compiled_joins.put(state.key, {});
                         wip.cursor = .{ .block = state.join_block };
                         self.rollbackValues(state.mark);
+                        self.clearDeferredStrCaptures();
                         try self.enterMerge(state.body);
                         self.entering_join_body = state.body;
                         try work.append(wa, .{ .join_after_body = state });
@@ -5179,6 +5179,7 @@ pub const MonoLlvmCodeGen = struct {
         if (count <= 1) return false;
 
         const wip = self.wip orelse return error.CompilationFailed;
+        try self.materializeAllDeferredStrCaptures();
         if (self.stmt_entry_blocks.get(key)) |block| {
             if (wip.cursor.block != block) {
                 try self.noteMergeEdge(stmt_id);
@@ -5325,6 +5326,7 @@ pub const MonoLlvmCodeGen = struct {
         const stmt = self.store.getCFStmt(stmt_id);
         if (self.currentBlockHasTerminator()) return;
         if (try self.enterSharedStmtBlock(stmt_id)) return;
+        if (self.endsStrCaptureDeferral(stmt)) try self.materializeAllDeferredStrCaptures();
         const outer_source_stmt = self.current_source_stmt;
         defer self.current_source_stmt = outer_source_stmt;
         self.current_source_stmt = stmt_id;
@@ -9189,8 +9191,6 @@ pub const MonoLlvmCodeGen = struct {
     /// default body) as work items. The case blocks are a run of
     /// `switch_case_blocks` released by `.switch_free`.
     fn emitSwitch(self: *MonoLlvmCodeGen, sw: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
-        try self.materializeLocalIfDeferred(sw.cond);
-        try self.materializeAllDeferredStrCaptures();
         const builder, const wip = try self.builderAndWip();
         const branches = self.store.getCFSwitchBranches(sw.branches);
         const default_block = wip.block(0, "switch_default") catch return error.OutOfMemory;
@@ -9313,9 +9313,6 @@ pub const MonoLlvmCodeGen = struct {
     fn emitStrMatch(self: *MonoLlvmCodeGen, str_match: @FieldType(lir.LIR.CFStmt, "str_match"), wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
 
-        try self.materializeAllDeferredStrCaptures();
-        try self.materializeLocalIfDeferred(str_match.source);
-
         const on_miss_block = wip.block(0, "str_match_miss") catch return error.OutOfMemory;
         const source = try self.emitStrMatchSourceShape(self.slot(str_match.source).ptr);
         const pattern = self.store.stmtRow(str_match.data);
@@ -9328,9 +9325,6 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitStrMatchSet(self: *MonoLlvmCodeGen, str_match_set: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
-
-        try self.materializeAllDeferredStrCaptures();
-        try self.materializeLocalIfDeferred(str_match_set.source);
 
         const arms = self.store.getStrMatchArms(str_match_set.arms);
         const final_miss_block = wip.block(0, "str_match_set_miss") catch return error.OutOfMemory;
@@ -10291,6 +10285,50 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
+    /// Whether every deferred capture must be built before `stmt` runs. A
+    /// deferred capture's bytes are still in its source's allocation, so it
+    /// cannot stay deferred across a statement that may release memory: a
+    /// capture read only for its length does not keep that allocation alive.
+    /// Nor can it stay deferred across a control-flow edge, because the block
+    /// the edge enters reads the capture's slot.
+    fn endsStrCaptureDeferral(self: *const MonoLlvmCodeGen, stmt: lir.LIR.CFStmt) bool {
+        return switch (stmt) {
+            .assign_low_level => |assign| self.store.stmtRow(assign.rc_effect).may_retain_or_release,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .dyn,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            => true,
+            .assign_ref,
+            .assign_literal,
+            .init_uninitialized,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .incref,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .ret,
+            .crash,
+            .expect_err,
+            => false,
+        };
+    }
+
     fn materializeAllDeferredStrCaptures(self: *MonoLlvmCodeGen) Error!void {
         try self.materializeDeferredStrCapturesWhere(null);
     }
@@ -10312,15 +10350,6 @@ pub const MonoLlvmCodeGen = struct {
         while (index < self.deferred_str_capture_scratch.items.len) : (index += 1) {
             try self.materializeLocalIfDeferred(self.deferred_str_capture_scratch.items[index]);
         }
-    }
-
-    fn materializeDeferredStrCaptureParams(self: *MonoLlvmCodeGen, params: LocalSpan) Error!void {
-        const param_locals = self.store.getLocalSpan(params);
-        for (0..param_locals.len) |i| {
-            const param = GuardedList.at(param_locals, i);
-            try self.materializeLocalIfDeferred(param);
-        }
-        self.clearDeferredStrCaptures();
     }
 
     fn materializeDeferredCapturesUsingSource(self: *MonoLlvmCodeGen, source: LocalId) Error!void {
@@ -10359,7 +10388,7 @@ pub const MonoLlvmCodeGen = struct {
         const key = @backingInt(join_stmt.id);
         const join_block = try self.joinBodyBlock(key, join_stmt.body);
         const after_block = wip.block(0, "join_after") catch return error.OutOfMemory;
-        try self.join_points.put(key, .{ .block = join_block, .params = join_stmt.params, .body = join_stmt.body });
+        try self.join_points.put(key, .{ .block = join_block, .body = join_stmt.body });
 
         try work.append(wa, .{ .join_after_remainder = .{
             .key = key,
@@ -10392,7 +10421,6 @@ pub const MonoLlvmCodeGen = struct {
     fn emitJump(self: *MonoLlvmCodeGen, jump_stmt: anytype) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
         const info = self.join_points.get(@backingInt(jump_stmt.target)) orelse return error.CompilationFailed;
-        try self.materializeDeferredStrCaptureParams(info.params);
         try self.noteMergeEdge(info.body);
         _ = wip.br(info.block) catch return error.OutOfMemory;
     }
@@ -14104,8 +14132,7 @@ pub const MonoLlvmCodeGen = struct {
         if (slot_v.size == 0) return;
 
         // The capture's bytes name its source's allocation, which is the one
-        // this statement counts, and a later statement may still read its
-        // length after a release.
+        // this statement counts.
         try self.materializeLocalIfDeferred(local);
         // Handing the helper the local's own slot pointer makes that slot's
         // address escape, which forces every dominating store of the value
@@ -16673,16 +16700,10 @@ test "issue 11132: scratch allocation failure and store growth initialize only n
     for (codegen.local_slot_storage.items) |slot_value| try std.testing.expect(!slot_value.allocated);
 }
 
-test "a string-match capture released before its length is read is built before the release" {
-    // match s { "k${rest}" => { decref rest; ret count(rest) }, _ => ret count(s) }
+test "a string-match capture is built before a release that precedes a read of its length" {
+    // match s { "k${rest}" => { decref released; ret count(rest) }, _ => ret count(s) }
     const gpa = std.testing.allocator;
-    var store = lir.LirStore.init(gpa);
-    defer store.deinit();
-    var layouts = try layout.Store.init(gpa, .u64);
-    defer layouts.deinit();
-    const source = try store.addLocal(.{ .layout_idx = .str });
-    const rest = try store.addLocal(.{ .layout_idx = .str });
-    const length = try store.addLocal(.{ .layout_idx = .u64 });
+    const Released = enum { capture, source };
     const Measure = struct {
         fn then(s: *lir.LirStore, target: LocalId, str: LocalId) Allocator.Error!CFStmtId {
             return s.addCFStmt(.{ .assign_low_level = .{
@@ -16694,38 +16715,70 @@ test "a string-match capture released before its length is read is built before 
             } }, .test_fixture);
         }
     };
-    const release = try store.addCFStmt(.{ .decref = .{
-        .value = rest,
-        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
-        .next = try Measure.then(&store, length, rest),
-    } }, .test_fixture);
-    const steps = try store.addStrMatchSteps(&.{.{ .capture = .{ .view = rest }, .delimiter = try store.insertStringView("", 0, 0) }});
-    const body = try store.addCFStmt(.{ .str_match = .{
-        .source = source,
-        .data = try store.addStmtRow(lir.LIR.StrMatchData, .{
-            .prefix = try store.insertStringView("k", 0, 1),
-            .steps = steps,
-            .end = .tail,
-        }),
-        .on_match = release,
-        .on_miss = try Measure.then(&store, length, source),
-    } }, .test_fixture);
-    _ = try store.addProcSpec(.{
-        .name = lir.LIR.Symbol.fromRaw(0),
-        .identity = lir.LIR.ProcIdentity.forTest(2),
-        .args = try store.addLocalSpan(&.{source}),
-        .frame_locals = try store.addLocalSpan(&.{ rest, length }),
-        .body = .some(body),
-        .ret_layout = .u64,
-    }, .none);
-    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, builtin.target);
-    defer codegen.deinit();
-    codegen.layout_store = &layouts;
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
-    try codegen.printEntrypointModule("released_capture", &.{}, &output.writer);
-    const ir = output.written();
-    std.debug.print("{s}\n", .{ir});
+    for (std.enums.values(Released)) |released| {
+        var store = lir.LirStore.init(gpa);
+        defer store.deinit();
+        var layouts = try layout.Store.init(gpa, .u64);
+        defer layouts.deinit();
+        const source = try store.addLocal(.{ .layout_idx = .str });
+        const rest = try store.addLocal(.{ .layout_idx = .str });
+        const length = try store.addLocal(.{ .layout_idx = .u64 });
+        const release = try store.addCFStmt(.{ .decref = .{
+            .value = switch (released) {
+                .capture => rest,
+                .source => source,
+            },
+            .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+            .next = try Measure.then(&store, length, rest),
+        } }, .test_fixture);
+        const steps = try store.addStrMatchSteps(&.{.{ .capture = .{ .view = rest }, .delimiter = try store.insertStringView("", 0, 0) }});
+        const body = try store.addCFStmt(.{ .str_match = .{
+            .source = source,
+            .data = try store.addStmtRow(lir.LIR.StrMatchData, .{
+                .prefix = try store.insertStringView("k", 0, 1),
+                .steps = steps,
+                .end = .tail,
+            }),
+            .on_match = release,
+            .on_miss = try Measure.then(&store, length, source),
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .name = lir.LIR.Symbol.fromRaw(0),
+            .identity = lir.LIR.ProcIdentity.forTest(2),
+            .args = try store.addLocalSpan(&.{source}),
+            .frame_locals = try store.addLocalSpan(&.{ rest, length }),
+            .body = .some(body),
+            .ret_layout = .u64,
+        }, .none);
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, builtin.target);
+        defer codegen.deinit();
+        codegen.layout_store = &layouts;
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try codegen.printEntrypointModule("released_capture", &.{}, &output.writer);
+
+        // Building the capture copies as many bytes as it matched, the only
+        // copy here whose size is not a constant.
+        var build_line: ?usize = null;
+        var release_line: ?usize = null;
+        var lines = std.mem.splitScalar(u8, output.written(), '\n');
+        var line_index: usize = 0;
+        while (lines.next()) |line| : (line_index += 1) {
+            if (std.mem.indexOf(u8, line, "call ") == null) continue;
+            if (std.mem.indexOf(u8, line, "@llvm.memcpy") != null and std.mem.indexOf(u8, line, ", i64 %") != null) {
+                try std.testing.expectEqual(null, build_line);
+                build_line = line_index;
+            }
+            if (std.mem.indexOf(u8, line, "@roc_llvm_rc_decref_") != null) {
+                try std.testing.expectEqual(null, release_line);
+                release_line = line_index;
+            }
+        }
+        errdefer std.debug.print("released {t}:\n{s}\n", .{ released, output.written() });
+        try std.testing.expect(build_line != null);
+        try std.testing.expect(release_line != null);
+        try std.testing.expect(build_line.? < release_line.?);
+    }
 }
 
 test "issue 11132: installed and propagated deferred captures are counted and cleared" {

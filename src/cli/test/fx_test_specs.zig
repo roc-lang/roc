@@ -108,6 +108,15 @@ pub const le_bytes_append_loop_test = TestSpec{
     .description = "A promoted byte-append loop matches a byte-at-a-time construction",
 };
 
+/// Captures of a string pattern read somewhere other than the block that
+/// matched them: in a loop's body, after the matched string was handed away,
+/// and in a body two patterns share.
+pub const string_pattern_capture_lifetimes_test = TestSpec{
+    .roc_file = "test/fx/string_pattern_capture_lifetimes.roc",
+    .io_spec = "0<abcde|1>abcdeabcdeabcde|1>abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde|1>5 49|1>30 74|1>74|1><abcdeabcdeabcdeabcdeabcdeabcde>|1><abcde>|1>neither",
+    .description = "String pattern captures keep their values across loops, consumed sources and shared bodies",
+};
+
 /// Repro for https://github.com/roc-lang/roc/issues/12196: a list literal and
 /// `List.with_capacity` built on cold paths in different functions.
 pub const issue_12196_cold_list_builds_test = TestSpec{

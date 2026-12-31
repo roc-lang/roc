@@ -636,6 +636,22 @@ test "fx platform promoted byte-append loop matches a byte-at-a-time constructio
     try runIoSpecTest("--opt=speed", fx_test_specs.le_bytes_append_loop_test);
 }
 
+test "fx platform string pattern captures keep their values across blocks (interpreter)" {
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.string_pattern_capture_lifetimes_test);
+}
+
+test "fx platform string pattern captures keep their values across blocks (dev backend)" {
+    try runIoSpecTest("--opt=dev", fx_test_specs.string_pattern_capture_lifetimes_test);
+}
+
+test "fx platform string pattern captures keep their values across blocks (speed backend)" {
+    try runIoSpecTest("--opt=speed", fx_test_specs.string_pattern_capture_lifetimes_test);
+}
+
+test "fx platform string pattern captures keep their values across blocks (size backend)" {
+    try runIoSpecTest("--opt=size", fx_test_specs.string_pattern_capture_lifetimes_test);
+}
+
 test "fx platform cold-path list literal and List.with_capacity (dev backend)" {
     try runIoSpecTest("--opt=dev", fx_test_specs.issue_12196_cold_list_builds_test);
 }
