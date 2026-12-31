@@ -1070,10 +1070,8 @@ const Analysis = struct {
     /// Whether `stmt` binds a container that takes its union's slot there.
     fn bindsSlotHolder(self: *const Analysis, stmt: LIR.CFStmtId) bool {
         if (self.slot_holders.count() == 0) return false;
-        return switch (self.store.getCFStmtImmediate(stmt).*) {
-            .assign_ref => |assign| self.slot_holders.contains(@backingInt(assign.target)),
-            else => false,
-        };
+        const statement = self.store.getCFStmtImmediate(stmt);
+        return statement.* == .assign_ref and self.slot_holders.contains(@backingInt(statement.assign_ref.target));
     }
 
     /// The tag-union view whose whole unit `local` denotes: the view `local`
