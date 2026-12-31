@@ -33610,8 +33610,10 @@ completed plans to rebuild statement chains:
   mutation in the runtime uniqueness checks. The stored field units of a
   dismantlable container are placed the same way, field by field: a field
   nothing observes any more is released there even while the container is
-  still read for other fields or its scalar bytes (field-death points, in
-  Field Takes From Dying Aggregates).
+  still read for other fields or its scalar bytes, and even while a view of the
+  container holds others of its slots for reads of its own (field-death points,
+  in Field Takes From Dying Aggregates). The slots such a view holds are released
+  by the view.
 - owned binding that is never used: dropped immediately after creation.
 - reassignable local write (`replace_existing`): the previous resource ends
   at the write (decremented unless moved), and the write starts a fresh
@@ -33924,7 +33926,8 @@ demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
 
 A borrowed position of a procedure that can hand it back is owned by the base
-signature when the body consumes some component of it, even though it does so only
+signature when the body consumes some component of it, or passes it whole to a
+callee that takes it wherever its caller hands it over, even though it does so only
 on some returning paths. `push`, whose `Ok({ items: queue.items.append(x), used
 })` consumes a list of the record and whose `Err(Full)` leaves the record alone,
 owns `queue`. On a consuming path the borrowed base would retain the component
@@ -34436,7 +34439,10 @@ partly still in the parameter is handed back from both places
 (`Solution.restitution_records`). Where they cannot, as in a tag union, whose
 payload lies behind one slot, the record is handed back only when it holds every
 unit of one or more parameters and no other. Parameters that share one slot are
-handed back together or not at all. A constant, an empty list, a tag with nothing
+handed back together or not at all. One return statement, or one jump to a return,
+hands a parameter back in only one way. Where the paths to it hold the parameter
+differently, one in a record and another in a different record or with a component
+moved on, the parameter is released there. A constant, an empty list, a tag with nothing
 counted in it, and a record of these hold no unit, so they stand in no
 parameter's way.
 
@@ -34450,7 +34456,8 @@ A callee can lend a part of a parameter back, as `|x| x.items` does. The solver
 follows such a result to the parameter it was lent from: consuming it spends that
 parameter's components, as consuming a field read of it does. So does passing a
 component to a position the callee borrows but would take wherever its caller hands
-it over ("Mode Specialization").
+it over ("Mode Specialization"), and passing the parameter itself there spends the
+parameter.
 
 The callee must hand a parameter back whole. A helper with one outcome that
 updates one list of its record and another outcome that updates another leaves
@@ -34480,6 +34487,9 @@ convention. These cases follow from that and are not gaps in the rules above:
   tag first and passing the helper the part copies nothing.
 - A retry passes the lists it was given in each other's places, so each
   parameter's unit lies in another parameter on the next round.
+- A helper is declared to fail but never does, its caller keeps the old value on
+  the failing arm, and the build does not delete unreachable arms ("Optional tag
+  reachability" runs only for `--opt=size` and `--opt=speed`).
 - A helper calls a method through a dictionary. That is an erased call, which owns
   its arguments and has no outcome rows. An unannotated helper whose method calls
   no type decides is compiled this way when the build does not specialize it.
@@ -34714,7 +34724,10 @@ live owned parameter only when that exact return discriminant's row carries the
 bit, and requires the unit to remain the parameter's unchanged entry unit. At
 each direct call it treats an owned argument as spent until the explicit result
 switch, restores it only on arms whose complete signature outcome set carries
-the bit, and rejects any intervening or non-restored use. It also verifies that
+the bit, and rejects any intervening or non-restored use. Taking several arguments
+out of one container claims the container's unit from its parent once. Handing back
+some of them returns that unit to the parent only when no other argument's field is
+still gone from it. It also verifies that
 every signature row has a reachable matching return and that every normal
 return is covered. A parameter whose unit a record holds at the return is
 accepted when the record still has its own unit, nothing took the parameter's
@@ -34849,7 +34862,10 @@ binds no unit of its own it is a view all the same (`readsRecordView`): the
 root's fields then leave it one at a time, so in `{ ..s, lists: { ..s.lists, xs:
 push(s) } }` the root gives `push` the one list it takes and keeps the others
 for the reads after the call. A call passed the record takes its slots out of
-the root through the view, whole or only the ones it reads. A read that binds a
+the root through the view, whole or only the ones it reads. Only a struct that is
+a field of a struct, under any name, is such a view: a record a call lends back
+can lie anywhere in its lender, and a union's payload is held behind the union's
+one slot, even where a descriptor gives both one layout. A read that binds a
 unit of its own receives the root's unit whole. A record that stores a single
 unit is never such a view: it has nothing to divide, and as an
 ownership-complete read its unit still moves whole through whatever the record
@@ -34916,18 +34932,27 @@ once (an owned parameter never reassigned in the body, or a local bound once by
 a value-producing statement), and not a join parameter, and
 every occurrence of it must be a discriminant read, a payload read holding no
 refcounted data, a borrowed pure alias, an operand-position whole use, or
-exactly one borrowed `tag_payload_struct` view that owns every refcounted byte
-of the union (the union's other variants carry none). A payload read holding
+a borrowed `tag_payload_struct` view that owns every refcounted byte
+of the variant it reads. An owned read of a complete payload receives the
+union's one unit, so it is an operand-position whole use. A payload read holding
 no refcounted data reads the union's inline bytes, which every take leaves in
 place, so like a discriminant read it observes none of the union's slots:
 `?` reads the `Err` payload on its error edge, and that read must not keep
-the `Ok` record's fields from leaving the dying result. That view is the
-struct candidate, judged by the struct rules above; its takes spend the union's unit, and the union is the container ARC releases
-residually. No discriminant read of the union needs to exist: the residual
+the `Ok` record's fields from leaving the dying result. The first view of each
+variant is a struct candidate, judged by the struct rules above; its takes spend
+the union's unit, and the union is the container ARC releases residually. A
+later view of the same variant, on the same path or another one, names the same
+stored units, so its reads are reads of the first view. The union dismantles
+through each variant whose candidate the solve commits, and the others keep
+their whole release: a `match` whose two arms each move a list out of a record
+the variant holds pays a retain on neither. The container numbers the slots of
+its variants one after another, so one residual mask says what is left of
+whichever variant is active. A variant whose fields no longer fit the one mask
+word keeps its whole release. No discriminant read of the union needs to exist: the residual
 dispatch reads the discriminant into its own `u32` scratch local, the width of
 every LIR tag id, so a payload view with no guarding switch, because tag
 reachability removed it or because the union has a single tag, qualifies
-exactly like a guarded one. A second view, a second variant, or any other
+exactly like a guarded one. Any other
 occurrence of the union keeps its whole release. So lowering reads the payloads
 of a variant that has several, any of them counted, through a single view: it
 reads everything the variant holds into one local and each payload out of that
@@ -34951,15 +34976,14 @@ a container (or out of a view the container holds) is solved as a take of its
 one slot at its definition when both of the following hold:
 
 - every occurrence of the view and of its borrowed pure aliases is a
-  discriminant read, a payload read holding no refcounted data, or exactly one
+  discriminant read, a payload read holding no refcounted data, or a
   borrowed `tag_payload_struct` view that owns every refcounted byte of the
-  union. A second payload view, a second
-  variant, a whole use, or any other occurrence leaves the view to the
+  variant it reads. A whole use, or any other occurrence, leaves the view to the
   consuming-operand rule above. A discriminant read of a view, and a payload
   read holding no refcounted data, reads the representation the view's
   definition copied, so it observes none of the container's slots
-- at least one refcounted field read through that payload view binds an owned
-  target, so holding the union can spare a retain
+- at least one refcounted field read through one of those payload views binds an
+  owned target, so holding the union can spare a retain
 
 The take, the union's own takes and its residual release apply in the emissions
 the container's takes apply to. Where those are owned-only, as in a function
@@ -34970,11 +34994,11 @@ through the borrowed view.
 
 Once the container's flow commits that take, the view's binding holds the
 union's unit and is bound once by its field read, so it is a union root: its
-payload view is the struct candidate, solved right after the container, with
+payload views are the struct candidates, solved right after the container, with
 its own takes, use-point takes, and discriminant-dispatched residual release,
 and the field read is the fresh-value boundary of its take-state flow. If the
 container's flow declines the take, the view is a borrowed view again, its
-payload view dismantles nothing, and every read through it observes the
+payload views dismantle nothing, and every read through it observes the
 container's slot. This is what lets a loop over
 `{ first : Dict(k, v), second : Dict(k, v), writes : U64 }` update both
 dictionaries in place: a `Dict` is a single-tag union around the record of
@@ -35872,8 +35896,14 @@ have to union or guess ownership. Neither ARC nor certification consults a
 backend, mutation name, source pattern, or runtime uniqueness check to recover
 this ownership state.
 
-Tag unions dismantle through their single payload view, so a union's claimable
-fields are the view struct's fields and share the struct encoding. A
+Tag unions dismantle through the payload views of their variants, so the
+claimable fields of the active variant are the view struct's fields and share the
+struct encoding. Reading a variant's payload again on one path reads the same
+struct out of the union's inline bytes, so the certifier gives the second read
+the value of the first, with the claims already made on it, and rejects a second
+take of a field through either name. It follows that value across a join even
+where the union's own unit is spent, because the residual release past the join
+reads the payload through the union. A
 discriminant read is no use at all: the tag word is disjoint from every stored
 unit, so it needs no ordering with takes. A borrowed pure alias of the union
 carries the same unit and is no use of it either.
@@ -35888,18 +35918,22 @@ their fields already taken, and its takes are rejected.
 
 The death point of a dismantled union cannot name its variant statically, so
 its residual release dispatches at runtime: emission reads the discriminant
-fresh and switches on it, the matched arm releasing the residual fields
-through the payload view the takes went through (a second view would compete
-with it for the union's one claim) and the default arm holding the ordinary
-whole release for every variant the takes never addressed. A path that took nothing
+fresh and switches on it. The arm of each variant with a taken field releases
+that variant's residual fields through the payload view the takes went through,
+or, where a path to here can have taken them through another view or none, through
+the payload read again. The default arm holds the ordinary
+whole release for every variant no path to here took from. A path that took nothing
 still holds the intact unit, which one whole release covers exactly. Where
 the death point sits inside a matched arm—the common shape—the discriminant is
 a known constant there and the backend folds the dispatch back to
 straight-line code.
 
 Reconciling field masks on an incoming join edge is not the death of the
-container. It releases only the excess fields of the dismantled variant; a
-different variant has none of those fields and keeps its whole unit. This
+container. It releases only the excess fields of the active variant; a
+variant without excess fields keeps what it holds. The same goes for a call that
+reads only part of a union's payload: the variant the argument was read from says
+which slots the caller releases, and a variant the union does not dismantle
+through still holds all of them. This
 distinction matters even when the mask difference covers every field: the
 join still carries the container, possibly with an empty field mask.
 

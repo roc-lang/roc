@@ -8569,3 +8569,53 @@ fn computeInto(
     }
     out.* = result;
 }
+
+test "a record covers only records its fields hold" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    const list = try layouts.insertList(.u64);
+    const pair = try layouts.putStructFields(&.{ .{ .index = 0, .layout = list }, .{ .index = 1, .layout = list } });
+    const outer = try layouts.putStructFields(&.{ .{ .index = 0, .layout = pair }, .{ .index = 1, .layout = .u64 } });
+    const dynamic = try layouts.dynamicLayout();
+    // A record whose only counted field is another one, and an open tag union,
+    // whose payload has the union's own layout.
+    for ([_]struct { layout_mod.Idx, layout_mod.Idx }{ .{ outer, pair }, .{ dynamic, dynamic } }) |shape| {
+        const first_local = store.localCount();
+        const is_open = shape[0] == dynamic;
+        const desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+        const source = try store.addLocal(.{ .layout_idx = shape[0], .dyn = if (is_open) .{ .desc = desc, .storage = .param } else null });
+        const held = try store.addLocal(.{ .layout_idx = shape[1], .dyn = if (is_open) .{ .desc = desc, .storage = .frame } else null });
+        const seen = try store.addLocal(.{ .layout_idx = .u64 });
+        const done = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = seen,
+            .op = .list_len,
+            .rc_effect = try store.addRcEffect(LIR.LowLevel.RcEffect.none()),
+            .args = try store.addLocalSpan(&.{held}),
+            .next = try store.addCFStmt(.{ .ret = .{ .value = seen } }, .test_fixture),
+        } }, .test_fixture);
+        const body = try store.addCFStmt(.{ .assign_ref = .{
+            .target = held,
+            .op = if (is_open) .tagPayload(source, 0, 1, 1) else .field(source, 0),
+            .next = done,
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .identity = LIR.ProcIdentity.forTest(@intCast(store.procSpecCount())),
+            .name = store.freshSyntheticSymbol(),
+            .args = try store.addLocalSpan(&.{ desc, source }),
+            .frame_locals = try store.addLocalSpan(&.{ desc, source, held, seen }),
+            .body = .some(body),
+            .ret_layout = .u64,
+        }, .none);
+        const rc = try gpa.alloc(bool, store.localCount());
+        defer gpa.free(rc);
+        for (rc, 0..) |*is_rc, index| is_rc.* = layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(@fromBackingInt(@intCast(index))).layout_idx));
+        std.debug.assert(store.localCount() == first_local + 4);
+        var solution = try arc_solve.solve(gpa, &store, &layouts, rc, &.{}, true);
+        defer solution.deinit();
+        try std.testing.expect(solution.isBorrowed(held));
+        try std.testing.expectEqual(if (is_open) held else source, coveredRecord(&store, &layouts, &solution, held));
+    }
+}

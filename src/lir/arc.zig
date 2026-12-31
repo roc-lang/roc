@@ -17047,6 +17047,257 @@ test "RC tag union read through a borrowed wrapper before its match dismantles t
     try checkUnionWholeUse(.wrapped_before);
 }
 
+/// Reads the payload struct of variant `variant` of `source`.
+fn payloadStructRead(f: *ArcTest, target: LIR.LocalId, source: LIR.LocalId, variant: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    return try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .tagPayloadStruct(source, @intCast(variant), @intCast(variant)),
+        .next = next,
+    } }, .test_fixture);
+}
+
+/// Reads field `index` of the payload of variant `variant` of `tagged` and
+/// passes it to a call that owns it. Returns the local the field is read into.
+fn passPayloadField(f: *ArcTest, tagged: LIR.LocalId, variant: u32, index: u32, next: LIR.CFStmtId) Allocator.Error!struct { first: LIR.CFStmtId, field: LIR.LocalId } {
+    const payload = try f.local(f.pair_str);
+    const field = try f.local(.str);
+    const sink = try f.local(.i64);
+    const pass = try f.assignRefField(field, payload, index, try f.assignCall(sink, &.{field}, next));
+    return .{ .first = try payloadStructRead(f, payload, tagged, variant, pass), .field = field };
+}
+
+test "RC tag union dismantles through the payload of each of its variants" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // match tagged { A(first, _) => pass(first), B(_, second) => pass(second) }
+    const tagged = try f.local(try f.layouts.putTagUnion(&.{ f.pair_str, f.pair_str }));
+    const disc = try f.local(.u32);
+    const result = try f.local(.i64);
+    const ret = try f.assignI64(result, 1, try f.ret(result));
+    const first = try passPayloadField(&f, tagged, 0, 0, ret);
+    const second = try passPayloadField(&f, tagged, 1, 1, ret);
+    const match = try f.assignDiscriminant(disc, tagged, try f.switchStmt(disc, second.first, first.first, null));
+    _ = try f.addProc(&.{}, try f.assignCall(tagged, &.{}, match), .i64);
+    try f.run();
+    for ([_]LIR.LocalId{ tagged, first.field, second.field }) |local| {
+        try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
+}
+
+test "RC a payload of a tag union read twice is one payload" {
+    // match tagged { B(p) => if one pass(p.0) else pass(p.1), A(_) => {} }, or
+    // match tagged { B(p) => pass(p.0), A(_) => {} }; match tagged { B(p) => pass(p.<later>), A(_) => {} },
+    // where the later field is another one or the same one again.
+    const Shape = enum { each_on_one_path, other_field_later, same_field_later };
+    for ([_]Shape{ .each_on_one_path, .other_field_later, .same_field_later }) |shape| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const tagged = try f.local(try f.layouts.putTagUnion(&.{ .str, f.pair_str }));
+        const one = try f.local(.i64);
+        const disc = try f.local(.u32);
+        const later_disc = try f.local(.u32);
+        const result = try f.local(.i64);
+        const ret = try f.assignI64(result, 1, try f.ret(result));
+        const second = try passPayloadField(&f, tagged, 1, if (shape == .same_field_later) 0 else 1, ret);
+        var body: LIR.CFStmtId = undefined;
+        var first: LIR.LocalId = undefined;
+        if (shape == .each_on_one_path) {
+            const passed = try passPayloadField(&f, tagged, 1, 0, ret);
+            first = passed.field;
+            body = try f.assignDiscriminant(disc, tagged, try f.switchStmt(disc, try f.switchStmt(one, passed.first, second.first, null), ret, null));
+        } else {
+            const id = f.freshJoinPointId();
+            const jump = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+            const passed = try passPayloadField(&f, tagged, 1, 0, jump);
+            first = passed.field;
+            body = try f.store.addCFStmt(.{ .join = .{
+                .id = id,
+                .params = .empty(),
+                .body = try f.assignDiscriminant(later_disc, tagged, try f.switchStmt(later_disc, second.first, ret, null)),
+                .remainder = try f.assignDiscriminant(disc, tagged, try f.switchStmt(disc, passed.first, jump, null)),
+            } }, .test_fixture);
+        }
+        _ = try f.addProc(&.{one}, try f.assignCall(tagged, &.{}, body), .i64);
+        try f.run();
+        const retains: usize = if (shape == .same_field_later) 1 else 0;
+        try testing.expectEqual(retains, f.countRc(first, .incref));
+        try testing.expectEqual(@as(usize, 0), f.countRc(second.field, .incref) + f.countRc(tagged, .incref));
+    }
+}
+
+test "RC a tag union variant with more fields than a mask has room for keeps its whole release" {
+    // Each arm passes every field of its variant on by itself. The first
+    // variant's fields and the second's do not fit one mask together.
+    const field_count = 40;
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    var layout_fields: [field_count]layout_mod.StructField = undefined;
+    for (&layout_fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .str };
+    const wide = try f.layouts.putStructFields(&layout_fields);
+    const tagged = try f.local(try f.layouts.putTagUnion(&.{ wide, wide }));
+    const disc = try f.local(.u32);
+    const result = try f.local(.i64);
+    const ret = try f.assignI64(result, 1, try f.ret(result));
+    var arms: [2]LIR.CFStmtId = undefined;
+    var fields: [2][field_count]LIR.LocalId = undefined;
+    for (&arms, &fields, 0..) |*arm, *arm_fields, variant| {
+        const payload = try f.local(wide);
+        arm.* = ret;
+        for (arm_fields, 0..) |*field, index| {
+            field.* = try f.local(.str);
+            const sink = try f.local(.i64);
+            arm.* = try f.assignRefField(field.*, payload, @intCast(index), try f.assignCall(sink, &.{field.*}, arm.*));
+        }
+        arm.* = try payloadStructRead(&f, payload, tagged, @intCast(variant), arm.*);
+    }
+    const match = try f.assignDiscriminant(disc, tagged, try f.switchStmt(disc, arms[1], arms[0], null));
+    _ = try f.addProc(&.{}, try f.assignCall(tagged, &.{}, match), .i64);
+    try f.run();
+    var retains = [_]usize{ 0, 0 };
+    for (&retains, fields) |*count, arm_fields| {
+        for (arm_fields) |field| count.* += f.countRc(field, .incref);
+    }
+    std.mem.sort(usize, &retains, {}, std.sort.asc(usize));
+    try testing.expectEqualSlices(usize, &.{ 0, field_count }, &retains);
+}
+
+test "RC a call that reads part of a payload releases the rest whichever variants its union dismantles through" {
+    // change(pair): changed = mutate(pair.0); ret changed
+    // match tagged { A(p) => pass(p.0), B(p) => change(p) }, where `p` of `B`
+    // goes to the call whole and `A` is the only variant taken apart.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const pair_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const changing = try f.local(pair_layout);
+    const part = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    const change = try f.addProc(&.{changing}, try f.assignRefField(part, changing, 0, try f.assignLowLevel(
+        changed,
+        &.{part},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(changed),
+    )), f.list_i64);
+    const tagged = try f.local(try f.layouts.putTagUnion(&.{ f.pair_str, pair_layout }));
+    const disc = try f.local(.u32);
+    const payload = try f.local(pair_layout);
+    const new_items = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+    const ret = try f.assignI64(result, 1, try f.ret(result));
+    const passed = try passPayloadField(&f, tagged, 0, 0, ret);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = new_items,
+        .proc = change,
+        .args = try f.span(&.{payload}),
+        .next = ret,
+    } }, .test_fixture);
+    const match = try f.assignDiscriminant(disc, tagged, try f.switchStmt(disc, try payloadStructRead(&f, payload, tagged, 1, call), passed.first, null));
+    const proc = try f.addProc(&.{}, try f.assignCall(tagged, &.{}, match), .i64);
+    // `insert` certifies that the second list is released.
+    _ = try insert(&f.store, &f.layouts, .{ .own_consumed_params = true, .roots = &.{proc} });
+    try testing.expectEqual(@as(usize, 0), f.countRc(passed.field, .incref) + f.countRc(part, .incref));
+}
+
+test "RC a call hands back one of the fields it was given out of one payload" {
+    // helper(kept, spent, fails): match fails { 0 => Ok(spent), _ => Err }, which
+    // gives `kept` back on `Err`, where `spent` is gone.
+    // match tagged { B(p) => match helper(p.0, p.1, fails) { Err => pass(p.0), Ok(_) => {} }, A(_) => {} }
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.pair_str });
+    const kept = try f.local(.str);
+    const spent = try f.local(.str);
+    const fails = try f.local(.i64);
+    const both = try f.local(f.pair_str);
+    const sink = try f.local(.i64);
+    const made = try f.local(outcome_layout);
+    const succeeded = try f.assignStruct(both, &.{ kept, spent }, try f.assignTag(made, 1, both, try f.ret(made)));
+    const failed = try f.assignCall(sink, &.{spent}, try f.assignTag(made, 0, null, try f.ret(made)));
+    const helper = try f.addProc(&.{ kept, spent, fails }, try f.switchStmt(fails, failed, succeeded, null), outcome_layout);
+
+    const tagged = try f.local(try f.layouts.putTagUnion(&.{ .str, f.pair_str }));
+    const given_fails = try f.local(.i64);
+    const disc = try f.local(.u32);
+    const payload = try f.local(f.pair_str);
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const outcome = try f.local(outcome_layout);
+    const outcome_disc = try f.local(.u32);
+    const result = try f.local(.i64);
+    const ret = try f.assignI64(result, 1, try f.ret(result));
+    const id = f.freshJoinPointId();
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const later = try passPayloadField(&f, tagged, 1, 0, ret);
+    const refine = try f.assignDiscriminant(outcome_disc, outcome, try f.switchStmt(outcome_disc, ret, jump, null));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = outcome,
+        .proc = helper,
+        .args = try f.span(&.{ first, second, given_fails }),
+        .next = refine,
+    } }, .test_fixture);
+    const read = try payloadStructRead(&f, payload, tagged, 1, try f.assignRefField(first, payload, 0, try f.assignRefField(second, payload, 1, call)));
+    const body = try f.store.addCFStmt(.{ .join = .{
+        .id = id,
+        .params = .empty(),
+        .body = later.first,
+        .remainder = try f.assignDiscriminant(disc, tagged, try f.switchStmt(disc, read, ret, null)),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{given_fails}, try f.assignCall(tagged, &.{}, body), .i64);
+    // `insert` certifies the taken field that stays gone past the join.
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+    try testing.expectEqual(@as(usize, 0), f.countRc(first, .incref) + f.countRc(second, .incref) + f.countRc(later.field, .incref));
+}
+
+test "RC a field that a loop passes to a call each time around stays in its record" {
+    // items = state.0; loop { shown = look(state.1); match change(items) { Err => again, Ok(_) => stop } },
+    // whose call hands the list back on `Err`. The next round passes it on under
+    // the same name, so the record's field cannot take it back.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_i64 });
+    const given = try f.local(f.list_i64);
+    const fails = try f.local(.i64);
+    const changed = try f.local(f.list_i64);
+    const made = try f.local(outcome_layout);
+    const succeeded = try f.assignLowLevel(changed, &.{given}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try f.assignTag(made, 1, changed, try f.ret(made)));
+    const change = try f.addProc(&.{ given, fails }, try f.switchStmt(fails, try f.assignTag(made, 0, null, try f.ret(made)), succeeded, null), outcome_layout);
+
+    const state = try f.local(try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+    }));
+    const given_fails = try f.local(.i64);
+    const items = try f.local(f.list_i64);
+    const other = try f.local(f.list_i64);
+    const shown = try f.local(.i64);
+    const outcome = try f.local(outcome_layout);
+    const disc = try f.local(.u32);
+    const result = try f.local(.i64);
+    const id = f.freshJoinPointId();
+    const again = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const refine = try f.assignDiscriminant(disc, outcome, try f.switchStmt(disc, try f.assignI64(result, 1, try f.ret(result)), again, null));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = outcome,
+        .proc = change,
+        .args = try f.span(&.{ items, given_fails }),
+        .next = refine,
+    } }, .test_fixture);
+    const round = try f.assignRefField(other, state, 1, try f.assignLowLevel(shown, &.{other}, LIR.LowLevel.RcEffect.none(), call));
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .join = .{
+        .id = id,
+        .params = .empty(),
+        .body = round,
+        .remainder = try f.assignRefField(items, state, 0, enter),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{given_fails}, try f.assignCall(state, &.{}, body), .i64);
+    // `insert` certifies that the call is given a unit every time around.
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+    try testing.expectEqual(@as(usize, 0), f.countRc(items, .incref));
+}
+
 test "RC balancing a tagged field before a join leaves the other variant owned" {
     try checkTaggedFieldJoin(false);
     try checkTaggedFieldJoin(true);
@@ -23422,6 +23673,60 @@ test "outcomes that share a return hand back the same there" {
     };
 }
 
+test "outcomes that keep a parameter in different places hand back none of it" {
+    // `match choose { 1 => None, 0 => None, _ => Kept(param) }`, whose first two
+    // arms share one return. Where both leave the parameter in one record, that
+    // return hands it back. Where each builds a record of its own, or one also
+    // moves the parameter's list on, no one way hands it back for both.
+    for ([_]enum { one_record, two_records, moved_list }{ .one_record, .two_records, .moved_list }) |shape| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const param_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), param_layout });
+        const record_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = param_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const param = try f.local(param_layout);
+        const choose = try f.local(.i64);
+        const again = try f.local(.i64);
+        const result = try f.local(outcome_layout);
+        const shared = try f.assignTag(result, 0, null, try f.ret(result));
+        const before = try f.local(record_layout);
+        const first_record = try f.local(record_layout);
+        const second_record = try f.local(record_layout);
+        const items = try f.local(f.list_i64);
+        const moved_on = try f.local(try f.layouts.insertList(f.list_i64));
+        const first = if (shape == .one_record) shared else try f.assignStruct(first_record, &.{ param, choose }, shared);
+        const second = switch (shape) {
+            .one_record => shared,
+            .two_records => try f.assignStruct(second_record, &.{ param, again }, shared),
+            .moved_list => try f.assignRefField(items, param, 0, try f.assignList(moved_on, &.{items}, shared)),
+        };
+        const third = if (shape == .one_record) kept: {
+            const record = try f.local(record_layout);
+            const held = try f.local(param_layout);
+            break :kept try f.assignRefLocal(record, before, try f.assignRefField(held, record, 0, try f.assignTag(result, 1, held, try f.ret(result))));
+        } else try f.assignTag(result, 1, param, try f.ret(result));
+        var body = try f.switchStmt(choose, first, try f.switchStmt(again, second, third, null), null);
+        if (shape == .one_record) body = try f.assignStruct(before, &.{ param, choose }, body);
+        const proc = try f.addProc(&.{ param, choose, again }, body, outcome_layout);
+
+        var rows = std.ArrayList(arc_sig.Outcome).empty;
+        defer rows.deinit(testing.allocator);
+        try solvedOutcomeRows(&f, proc, &rows);
+        const expected: []const arc_sig.Outcome = if (shape == .one_record) &.{
+            .{ .discriminant = 0, .restituted_params = 1 },
+            .{ .discriminant = 1, .restituted_params = 0 },
+        } else &.{};
+        try testing.expectEqualSlices(arc_sig.Outcome, expected, rows.items);
+        try f.run();
+    }
+}
+
 test "ARC outcome capability spends a record whose field moves into the result" {
     var rows = std.ArrayList(arc_sig.Outcome).empty;
     defer rows.deinit(testing.allocator);
@@ -23941,8 +24246,7 @@ fn outcomeScratchWork(proc_count: usize) (Allocator.Error || error{TestExpectedE
         const choose = try f.local(.i64);
         const changed = try f.local(f.list_i64);
         const result = try f.local(outcome_layout);
-        const ret = try f.ret(result);
-        const success = try f.assignTag(result, 1, changed, ret);
+        const success = try f.assignTag(result, 1, changed, try f.ret(result));
         const consume = try f.store.addCFStmt(.{ .assign_low_level = .{
             .target = changed,
             .op = .list_reverse,
@@ -23950,7 +24254,7 @@ fn outcomeScratchWork(proc_count: usize) (Allocator.Error || error{TestExpectedE
             .args = try f.span(&.{param}),
             .next = success,
         } }, .test_fixture);
-        const failure = try f.assignTag(result, 0, null, ret);
+        const failure = try f.assignTag(result, 0, null, try f.ret(result));
         const body = try f.switchStmt(choose, consume, failure, null);
         // Explicit disjoint frames, unlike ArcTest's all-locals convenience.
         _ = try f.store.addProcSpec(.{

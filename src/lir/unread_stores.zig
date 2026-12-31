@@ -1894,3 +1894,26 @@ test "a payload is placed among a tag's slots only where a mask can hold them al
 test {
     std.testing.refAllDecls(@This());
 }
+
+test "a record that a loop builds out of its last one is looked into once" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const change = try program.fallible(try program.record(&.{ program.list, program.list }));
+    const tag_layout = try program.result(program.list);
+    const other = try program.local(program.list);
+    const fails = try program.local(.u64);
+    const tag = try program.local(tag_layout);
+    const held = try program.local(program.list);
+    const made = try program.local(try program.record(&.{ program.list, program.list }));
+    const items = try program.local(program.list);
+    const outcome = try program.local(change.result);
+    const changed = try program.local(program.list);
+    // `loop { made = { held of tag, other }; tag = Ok(made.0); match change(made, fails) { Ok(r) => return r, Err(_) => {} } }`.
+    const match = try program.match(outcome, try program.payload(changed, outcome, try program.ret(changed)), try program.jump(0));
+    var round = try program.field(items, made, 0, try program.tag(tag, items, try program.call(outcome, change.proc, &.{ made, fails }, match)));
+    round = try program.payload(held, tag, try program.build(made, &.{ held, other }, round));
+    const proc = try program.proc(&.{ other, fails }, try program.join(0, &.{}, round, try program.jump(0)), program.list);
+    try runTest(&program, &.{proc});
+    const record = program.store.getCFStmt(try program.first(round, .assign_struct)).assign_struct;
+    try std.testing.expectEqual(held, GuardedList.at(program.store.getLocalSpan(record.fields), 0));
+}

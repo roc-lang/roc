@@ -1417,3 +1417,54 @@ test "erased callable pruning frees evidence for fully and partly discarded sets
     try std.testing.expectEqual(@as(usize, 1), result.erased_fns.items[1].entries[0].template.?.evidence.nodes.len);
     try std.testing.expectEqual(@as(usize, 1), result.erased_fns.items[1].entries[0].template.?.evidence_frames.len);
 }
+
+test "a join that an earlier rewrite left behind keeps no procedure" {
+    var result = try LirProgram.Result.init(std.testing.allocator, base.target.TargetUsize.native);
+    defer result.deinit();
+    const store = &result.store;
+    const value = try store.addLocal(.{ .layout_idx = .zst });
+    const only_dead_calls = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture)),
+        .ret_layout = .zst,
+    }, .none);
+    const dead: LIR.JoinPoint = .{
+        .id = @fromBackingInt(1),
+        .params = .empty(),
+        .body = try store.addCFStmt(.{ .assign_call = .{
+            .target = value,
+            .proc = only_dead_calls,
+            .args = LIR.LocalSpan.empty(),
+            .next = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture),
+        } }, .test_fixture),
+    };
+    const live: LIR.JoinPoint = .{
+        .id = @fromBackingInt(2),
+        .params = .empty(),
+        .body = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture),
+    };
+    const root = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(2),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(try store.addCFStmt(.{ .join = .{
+            .id = live.id,
+            .params = live.params,
+            .body = live.body,
+            .remainder = try store.addCFStmt(.{ .jump = .{ .target = live.id } }, .test_fixture),
+        } }, .test_fixture)),
+        .ret_layout = .zst,
+    }, .none);
+    const inventory = try store.addJoinPointSpan(&.{ dead, live });
+    store.getProcSpecPtr(root).join_points = inventory;
+    try result.root_procs.append(std.testing.allocator, root);
+
+    try run(&result);
+
+    try std.testing.expectEqual(@as(usize, 1), result.store.procSpecCount());
+    const joins = result.store.getJoinPointSpan(result.store.getProcSpecImmediate(result.root_procs.items[0]).join_points);
+    try std.testing.expectEqual(1, joins.len);
+    try std.testing.expectEqual(live.id, GuardedList.at(joins, 0).id);
+}

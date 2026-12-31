@@ -276,3 +276,23 @@ test "a returned call given everything, or one that replaces its caller's frame,
     try std.testing.expectEqual(1, try program.countFrom(leaving, .switch_stmt));
     try std.testing.expectEqual(0, try program.countFrom(repeating, .switch_stmt));
 }
+
+test "a call returned through a join is decided whether or not the join is listed" {
+    for ([_]bool{ false, true }) |is_listed| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        // `out = change(s.0, fails)`, and then `out` is returned.
+        const change = try program.fallible(program.list);
+        const s = try program.local(try program.record(&.{ program.list, program.list }));
+        const fails = try program.local(.u64);
+        const items = try program.local(program.list);
+        const result = try program.local(change.result);
+        const out = try program.local(change.result);
+        const returned = try program.call(result, change.proc, &.{ items, fails }, try program.set(out, result, try program.jump(0)));
+        const body = try program.join(0, &.{out}, try program.ret(out), try program.field(items, s, 0, returned));
+        const caller = try program.proc(&.{ s, fails }, body, change.result);
+        if (!is_listed) program.store.getProcSpecPtr(caller).join_points = .empty();
+        try UnreadStores.runTest(&program, &.{caller});
+        try std.testing.expectEqual(1, try program.count(caller, .switch_stmt));
+    }
+}
