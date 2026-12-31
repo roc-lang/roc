@@ -3537,7 +3537,7 @@ const Certifier = struct {
     }
 
     fn restitutedParamsForDiscriminant(self: *const Certifier, discriminant: u32) ?arc_sig.ParamMask {
-        return arc_sig.outcomeMaskForValue(self.sigs.outcomesOf(self.current_sig), discriminant);
+        return arc_sig.outcomeMaskForValue(arc_sig.returnedOutcomes(self.sigs.outcomesOf(self.current_sig)), discriminant);
     }
 
     fn applyOutcomeRestitution(self: *Certifier, state: *State, returned: LIR.LocalId) CertifyError!void {
@@ -3573,7 +3573,7 @@ const Certifier = struct {
         const info = self.values.items[result];
         if (info.call_outcomes.isEmpty() or info.call_refinement != null) return false;
         var held: ?arc_sig.ParamMask = null;
-        for (self.sigs.outcomesOf(.{ .outcomes = info.call_outcomes })) |outcome| {
+        for (arc_sig.returnedOutcomes(self.sigs.outcomesOf(.{ .outcomes = info.call_outcomes }))) |outcome| {
             const mask = self.restitutedParamsForDiscriminant(outcome.discriminant) orelse {
                 return self.fail("returned discriminant {d} was absent from the proc's complete ARC outcome signature", .{outcome.discriminant});
             };
@@ -3781,7 +3781,7 @@ const Certifier = struct {
     ) CertifyError!void {
         const info = self.values.items[result];
         const refinement = info.call_refinement orelse return;
-        const outcomes = self.sigs.outcomesOf(.{ .outcomes = info.call_outcomes });
+        const outcomes = arc_sig.returnedOutcomes(self.sigs.outcomesOf(.{ .outcomes = info.call_outcomes }));
         var counted: arc_sig.ParamMask = 0;
         for (info.call_restitution, 0..) |receipt, position| {
             if (!receipt.unitless) counted |= arc_sig.paramBit(position).?;
@@ -6357,7 +6357,7 @@ const Certifier = struct {
     /// where reads are collected.
     fn restitutableParams(self: *const Certifier) arc_sig.ParamMask {
         var restituted: arc_sig.ParamMask = 0;
-        for (self.sigs.outcomesOf(self.current_sig)) |outcome| restituted |= outcome.restituted_params;
+        for (arc_sig.returnedOutcomes(self.sigs.outcomesOf(self.current_sig))) |outcome| restituted |= outcome.restituted_params;
         return restituted;
     }
 
@@ -6405,7 +6405,7 @@ const Certifier = struct {
         try arc_solve.collectProcStatements(self.allocator, self.store, body, &proc_stmts);
         try self.collectInlineViews(proc_stmts.items);
         try self.certifyReadSlotRows(proc, proc_stmts.items);
-        const published_outcomes = self.sigs.outcomesOf(self.current_sig);
+        const published_outcomes = arc_sig.returnedOutcomes(self.sigs.outcomesOf(self.current_sig));
         if (published_outcomes.len != 0) {
             self.current_stmt = body;
             const returns_tag_union = self.layouts.getLayout(proc.ret_layout).tag == .tag_union;
@@ -7241,7 +7241,7 @@ const Certifier = struct {
                         try state.setDecidedOutcome(result, null);
                         break :blk decided;
                     } else null;
-                    const refined_outcomes = if (refined) |decided| self.sigs.outcomesOf(.{ .outcomes = decided.outcomes }) else &.{};
+                    const refined_outcomes = if (refined) |decided| arc_sig.returnedOutcomes(self.sigs.outcomesOf(.{ .outcomes = decided.outcomes })) else &.{};
                     // A switch on a container's discriminant: arms for other
                     // variants are infeasible once the variant is proven, and
                     // an arm proves its variant where nothing did before.
@@ -8350,7 +8350,9 @@ const Certifier = struct {
         next: LIR.CFStmtId,
     ) CertifyError!void {
         const arg_locals = self.store.getLocalSpan(args);
-        const outcomes = self.sigs.outcomesOf(callee_sig);
+        // The certifier follows only outcomes that come back, so it never
+        // enters an arm for a variant the callee never returns.
+        const outcomes = arc_sig.returnedOutcomes(self.sigs.outcomesOf(callee_sig));
         var restitutable_mask: arc_sig.ParamMask = 0;
         for (outcomes) |outcome| restitutable_mask |= outcome.restituted_params;
         if (outcomes.len != 0 and callee_sig.ret_mode != .owned) {

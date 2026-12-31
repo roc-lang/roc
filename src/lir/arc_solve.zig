@@ -2615,7 +2615,7 @@ const OutcomeParam = struct {
             } else if (in_param) {
                 state.unit = .components_spent;
             },
-            .carried => if (in_param or self.reads(state, origin)) {
+            .carried => if (in_param or self.reads(state, origin) or (is_param and self.isSplit(state))) {
                 state.unit = .spent;
                 state.record = .none;
             },
@@ -2764,6 +2764,9 @@ const OutcomeSolver = struct {
     /// hand back what it is given yet, and might once it owns more of its
     /// parameters.
     awaits_rows: bool = false,
+    /// The parameters the procedure solved last owns, when its result may have
+    /// variants that it never returns, and none otherwise.
+    never_returned: arc_sig.ParamMask = 0,
     returned_locals: collections.DenseMap(LIR.LocalId, void),
     joins: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
     view_source: collections.DenseMap(LIR.LocalId, LIR.LocalId),
@@ -2926,6 +2929,10 @@ const OutcomeSolver = struct {
                     .restituted_params = entry.value_ptr.remaining_on_all_paths,
                 });
             }
+            if (self.never_returned != 0) try self.outcomes.append(self.allocator, .{
+                .discriminant = arc_sig.Outcome.never_returned,
+                .restituted_params = self.never_returned,
+            });
             std.mem.sort(arc_sig.Outcome, self.outcomes.items[start..], {}, outcomeLessThan);
             span = .{
                 .start = std.math.cast(u32, start) orelse solveInvariant("ARC outcome table exceeded its span representation"),
@@ -3241,7 +3248,7 @@ const OutcomeSolver = struct {
             changed = false;
             for (self.forwards.items) |*forward| {
                 if (!forward.reached) continue;
-                const rows = self.rowsOf(forward.rows);
+                const rows = arc_sig.returnedOutcomes(self.rowsOf(forward.rows));
                 var on_all: arc_sig.ParamMask = std.math.maxInt(arc_sig.ParamMask);
                 var on_some: arc_sig.ParamMask = 0;
                 for (rows) |row| {
@@ -3261,7 +3268,7 @@ const OutcomeSolver = struct {
         }
         for (self.forwards.items) |*forward| {
             if (!forward.reached) continue;
-            for (self.rowsOf(forward.rows)) |row| {
+            for (arc_sig.returnedOutcomes(self.rowsOf(forward.rows))) |row| {
                 var handed_back: arc_sig.ParamMask = 0;
                 var positions = row.restituted_params;
                 while (positions != 0) : (positions &= positions - 1) {
@@ -3280,7 +3287,8 @@ const OutcomeSolver = struct {
     /// Solve the rows of the procedure whose statements are `proc_stmts`, with
     /// the parameters in `candidates` owned beside those its signature owns.
     /// They are in `accum`, and each statement's escape in
-    /// `escape_discriminants` and `escape_masks`. Returns the parameters some
+    /// `escape_discriminants` and `escape_masks`, and what the row for variants
+    /// never returned holds in `never_returned`. Returns the parameters some
     /// outcome leaves untouched, or null when the procedure falls outside the
     /// convention.
     ///
@@ -3311,6 +3319,7 @@ const OutcomeSolver = struct {
         const seen_heads = &self.seen_heads;
         const seen_states = &self.seen_states;
         const proc = store.getProcSpec(proc_id);
+        self.never_returned = 0;
         const body = proc.arcBody() orelse return null;
         if (!body_clone.returnsVariants(layouts, proc)) return null;
 
@@ -3555,7 +3564,7 @@ const OutcomeSolver = struct {
                                     .decided => |decided| decided.rows,
                                     .forward => |index| self.forwards.items[index].rows,
                                 };
-                                for (self.rowsOf(rows)) |row| {
+                                for (arc_sig.returnedOutcomes(self.rowsOf(rows))) |row| {
                                     if (given & ~row.restituted_params == 0) break;
                                 } else self.awaits_rows = true;
                             }
@@ -3569,7 +3578,7 @@ const OutcomeSolver = struct {
                                     const witnesses = returned_locals.contains(assign.target);
                                     for (0..GuardedList.borrowLen(branches)) |index| {
                                         const branch = GuardedList.at(branches, index);
-                                        const mask = arc_sig.outcomeMaskForValue(rows, branch.value) orelse 0;
+                                        const mask = arc_sig.heldAtValue(rows, branch.value);
                                         var arm = next_state;
                                         if (witnesses) if (std.math.cast(u32, branch.value)) |variant| arm.witnessResult(assign.target, variant);
                                         if (comes_back and given & ~mask == 0) {
@@ -3578,7 +3587,7 @@ const OutcomeSolver = struct {
                                         }
                                         try pushNext(stack, allocator, arm, branch.body);
                                     }
-                                    const mask = arc_sig.defaultOutcomeMask(rows, branches) orelse 0;
+                                    const mask = arc_sig.heldAtDefault(rows, branches);
                                     var arm = next_state;
                                     if (witnesses) {
                                         if (try soleDefaultVariant(allocator, layouts, store.getLocal(assign.target).layout_idx, branches)) |variant| arm.witnessResult(assign.target, variant);
@@ -3603,7 +3612,7 @@ const OutcomeSolver = struct {
                                         forward.given |= param_bit;
                                         if (whole) forward.params_at[@ctz(given)] = arg_params;
                                     }
-                                    for (self.rowsOf(forward.rows)) |row| {
+                                    for (arc_sig.returnedOutcomes(self.rowsOf(forward.rows))) |row| {
                                         const unit: EntryUnit = if (comes_back and whole and given & ~row.restituted_params == 0) .present else next_state.unit;
                                         const entry = try bit_accum.getOrPut(row.discriminant);
                                         entry.value_ptr.unit = if (entry.found_existing) entry.value_ptr.unit.meet(unit) else unit;
@@ -3919,7 +3928,16 @@ const OutcomeSolver = struct {
             var outcomes = accum.valueIterator();
             while (outcomes.next()) |outcome| untouched |= outcome.remaining_on_all_paths;
         }
-        return untouched;
+        if (self.mayLeaveVariants(proc)) self.never_returned = initial;
+        return untouched | self.never_returned;
+    }
+
+    /// Whether the result type of the procedure just solved may have variants
+    /// that it never returns. A result known only by its descriptor does not
+    /// say how many its type has.
+    fn mayLeaveVariants(self: *const OutcomeSolver, proc: LIR.LirProcSpec) bool {
+        if (proc.dyn_result != .none) return true;
+        return self.accum.count() < self.layouts.getTagUnionInfo(self.layouts.getLayout(proc.ret_layout)).variants.len;
     }
 };
 
@@ -13541,6 +13559,9 @@ test "ARC shared predicates have one definition across the ARC stage" {
         .{ .name = "findOutcomeRefinement", .owner = "arc_solve.zig" },
         .{ .name = "outcomeMaskForValue", .owner = "arc_sig.zig" },
         .{ .name = "defaultOutcomeMask", .owner = "arc_sig.zig" },
+        .{ .name = "heldAtValue", .owner = "arc_sig.zig" },
+        .{ .name = "heldAtDefault", .owner = "arc_sig.zig" },
+        .{ .name = "returnedOutcomes", .owner = "arc_sig.zig" },
         .{ .name = "defaultOutcomeConflict", .owner = "arc_sig.zig" },
     };
     inline for (predicates) |predicate| {

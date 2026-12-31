@@ -2904,8 +2904,7 @@ fn restoredFieldMaskForBranch(
         if (receipt.switch_stmt != switch_stmt) continue;
         const position_bit = arc_sig.paramBit(receipt.call_arg.position).?;
         const outcomes = solution.sigTable().outcomesOf(.{ .outcomes = receipt.outcomes });
-        const mask = arc_sig.outcomeMaskForValue(outcomes, value) orelse continue;
-        if ((mask & position_bit) != 0) restored |= receipt.field_mask;
+        if ((arc_sig.heldAtValue(outcomes, value) & position_bit) != 0) restored |= receipt.field_mask;
     }
     return restored;
 }
@@ -2922,8 +2921,7 @@ fn restoredFieldMaskForDefault(
         if (receipt.switch_stmt != switch_stmt) continue;
         const position_bit = arc_sig.paramBit(receipt.call_arg.position).?;
         const outcomes = solution.sigTable().outcomesOf(.{ .outcomes = receipt.outcomes });
-        const mask = arc_sig.defaultOutcomeMask(outcomes, branches) orelse continue;
-        if ((mask & position_bit) != 0) restored |= receipt.field_mask;
+        if ((arc_sig.heldAtDefault(outcomes, branches) & position_bit) != 0) restored |= receipt.field_mask;
     }
     return restored;
 }

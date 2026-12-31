@@ -43,7 +43,25 @@ pub const Mode = enum(u1) {
 pub const Outcome = struct {
     discriminant: u32,
     restituted_params: ParamMask,
+
+    /// The discriminant of the row that stands for every variant of the result
+    /// type the procedure never returns, where there may be any. An arm for
+    /// one never runs, so its caller has every owned argument back there. No
+    /// union has this many variants, and the row sorts last.
+    pub const never_returned: u32 = std.math.maxInt(u32);
 };
+
+/// The rows of the variants a procedure does return.
+pub fn returnedOutcomes(outcomes: []const Outcome) []const Outcome {
+    if (outcomes.len == 0 or outcomes[outcomes.len - 1].discriminant != Outcome.never_returned) return outcomes;
+    return outcomes[0 .. outcomes.len - 1];
+}
+
+/// The parameters the row for the variants never returned holds.
+fn neverReturnedMask(outcomes: []const Outcome) ParamMask {
+    const returned = returnedOutcomes(outcomes);
+    return if (returned.len == outcomes.len) 0 else outcomes[outcomes.len - 1].restituted_params;
+}
 
 /// Span of sorted, complete `Outcome` rows in `SigTable.outcomes`.
 pub const OutcomeSpan = extern struct {
@@ -67,6 +85,18 @@ pub fn outcomeMaskForValue(outcomes: []const Outcome, value: u64) ?ParamMask {
     return null;
 }
 
+/// The parameters a caller holds again on an explicit switch arm: those its
+/// row hands back, or, where the arm's variant is never returned, all of them.
+pub fn heldAtValue(outcomes: []const Outcome, value: u64) ParamMask {
+    return outcomeMaskForValue(returnedOutcomes(outcomes), value) orelse neverReturnedMask(outcomes);
+}
+
+/// The parameters a caller holds again on a switch's default arm, which can be
+/// one no returned variant reaches.
+pub fn heldAtDefault(outcomes: []const Outcome, branches: anytype) ParamMask {
+    return defaultOutcomeMask(returnedOutcomes(outcomes), branches) orelse neverReturnedMask(outcomes);
+}
+
 /// Parameters restituted on a switch's default arm: the intersection over
 /// exactly the outcome rows no explicit arm in `branches` names, or null when
 /// every row is named explicitly.
@@ -85,10 +115,11 @@ pub fn defaultOutcomeMask(outcomes: []const Outcome, branches: anytype) ?ParamMa
 /// arm restitute. The arm cannot tell whether it received such a unit.
 pub fn defaultOutcomeConflict(outcomes: []const Outcome, branches: anytype) ParamMask {
     var restituted_by_some: ParamMask = 0;
-    for (outcomes) |outcome| {
+    const returned = returnedOutcomes(outcomes);
+    for (returned) |outcome| {
         if (!outcomeHasExplicitArm(outcome, branches)) restituted_by_some |= outcome.restituted_params;
     }
-    return restituted_by_some & ~(defaultOutcomeMask(outcomes, branches) orelse 0);
+    return restituted_by_some & ~(defaultOutcomeMask(returned, branches) orelse 0);
 }
 
 fn outcomeHasExplicitArm(outcome: Outcome, branches: anytype) bool {

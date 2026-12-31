@@ -7414,12 +7414,10 @@ const Inserter = struct {
         entry.value_ptr.position_resources[position] = resource;
         const outcomes = self.solution.sigTable().outcomesOf(sig);
         for (0..GuardedList.borrowLen(branches)) |index| {
-            const mask = arc_sig.outcomeMaskForValue(outcomes, GuardedList.at(branches, index).value) orelse continue;
+            const mask = arc_sig.heldAtValue(outcomes, GuardedList.at(branches, index).value);
             if ((mask & bit) != 0) try self.appendUniqueRestoredResource(&entry.value_ptr.branch_resources[index], resource);
         }
-        if (arc_sig.defaultOutcomeMask(outcomes, branches)) |mask| {
-            if ((mask & bit) != 0) try self.appendUniqueRestoredResource(&entry.value_ptr.default_resources, resource);
-        }
+        if ((arc_sig.heldAtDefault(outcomes, branches) & bit) != 0) try self.appendUniqueRestoredResource(&entry.value_ptr.default_resources, resource);
         entry.value_ptr.restored_positions |= bit;
     }
 
@@ -7985,20 +7983,16 @@ const Inserter = struct {
         const switch_stmt = self.store.getCFStmtImmediate(refinement).switch_stmt;
         const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
         const outcomes = self.solution.sigTable().outcomesOf(sig);
-        // An arm no outcome reaches restores nothing, so it must not use the
-        // argument's place either.
         var has_restored_outcome = false;
         for (0..GuardedList.borrowLen(branches)) |index| {
             const branch = GuardedList.at(branches, index);
-            const mask = arc_sig.outcomeMaskForValue(outcomes, branch.value) orelse 0;
-            if ((mask & bit) != 0) {
+            if ((arc_sig.heldAtValue(outcomes, branch.value) & bit) != 0) {
                 has_restored_outcome = true;
             } else if (try self.ownershipPlaceUsedInPath(branch.body, local)) {
                 return null;
             }
         }
-        const default_mask = arc_sig.defaultOutcomeMask(outcomes, branches) orelse 0;
-        if ((default_mask & bit) != 0) {
+        if ((arc_sig.heldAtDefault(outcomes, branches) & bit) != 0) {
             has_restored_outcome = true;
         } else if (try self.ownershipPlaceUsedInPath(switch_stmt.default_branch, local)) {
             return null;

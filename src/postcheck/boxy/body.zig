@@ -1552,9 +1552,9 @@ pub const Builder = struct {
     }
 
     /// Whether `expr`'s own value is the procedure's result. A row-coerced
-    /// result's value is its coercion's, never the procedure's directly.
+    /// result is built at its coercion's row, so it is the procedure's result
+    /// unless its destination converts it (`lowerRowCoercion`).
     pub fn isTail(self: *Builder, expr: ExprId) bool {
-        if (self.bodies().rowCoercion(expr) != null) return false;
         return self.tail_exprs.contains(expr);
     }
 
@@ -4997,6 +4997,7 @@ pub const Builder = struct {
             const own = try self.convert(wide);
             if (try self.retagInto(own, destination)) |to| {
                 _ = self.value_destinations.remove(expr_id);
+                _ = self.tail_exprs.remove(expr_id);
                 try self.push(.{ .retag = .{ .from = own, .to = to } });
             }
         };
