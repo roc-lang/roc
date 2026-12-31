@@ -17857,10 +17857,10 @@ Five consumers keep the rule exact, and instances keep it after checking:
   group shares, and whether a recursive dispatch's types hold an error). The
   checker normalizes the reported row and asks again. Every
   other request, including all post-check consumers, treats a repeated label
-  as an invariant violation. Judging whether a recursive dispatch is settled
-  (`settleDispatchRepeats`) normalizes the rows of its receiver and its
-  callable before it reads either, because relating the occurrences in one can
-  solve a variable of the other.
+  as an invariant violation. Before `settleDispatchRepeats` judges any
+  recursive dispatch, it normalizes the rows of every one still waiting, and
+  runs the dispatches that owes, until none repeats a label: relating a
+  repeated tag's occurrences can solve a variable of any of them.
 - `?` return-row composition (Inferred Try Return-Row Composition) gathers a
   source row's heads into one projected row, so it normalizes every source
   row whose chain repeats a label before inventorying the batch, and every
