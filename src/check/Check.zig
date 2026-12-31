@@ -1438,6 +1438,12 @@ dispatch_target_instantiations: std.ArrayListUnmanaged(DispatchTargetInstantiati
 open_recursive_dispatches: std.ArrayListUnmanaged(OpenRecursiveDispatch) = .empty,
 /// Set while `settleDispatchRepeats` decides what inference left undecided.
 settling_dispatch_repeats: bool = false,
+/// The rank of the boundary whose repeated states are being settled, while
+/// `settleDispatchRepeatsAtBoundary` runs.
+settling_repeats_rank: ?Rank = null,
+/// Set while `settleLiteralDispatchRepeats` relates the repeated states that
+/// leave only literals of their own undecided.
+settling_literal_repeats: bool = false,
 dispatch_target_instantiation_by_fn_var: std.AutoHashMapUnmanaged(Var, u32) = .empty,
 /// Concrete dispatch replay (design.md): per replay shape hash, the edges
 /// whose target instance was ground right after their relation settled,
@@ -2437,6 +2443,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .dispatch_target_instantiations = .keyed,
     .open_recursive_dispatches = .keyed,
     .settling_dispatch_repeats = .lexical,
+    .settling_repeats_rank = .lexical,
+    .settling_literal_repeats = .lexical,
     .dispatch_target_instantiation_by_fn_var = .keyed,
     .dispatch_replay_sources = .keyed,
     .dispatch_replay_source_heads = .keyed,
@@ -18839,6 +18847,7 @@ const SpeculationSite = enum {
     row_label_conflict,
     dispatch_replay_check,
     derived_method_needs,
+    repeated_dispatch_state,
 };
 
 /// Per probe site, its discarded probes (index 0) and kept probes (index 1).
@@ -52925,6 +52934,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     };
     const literals_end = self.open_literal_vars.items.len;
     if (run_defaults) {
+        try self.settleLiteralDispatchRepeats(env);
         try self.finalizeLiteralDefaults(env);
 
         // Committing a default can spawn deferred static-dispatch
@@ -57856,6 +57866,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // their types; relations this boundary's own work queues are decided at
     // its end (`quiesceSchemeRequirementsAtBoundary`).
     try self.decidePlainMethodsAtBoundary(env);
+    try self.settleLiteralDispatchRepeats(env);
 
     // The candidate universe is the var pool entry this generalize call will
     // promote. (The global open-literal worklist is NOT usable here: a sub-def
@@ -57884,6 +57895,9 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     while (try self.boundaryHasLiteralCandidate(env, defaulted)) {
         defaulted = try self.defaultBoundaryPoolLiterals(roots, env, defaulted);
         try self.judgePostponedExhaustivenessAtBoundary(env);
+        try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
+    }
+    if (try self.settleDispatchRepeatsAtBoundary(env)) {
         try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
     }
 }
@@ -61237,11 +61251,14 @@ fn dispatchStateRepeatsRowLabel(self: *Self, dispatcher_var: Var, constraint_fn_
 /// constraints) holds what `sought` names. A `repeated_label` is a row
 /// `rowChainRepeatsLabel` accepts. `deduplication_work` is such a row or an
 /// identity with more than one constraint, and leaves out every class the
-/// store records as settled, which holds and reaches neither.
+/// store records as settled, which holds and reaches neither. `undecided_type`
+/// is an undetermined type that no scheme quantifies. A record's uncommitted
+/// tail, a field's undetermined kind and a tag row's remainder that closing
+/// the row decides are not types of their own.
 ///
 /// After an answer of false, `scratch_row_label_seen` holds every class the
 /// walk reached.
-fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work }) Allocator.Error!bool {
+fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work, undecided_type }) Allocator.Error!bool {
     const stack = &self.scratch_row_label_stack;
     const seen = &self.scratch_row_label_seen;
     stack.clearRetainingCapacity();
@@ -61252,7 +61269,11 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { r
         if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         if (sought == .deduplication_work and self.types.isSettledClass(resolved.desc_idx)) continue;
         switch (resolved.desc.content) {
-            .flex => |flex| if (sought == .deduplication_work and flex.constraints.len() > 1) return true,
+            .flex => |flex| switch (sought) {
+                .repeated_label => {},
+                .deduplication_work => if (flex.constraints.len() > 1) return true,
+                .undecided_type => if (resolved.desc.rank != .generalized and !resolved.desc.flags.uncommitted_record_tail) return true,
+            },
             .rigid => |rigid| if (sought == .deduplication_work and rigid.constraints.len() > 1) return true,
             .err, .field_presence => {},
             .alias => |alias| {
@@ -61268,18 +61289,18 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { r
                     try stack.append(self.gpa, func.ret);
                 },
                 .record => |record| {
-                    if (try self.rowChainRepeatsLabel(resolved.var_, .record)) return true;
+                    if (sought != .undecided_type and try self.rowChainRepeatsLabel(resolved.var_, .record)) return true;
                     for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
                         try stack.append(self.gpa, presence.var_);
                     }
                     try stack.append(self.gpa, record.ext);
                 },
                 .tag_union => |tag_union| {
-                    if (try self.rowChainRepeatsLabel(resolved.var_, .tag_union)) return true;
+                    if (sought != .undecided_type and try self.rowChainRepeatsLabel(resolved.var_, .tag_union)) return true;
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
                         try stack.appendSlice(self.gpa, self.types.sliceVars(args));
                     }
-                    try stack.append(self.gpa, tag_union.ext);
+                    if (sought != .undecided_type or !self.tagRemainderCloses(tag_union.ext)) try stack.append(self.gpa, tag_union.ext);
                 },
             },
         }
@@ -61374,9 +61395,10 @@ const DispatchStateRepeat = union(enum) {
     /// This ancestor has this state over the very same variables, so the edge
     /// states the obligation the ancestor is already discharging.
     same_obligation: u32,
-    /// Ancestors have this state only up to renaming: the edge's variables
-    /// are others that inference may still separate from theirs.
-    renamed,
+    /// This ancestor, the nearest of those that do, has this state only up to
+    /// renaming: the edge's variables are others that inference may still
+    /// separate from the ancestor's.
+    renamed: u32,
 };
 
 /// Whether selecting `method_lookup` for this obligation would repeat a
@@ -61415,7 +61437,7 @@ fn repeatedDispatchState(
                 if (try self.dispatchStateIsAncestorObligation(ancestor, dispatcher_var, constraint.fn_var, state_type_key, value, env)) {
                     return .{ .same_obligation = ancestor_idx };
                 }
-                repeat = .renamed;
+                if (repeat == .none) repeat = .{ .renamed = ancestor_idx };
             }
         }
         ancestor_fn = ancestor.parent_constraint_fn_var.get();
@@ -65330,8 +65352,40 @@ fn resolveDispatchTargetMethodVar(
             try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, null);
             return null;
         },
-        .renamed => {
-            if (self.settling_dispatch_repeats) {
+        .renamed => |ancestor_idx| literal: {
+            if (self.settling_literal_repeats and try self.repeatIntroducesItsLiterals(ancestor_idx, dispatcher_var, constraint.fn_var)) {
+                const ancestor = self.dispatch_target_instantiations.items[ancestor_idx];
+                // The first call's types are the program's. The recursion's
+                // own state repeats from its first call to itself on.
+                if (!self.hasSameTargetDispatchAncestor(constraint, ancestor.parent_constraint_fn_var.get(), method_lookup)) break :literal;
+                if (try self.relateRepeatedDispatchState(ancestor_idx, dispatcher_var, constraint.fn_var, env)) {
+                    if (try self.closeRecursiveDispatch(
+                        dispatcher_var,
+                        parent_constraint_fn_var,
+                        constraint,
+                        method_lookup,
+                        predeclared_scheme_for_method,
+                        ancestor_idx,
+                        state_type_key,
+                        failure_expr,
+                    )) |method_var| return method_var;
+                }
+            }
+            const settles = self.settling_dispatch_repeats or
+                (self.settling_repeats_rank != null and try self.dispatchStateHasVarAtRank(self.settling_repeats_rank.?, dispatcher_var, constraint.fn_var));
+            if (settles) {
+                if (!try self.dispatchStateHasVarAtRank(.generalized, dispatcher_var, constraint.fn_var) and try self.relateRepeatedDispatchState(ancestor_idx, dispatcher_var, constraint.fn_var, env)) {
+                    if (try self.closeRecursiveDispatch(
+                        dispatcher_var,
+                        parent_constraint_fn_var,
+                        constraint,
+                        method_lookup,
+                        predeclared_scheme_for_method,
+                        ancestor_idx,
+                        state_type_key,
+                        failure_expr,
+                    )) |method_var| return method_var;
+                }
                 try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, null);
                 return null;
             }
@@ -65369,6 +65423,35 @@ fn resolveDispatchTargetMethodVar(
         env,
         region,
     );
+}
+
+/// POLICY: recursive dispatch (design.md). Inference has finished and left a
+/// state equal to `ancestor_idx`'s only up to renaming, so relate the two, as
+/// a recursive function's call to itself is related to the function. Returns
+/// false, changing nothing, when they do not relate.
+fn relateRepeatedDispatchState(
+    self: *Self,
+    ancestor_idx: u32,
+    dispatcher_var: Var,
+    constraint_fn_var: Var,
+    env: *Env,
+) Allocator.Error!bool {
+    const ancestor = self.dispatch_target_instantiations.items[ancestor_idx];
+    var probe = self.beginProbe(.repeated_dispatch_state, env);
+    const pairs = [_][2]Var{
+        .{ ancestor.receiver_var, dispatcher_var },
+        .{ ancestor.constraint_fn_var, constraint_fn_var },
+    };
+    for (pairs) |pair| {
+        const result = try self.probeRelate(&probe, pair[0], pair[1], .{ .on_mismatch = .write_no_report });
+        if (!result.isEstablished()) {
+            try self.probeNo(&probe);
+            return false;
+        }
+        try self.probeKeep(&probe, pair[1]);
+    }
+    try self.probeYes(&probe);
+    return true;
 }
 
 /// The queue entry being processed, retained if its selection has to wait.
@@ -65478,17 +65561,102 @@ fn closeRecursiveDispatch(
     return ancestor.method_var;
 }
 
-/// Whether inference has finished with `var_`: every variable it still
-/// exposes is quantified, and so takes its type from each instantiation.
-fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
-    const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(var_);
-    defer self.gpa.free(identity_vars);
-    for (identity_vars) |identity_var| {
-        const resolved = self.types.resolveVar(identity_var);
-        if (resolved.desc.content == .rigid or resolved.desc.rank == .generalized) continue;
-        return false;
+/// Whether inference has finished with a dispatch state: every type its
+/// receiver and callable still leave open is quantified, and so is supplied by
+/// each instantiation. What a record or tag row has left to commit when the
+/// module finishes is no type inference still has to find (design.md "Pending
+/// Dispatch Requirements In Type Schemes").
+fn dispatchStateIsSettled(self: *Self, receiver_var: Var, fn_var: Var) Allocator.Error!bool {
+    return !try self.structureWalkFinds(&.{ receiver_var, fn_var }, .undecided_type);
+}
+
+/// Whether `ext`, the extension of a tag row, is an undetermined remainder
+/// that closing the row decides (design.md "Value Rows: Uses Share One Row").
+fn tagRemainderCloses(self: *Self, ext: Var) bool {
+    return switch (self.types.resolveVar(ext).desc.content) {
+        .flex => |flex| self.rowDefaultDischargesConstraints(flex.constraints),
+        .rigid, .alias, .structure, .field_presence, .err => false,
+    };
+}
+
+/// Whether a repeated state leaves a literal undecided, and leaves undecided
+/// only literals and record and tag remainders that its ancestor's state does
+/// not hold: ones the recursive call itself introduced.
+fn repeatIntroducesItsLiterals(self: *Self, ancestor_idx: u32, dispatcher_var: Var, constraint_fn_var: Var) Allocator.Error!bool {
+    const ancestor = self.dispatch_target_instantiations.items[ancestor_idx];
+    const receiver_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(ancestor.receiver_var);
+    defer self.gpa.free(receiver_vars);
+    const callable_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(ancestor.constraint_fn_var);
+    defer self.gpa.free(callable_vars);
+    var has_literal = false;
+    for ([_]Var{ dispatcher_var, constraint_fn_var }) |root| {
+        const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(root);
+        defer self.gpa.free(identity_vars);
+        for (identity_vars) |identity_var| {
+            const resolved = self.types.resolveVar(identity_var);
+            if (self.anySameClass(receiver_vars, resolved.var_) or self.anySameClass(callable_vars, resolved.var_)) continue;
+            if (self.varLiteralKind(identity_var) != null) {
+                has_literal = true;
+                continue;
+            }
+            if (resolved.desc.content == .field_presence or resolved.desc.flags.uncommitted_record_tail) continue;
+            if (self.tagRemainderCloses(identity_var)) continue;
+            return false;
+        }
     }
+    return has_literal;
+}
+
+fn anySameClass(self: *Self, vars: []const Var, var_: Var) bool {
+    for (vars) |candidate| {
+        if (self.types.sameClass(candidate, var_)) return true;
+    }
+    return false;
+}
+
+/// Relate the repeated states that wait only on literals of their own, before
+/// those literals take their defaults.
+fn settleLiteralDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
+    for (env.deferred_static_dispatch_constraints.items()) |entry| {
+        if (entry.waiting_on_repeated_state) break;
+    } else return;
+    self.settling_literal_repeats = true;
+    defer self.settling_literal_repeats = false;
+    try self.checkStaticDispatchConstraints(env, false);
+    try self.checkAllConstraints(env);
+}
+
+/// Relate every repeated state still waiting that leaves undecided a variable
+/// the boundary at `env.rank()` is about to quantify: nothing can tell that
+/// variable from the ancestor's any more. Returns whether any state waited.
+fn settleDispatchRepeatsAtBoundary(self: *Self, env: *Env) Allocator.Error!bool {
+    var any = false;
+    for (env.deferred_static_dispatch_constraints.items()) |entry| {
+        if (entry.waiting_on_repeated_state) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return false;
+    if (env.var_pool.generalizesInnermostScope()) try self.generalizer.adjustEscapes(&env.var_pool);
+    std.debug.assert(self.settling_repeats_rank == null);
+    self.settling_repeats_rank = env.rank();
+    defer self.settling_repeats_rank = null;
+    try self.checkStaticDispatchConstraints(env, false);
+    try self.checkAllConstraints(env);
     return true;
+}
+
+/// Whether a dispatch state leaves undecided a variable of rank `rank`.
+fn dispatchStateHasVarAtRank(self: *Self, rank: Rank, dispatcher_var: Var, constraint_fn_var: Var) Allocator.Error!bool {
+    for ([_]Var{ dispatcher_var, constraint_fn_var }) |root| {
+        const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(root);
+        defer self.gpa.free(identity_vars);
+        for (identity_vars) |identity_var| {
+            if (self.types.resolveVar(identity_var).desc.rank == rank) return true;
+        }
+    }
+    return false;
 }
 
 /// Inference has finished, so judge every repeated state it left undecided:
@@ -65514,8 +65682,7 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
         const open = self.open_recursive_dispatches.items[index];
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
-        if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
-            try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        if (try self.dispatchStateIsSettled(instantiation.receiver_var, open.constraint.fn_var)) continue;
         if (inspect_uses.contains(self.dispatchDerivationRoot(open.constraint.fn_var))) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
