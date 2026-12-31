@@ -8589,12 +8589,13 @@ test "a record covers only records its fields hold" {
         const source = try store.addLocal(.{ .layout_idx = shape[0], .dyn = if (is_open) .{ .desc = desc, .storage = .param } else null });
         const held = try store.addLocal(.{ .layout_idx = shape[1], .dyn = if (is_open) .{ .desc = desc, .storage = .frame } else null });
         const seen = try store.addLocal(.{ .layout_idx = .u64 });
-        const done = try store.addCFStmt(.{ .assign_low_level = .{
-            .target = seen,
-            .op = .list_len,
-            .rc_effect = try store.addRcEffect(LIR.LowLevel.RcEffect.none()),
-            .args = try store.addLocalSpan(&.{held}),
-            .next = try store.addCFStmt(.{ .ret = .{ .value = seen } }, .test_fixture),
+        const done = try store.addCFStmt(.{ .expect = .{
+            .condition = held,
+            .next = try store.addCFStmt(.{ .assign_literal = .{
+                .target = seen,
+                .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+                .next = try store.addCFStmt(.{ .ret = .{ .value = seen } }, .test_fixture),
+            } }, .test_fixture),
         } }, .test_fixture);
         const body = try store.addCFStmt(.{ .assign_ref = .{
             .target = held,

@@ -1099,6 +1099,42 @@ const Discovery = struct {
         return stale.contains(join_stmt) or @as(usize, @backingInt(join_stmt)) >= self.first_new_stmt;
     }
 
+    /// Whether control that leaves the match at `match_start` can come to
+    /// another read of the union, one that no new union reaches first.
+    /// `match_reads` counts the match's own reads.
+    fn readsPastMatch(self: *Discovery, match_start: LIR.CFStmtId, param: LIR.LocalId, union_locals: []const LIR.LocalId, match_reads: *const body_clone.ReadCounts) ResourceError!bool {
+        const store = self.store;
+        var bodies = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(self.allocator);
+        defer bodies.deinit();
+        var stmts = (try self.graph.get()).preds.constIterator();
+        while (stmts.next()) |entry| {
+            const stmt = store.getCFStmtImmediate(entry.key_ptr.*);
+            if (stmt.* == .join) try bodies.put(stmt.join.id, stmt.join.body);
+        }
+        var reads: body_clone.ReadCounts = .{ .counts = collections.DenseMap(LIR.LocalId, u32).init(self.allocator) };
+        defer reads.deinit();
+        var visited = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
+        defer visited.deinit();
+        var work = std.ArrayList(LIR.CFStmtId).empty;
+        defer work.deinit(self.allocator);
+        try work.append(self.allocator, match_start);
+        while (work.pop()) |stmt_id| {
+            if ((try visited.getOrPut(stmt_id)).found_existing) continue;
+            const stmt = store.getCFStmt(stmt_id);
+            try body_clone.addStmtReads(store, &reads, stmt);
+            if (body_clone.definedTarget(stmt) == param) continue;
+            if (stmt == .jump) {
+                try work.append(self.allocator, bodies.get(stmt.jump.target).?);
+            } else {
+                try body_clone.appendStmtSuccessors(store, &work, stmt, self.allocator);
+            }
+        }
+        for (union_locals) |local| {
+            if (reads.get(local) != match_reads.get(local)) return true;
+        }
+        return false;
+    }
+
     /// The next join in the walk that fusion accepts, or null when the round
     /// has decided every join.
     fn nextCandidate(self: *Discovery, allocator: Allocator) ResourceError!?Found {
@@ -1204,7 +1240,9 @@ const Discovery = struct {
                 defer if (match_facts) |*facts| facts.deinit();
                 const match_reads = if (match_facts) |*facts| &facts.reads else join_reads;
                 for (union_locals.items) |local| {
-                    if (match_reads.get(local) != proc_reads.get(local)) aliases_are_linear = false;
+                    if (match_reads.get(local) == proc_reads.get(local)) continue;
+                    aliases_are_linear = !try self.readsPastMatch(match_start, param, union_locals.items, match_reads);
+                    break;
                 }
             }
             if (!aliases_are_linear) {

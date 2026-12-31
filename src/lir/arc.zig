@@ -17084,6 +17084,40 @@ test "RC tag union dismantles through the payload of each of its variants" {
     }
 }
 
+test "RC a tag union inside a record moves through what one of its variants holds whole" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // match state.shape { Two(first, _) => pass(first), One(only) => pass(only) }
+    // pass(state.beside)
+    const shape_layout = try f.layouts.putTagUnion(&.{ f.pair_str, .str });
+    const state = try f.local(try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = shape_layout },
+        .{ .index = 1, .layout = .str },
+    }));
+    const shape = try f.local(shape_layout);
+    const disc = try f.local(.u32);
+    const only = try f.local(.str);
+    const beside = [_]LIR.LocalId{ try f.local(.str), try f.local(.str) };
+    const sinks = [_]LIR.LocalId{ try f.local(.i64), try f.local(.i64), try f.local(.i64) };
+    const result = try f.local(.i64);
+    var rest: [2]LIR.CFStmtId = undefined;
+    for (&rest, beside, sinks[0..2]) |*first, field, sink| {
+        first.* = try f.assignRefField(field, state, 1, try f.assignCall(sink, &.{field}, try f.assignI64(result, 1, try f.ret(result))));
+    }
+    const two = try passPayloadField(&f, shape, 0, 0, rest[0]);
+    const one = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = only,
+        .op = .tagPayload(shape, 0, 1, 1),
+        .next = try f.assignCall(sinks[2], &.{only}, rest[1]),
+    } }, .test_fixture);
+    const match = try f.assignRefField(shape, state, 0, try f.assignDiscriminant(disc, shape, try f.switchStmt(disc, one, two.first, null)));
+    _ = try f.addProc(&.{}, try f.assignCall(state, &.{}, match), .i64);
+    try f.run();
+    for ([_]LIR.LocalId{ state, shape, two.field, only, beside[0], beside[1] }) |local| {
+        try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
+}
+
 test "RC a payload of a tag union read twice is one payload" {
     // match tagged { B(p) => if one pass(p.0) else pass(p.1), A(_) => {} }, or
     // match tagged { B(p) => pass(p.0), A(_) => {} }; match tagged { B(p) => pass(p.<later>), A(_) => {} },
@@ -23223,13 +23257,13 @@ test "RC outcome restitution leaves a complete projection's move to a caller tha
     try testing.expectEqual(@as(usize, 0), f.countRc(callee.handle, .incref));
 }
 
-test "RC outcome restitution keeps a parameter a callee could take fields from in the returned unit" {
+test "RC a wrapper hands back nothing of a parameter its callee could take fields from" {
     // The inner procedure's parameter solves borrowed, but an owned variant
     // could take its list field, which makes moving a dying argument into it
-    // an exact schedule. In the wrapper's outcome variant the argument is not
-    // dying: every outcome hands its exact entry unit back to the caller, so
-    // the wrapper keeps the unit and lends the record. Certification rejects
-    // a boundary missing the unit.
+    // an exact schedule. To hand the record back, the wrapper would hold a unit
+    // through the call, and the inner procedure would copy the list whether or
+    // not a caller still needs it. So a caller that does need it keeps a unit
+    // of its own, and the wrapper moves the one it is given.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
@@ -23297,7 +23331,7 @@ test "RC outcome restitution keeps a parameter a callee could take fields from i
 
     _ = try insert(&f.store, &f.layouts, .{});
 
-    try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+    try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(record, .incref));
 }
 
@@ -23745,6 +23779,48 @@ test "ARC outcome capability spends a record that moves after one of its fields"
     try testing.expectEqualSlices(arc_sig.Outcome, &.{
         .{ .discriminant = 0, .restituted_params = 1 },
         .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability spends parameters in a record given to a function that would take part of it" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // The function takes a list out of its record only from a caller that hands
+    // the record over, so its parameter solves borrowed.
+    const changed = try f.local(f.pair_list);
+    const list = try f.local(f.list_i64);
+    const item = try f.local(.i64);
+    const appended = try f.local(f.list_i64);
+    const status = try f.local(.i64);
+    const change = try f.addProc(&.{changed}, try f.assignRefField(list, changed, 0, try f.assignI64(item, 5, try f.assignLowLevel(
+        appended,
+        &.{ list, item },
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.assignI64(status, 1, try f.ret(status)),
+    ))), .i64);
+
+    // `|a, b, choose| if choose == 1 Changed(change({ a, b })) else Failed`
+    const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), .i64, f.list_i64 });
+    const params = [_]LIR.LocalId{ try f.local(f.list_i64), try f.local(f.list_i64) };
+    const choose = try f.local(.i64);
+    const record = try f.local(f.pair_list);
+    const done = try f.local(.i64);
+    const result = try f.local(outcome_layout);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = done,
+        .proc = change,
+        .args = try f.span(&.{record}),
+        .next = try f.assignTag(result, 1, done, try f.ret(result)),
+    } }, .test_fixture);
+    const fails = try f.assignTag(result, 0, null, try f.ret(result));
+    const body = try f.switchStmt(choose, try f.assignStruct(record, &params, call), fails, null);
+    const proc = try f.addProc(&.{ params[0], params[1], choose }, body, outcome_layout);
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try solvedOutcomeRows(&f, proc, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 0b11 },
+        .{ .discriminant = 1, .restituted_params = 0 },
     }, rows.items);
 }
 

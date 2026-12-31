@@ -2038,7 +2038,9 @@ const issue_13702_state_loop_variants_stderr =
     "state in arms 0/741844, state in arms 0/648773, state in arms 0/140776, " ++
     "beside a record 0/107942, beside a record 0/666981, beside a record 0/415476, " ++
     "whole state 0/677561, whole state 0/584490, whole state 0/854551, " ++
-    "looked at first 0/581624, looked at first 0/109169, looked at first 0/171464";
+    "looked at first 0/581624, looked at first 0/109169, looked at first 0/171464, " ++
+    "then the shape 0/263099, then the shape 0/945067, then the shape 0/595888, " ++
+    "twice 0/600236, twice 0/915355, twice 0/821832";
 
 const issue_13702_state_loop_parts_stderr =
     "one of pair 0/247077, one by one 0/185762, both of pair 0/612207, pushed 0/960130, " ++

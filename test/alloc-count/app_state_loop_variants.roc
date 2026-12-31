@@ -164,6 +164,44 @@ looked_at_first = |s, k| if (k == 0) s else {
 	looked_at_first({ ..s, shape: added(s.shape, k), n: s.n + n }, k - 1)
 }
 
+# These hand the whole state on, and then change another of its parts.
+fails_late : State, U64 -> Try(State, [Bad])
+fails_late = |s, k| if (k % 7 == 0) Err(Bad) else Ok({ ..s, a: s.a.append(k) })
+
+then_shape : State, U64 -> State
+then_shape = |s, k| if (k == 0) s else then_shape(
+	match fails_late(s, k) {
+		Ok(next) => {
+			..next,
+			shape: match next.shape {
+				Full(first, second) => Full(first.append(k), second)
+				Two(first, second) => Two(first, second.append(k))
+				Lone(only) => Lone(only.append(k))
+			},
+		}
+		Err(_) => s
+	},
+	k - 1,
+)
+
+then_inner : State, U64 -> Try(State, [Bad])
+then_inner = |s, k| {
+	next = fails_late(s, k)?
+	Ok({ ..next, inner: inner_added(next.inner, k) })
+}
+
+twice : State, U64 -> State
+twice = |s, k| if (k == 0) s else twice(
+	match then_inner(s, k) {
+		Ok(once) => match then_inner(once, k + 1) {
+			Ok(again) => again
+			Err(_) => once
+		}
+		Err(_) => s
+	},
+	k - 1,
+)
+
 loop! : Str, U64, U64, U64 => Str
 loop! = |name, case, n, tag| {
 	s = state(n, tag)
@@ -175,7 +213,9 @@ loop! = |name, case, n, tag| {
 		3 => state_in_arms(s, 20)
 		4 => beside_a_record(s, 20)
 		5 => whole_state(s, 20)
-		_ => looked_at_first(s, 20)
+		6 => looked_at_first(s, 20)
+		7 => then_shape(s, 20)
+		_ => twice(s, 20)
 	}
 	allocs = Host.alloc_count!() - before
 	"${name} ${allocs.to_str()}/${in_state(end).to_str()}"
@@ -195,6 +235,8 @@ run! = |input| {
 		every_tag!("beside a record", 4, n),
 		every_tag!("whole state", 5, n),
 		every_tag!("looked at first", 6, n),
+		every_tag!("then the shape", 7, n),
+		every_tag!("twice", 8, n),
 	]
 	Str.join_with(cases, ", ")
 }

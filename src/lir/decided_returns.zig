@@ -277,22 +277,41 @@ test "a returned call given everything, or one that replaces its caller's frame,
     try std.testing.expectEqual(0, try program.countFrom(repeating, .switch_stmt));
 }
 
-test "a call returned through a join is decided whether or not the join is listed" {
+test "a callee that leaves its caller a call through a join is seen whether or not the join is listed" {
     for ([_]bool{ false, true }) |is_listed| {
         var program = try TestProgram.init();
         defer program.deinit();
-        // `out = change(s.0, fails)`, and then `out` is returned.
-        const change = try program.fallible(program.list);
-        const s = try program.local(try program.record(&.{ program.list, program.list }));
-        const fails = try program.local(.u64);
+        // `callee = |items, make, n| if n == 1 make(n) else Ok(reverse(items))`,
+        // which gives what `make` returns to a join that returns it.
+        const outcome = try program.result(program.list);
         const items = try program.local(program.list);
-        const result = try program.local(change.result);
-        const out = try program.local(change.result);
-        const returned = try program.call(result, change.proc, &.{ items, fails }, try program.set(out, result, try program.jump(0)));
-        const body = try program.join(0, &.{out}, try program.ret(out), try program.field(items, s, 0, returned));
-        const caller = try program.proc(&.{ s, fails }, body, change.result);
-        if (!is_listed) program.store.getProcSpecPtr(caller).join_points = .empty();
-        try UnreadStores.runTest(&program, &.{caller});
-        try std.testing.expectEqual(1, try program.count(caller, .switch_stmt));
+        const make = try program.local(try program.layouts.insertErasedCallable());
+        const n = try program.local(.u64);
+        const made = try program.local(outcome);
+        const out = try program.local(outcome);
+        const reversed = try program.local(program.list);
+        const done = try program.local(outcome);
+        const calls_make = try program.add(.{ .assign_call_erased = .{
+            .target = made,
+            .data = try program.store.addStmtRow(LIR.ErasedCallData, .{
+                .closure = make,
+                .args = try program.store.addLocalSpan(&.{n}),
+                .arg_plan = try program.store.internErasedCallArgsPlan(&program.layouts, &.{.u64}),
+            }),
+            .next = try program.set(out, made, try program.jump(0)),
+        } });
+        const changes = try program.lowLevel(reversed, .list_reverse, &.{items}, try program.tag(done, reversed, try program.ret(done)));
+        const callee = try program.proc(&.{ items, make, n }, try program.join(0, &.{out}, try program.ret(out), try program.branch(n, calls_make, changes)), outcome);
+        if (!is_listed) program.store.getProcSpecPtr(callee).join_points = .empty();
+
+        // `|s, make, n| callee(s.0, make, n)`, whose frame that call replaces.
+        const s = try program.local(try program.record(&.{ program.list, program.list }));
+        const given = try program.local(try program.layouts.insertErasedCallable());
+        const number = try program.local(.u64);
+        const taken = try program.local(program.list);
+        const result = try program.local(outcome);
+        const caller = try program.proc(&.{ s, given, number }, try program.field(taken, s, 0, try program.call(result, callee, &.{ taken, given, number }, try program.ret(result))), outcome);
+        try UnreadStores.runTest(&program, &.{ callee, caller });
+        try std.testing.expectEqual(0, try program.count(caller, .switch_stmt));
     }
 }

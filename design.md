@@ -34456,8 +34456,8 @@ A callee can lend a part of a parameter back, as `|x| x.items` does. The solver
 follows such a result to the parameter it was lent from: consuming it spends that
 parameter's components, as consuming a field read of it does. So does passing a
 component to a position the callee borrows but would take wherever its caller hands
-it over ("Mode Specialization"), and passing the parameter itself there spends the
-parameter.
+it over ("Mode Specialization"), and passing the parameter itself there, or a record
+that holds it, spends the parameter.
 
 The callee must hand a parameter back whole. A helper with one outcome that
 updates one list of its record and another outcome that updates another leaves
@@ -34978,7 +34978,9 @@ one slot at its definition when both of the following hold:
 - every occurrence of the view and of its borrowed pure aliases is a
   discriminant read, a payload read holding no refcounted data, or a
   borrowed `tag_payload_struct` view that owns every refcounted byte of the
-  variant it reads. A whole use, or any other occurrence, leaves the view to the
+  variant it reads. An owned read of a payload that holds every refcounted byte
+  of the variant is allowed too, and moves the whole union. Any other whole use,
+  or any other occurrence, leaves the view to the
   consuming-operand rule above. A discriminant read of a view, and a payload
   read holding no refcounted data, reads the representation the view's
   definition copied, so it observes none of the container's slots
