@@ -130,6 +130,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/row_union_normalization_test.zig"));
     std.testing.refAllDecls(@import("test/wide_row_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13521_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15293_test.zig"));
     std.testing.refAllDecls(@import("test/exhaustiveness_test.zig"));
     std.testing.refAllDecls(@import("test/non_exhaustive_nominal_rows_test.zig"));
     std.testing.refAllDecls(@import("test/type_view_test.zig"));

@@ -1384,6 +1384,11 @@ ambiguity_candidate_journal: std.ArrayListUnmanaged(AmbiguityCandidateFlip) = .e
 ambiguity_candidates_def_start: usize = 0,
 /// How many candidates generalization events have looked at.
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many variables reachable-variable walks have looked at.
+test_reachable_var_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many waiting method calls drains have looked at, whether to process
+/// them or to check that they still wait.
+test_waiting_call_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Prefix covered by the module-final residual judgment. Generalization may
 /// judge entries out of order, so the first residual pass still scans the
 /// whole prefix; afterward committed target probes only append a suffix and
@@ -2425,6 +2430,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidate_journal = .frame_partitioned,
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
+    .test_reachable_var_visits = .scratch,
+    .test_waiting_call_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
     .pending_method_receivers = .keyed,
     .pending_method_receivers_taken = .keyed,
@@ -25203,6 +25210,7 @@ fn collectReachableVarsExcluding(
     pending.clearRetainingCapacity();
     try pending.append(self.gpa, root);
     while (pending.pop()) |var_| {
+        if (builtin.is_test) self.test_reachable_var_visits += 1;
         const resolved = self.types.resolveVar(var_);
         if (excluded_root) |excluded| {
             const visit = SchemeReachabilityVisit{ .var_ = resolved.var_, .excluded_root = excluded };
@@ -66138,6 +66146,7 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     env.parked_plain_bound = self.plainDecisionBound();
     env.parked_tails_quantified = self.types.watchedTailsQuantified();
     for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
+        if (builtin.is_test) self.test_waiting_call_visits += 1;
         if (entry.waiting_on_target_def) break;
         const waits_on_flex = switch (entry.retained) {
             .none, .unchanged_target => break,
@@ -66328,6 +66337,7 @@ fn resumeStaticDispatchDrain(
             if (drain.index >= env.deferred_static_dispatch_constraints.items().len) break;
             const index = drain.index;
             drain.index += 1;
+            if (builtin.is_test) self.test_waiting_call_visits += 1;
             if (self.use_settled_entries.count() != 0 and self.use_settled_entries.remove(index)) continue;
             if (try self.beginDeferredEntryUse(env.deferred_static_dispatch_constraints.items()[index], env)) |begin| switch (begin) {
                 .skip => continue,
