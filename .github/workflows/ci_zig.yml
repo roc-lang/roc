@@ -3,18 +3,14 @@ on:
 
 name: Core Compiler CI
 
-permissions: {}
+permissions:
+  actions: read
+  contents: read
 
 jobs:
-  diagnose:
+  build:
     runs-on: macos-15-intel
     timeout-minutes: 340
-    strategy:
-      fail-fast: false
-      matrix:
-        commit: [7c3fc1863f]
-        mode: [ReleaseFast]
-        copy: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
@@ -24,7 +20,7 @@ jobs:
         run: |
           cp ci/diagnose_intel.py "$RUNNER_TEMP/diagnose_intel.py"
           git fetch -q origin main "$FULL_CRASHING_COMMIT"
-          git checkout -q --detach ${{ matrix.commit }}
+          git checkout -q --detach 7c3fc1863f
           git log --oneline -1
         env:
           FULL_CRASHING_COMMIT: 7c3fc1863fbe8dcbef01a705f14f82c0b7dfa6c4
@@ -39,19 +35,51 @@ jobs:
           key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
           restore-keys: |
             zig-deps-${{ runner.os }}-${{ runner.arch }}-
-      - name: Build the test binary and run the test once
+      - name: Build the test binary
         run: |
           for attempt in 1 2 3 4 5 6; do zig build --fetch=needed && break; sleep 30; done
-          zig build run-test-zig-module-compile -Doptimize=${{ matrix.mode }} -Dfuzz -Dsystem-afl=false -Ddebug-gpa-traces=${{ matrix.mode == 'ReleaseSafe' }} -- --test-filter "issue 13419" || true
-          ls -l .zig-cache/o/*/compile
-      - name: Loop the test and print crash reports
+          zig build run-test-zig-module-compile -Doptimize=ReleaseFast -Dfuzz -Dsystem-afl=false -- --test-filter "issue 13419" || true
+          mkdir crashing && cp "$(ls -t .zig-cache/o/*/compile | head -1)" crashing/compile
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: crashing-binary
+          path: crashing
+          if-no-files-found: error
+  loop:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+      - name: Check out the commit under test
         run: |
-          binary="$(ls -t .zig-cache/o/*/compile | head -1)"
-          python3 "$RUNNER_TEMP/diagnose_intel.py" "$PWD/$binary" 40 45
+          cp ci/diagnose_intel.py "$RUNNER_TEMP/diagnose_intel.py"
+          git fetch -q origin main "$FULL_CRASHING_COMMIT"
+          git checkout -q --detach 7c3fc1863f
+          git log --oneline -1
+        env:
+          FULL_CRASHING_COMMIT: 7c3fc1863fbe8dcbef01a705f14f82c0b7dfa6c4
+      - name: Fetch the test binary
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n crashing-binary -D "$RUNNER_TEMP/crashing"
+          chmod +x "$RUNNER_TEMP/crashing/compile"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Loop the full binary and print crash reports
+        run: |
+          mkdir -p .zig-cache
+          python3 "$RUNNER_TEMP/diagnose_intel.py" "$RUNNER_TEMP/crashing/compile" 0 100
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: diagnosis-${{ matrix.commit }}-${{ matrix.mode }}-${{ matrix.copy }}
+          name: diagnosis-full-${{ matrix.copy }}
           path: diagnosis
           if-no-files-found: ignore

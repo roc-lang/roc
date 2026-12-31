@@ -42,25 +42,34 @@ def collect():
             print("could not read", path, error, flush=True)
 
 
-def loop(label, args, workers, minutes, limit):
+def loop(label, args, workers, minutes, limit, stop_after=None):
     global crashes
+    stopped = set()
     end, runs, bad, active = time.time() + minutes * 60, 0, 0, []
     while active or (time.time() < end and bad < limit):
         while len(active) < workers and time.time() < end and bad < limit:
             log = open(f"diagnosis/{label}-{runs}.log", "w+")
             active.append((subprocess.Popen([binary, *args, f"--seed={runs + 1}"], stdout=log, stderr=log), log, runs))
             runs += 1
-        time.sleep(0.2)
+        time.sleep(1 if stop_after else 0.2)
         for entry in list(active):
             process, log, number = entry
             code = process.poll()
+            if code is None and stop_after:
+                with open(log.name, errors="replace") as current:
+                    if any(stop_after in line and line.rstrip().endswith("OK") for line in current):
+                        stopped.add(number)
+                        process.kill()
+                        process.wait()
+                        code = process.returncode
             if code is None:
                 continue
             active.remove(entry)
             log.seek(0)
             text = log.read()
             log.close()
-            if code < 0 or "panic" in text:
+            # Roc's own fault handler exits with 134, 136 or 139 instead of dying by the signal.
+            if number not in stopped and (code < 0 or code in (134, 136, 139)):
                 bad += 1
                 crashes += 1
                 print(f"==== {label} run {number}: exit {code}\n{text[-9000:]}", flush=True)
@@ -71,6 +80,7 @@ def loop(label, args, workers, minutes, limit):
 
 
 subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string", "hw.ncpu", "hw.memsize", "kern.osproductversion"])
-loop("single", ["--cache-dir=./.zig-cache", "--test-filter", "issue 13419"], 3, filter_minutes, 3)
-loop("full", ["--cache-dir=./.zig-cache"], 2, full_minutes, 3)
+loop("full", ["--cache-dir=./.zig-cache"], 3, full_minutes, 2, "issue 13419: bounded single-use")
+if filter_minutes:
+    loop("single", ["--cache-dir=./.zig-cache", "--test-filter", "issue 13419"], 3, filter_minutes, 2)
 print("total crashes", crashes)
