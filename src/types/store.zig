@@ -168,58 +168,98 @@ inline fn openUncommittedTail(word: Desc.Word) bool {
     return word.rank != .generalized and word.uncommittedTail();
 }
 
-/// Watched classes. Changing one's kind, committing one that is an uncommitted
-/// row tail, or relinking one of its slots advances the generation for every
-/// consumer; a rank or any other flag write does not. A boundary quantifying a
-/// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
-/// no read of a class's kind.
-const ClassWatch = struct {
-    watched: std.DynamicBitSetUnmanaged = .{},
-    watched_list: std.ArrayListUnmanaged(u32) = .empty,
-    generation: u64 = 0,
+/// What reads of the type graph and of its callables' dispatch depend on, as a
+/// stack of watched classes and callables. A change to a watched item takes it
+/// and everything watched after it off the stack, so a read holds exactly as
+/// long as the item on top when it finished is still there (`Mark`), and a
+/// change costs only the reads made since its item was watched. Changing a
+/// class's kind, committing one that is an uncommitted row tail, or relinking
+/// one of its slots changes it; a rank or any other flag write does not. A
+/// boundary quantifying a watched uncommitted tail is counted apart
+/// (`tails_quantified`), so it ends no read of a class's kind.
+const Watches = struct {
+    stack: std.ArrayListUnmanaged(Watch) = .empty,
+    /// The classes and callables on the stack, each there once.
+    classes: std.DynamicBitSetUnmanaged = .{},
+    callables: std.DynamicBitSetUnmanaged = .{},
+    /// The serial the next watched item takes.
+    next_serial: u64 = 0,
     tails_quantified: u64 = 0,
-    /// Whether the watches belong to an earlier generation.
-    stale: bool = false,
 
-    fn deinit(self: *ClassWatch, gpa: Allocator) void {
-        self.watched.deinit(gpa);
-        self.watched_list.deinit(gpa);
+    const Watch = struct {
+        serial: u64,
+        index: u32,
+        kind: Kind,
+    };
+
+    const Kind = enum { class, callable };
+
+    /// The top of the stack at some moment.
+    const Mark = struct {
+        len: u32,
+        serial: u64,
+    };
+
+    fn deinit(self: *Watches, gpa: Allocator) void {
+        self.stack.deinit(gpa);
+        self.classes.deinit(gpa);
+        self.callables.deinit(gpa);
     }
 
-    fn noteWrite(self: *ClassWatch, desc_idx: DescStore.Idx) void {
-        if (self.isWatched(desc_idx)) self.advance();
+    fn members(self: *Watches, kind: Kind) *std.DynamicBitSetUnmanaged {
+        return switch (kind) {
+            .class => &self.classes,
+            .callable => &self.callables,
+        };
     }
 
-    fn noteQuantifiedTail(self: *ClassWatch, desc_idx: DescStore.Idx) void {
-        if (self.isWatched(desc_idx)) self.tails_quantified += 1;
+    fn isWatched(self: *const Watches, comptime kind: Kind, index: u32) bool {
+        const set = switch (kind) {
+            .class => &self.classes,
+            .callable => &self.callables,
+        };
+        return index < set.bit_length and set.isSet(index);
     }
 
-    fn isWatched(self: *const ClassWatch, desc_idx: DescStore.Idx) bool {
-        const index: u32 = @backingInt(desc_idx);
-        return !self.stale and index < self.watched.bit_length and self.watched.isSet(index);
+    fn watch(self: *Watches, gpa: Allocator, comptime kind: Kind, index: u32) Allocator.Error!void {
+        const set = self.members(kind);
+        if (index >= set.bit_length) try set.resize(gpa, @max(index + 1, set.bit_length * 2), false);
+        if (set.isSet(index)) return;
+        try self.stack.append(gpa, .{ .serial = self.next_serial, .index = index, .kind = kind });
+        self.next_serial += 1;
+        set.set(index);
     }
 
-    fn invalidateAll(self: *ClassWatch) void {
-        if (!self.stale and self.watched_list.items.len != 0) self.advance();
+    fn pop(self: *Watches) Watch {
+        const top = self.stack.pop().?;
+        self.members(top.kind).unset(top.index);
+        return top;
     }
 
-    fn advance(self: *ClassWatch) void {
-        self.generation += 1;
-        self.stale = true;
-    }
-
-    fn watch(self: *ClassWatch, gpa: Allocator, desc: DescStore.Idx) Allocator.Error!void {
-        if (self.stale) {
-            for (self.watched_list.items) |idx| self.watched.unset(idx);
-            self.watched_list.clearRetainingCapacity();
-            self.stale = false;
+    fn noteChange(self: *Watches, comptime kind: Kind, index: u32) void {
+        if (!self.isWatched(kind, index)) return;
+        while (true) {
+            const top = self.pop();
+            if (top.kind == kind and top.index == index) return;
         }
-        const index = @backingInt(desc);
-        if (index >= self.watched.bit_length) try self.watched.resize(gpa, @max(index + 1, self.watched.bit_length * 2), false);
-        if (!self.watched.isSet(index)) {
-            try self.watched_list.append(gpa, index);
-            self.watched.set(index);
-        }
+    }
+
+    fn noteQuantifiedTail(self: *Watches, desc_idx: DescStore.Idx) void {
+        if (self.isWatched(.class, @backingInt(desc_idx))) self.tails_quantified += 1;
+    }
+
+    /// Take off everything watched since the next serial was `serial`.
+    fn dropFrom(self: *Watches, serial: u64) void {
+        while (self.stack.items.len != 0 and self.stack.items[self.stack.items.len - 1].serial >= serial) _ = self.pop();
+    }
+
+    fn mark(self: *const Watches) Mark {
+        const len = self.stack.items.len;
+        return .{ .len = @intCast(len), .serial = if (len == 0) 0 else self.stack.items[len - 1].serial };
+    }
+
+    fn holds(self: *const Watches, at: Mark) bool {
+        return at.len == 0 or (at.len <= self.stack.items.len and self.stack.items[at.len - 1].serial == at.serial);
     }
 };
 
@@ -550,7 +590,7 @@ pub const Store = struct {
 
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
-    class_watch: ClassWatch = .{},
+    watches: Watches = .{},
 
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
@@ -1579,8 +1619,8 @@ pub const Store = struct {
         self.backing_openings = .{};
         self.frozen_anchors.deinit();
         self.frozen_anchors = .init(self.gpa);
-        self.class_watch.deinit(self.gpa);
-        self.class_watch = .{};
+        self.watches.deinit(self.gpa);
+        self.watches = .{};
         self.settled_descs.deinit(self.gpa);
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
@@ -1717,6 +1757,7 @@ pub const Store = struct {
         nominal_decls_len: usize,
         unlisted_tag_tails_len: usize,
         invalid_nominal_decl_written: bool,
+        watch_serial: u64,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1775,6 +1816,7 @@ pub const Store = struct {
             .nominal_decls_len = @intCast(self.nominal_decls.len()),
             .unlisted_tag_tails_len = self.unlisted_tag_tails.items.len,
             .invalid_nominal_decl_written = self.invalid_nominal_decl_written,
+            .watch_serial = self.watches.next_serial,
         };
     }
 
@@ -1788,7 +1830,9 @@ pub const Store = struct {
     /// Restore every entry journaled since `mark` and drop everything
     /// appended since.
     fn restoreTo(self: *Self, mark: *const ProbeMark) void {
-        self.class_watch.invalidateAll();
+        // Writes to a class watched before the probe already took it off. What
+        // the probe watched may be about state it made.
+        self.watches.dropFrom(mark.watch_serial);
         self.settled_descs.clear();
         self.function_free_descs.clear();
         // Rows for classes appended since the probe began sort after every
@@ -2095,7 +2139,7 @@ pub const Store = struct {
         }
         switch (self.slots.get(idx)) {
             .root => |desc_idx| {
-                self.class_watch.noteWrite(desc_idx);
+                self.watches.noteChange(.class, @backingInt(desc_idx));
                 // The slot's vars stop resolving to a settled descriptor.
                 if (!self.relinking_compared_classes and !std.meta.eql(val, Slot{ .root = desc_idx })) {
                     if (self.settled_descs.contains(desc_idx)) self.settled_descs.clear();
@@ -2104,10 +2148,12 @@ pub const Store = struct {
             },
             // A semantic rewrite of a non-root occurrence can detach just
             // that occurrence. Its old class need not otherwise be written.
-            .redirect => self.class_watch.invalidateAll(),
+            .redirect => |next| if (self.watches.stack.items.len != 0) {
+                self.watches.noteChange(.class, @backingInt(self.resolveDescIdx(next)));
+            },
         }
         switch (val) {
-            .root => |desc_idx| self.class_watch.noteWrite(desc_idx),
+            .root => |desc_idx| self.watches.noteChange(.class, @backingInt(desc_idx)),
             .redirect => {},
         }
         self.slots.set(idx, val);
@@ -2146,7 +2192,7 @@ pub const Store = struct {
         std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
         const old_word = self.descs.getWord(idx);
-        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
+        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.watches.noteChange(.class, @backingInt(idx));
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -2197,23 +2243,43 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
+    /// The watched classes and callables a read holds under: it holds while
+    /// `watchesHold`.
+    pub const WatchMark = Watches.Mark;
+
     /// Watch a class's kind and, for an uncommitted row tail, that it is not
-    /// committed. A change of either, an occurrence leaving the class, or
-    /// rollback invalidates every such read made under the previous
-    /// generation. A read that also needs an uncommitted tail to be
-    /// unquantified compares `watchedTailsQuantified` too.
+    /// committed. A change of either, an occurrence leaving the class, or the
+    /// rollback of a probe that began before the watch ends every read marked
+    /// since. A read that also needs an uncommitted tail to be unquantified
+    /// compares `watchedTailsQuantified` too.
     pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
-        try self.class_watch.watch(self.gpa, class);
+        try self.watches.watch(self.gpa, .class, @backingInt(class));
     }
 
-    /// The generation under which reads of the watched classes are still valid.
-    pub fn watchedClassGeneration(self: *const Self) u64 {
-        return self.class_watch.generation;
+    /// Watch the dispatch of callable `fn_var`, whose changes the checker
+    /// reports (`noteCallableChanged`).
+    pub fn watchCallable(self: *Self, fn_var: Var) Allocator.Error!void {
+        try self.watches.watch(self.gpa, .callable, @backingInt(fn_var));
+    }
+
+    /// The dispatch of callable `fn_var` settled or changed owner.
+    pub fn noteCallableChanged(self: *Self, fn_var: Var) void {
+        self.watches.noteChange(.callable, @backingInt(fn_var));
+    }
+
+    /// The mark of a read that has just watched everything it depends on.
+    pub fn watchMark(self: *const Self) WatchMark {
+        return self.watches.mark();
+    }
+
+    /// Whether nothing the read marked `at` depends on has changed since.
+    pub fn watchesHold(self: *const Self, at: WatchMark) bool {
+        return self.watches.holds(at);
     }
 
     /// How many uncommitted tails boundaries have quantified while watched.
     pub fn watchedTailsQuantified(self: *const Self) u64 {
-        return self.class_watch.tails_quantified;
+        return self.watches.tails_quantified;
     }
 
     /// Whether a checking scan recorded `var_`'s class as settled (see
@@ -2342,7 +2408,7 @@ pub const Store = struct {
         const index: u32 = @backingInt(desc_idx);
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
-        if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
+        self.watches.noteChange(.class, index);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
         const closing_slot = self.tagTailClosingSlot(desc_idx);
@@ -4523,7 +4589,7 @@ pub const Store = struct {
         var word = self.descs.getWord(desc_idx);
         // A frozen class is ground, so no rank changes what it means.
         if (word.flags().frozen) return;
-        if (word.uncommittedTail()) self.class_watch.noteQuantifiedTail(desc_idx);
+        if (word.uncommittedTail()) self.watches.noteQuantifiedTail(desc_idx);
         word.rank = .generalized;
         try self.setDescWord(.plain, desc_idx, word);
     }
@@ -6676,8 +6742,8 @@ test "sealing releases checker-only buffers and unused column capacity" {
         try store.freezeClass(value);
         try store.thawFrozenClasses();
         try store.markSettled(&.{value});
-        try store.class_watch.watched.resize(gpa, 8, false);
-        try store.class_watch.watched_list.ensureTotalCapacity(gpa, 8);
+        try store.watchClass(store.resolveVar(value).desc_idx);
+        try store.watchCallable(value);
         inline for (.{ "detach_members_scratch", "undo_log", "free_descs", "pending_free_descs" }) |field| {
             try @field(store, field).ensureTotalCapacity(gpa, 8);
         }
@@ -7086,7 +7152,54 @@ test "a recycled descriptor is neither settled nor watched" {
     try std.testing.expectEqual(settled_desc, store.resolveVar(reissued).desc_idx);
     try std.testing.expect(!store.isSettled(reissued));
     const index: u32 = @backingInt(settled_desc);
-    try std.testing.expect(!(index < store.class_watch.watched.bit_length and store.class_watch.watched.isSet(index)));
+    try std.testing.expect(!store.watches.isWatched(.class, index));
+}
+
+test "a change ends only the reads made since the changed item was watched" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const low = try store.fresh();
+    const callable = try store.fresh();
+    const high = try store.fresh();
+    try store.watchClass(store.resolveVar(low).desc_idx);
+    const low_read = store.watchMark();
+    try store.watchCallable(callable);
+    const callable_read = store.watchMark();
+    try store.watchClass(store.resolveVar(high).desc_idx);
+    const high_read = store.watchMark();
+
+    // A callable is watched for its dispatch, never for its class.
+    try store.setVarContent(callable, .{ .structure = .empty_record });
+    try std.testing.expect(store.watchesHold(high_read));
+
+    try store.setVarContent(high, .{ .structure = .empty_record });
+    try std.testing.expect(store.watchesHold(callable_read));
+    try std.testing.expect(!store.watchesHold(high_read));
+
+    // Watching something else at the same height revives no read.
+    try store.watchClass(store.resolveVar(high).desc_idx);
+    try std.testing.expect(!store.watchesHold(high_read));
+
+    store.noteCallableChanged(callable);
+    try std.testing.expect(store.watchesHold(low_read));
+    try std.testing.expect(!store.watchesHold(callable_read));
+
+    // A rollback ends the reads made while the probe was open, even at a
+    // height the stack had reached before it.
+    try store.watchClass(store.resolveVar(high).desc_idx);
+    const before_probe = store.watchMark();
+    const mark = store.beginProbe();
+    try store.watchCallable(callable);
+    const in_probe = store.watchMark();
+    store.endProbeNo(&mark);
+    try std.testing.expect(store.watchesHold(before_probe));
+    try std.testing.expect(!store.watchesHold(in_probe));
+
+    try store.setVarContent(low, .{ .structure = .empty_record });
+    try std.testing.expect(!store.watchesHold(low_read));
+    try std.testing.expect(!store.watchesHold(before_probe));
 }
 
 test "a class a default chose keeps that mark when it meets a frozen class" {

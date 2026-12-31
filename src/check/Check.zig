@@ -1376,12 +1376,9 @@ ambiguity_candidate_by_key: std.AutoHashMapUnmanaged(AmbiguityCandidateKey, u32)
 /// committed probe's observation is as real as an unprobed one). Flips
 /// performed with no probe open are permanent and never journaled.
 ambiguity_candidate_journal: std.ArrayListUnmanaged(AmbiguityCandidateFlip) = .empty,
-/// Index into `ambiguity_candidates` where the currently-processing top-level
-/// def's entries that a generalization event may still judge begin.
-/// Generalization events scan only from here: entries below the cursor are
-/// this def's already judged leading entries, or belong to earlier defs and
-/// are either already judged or awaiting the end-of-check residual judgment.
-ambiguity_candidates_def_start: usize = 0,
+/// What a generalization event judges with: the part of the recorded lists
+/// that belongs to the definition or recursive group being checked.
+ambiguity_scope: AmbiguityScope = .{},
 /// How many candidates generalization events have looked at.
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many variables reachable-variable walks have looked at.
@@ -1415,13 +1412,6 @@ ambiguity_verdicts: std.ArrayListUnmanaged(AmbiguityVerdict) = .empty,
 /// these are not diagnostics: they schedule exact default-owner callable
 /// validation while checking still owns the solved graph.
 default_materializations: std.ArrayListUnmanaged(DefaultMaterialization) = .empty,
-/// Cursor into `checked_lambda_params` marking the currently-processing
-/// top-level def's first lambda, so a generalization event's pinnable set
-/// includes exactly this def's lambda parameters.
-checked_lambda_params_def_start: usize = 0,
-/// Cursor into `open_literal_vars` marking the currently-processing top-level
-/// def's first open literal, mirroring `checked_lambda_params_def_start`.
-open_literal_vars_def_start: usize = 0,
 /// The expression currently being checked (`checkExpr` sets this on entry and
 /// restores it on exit). When `instantiateVarHelp` records an ambiguity
 /// candidate, it stamps this expression onto it, so an ambiguity verdict can
@@ -1485,12 +1475,6 @@ dispatch_replayed_edge_sources: std.ArrayListUnmanaged(u32) = .empty,
 use_instances: std.ArrayListUnmanaged(UseInstance) = .empty,
 use_owned_fns: std.ArrayListUnmanaged(Var) = .empty,
 use_instance_by_fn_var: collections.DenseMap(Var, u32),
-/// Counts the callables that changed owner, or gained one while a parked
-/// entry may hold them: which use would link or settle them changed.
-use_owner_changes: u64 = 0,
-/// One past the highest callable variable that a parked deferred entry has
-/// and no use owns. A callable below it that gains an owner may be parked.
-parked_unowned_end: u32 = 0,
 /// Scheme roots none of whose monomorphic structural nodes reaches a
 /// generalized variable; instantiating them needs no reachability walk.
 reach_free_schemes: collections.DenseMap(Var, void),
@@ -1942,14 +1926,17 @@ pending_tuple_accesses: std.ArrayListUnmanaged(PendingTupleAccess) = .empty,
 /// retired by the settled sweep in `resolvePendingTupleAccesses`, since a
 /// boundary runs while enclosing expression frames still hold the subtree.
 rejected_tuple_accesses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
-/// Scratch for the ambiguity judgment: the pinnable set (every resolved var
-/// some caller can still pin) of one judgment event. Init-allocated; cleared
-/// and rebuilt per event.
-pinnable_vars: collections.EpochBitSet(Var, .unlisted),
+/// The open literals and lambda parameters of the current judgment event, whose
+/// closures `literal_pinnable` and `lambda_param_pinnable` hold once a
+/// candidate needs them (`beginAmbiguityFrontier`).
+ambiguity_frontier: AmbiguityFrontier = .{},
+/// Scratch for the ambiguity judgment: vars reachable from the still-open
+/// literals of the judgment event.
+literal_pinnable: collections.EpochBitSet(Var, .unlisted),
 /// Scratch for the ambiguity judgment: vars reachable from the parameters of
-/// the lambdas the judged definition checked (rebuilt per judgment event).
-/// They pin only a dispatch on a value of the receiver's type, never an
-/// instantiated `where` contract (`judgeAmbiguityCandidate`).
+/// the lambdas the judged definition checked. They pin only a dispatch on a
+/// value of the receiver's type, never an instantiated `where` contract
+/// (`judgeAmbiguityCandidate`).
 lambda_param_pinnable: collections.EpochBitSet(Var, .unlisted),
 /// Scratch for the ambiguity verdict apply: dispatcher vars already reported,
 /// shared by the instantiation and creation applies to avoid double-reporting.
@@ -1960,7 +1947,7 @@ ambiguity_verdict_vars: collections.DenseMap(Var, void),
 /// Scratch for the ambiguity judgment: vars an outside caller can pin through
 /// the judged scheme's complete interface, including expected result types
 /// (rebuilt per judgment event).
-external_pinnable: collections.EpochBitSet(Var, .insertion),
+external_pinnable: collections.EpochBitSet(Var, .unlisted),
 /// Per-event traversal memo keyed by both reachable var and opaque receiver.
 /// Different receiver exclusions cannot share visitation state, while repeated
 /// requirements with the same receiver can reuse the completed walk.
@@ -1970,8 +1957,9 @@ scheme_relation_reachability: std.AutoHashMap(SchemeReachabilityVisit, void),
 /// Kept apart from the plain-walk sets by construction: a receiver-excluding
 /// walk prunes every path through the receiver, so entries here may lack part
 /// of their closure, while the plain walks' membership early-return is only
-/// sound over sets whose every member carries its full closure. Consumers merge
-/// this overlay into their set once all plain walks into it have run.
+/// sound over sets whose every member carries its full closure. Consumers ask
+/// this overlay beside their own set, or merge it once all plain walks into
+/// that set have run.
 scheme_relation_reachable_vars: collections.EpochBitSet(Var, .insertion),
 /// Scratch for `defaultLiteralsAtGeneralizationBoundary`: reachable-var
 /// closure of the def root(s) being generalized (constraint-signature edges
@@ -2428,7 +2416,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates = .boundary,
     .ambiguity_candidate_by_key = .keyed,
     .ambiguity_candidate_journal = .frame_partitioned,
-    .ambiguity_candidates_def_start = .lexical,
+    .ambiguity_scope = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
     .test_reachable_var_visits = .scratch,
     .test_waiting_call_visits = .scratch,
@@ -2437,8 +2425,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_method_receivers_taken = .keyed,
     .ambiguity_verdicts = .settled,
     .default_materializations = .settled,
-    .checked_lambda_params_def_start = .lexical,
-    .open_literal_vars_def_start = .lexical,
     .instantiation_source_expr = .lexical,
     .instantiation_is_immediate_callee = .lexical,
     .dispatch_target_instantiations = .keyed,
@@ -2467,8 +2453,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .use_instances = .keyed,
     .use_owned_fns = .keyed,
     .use_instance_by_fn_var = .keyed,
-    .use_owner_changes = .keyed,
-    .parked_unowned_end = .keyed,
     .own_dispatch_exprs = .keyed,
     .callee_use_calls = .keyed,
     .loop_dispatch_iterables = .keyed,
@@ -2619,7 +2603,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .undetermined_type_reported = .keyed,
     .pending_tuple_accesses = .boundary,
     .rejected_tuple_accesses = .settled,
-    .pinnable_vars = .scratch,
+    .ambiguity_frontier = .scratch,
+    .literal_pinnable = .scratch,
     .lambda_param_pinnable = .scratch,
     .reported_dispatch_vars = .keyed,
     .ambiguity_verdict_vars = .scratch,
@@ -5830,7 +5815,7 @@ fn initAssumePrepared(
         .retired_operand_sequences = collections.DenseMap(CIR.Expr.Idx, RetiredOperandSequence).init(gpa),
         .binder_source_exprs = collections.DenseMap(CIR.Pattern.Idx, CIR.Expr.Idx).init(gpa),
         .has_can_diagnostics = if (cir.store.scratch) |scratch| scratch.diagnostics.top() > 0 else false,
-        .pinnable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .literal_pinnable = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .lambda_param_pinnable = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .use_instance_by_fn_var = collections.DenseMap(Var, u32).init(gpa),
         .own_dispatch_exprs = collections.DenseMap(Var, CIR.Expr.Idx).init(gpa),
@@ -5845,7 +5830,7 @@ fn initAssumePrepared(
         .closed_walk_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
-        .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
+        .external_pinnable = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .scheme_relation_reachability = std.AutoHashMap(SchemeReachabilityVisit, void).init(gpa),
         .scheme_relation_reachable_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .boundary_reachable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
@@ -5875,7 +5860,7 @@ pub fn fixupTypeWriter(self: *Self) void {
 }
 
 /// Struct-typed field types that own no memory, so `deinit` releases nothing.
-const deinit_exempt_types = [_]type{ std.mem.Allocator, BuiltinContext, ExhaustivenessContext.Context, problem.RelationOwner, MethodLookupMemo };
+const deinit_exempt_types = [_]type{ std.mem.Allocator, BuiltinContext, ExhaustivenessContext.Context, problem.RelationOwner, MethodLookupMemo, AmbiguityScope, AmbiguityFrontier };
 
 /// Deinit owned fields. Memory owned by container elements is released
 /// first; then every field whose type declares `deinit` releases itself. Each
@@ -10363,10 +10348,10 @@ const Env = struct {
     /// the receiver is flexible, or its methods wait for a definition's
     /// boundary (`waitsForPlainDecision`), and each callable keeps the owner
     /// it was parked with, whose use is linked and settled, or keeps none.
-    parked_len: usize = 0,
-    parked_generation: u64 = 0,
-    parked_use_changes: u64 = 0,
-    parked_settled_count: usize = 0,
+    /// Holds, for each entry of the prefix, what it and every entry before it
+    /// were parked under, so a change unparks only the entries from the first
+    /// one it may concern.
+    parked: std.ArrayListUnmanaged(types_mod.Store.WatchMark) = .empty,
     /// How many leading parked entries have a flexible receiver, and what the
     /// rest were parked under (`DeferredConstraintCheck.PlainWait`).
     parked_flex_len: usize = 0,
@@ -10406,6 +10391,7 @@ const Env = struct {
         self.deferred_static_dispatch_constraints.deinit(gpa);
         self.clean_index.deinit(gpa);
         self.clean_links.deinit(gpa);
+        self.parked.deinit(gpa);
     }
 
     /// Forget the clean prefix.
@@ -10422,7 +10408,7 @@ const Env = struct {
     }
 
     fn truncateParked(self: *Env, len: usize) void {
-        self.parked_len = @min(self.parked_len, len);
+        self.parked.shrinkRetainingCapacity(@min(self.parked.items.len, len));
         self.parked_flex_len = @min(self.parked_flex_len, len);
     }
 
@@ -22769,48 +22755,95 @@ fn markRetiredPatternBindersErroneous(self: *Self, pattern_idx: CIR.Pattern.Idx)
     }
 }
 
-/// Build the two pinnable sets for one ambiguity-judgment event into
-/// `self.external_pinnable` and `self.pinnable_vars`.
+/// The inputs of one judgment event's pinnable sets that only some candidates
+/// need. Each set is a whole closure, so it is collected when a candidate
+/// first asks for it.
+const AmbiguityFrontier = struct {
+    open_literals: []const Var = &.{},
+    lambda_params: []const CIR.Pattern.Span = &.{},
+    literals_collected: bool = false,
+    lambda_params_collected: bool = false,
+};
+
+/// Begin the pinnable sets of one ambiguity-judgment event. Every scheme root
+/// is then added with `addAmbiguityPinnableRoot`, before any candidate is
+/// judged.
 ///
-/// `external_pinnable` holds every resolved var reachable through the complete
-/// interface of the given scheme roots—the vars a future caller can still pin
-/// by choosing arguments or by supplying an expected result type.
-/// `pinnable_vars` additionally includes:
+/// A candidate is pinnable (`judgeAmbiguityCandidate`) by:
 ///
+/// - The complete interface of the given scheme roots (`externallyPinnable`)—
+///   the vars a future caller can still pin by choosing arguments or by
+///   supplying an expected result type.
 /// - Everything reachable through a still-open literal's constraint
-///   signatures. Open literals are never dead ends: defaulting resolves them,
-///   the deferred dispatch fires, and the resolved method's signature pins
-///   every var in the constraint fn—return position included. Without this,
-///   an instantiated helper's RETURN var (`add_x(5)` with
-///   `add_x : a -> r where [a.plus : (a, x) -> r]`) would be falsely
-///   reported as undetermined. Generalized entries are deliberately NOT skipped: a
-///   generalized literal stays open and resolves per instantiation, which is
-///   exactly why its chain is pinnable.
+///   signatures (`openLiteralPins`). Open literals are never dead ends:
+///   defaulting resolves them, the deferred dispatch fires, and the resolved
+///   method's signature pins every var in the constraint fn—return position
+///   included. Without this, an instantiated helper's RETURN var (`add_x(5)`
+///   with `add_x : a -> r where [a.plus : (a, x) -> r]`) would be falsely
+///   reported as undetermined. Generalized entries are deliberately NOT
+///   skipped: a generalized literal stays open and resolves per
+///   instantiation, which is exactly why its chain is pinnable.
+/// - Everything reachable from the given lambda parameter spans
+///   (`lambdaParamPins`, recorded as each lambda was checked—explicit
+///   upstream data). A dispatch on a value of the receiver's type hidden
+///   inside a function value runs only once a call supplies that value, so
+///   those parameters can still pin it; an instantiated `where` contract can
+///   run on the type alone, so they never pin it.
 ///
-/// Everything reachable from the given lambda parameter spans (recorded as
-/// each lambda was checked—explicit upstream data) goes to the separate
-/// `lambda_param_pinnable`. A dispatch on a value of the receiver's type
-/// hidden inside a function value runs only once a call supplies that value,
-/// so those parameters can still pin it; an instantiated `where` contract can
-/// run on the type alone, so they never pin it (`judgeAmbiguityCandidate`).
-///
-/// At a generalization event the inputs are the generalizing definition's own
-/// scheme root, open literals, and lambdas (`*_def_start` cursors); at the
-/// end-of-check residual judgment they are every top-level callable def and the
-/// full recorded lists. Non-generalized values have already been evaluated and
-/// cannot gain a new owner from a later use.
-fn beginAmbiguityPinnableSets(self: *Self) void {
+/// At a generalization event the inputs are the generalizing definition's or
+/// recursive group's own scheme roots, open literals, and lambdas
+/// (`ambiguity_scope`); at the end-of-check residual judgment they are every
+/// top-level callable def and the full recorded lists. Non-generalized values
+/// have already been evaluated and cannot gain a new owner from a later use.
+/// Judging relates no types, so the sets stay exact through the event.
+fn beginAmbiguityFrontier(self: *Self, open_literals: []const Var, lambda_params: []const CIR.Pattern.Span) void {
     self.external_pinnable.clearRetainingCapacity();
     self.scheme_relation_reachability.clearRetainingCapacity();
     self.scheme_relation_reachable_vars.clearRetainingCapacity();
+    self.ambiguity_frontier = .{ .open_literals = open_literals, .lambda_params = lambda_params };
 }
 
 /// Add one scheme root's complete interface closure to `external_pinnable`
 /// (plain walk) and its requirement relations to the receiver-excluded overlay.
-/// See `finishAmbiguityPinnableSets`.
+/// See `beginAmbiguityFrontier`.
 fn addAmbiguityPinnableRoot(self: *Self, interface_root: Var, scheme_root: Var) std.mem.Allocator.Error!void {
     try self.collectReachableVars(interface_root, &self.external_pinnable);
     try self.addSchemeRequirementRelationsToReachableSet(scheme_root);
+}
+
+/// Whether a future caller can pin `resolved_var` through the interface or the
+/// requirement relations of the event's scheme roots.
+fn externallyPinnable(self: *const Self, resolved_var: Var) bool {
+    return self.external_pinnable.contains(resolved_var) or self.scheme_relation_reachable_vars.contains(resolved_var);
+}
+
+/// Whether one of the event's still-open literals pins `resolved_var`.
+fn openLiteralPins(self: *Self, resolved_var: Var) Allocator.Error!bool {
+    if (!self.ambiguity_frontier.literals_collected) {
+        self.literal_pinnable.clearRetainingCapacity();
+        for (self.ambiguity_frontier.open_literals) |literal_var| {
+            const resolved = self.types.resolveVar(literal_var);
+            if (resolved.desc.content != .flex) continue;
+            if (self.varLiteralKind(resolved.var_) == null) continue;
+            try self.collectReachableVars(resolved.var_, &self.literal_pinnable);
+        }
+        self.ambiguity_frontier.literals_collected = true;
+    }
+    return self.literal_pinnable.contains(resolved_var);
+}
+
+/// Whether one of the event's lambda parameters pins `resolved_var`.
+fn lambdaParamPins(self: *Self, resolved_var: Var) Allocator.Error!bool {
+    if (!self.ambiguity_frontier.lambda_params_collected) {
+        self.lambda_param_pinnable.clearRetainingCapacity();
+        for (self.ambiguity_frontier.lambda_params) |arg_span| {
+            for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
+                try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.lambda_param_pinnable);
+            }
+        }
+        self.ambiguity_frontier.lambda_params_collected = true;
+    }
+    return self.lambda_param_pinnable.contains(resolved_var);
 }
 
 /// Add the callable side of a root scheme's explicit requirements without
@@ -22832,43 +22865,6 @@ fn addSchemeRequirementRelationsToReachableSet(
             receiver_root,
             &self.scheme_relation_reachable_vars,
         );
-    }
-}
-
-/// Complete the event's pinnable sets after every scheme root has been added.
-fn finishAmbiguityPinnableSets(
-    self: *Self,
-    open_literal_vars: []const Var,
-    lambda_param_spans: []const CIR.Pattern.Span,
-) std.mem.Allocator.Error!void {
-    self.pinnable_vars.clearRetainingCapacity();
-    var external_iter = self.external_pinnable.keyIterator();
-    while (external_iter.next()) |var_| {
-        try self.pinnable_vars.insert(var_.*);
-    }
-
-    for (open_literal_vars) |literal_var| {
-        const resolved = self.types.resolveVar(literal_var);
-        if (resolved.desc.content != .flex) continue;
-        if (self.varLiteralKind(resolved.var_) == null) continue;
-        try self.collectReachableVars(resolved.var_, &self.pinnable_vars);
-    }
-
-    self.lambda_param_pinnable.clearRetainingCapacity();
-    for (lambda_param_spans) |arg_span| {
-        for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
-            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.lambda_param_pinnable);
-        }
-    }
-
-    // The receiver-excluded relation walks contribute pinnable vars too. Merge
-    // them last, after every plain walk into either set has completed, so no
-    // plain walk can early-return on a receiver-pruned entry and drop part of
-    // its own closure.
-    var relation_iter = self.scheme_relation_reachable_vars.keyIterator();
-    while (relation_iter.next()) |var_| {
-        try self.external_pinnable.insert(var_.*);
-        try self.pinnable_vars.insert(var_.*);
     }
 }
 
@@ -24096,7 +24092,7 @@ fn recordAmbiguityCandidate(
 }
 
 fn shrinkAmbiguityCandidatesTo(self: *Self, new_len: usize) void {
-    self.ambiguity_candidates_def_start = @min(self.ambiguity_candidates_def_start, new_len);
+    self.ambiguity_scope.candidates_start = @min(self.ambiguity_scope.candidates_start, new_len);
     while (self.ambiguity_candidates.items.len > new_len) {
         const candidate = self.ambiguity_candidates.pop().?;
         const did_remove = self.ambiguity_candidate_by_key.remove(.{
@@ -24248,19 +24244,18 @@ fn selectAmbiguityConstraint(
 
 /// Judge one candidate whose receiver has frozen (generalized, or settled at
 /// the end-of-check residual pass): if the origin policy selects a reportable
-/// constraint and the receiver resolves into neither pinnable set the event
-/// built, no caller can ever pin it—record a verdict for the batch apply.
+/// constraint and nothing in the event's frontier pins the receiver, no caller
+/// can ever pin it—record a verdict for the batch apply.
 ///
 /// An instantiated `where`-clause with an IN-MODULE dispatch use is judged
-/// against the stricter `external_pinnable` set: the method is dispatched on
+/// against the roots' interface alone (`externallyPinnable`): the method is dispatched on
 /// this receiver here, so this call must satisfy the copied contract now.
 /// Variables exported through the enclosing scheme's arguments or result still
 /// count, but lambda parameters local to the already-instantiated call do not
 /// (issue 9657: a receiver pinned to a type that lacks the method). Everything
-/// else uses the broader set: the scheme interface, open literals and the
-/// requirement relations.
+/// else is pinned by open literals too.
 ///
-/// Lambda parameters (`lambda_param_pinnable`) pin only a dispatch on a value
+/// Lambda parameters (`lambdaParamPins`) pin only a dispatch on a value
 /// of the receiver's type: that value exists only once a caller supplies one.
 /// They never pin an instantiated `where` contract the scheme's body requires
 /// (the body-forced hole, issue 9644). That body can dispatch on the type
@@ -24291,6 +24286,7 @@ fn judgeAmbiguityCandidate(
     );
     const default_target = self.specializationDefaultTargetForConstraints(constraints);
     if (selection == null and default_target == null) return;
+    if (self.externallyPinnable(resolved_var)) return;
 
     var only_where_clause_contracts = true;
     for (constraints) |constraint| {
@@ -24325,25 +24321,21 @@ fn judgeAmbiguityCandidate(
     if (!candidate.requires_current_resolution and
         only_where_clause_contracts and
         !use_is_called and
-        !self.lambda_param_pinnable.contains(resolved_var) and
         resolved_rank == .generalized and
         candidate.source == .instantiation and
-        try self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
+        try self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var) and
+        !try self.lambdaParamPins(resolved_var))
     {
         return;
     }
 
     const contract = selection != null and selection.?.is_instantiated_where_clause;
-    const pinnable = if (candidate.requires_current_resolution or
-        (contract and selection.?.where_dispatch_use != null))
-        self.external_pinnable.contains(resolved_var)
-    else if (self.pinnable_vars.contains(resolved_var))
-        true
-    else if (contract)
-        false
-    else
-        self.lambda_param_pinnable.contains(resolved_var);
-    if (pinnable) return;
+    const only_interface_pins = candidate.requires_current_resolution or
+        (contract and selection.?.where_dispatch_use != null);
+    if (!only_interface_pins) {
+        if (try self.openLiteralPins(resolved_var)) return;
+        if (!contract and try self.lambdaParamPins(resolved_var)) return;
+    }
 
     // An unpinned scheme instantiation with a default is not ambiguous. Its
     // classification instead schedules exact validation against the one owner
@@ -24508,14 +24500,15 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
     roots: []const BoundaryRoot,
 ) Allocator.Error!void {
     // A judged candidate stays judged, so the leading ones are passed once
-    // for all of this def's later events.
-    while (self.ambiguity_candidates_def_start < self.ambiguity_candidates.items.len and
-        self.ambiguity_candidates.items[self.ambiguity_candidates_def_start].judged)
+    // for all of this scope's later events.
+    const scope = &self.ambiguity_scope;
+    while (scope.candidates_start < self.ambiguity_candidates.items.len and
+        self.ambiguity_candidates.items[scope.candidates_start].judged)
     {
-        self.ambiguity_candidates_def_start += 1;
+        scope.candidates_start += 1;
     }
-    var sets_built = false;
-    for (self.ambiguity_candidates.items[self.ambiguity_candidates_def_start..]) |*candidate| {
+    var frontier_begun = false;
+    for (self.ambiguity_candidates.items[scope.candidates_start..]) |*candidate| {
         if (builtin.is_test) self.test_ambiguity_candidate_visits += 1;
         if (candidate.judged) continue;
         const resolved = self.types.resolveVar(candidate.var_);
@@ -24533,16 +24526,15 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
         if (resolved.desc.rank != .generalized) continue;
 
         candidate.judged = true;
-        if (!sets_built) {
-            self.beginAmbiguityPinnableSets();
+        if (!frontier_begun) {
+            self.beginAmbiguityFrontier(
+                self.open_literal_vars.items[scope.literals_start..],
+                self.checked_lambda_params.items[scope.lambda_params_start..],
+            );
             for (roots) |root| {
                 try self.addAmbiguityPinnableRoot(root.interface, root.owner);
             }
-            try self.finishAmbiguityPinnableSets(
-                self.open_literal_vars.items[self.open_literal_vars_def_start..],
-                self.checked_lambda_params.items[self.checked_lambda_params_def_start..],
-            );
-            sets_built = true;
+            frontier_begun = true;
         }
         try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range);
     }
@@ -24575,7 +24567,7 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
         return;
     }
 
-    self.beginAmbiguityPinnableSets();
+    self.beginAmbiguityFrontier(self.open_literal_vars.items, self.checked_lambda_params.items);
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
         const def_var = ModuleEnv.varFrom(def_idx);
@@ -24583,11 +24575,6 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
             try self.addAmbiguityPinnableRoot(def_var, def_var);
         }
     }
-    try self.finishAmbiguityPinnableSets(
-        self.open_literal_vars.items,
-        self.checked_lambda_params.items,
-    );
-
     for (self.ambiguity_candidates.items[start..end]) |*candidate| {
         if (candidate.judged) continue;
         candidate.judged = true;
@@ -26851,7 +26838,31 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
 
 // defs //
 
-/// Check the types for a single definition
+/// Where the lists a generalization event judges with begin for the definition
+/// or recursive group being checked. Everything before belongs to other
+/// definitions, whose variables no scheme of this one quantifies.
+const AmbiguityScope = struct {
+    /// The first of `ambiguity_candidates` an event may still judge. It moves
+    /// past leading candidates as they are judged.
+    candidates_start: usize = 0,
+    /// The first of `checked_lambda_params`.
+    lambda_params_start: usize = 0,
+    /// The first of `open_literal_vars`.
+    literals_start: usize = 0,
+};
+
+/// Begin the ambiguity scope of a definition or recursive group, and return
+/// the enclosing one for the caller to put back.
+fn enterAmbiguityScope(self: *Self) AmbiguityScope {
+    const enclosing = self.ambiguity_scope;
+    self.ambiguity_scope = .{
+        .candidates_start = self.ambiguity_candidates.items.len,
+        .lambda_params_start = self.checked_lambda_params.items.len,
+        .literals_start = self.open_literal_vars.items.len,
+    };
+    return enclosing;
+}
+
 /// Checking one definition: its body checks as a child expression activity,
 /// and the state saved around it is restored once the definition is finished.
 const DefActivity = struct {
@@ -26866,9 +26877,7 @@ const DefActivity = struct {
     /// Checker state a definition's check replaces while it runs.
     const SavedDefState = struct {
         checking_executable_root: bool,
-        ambiguity_candidates_def_start: usize,
-        checked_lambda_params_def_start: usize,
-        open_literal_vars_def_start: usize,
+        ambiguity_scope: AmbiguityScope,
         enclosing_func_name: ?Ident.Idx,
         exhaustiveness_scope: ?ExhaustivenessContext.Scope,
         checking_immediate_callee: bool,
@@ -26890,9 +26899,7 @@ const DefActivity = struct {
         checker.checking_immediate_callee = saved.checking_immediate_callee;
         if (saved.exhaustiveness_scope) |scope| scope.leave();
         checker.enclosing_func_name = saved.enclosing_func_name;
-        checker.open_literal_vars_def_start = saved.open_literal_vars_def_start;
-        checker.checked_lambda_params_def_start = saved.checked_lambda_params_def_start;
-        checker.ambiguity_candidates_def_start = saved.ambiguity_candidates_def_start;
+        checker.ambiguity_scope = saved.ambiguity_scope;
         checker.checking_executable_root = saved.checking_executable_root;
         state.saved = null;
     }
@@ -26927,22 +26934,14 @@ fn beginDef(self: *Self, state: *DefActivity, env: *Env) std.mem.Allocator.Error
         }
     }
 
-    // Scope the ambiguity-judgment cursors to this def: a generalization event
-    // inside it judges only candidates recorded while checking it, against a
-    // pinnable frontier built from its own lambda params and open literals.
-    // Saved/restored (not reset) because groups check defs back to back and a
+    // A generalization event inside this def judges only the candidates
+    // recorded while checking it, against a pinnable frontier built from its
+    // own lambda params and open literals. Saved and restored, not reset: a
     // dispatch obligation can nest another group's defs at a boundary.
-    const saved_ambiguity_candidates_def_start = self.ambiguity_candidates_def_start;
-    self.ambiguity_candidates_def_start = self.ambiguity_candidates.items.len;
-    const saved_checked_lambda_params_def_start = self.checked_lambda_params_def_start;
-    self.checked_lambda_params_def_start = self.checked_lambda_params.items.len;
-    const saved_open_literal_vars_def_start = self.open_literal_vars_def_start;
-    self.open_literal_vars_def_start = self.open_literal_vars.items.len;
+    const saved_ambiguity_scope = self.enterAmbiguityScope();
     state.saved = .{
         .checking_executable_root = saved_checking_executable_root,
-        .ambiguity_candidates_def_start = saved_ambiguity_candidates_def_start,
-        .checked_lambda_params_def_start = saved_checked_lambda_params_def_start,
-        .open_literal_vars_def_start = saved_open_literal_vars_def_start,
+        .ambiguity_scope = saved_ambiguity_scope,
         .enclosing_func_name = self.enclosing_func_name,
         .exhaustiveness_scope = null,
         .checking_immediate_callee = self.checking_immediate_callee,
@@ -28910,6 +28909,8 @@ const GroupActivity = struct {
     group_index: u32,
     stage: enum { start, value_def_checked, value_def_fixpoint, value_def_replayed, members, boundary } = .start,
     saved_active_scheme_root: ?Var = null,
+    /// For a recursive group, the ambiguity scope around it.
+    saved_ambiguity_scope: AmbiguityScope = .{},
     base_rank: Rank = undefined,
     frame_rank: Rank = undefined,
     try_row_fixpoint: u32 = 0,
@@ -28998,6 +28999,7 @@ fn stepGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Er
         },
         .boundary => {
             try self.finishRecursiveGroupBoundary(scc.defs, state.member_roots.items, env);
+            self.ambiguity_scope = state.saved_ambiguity_scope;
             self.releaseGroupRoots(state);
             return self.finishGroup(state, env);
         },
@@ -29072,6 +29074,9 @@ fn beginGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.E
         );
     }
     state.frame_rank = env.rank();
+    // The group's shared boundary judges what its members recorded, against
+    // their literals and lambdas, as a singleton definition's own does.
+    state.saved_ambiguity_scope = self.enterAmbiguityScope();
 
     // Rank every member's def/pattern vars in the shared frame first, so
     // an earlier member's body can reference a later member.
@@ -63711,8 +63716,8 @@ fn dispatchReplaySourceOwnsDerivation(self: *const Self, source: DispatchTargetI
 
 fn setUseOwner(self: *Self, fn_var: Var, use_idx: u32) Allocator.Error!void {
     const gop = try self.use_instance_by_fn_var.getOrPut(fn_var);
-    const changed = if (gop.found_existing) gop.value_ptr.* != use_idx else @backingInt(fn_var) < self.parked_unowned_end;
-    if (changed) self.use_owner_changes += 1;
+    // Which use would link or settle the callable changed.
+    if (!gop.found_existing or gop.value_ptr.* != use_idx) self.types.noteCallableChanged(fn_var);
     gop.value_ptr.* = use_idx;
 }
 
@@ -65625,12 +65630,20 @@ fn recordSettledDeferredDispatchRelation(
         }
         try self.settled_static_dispatch_constraint_fns.put(self.gpa, constraint.fn_var, {});
         try self.waiting_trigger_log.append(self.gpa, WaitingTrigger.fnVar(constraint.fn_var));
-        const failure_expr = try self.settled_static_dispatch_failure_exprs.getOrPut(self.gpa, constraint.fn_var);
-        if (!failure_expr.found_existing) failure_expr.value_ptr.* = self.recordedFailureExpr(deferred, constraint);
+        if (!self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) {
+            try self.settleCallable(constraint.fn_var, self.recordedFailureExpr(deferred, constraint));
+        }
     }
     // A later child can inspect this scheme before the queue finishes.
     // Retire only the exact relations this validation step just consumed.
     try self.retireResolvedTypeSchemeRequirements();
+}
+
+/// Record that the relation of callable `fn_var` settled under
+/// `failure_expr`, which consumes every queued entry that repeats it.
+fn settleCallable(self: *Self, fn_var: Var, failure_expr: StaticDispatchConstraint.Provenance.OptExprIdx) Allocator.Error!void {
+    try self.settled_static_dispatch_failure_exprs.putNoClobber(self.gpa, fn_var, failure_expr);
+    self.types.noteCallableChanged(fn_var);
 }
 
 /// Move one structurally known generated codec obligation out of the hot
@@ -66038,7 +66051,7 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     checker.use_instances.items[use_idx + 1].state = .settled;
     try checker.extendParkedPrefix(&env);
     try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
-    try checker.settled_static_dispatch_failure_exprs.put(checker.gpa, fn_var, .none);
+    try checker.settleCallable(fn_var, .none);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
     try std.testing.expectEqual(0, env.deferred_static_dispatch_constraints.items().len);
 }
@@ -66119,18 +66132,18 @@ test "a method call on an undecided tag union waits until what it waits for chan
 }
 
 /// How many leading deferred entries still wait exactly as the pass that
-/// parked them left them.
-fn unchangedParkedPrefix(self: *const Self, env: *const Env) usize {
-    if (env.parked_generation != self.types.watchedClassGeneration() or
-        env.parked_use_changes != self.use_owner_changes or
-        env.parked_settled_count != self.settled_static_dispatch_failure_exprs.count()) return 0;
+/// parked them left them. Entries whose proof has ended are unparked.
+fn unchangedParkedPrefix(self: *const Self, env: *Env) usize {
+    var len = env.parked.items.len;
+    while (len != 0 and !self.types.watchesHold(env.parked.items[len - 1])) len -= 1;
+    env.truncateParked(len);
     const plain_wait = self.types.watchedTailsQuantified() == env.parked_tails_quantified and
         self.plainDecisionBound() >= env.parked_plain_bound;
-    return if (plain_wait) env.parked_len else env.parked_flex_len;
+    return if (plain_wait) len else env.parked_flex_len;
 }
 
 /// How many leading deferred entries are parked on a still-flexible receiver.
-fn unchangedFlexPrefix(self: *const Self, env: *const Env) usize {
+fn unchangedFlexPrefix(self: *const Self, env: *Env) usize {
     return @min(self.unchangedParkedPrefix(env), env.parked_flex_len);
 }
 
@@ -66140,12 +66153,9 @@ fn unchangedFlexPrefix(self: *const Self, env: *const Env) usize {
 fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     if (self.settling_use != null or self.probe_depth != 0) return;
     env.truncateParked(self.unchangedParkedPrefix(env));
-    env.parked_generation = self.types.watchedClassGeneration();
-    env.parked_use_changes = self.use_owner_changes;
-    env.parked_settled_count = self.settled_static_dispatch_failure_exprs.count();
     env.parked_plain_bound = self.plainDecisionBound();
     env.parked_tails_quantified = self.types.watchedTailsQuantified();
-    for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
+    for (env.deferred_static_dispatch_constraints.items()[env.parked.items.len..]) |entry| {
         if (builtin.is_test) self.test_waiting_call_visits += 1;
         if (entry.waiting_on_target_def) break;
         const waits_on_flex = switch (entry.retained) {
@@ -66155,18 +66165,13 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
         };
         const receiver = self.types.resolveVarWord(entry.var_);
         if (waits_on_flex and receiver.word.kind != .flex) break;
-        switch (self.entryUseWork(entry)) {
-            .some => break,
-            .none_owned => {},
-            .none_unowned => for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
-                self.parked_unowned_end = @max(self.parked_unowned_end, @backingInt(constraint.fn_var) + 1);
-            },
+        if (self.entryHasUseWork(entry)) break;
+        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+            try self.types.watchCallable(constraint.fn_var);
         }
-        if (waits_on_flex) {
-            try self.types.watchClass(receiver.desc_idx);
-            if (env.parked_flex_len == env.parked_len) env.parked_flex_len += 1;
-        }
-        env.parked_len += 1;
+        if (waits_on_flex) try self.types.watchClass(receiver.desc_idx);
+        try env.parked.append(self.gpa, self.types.watchMark());
+        if (waits_on_flex and env.parked_flex_len + 1 == env.parked.items.len) env.parked_flex_len += 1;
     }
 }
 
@@ -66175,7 +66180,7 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
 fn assertParkedEntriesWait(self: *Self, env: *const Env, parked: usize) Allocator.Error!void {
     for (env.deferred_static_dispatch_constraints.items()[0..parked]) |entry| {
         try self.assertEntryWaits(entry);
-        if (self.entryUseWork(entry) == .some) base.invariant("a parked method call has use work left", .{});
+        if (self.entryHasUseWork(entry)) base.invariant("a parked method call has use work left", .{});
     }
 }
 
@@ -66192,18 +66197,16 @@ fn assertEntryWaits(self: *Self, entry: DeferredConstraintCheck) Allocator.Error
 /// callables. It has nothing to do when none of the entry's relations has
 /// settled elsewhere and either one linked and settled use owns every callable
 /// or no use owns any.
-const EntryUseWork = enum { some, none_owned, none_unowned };
-
-fn entryUseWork(self: *const Self, entry: DeferredConstraintCheck) EntryUseWork {
+fn entryHasUseWork(self: *const Self, entry: DeferredConstraintCheck) bool {
     var owner: ?u32 = null;
     for (self.types.sliceStaticDispatchConstraints(entry.constraints), 0..) |constraint, index| {
-        if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return .some;
+        if (self.settled_static_dispatch_failure_exprs.contains(constraint.fn_var)) return true;
         const use = self.use_instance_by_fn_var.get(constraint.fn_var);
-        if (index != 0 and owner != use) return .some;
+        if (index != 0 and owner != use) return true;
         owner = use;
     }
-    const use = self.use_instances.items[owner orelse return .none_unowned];
-    return if (use.state == .settled and use.deferred_linked) .none_owned else .some;
+    const use = self.use_instances.items[owner orelse return false];
+    return use.state != .settled or !use.deferred_linked;
 }
 
 fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: usize) StaticDispatchDrain {
@@ -69488,7 +69491,7 @@ fn watchPlainDecision(self: *Self, var_: Var) Allocator.Error!DeferredConstraint
         next = visited[index].from;
     }
     return .{
-        .generation = self.types.watchedClassGeneration(),
+        .watched = self.types.watchMark(),
         .tails_quantified = self.types.watchedTailsQuantified(),
         .bound = self.plainDecisionBound(),
     };
@@ -69499,7 +69502,7 @@ fn watchPlainDecision(self: *Self, var_: Var) Allocator.Error!DeferredConstraint
 fn plainWaitUnchanged(self: *const Self, entry: DeferredConstraintCheck) bool {
     return switch (entry.retained) {
         .none, .unchanged_target, .flex => false,
-        .plain_decision => |wait| wait.generation == self.types.watchedClassGeneration() and
+        .plain_decision => |wait| self.types.watchesHold(wait.watched) and
             wait.tails_quantified == self.types.watchedTailsQuantified() and
             self.plainDecisionBound() >= wait.bound,
     };

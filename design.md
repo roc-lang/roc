@@ -21044,12 +21044,21 @@ Skipping a visit requires that it would neither link nor settle a use, neither
 consume a settled callable nor resolve a receiver, and that an entry waiting
 for a plain decision would find the same undecided tail. The classes that
 proof reads are watched: the receiver, and for a plain decision also the end
-of the receiver's row and the classes leading from the receiver to the tail. A
-watched class changing kind or losing an occurrence, a watched tail being
-committed, a rollback, a callable gaining or changing its use owner, or a newly
-settled callable invalidates every proof. A boundary quantifying a watched tail
-invalidates only the proofs of plain waits, since whether a flex receiver is
-quantified does not matter to an entry waiting for it to resolve.
+of the receiver's row and the classes leading from the receiver to the tail. An
+entry's callables are watched too. A watched class changes when its kind
+changes, it loses an occurrence, or it is a tail that is committed; a watched
+callable changes when it settles, or when it gains or changes its use owner. A
+boundary quantifying a watched tail invalidates only the proofs of plain waits,
+since whether a flex receiver is quantified does not matter to an entry waiting
+for it to resolve.
+
+The watches form a stack (`types.store.Watches`), in the order the proofs were
+made. A change invalidates the proofs made since the changed class or callable
+was first watched, and no earlier one, and a rollback invalidates those made
+since its probe began. Entries of finished definitions stay in the queue for
+the rest of the module, and what they wait for rarely changes, so checking one
+definition must not cost a visit to each of them: only the entries queued since
+the changed one are visited again.
 
 An entry waiting for a plain decision also keeps what its proof holds under, so
 a drain that visits it, because an entry before it could not park, retains it

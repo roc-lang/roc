@@ -6023,9 +6023,8 @@ pub const DeferredConstraintCheck = struct {
 
     /// What a wait for a plain decision was read under.
     pub const PlainWait = struct {
-        /// The watch generation (`types.Store.watchedClassGeneration`) of the
-        /// types it was read from.
-        generation: u64,
+        /// The watched types it was read from (`types.Store.watchClass`).
+        watched: types_mod.Store.WatchMark,
         /// How many watched tails had been quantified
         /// (`types.Store.watchedTailsQuantified`).
         tails_quantified: u64,
