@@ -32213,28 +32213,31 @@ instantiate those variables with caller-side lifetimes at each call site.
 ### Constraints Per Statement Form
 
 Allocation lifetime and by-value representation lifetime are distinct. A
-`list_len` or `list_capacity` operand reads only its saved list descriptor; it
-does not keep that descriptor's buffer alive. `LowLevel.representationArgs` declares
+`list_len`, `list_capacity` or `str_count_utf8_bytes` operand reads only its
+saved list or string descriptor; it does not keep that descriptor's buffer
+alive. A small string's bytes are its descriptor, so its length reads the same
+way. `LowLevel.representationArgs` declares
 these operand positions, separately from the RC-effect row so LIR statements
 do not grow. A representation-only position may not consume, retain, share,
 borrow from, or test uniqueness of the allocation.
 
 ARC's existing structural lift distinguishes representation reads in its
 occurrence inventory. Allocation demands propagate backward over pure copied
-list-descriptor aliases with one worklist visit per local. A descriptor alias
+list and string descriptor aliases with one worklist visit per local. A
+descriptor alias
 with no allocation-dependent use carries no ownership unit and does not extend
 its source's allocation lifetime. Calls, joins, escaping values, and payload
 reads keep their existing explicit lifetime contracts. Extracting a descriptor
 from a container still requires the container at the extraction; subsequent
 metadata reads of the copied descriptor require only that saved value. When
-assignment or loop rebinding replaces a list, existing descriptor copies keep
+assignment or loop rebinding replaces a list or string, existing descriptor copies keep
 their saved values.
 
 A field read that yields no refcounted data, out of a concrete struct, is the
 same kind of read: it copies bytes of the struct's saved representation. It
 records no allocation demand and does not extend the liveness of the struct's
 units, nor of the place the struct borrows from. A field read out of a concrete
-struct yielding a closed list whose every use reads only its saved list
+struct yielding a closed list or a string whose every use reads only its saved
 descriptor representation (including through pure representation aliases) is
 likewise a representation-only read: it records no field read or allocation
 demand, copies only the struct's saved inline bytes, and cannot later be
@@ -32243,19 +32246,22 @@ every use is such a read is a representation alias, exactly as a list
 descriptor alias is, and it carries its source's residual shell. So
 `props = state.props` followed by a call consuming `state` and a later read of
 `props.wide` hands `state` to the call without a retain, and the callee updates
-its lists in place. A read of any other refcounted field, or of a list field
-with any allocation-dependent use, still needs the unit live. A dynamic
+its lists and strings in place. A read of any other refcounted field, or of a
+list or string field with any allocation-dependent use, still needs the unit live. A dynamic
 product's field reads stay ordinary reads, because releasing the product reads
 its descriptor local.
 
 The certifier independently permits metadata reads, descriptor copies, and
-representation-only closed-list field reads out of concrete structs from bound
+representation-only list and string field reads out of concrete structs from bound
 representations after their units move or die. For a still-live untaken field it
 preserves the field's original allocation identity; once the struct's unit or
-that field's stored unit has left, the list field binding holds only an unbacked
+that field's stored unit has left, the field binding holds only an unbacked
 representation so any later payload read, retain, or ownership transfer fails
 certification. This rule neither rewrites statement order nor adds eager scalar
-snapshots, and no backend selects RC behavior from it.
+snapshots, and no backend selects RC behavior from it. A backend that defers
+building a value's descriptor, as LLVM defers a string-match capture's, builds
+it before running an RC statement on the value, because a length read may
+follow the release.
 
 The interpreter's debug shape validator follows the same representation boundary.
 Pure list copies (`local`, `list_reinterpret`, and `nominal` reference operations)

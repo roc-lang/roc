@@ -2705,6 +2705,20 @@ pub const Store = struct {
         return self.layoutContainsRefcounted(self.getLayout(layout_idx)) and !self.layoutHoldsHole(layout_idx);
     }
 
+    /// Whether a value of this layout is a sequence, a closed list or a
+    /// string: inline words that state its length and name the allocation
+    /// holding its contents. A copy of those words still states the length
+    /// once the allocation is gone (design.md "Constraints Per Statement
+    /// Form").
+    pub fn layoutIsSequence(self: *const Self, layout_idx: Idx) bool {
+        const l = self.getLayout(layout_idx);
+        return switch (l.tag) {
+            .list, .list_of_zst => true,
+            .scalar => l.getScalar().tag == .str,
+            .ptr, .box, .box_of_zst, .erased_callable, .zst, .hole, .dynamic, .struct_, .tag_union, .closure => false,
+        };
+    }
+
     /// `layoutHoldsHole` from the layout's contents, whose own facts are
     /// settled.
     fn reachesHole(self: *const Self, layout_idx: Idx) bool {

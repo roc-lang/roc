@@ -1178,7 +1178,7 @@ const Analysis = struct {
     /// view, whose definition is then already recorded.
     fn noteFieldRead(self: *Analysis, stmt: LIR.CFStmtId, source: LIR.LocalId, field_idx: u32, target: LIR.LocalId) Error!bool {
         const through_view = self.isView(source);
-        if (self.solution.isRepresentationListField(target)) {
+        if (self.solution.isRepresentationSequenceField(target)) {
             if (!through_view) return false;
             const root = self.resolveRoot(source);
             const candidate = (try self.entryOf(root)) orelse return false;
@@ -3957,7 +3957,7 @@ pub const StmtPlaceFacts = struct {
 /// projection into `target` uses the stored unit it reads, and
 /// `appendRestitutionBoundaryUses(stmt, uses)` names the parameters a
 /// restitution boundary hands back. Borrowed pure aliases, discriminant
-/// reads, non-RC field reads, and representation-only list field reads only
+/// reads, non-RC field reads, and representation-only list and string field reads only
 /// touch the inline representation and do not use the stored unit; whole-value operands and RC-bearing
 /// projections of any place member do. An owned pure alias of a member
 /// retains through the place at its bind, so that bind is a use even though
@@ -4089,7 +4089,7 @@ const ParamEmissionPlaces = struct {
     }
 
     pub fn placeReadUsesUnit(self: *const ParamEmissionPlaces, target: LIR.LocalId) bool {
-        return self.rc_local[@backingInt(target)] and !self.solution.isRepresentationListField(target);
+        return self.rc_local[@backingInt(target)] and !self.solution.isRepresentationSequenceField(target);
     }
 
     pub fn appendRestitutionBoundaryUses(self: *const ParamEmissionPlaces, stmt: LIR.CFStmtId, uses: *std.ArrayList(LIR.LocalId)) Allocator.Error!void {
@@ -4514,7 +4514,7 @@ fn projectionEdgeOf(
     // this arrival. A cell with different definitions starts a new root;
     // the projection on this edge can still transfer its unit at this read.
     if (solution.multiple_definitions.isSet(@backingInt(assign.target))) return null;
-    if (solution.isRepresentationListField(assign.target)) return null;
+    if (solution.isRepresentationSequenceField(assign.target)) return null;
     const source: LIR.LocalId, const is_projection: bool = switch (assign.op.kind) {
         .local => blk: {
             if (!solution.isBorrowed(assign.target)) return null;
@@ -4555,7 +4555,7 @@ fn placeLinkOf(
     stmt_index: u32,
     assign: anytype,
 ) ?PlaceLink {
-    if (solution.isRepresentationListField(assign.target)) return null;
+    if (solution.isRepresentationSequenceField(assign.target)) return null;
     const source: LIR.LocalId, const kind: PlaceEdgeKind = switch (assign.op.kind) {
         .local => blk: {
             if (!solution.isBorrowed(assign.target)) return null;

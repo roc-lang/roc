@@ -2574,7 +2574,7 @@ pub const Interpreter = struct {
                         extra.residual_shell_absent_fields,
                         switch (assign.op.kind) {
                             .local, .list_reinterpret, .nominal => .descriptor,
-                            .field => if (extra.representation_list_field) .descriptor else .items,
+                            .field => if (extra.representation_sequence_field) .descriptor else .items,
                             .tag_payload, .tag_payload_struct, .discriminant => .items,
                         },
                     );

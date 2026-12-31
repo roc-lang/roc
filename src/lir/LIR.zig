@@ -1319,9 +1319,9 @@ pub const RefExtra = struct {
     /// allocation, and any other slot holds nothing further.
     releases_recursion_box: bool = false,
     /// Set by ARC on a `.field` read of a concrete struct yielding a closed
-    /// list (`isRepresentationListField`) whose every use reads only the saved
-    /// list descriptor representation after its buffer may already be released.
-    representation_list_field: bool = false,
+    /// list or a string (`isRepresentationSequenceField`) whose every use reads
+    /// only the saved descriptor representation after its buffer may already be released.
+    representation_sequence_field: bool = false,
 };
 
 /// The fields of `CFStmt.assign_low_level` that only particular operations

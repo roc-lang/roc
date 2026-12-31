@@ -945,11 +945,12 @@ pub const LowLevel = enum(u16) {
     }
 
     /// Operands read solely from their by-value representation. These reads
-    /// need the saved descriptor, but never its backing allocation. Other
+    /// need the saved list or string descriptor, but never its backing
+    /// allocation. A small string is its descriptor. Other
     /// operands retain their ordinary allocation-lifetime requirements.
     /// Kept as static operation data rather than widening every LIR statement.
     pub fn representationArgs(self: LowLevel) u64 {
-        if (self == .list_len or self == .list_capacity or self == .list_prefetch) return argMask(&.{0});
+        if (self == .list_len or self == .list_capacity or self == .list_prefetch or self == .str_count_utf8_bytes) return argMask(&.{0});
         return 0;
     }
 

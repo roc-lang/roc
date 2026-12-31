@@ -204,12 +204,13 @@ pub const Solution = struct {
     /// Bit set => this borrowed local is a direct-call result and therefore
     /// needs its own value-use liveness bit in emission.
     borrowed_call_result: std.bit_set.DynamicBitSetUnmanaged,
-    /// Pure list descriptor aliases with no allocation-dependent uses.
+    /// Pure list and string descriptor aliases with no allocation-dependent
+    /// uses.
     /// Their saved representation survives independently of the buffer.
     representation_alias: std.bit_set.DynamicBitSetUnmanaged,
-    /// Concrete struct field reads yielding a closed list whose every use
-    /// reads only its saved list descriptor representation.
-    representation_list_field: std.bit_set.DynamicBitSetUnmanaged,
+    /// Concrete struct field reads yielding a closed list or string whose
+    /// every use reads only its saved descriptor representation.
+    representation_sequence_field: std.bit_set.DynamicBitSetUnmanaged,
     /// Owned leader anchoring each local's liveness; the local itself when
     /// the binding is owned or is a borrowed parameter.
     leader: []u32,
@@ -335,7 +336,7 @@ pub const Solution = struct {
         self.borrowed.deinit(self.allocator);
         self.borrowed_call_result.deinit(self.allocator);
         self.representation_alias.deinit(self.allocator);
-        self.representation_list_field.deinit(self.allocator);
+        self.representation_sequence_field.deinit(self.allocator);
         self.allocator.free(self.leader);
         self.allocator.free(self.alias_source);
         self.allocator.free(self.borrow_source);
@@ -408,9 +409,9 @@ pub const Solution = struct {
         return index < self.representation_alias.capacity() and self.representation_alias.isSet(index);
     }
 
-    pub fn isRepresentationListField(self: *const Solution, local: LIR.LocalId) bool {
+    pub fn isRepresentationSequenceField(self: *const Solution, local: LIR.LocalId) bool {
         const index = @backingInt(local);
-        return index < self.representation_list_field.capacity() and self.representation_list_field.isSet(index);
+        return index < self.representation_sequence_field.capacity() and self.representation_sequence_field.isSet(index);
     }
 
     /// The binding whose representation `local` copies: `local` itself when
@@ -598,7 +599,7 @@ pub const Solution = struct {
         while (iter.next()) |entry| {
             const alias = @backingInt(entry.key_ptr.*);
             const representative = @backingInt(entry.value_ptr.*);
-            if (!self.borrowed.isSet(alias) or self.representation_alias.isSet(alias) or self.representation_list_field.isSet(alias)) continue;
+            if (!self.borrowed.isSet(alias) or self.representation_alias.isSet(alias) or self.representation_sequence_field.isSet(alias)) continue;
             self.borrow_source[alias] = .some(representative);
             self.alias_source[alias] = .some(representative);
             if (self.leader[alias] != self.leader[representative]) try left_groups.append(allocator, self.leader[alias]);
@@ -1639,8 +1640,8 @@ pub fn solveWithOptions(
         errdefer borrowed_call_result.deinit(allocator);
         var representation_alias = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
         errdefer representation_alias.deinit(allocator);
-        var representation_list_field = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
-        errdefer representation_list_field.deinit(allocator);
+        var representation_sequence_field = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        errdefer representation_sequence_field.deinit(allocator);
         const leader = try allocator.alloc(u32, local_count);
         errdefer allocator.free(leader);
         // Every borrowed local with a lender and every pure alias records its
@@ -1677,8 +1678,8 @@ pub fn solveWithOptions(
                 leader[local_index] = local_index;
                 borrow_source[local_index] = .none;
             }
-            if (representation_info.list_fields.isSet(arc_index)) {
-                representation_list_field.set(local_index);
+            if (representation_info.sequence_fields.isSet(arc_index)) {
+                representation_sequence_field.set(local_index);
                 borrowed.set(local_index);
                 leader[local_index] = local_index;
                 borrow_source[local_index] = .none;
@@ -1704,7 +1705,7 @@ pub fn solveWithOptions(
         for (binding.extra_items.items, extra_anchor_items) |anchor, *item| item.* = @fromBackingInt(domain.localAt(anchor));
         var extras_iter = binding.extras.iterator();
         while (extras_iter.next()) |entry| {
-            if (representation_info.aliases.isSet(entry.key_ptr.*) or representation_info.list_fields.isSet(entry.key_ptr.*)) continue;
+            if (representation_info.aliases.isSet(entry.key_ptr.*) or representation_info.sequence_fields.isSet(entry.key_ptr.*)) continue;
             extra_anchors.putAssumeCapacity(domain.localAt(entry.key_ptr.*), entry.value_ptr.*);
         }
         var merge_lender = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
@@ -1722,7 +1723,7 @@ pub fn solveWithOptions(
             var merges = binding.borrowed.iterator(.{});
             while (merges.next()) |index| {
                 const arc_index: u32 = @intCast(index);
-                if (representation_info.aliases.isSet(arc_index) or representation_info.list_fields.isSet(arc_index)) continue;
+                if (representation_info.aliases.isSet(arc_index) or representation_info.sequence_fields.isSet(arc_index)) continue;
                 if (paramIsBorrowed(&solver, arc_index)) continue;
                 if (!solver.join_param.isSet(arc_index) and solver.defs[arc_index] != .borrow_many) continue;
                 raw_sources.clearRetainingCapacity();
@@ -1754,7 +1755,7 @@ pub fn solveWithOptions(
             .borrowed = borrowed,
             .borrowed_call_result = borrowed_call_result,
             .representation_alias = representation_alias,
-            .representation_list_field = representation_list_field,
+            .representation_sequence_field = representation_sequence_field,
             .leader = leader,
             .alias_source = alias_source,
             .borrow_source = borrow_source,
@@ -2859,18 +2860,18 @@ fn appendPublishedOutcomes(
 
 /// Allocation demand over the already-lifted occurrence inventory. Each local
 /// enters the worklist once, and pure alias edges are followed once. Only
-/// independently copied list descriptors and struct representations qualify:
+/// independently copied list and string descriptors and struct representations qualify:
 /// a struct alias read only for fields holding no refcounted data
 /// (`readsOnlyInlineRepresentation`) records no allocation demand. Other
 /// projections still require their container at the read, and call/join
 /// boundaries keep their contracts.
 const RepresentationAnalysis = struct {
     aliases: std.bit_set.DynamicBitSetUnmanaged,
-    list_fields: std.bit_set.DynamicBitSetUnmanaged,
+    sequence_fields: std.bit_set.DynamicBitSetUnmanaged,
 
     fn deinit(self: *RepresentationAnalysis, allocator: Allocator) void {
         self.aliases.deinit(allocator);
-        self.list_fields.deinit(allocator);
+        self.sequence_fields.deinit(allocator);
     }
 };
 
@@ -2880,8 +2881,8 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
     const count = domain.arc_to_local.len;
     var aliases = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     errdefer aliases.deinit(allocator);
-    var list_fields = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
-    errdefer list_fields.deinit(allocator);
+    var sequence_fields = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, count);
+    errdefer sequence_fields.deinit(allocator);
     const field_sources = try allocator.alloc(OptionalU32, count);
     defer allocator.free(field_sources);
     @memset(field_sources, .none);
@@ -2892,22 +2893,21 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
     for (solver.alias_source, 0..) |maybe_source, target| {
         const source = maybe_source.get() orelse continue;
         if (solver.defs[target] != .borrow_capable or solver.join_param.isSet(target)) continue;
-        const target_layout = layouts.getLayout(solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(@intCast(target))))).layout_idx);
-        const source_layout = layouts.getLayout(solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(source)))).layout_idx);
-        if ((target_layout.tag == .list or target_layout.tag == .list_of_zst) and
-            (source_layout.tag == .list or source_layout.tag == .list_of_zst)) aliases.set(target);
+        const target_layout = solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(@intCast(target))))).layout_idx;
+        const source_layout = solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(source)))).layout_idx;
+        if (layouts.layoutIsSequence(target_layout) and layouts.layoutIsSequence(source_layout)) aliases.set(target);
         // A struct alias whose every use reads only fields holding no
-        // refcounted data, or closed list fields whose own uses are
-        // representation-only, copies the struct's inline bytes and needs none
+        // refcounted data, or closed list and string fields whose own uses
+        // are representation-only, copies the struct's inline bytes and needs none
         // of its units.
-        if (target_layout.tag == .struct_ and source_layout.tag == .struct_) aliases.set(target);
+        if (layouts.getLayout(target_layout).tag == .struct_ and layouts.getLayout(source_layout).tag == .struct_) aliases.set(target);
     }
     for (solver.unique_facts.items) |fact| switch (fact) {
         .field_repr => |repr| {
             const target = domain.indexOf(repr.target) orelse continue;
             if (solver.defs[target] != .borrow_capable or solver.join_param.isSet(target)) continue;
             const source = domain.indexOf(repr.source) orelse continue;
-            list_fields.set(target);
+            sequence_fields.set(target);
             field_sources[target] = .some(source);
         },
         .alias, .join_target, .join_incoming, .consume, .destroy, .read => {},
@@ -2929,7 +2929,7 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         },
         .field_repr => |repr| {
             const target = domain.indexOf(repr.target);
-            if (target == null or !list_fields.isSet(target.?)) try Seed.add(solver, &required, &work, repr.source);
+            if (target == null or !sequence_fields.isSet(target.?)) try Seed.add(solver, &required, &work, repr.source);
         },
         .join_incoming => |incoming| try Seed.add(solver, &required, &work, incoming.source),
     };
@@ -2941,14 +2941,14 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         if (aliases.isSet(target)) {
             if (solver.alias_source[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
         }
-        if (list_fields.isSet(target)) {
+        if (sequence_fields.isSet(target)) {
             if (field_sources[target].get()) |source| try Seed.add(solver, &required, &work, @fromBackingInt(@intCast(domain.localAt(source))));
         }
     }
     required.toggleAll();
     aliases.setIntersection(required);
-    list_fields.setIntersection(required);
-    return .{ .aliases = aliases, .list_fields = list_fields };
+    sequence_fields.setIntersection(required);
+    return .{ .aliases = aliases, .sequence_fields = sequence_fields };
 }
 
 const BindingResult = struct {
@@ -5751,10 +5751,9 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 inline .field, .tag_payload, .tag_payload_struct => |kind| {
                     try liftVisibilityLink(solver, assign.target, assign.op.source);
                     if (!readsOnlyInlineRepresentation(store, solver.layouts, assign.op, assign.target)) {
-                        const target_tag = solver.layouts.getLayout(store.getLocal(assign.target).layout_idx).tag;
                         if (kind == .field and
                             solver.layouts.getLayout(store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
-                            (target_tag == .list or target_tag == .list_of_zst))
+                            solver.layouts.layoutIsSequence(store.getLocal(assign.target).layout_idx))
                         {
                             try solver.unique_facts.append(allocator, .{ .field_repr = .{ .target = assign.target, .source = assign.op.source } });
                         } else {

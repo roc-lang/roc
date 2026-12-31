@@ -1719,7 +1719,7 @@ const LocalClass = enum(u8) {
     owned,
     conditional_owned,
     borrowed,
-    /// An inline struct or copied list descriptor whose RC unit is gone. Its
+    /// An inline struct or copied sequence descriptor whose RC unit is gone. Its
     /// representation remains available only for same-value aliases and
     /// non-RC field or descriptor reads; no operation may observe or consume
     /// RC state through it.
@@ -2590,19 +2590,18 @@ const Certifier = struct {
             self.layouts.getLayout(self.store.getLocal(local).layout_idx).tag == .tag_union;
     }
 
-    fn isListRepresentation(self: *const Certifier, local: LIR.LocalId) bool {
-        const tag = self.layouts.getLayout(self.store.getLocal(local).layout_idx).tag;
-        return tag == .list or tag == .list_of_zst;
+    fn isSequenceRepresentation(self: *const Certifier, local: LIR.LocalId) bool {
+        return self.layouts.layoutIsSequence(self.store.getLocal(local).layout_idx);
     }
 
-    /// A copied list descriptor remains readable after its buffer dies. Its
+    /// A copied list or string descriptor remains readable after its buffer dies. Its
     /// ValueId still records the original allocation, so payload reads and
     /// retains must separately prove that allocation live with requireLive.
-    fn requireListRepresentation(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
-        if (!self.isListRepresentation(local)) return self.fail("list representation read has non-list operand", .{});
+    fn requireSequenceRepresentation(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
+        if (!self.isSequenceRepresentation(local)) return self.fail("sequence representation read has an operand that is no list or string", .{});
         if (!self.isRc(local)) return no_value;
         const value = state.valueOf(local);
-        if (value == no_value) return self.fail("use of unbound list representation {d}", .{@backingInt(local)});
+        if (value == no_value) return self.fail("use of unbound sequence representation {d}", .{@backingInt(local)});
         return value;
     }
 
@@ -3491,7 +3490,7 @@ const Certifier = struct {
                         .condition = .none,
                         .condition_mask = 0,
                     };
-                } else if (self.isInlineAggregateRepresentation(self.proc_locals.items[dense]) or self.isListRepresentation(self.proc_locals.items[dense])) {
+                } else if (self.isInlineAggregateRepresentation(self.proc_locals.items[dense]) or self.isSequenceRepresentation(self.proc_locals.items[dense])) {
                     summary = .{
                         .dense = dense,
                         .class = .representation,
@@ -5460,7 +5459,7 @@ const Certifier = struct {
                         .condition = .none,
                         .condition_mask = 0,
                     };
-                } else if (self.isInlineAggregateRepresentation(local) or self.isListRepresentation(local)) {
+                } else if (self.isInlineAggregateRepresentation(local) or self.isSequenceRepresentation(local)) {
                     summary = .{
                         .dense = dense,
                         .class = .representation,
@@ -7101,7 +7100,7 @@ const Certifier = struct {
         }
         if (take_kind == .none and tag_discriminant == null and projection.kind == .field and
             self.layouts.getLayout(self.store.getLocal(source).layout_idx).tag == .struct_ and
-            self.isListRepresentation(target))
+            self.isSequenceRepresentation(target))
         {
             const repr_value = try self.requireAggregateRepresentation(state, source);
             if (!self.isRc(target)) return;
@@ -7302,8 +7301,8 @@ const Certifier = struct {
     /// Each read-slot row of the current signature names every refcounted
     /// slot its parameter's body reads: the slots of each field it reads,
     /// and the read slots of each borrowed position it forwards the
-    /// parameter to, which no callee lends back. A list field read copies
-    /// only the field's saved descriptor, so the list it binds reads the
+    /// parameter to, which no callee lends back. A list or string field read
+    /// copies only the field's saved descriptor, so the sequence it binds reads the
     /// field's slots wherever it is used for more than that representation.
     /// Any other use of the parameter or of an alias of it may read every
     /// slot.
@@ -7339,8 +7338,8 @@ const Certifier = struct {
                 }
                 if (!added) break;
             }
-            // A list field read out of the struct copies only the field's
-            // saved descriptor. The list reads the field's slots where it is
+            // A list or string field read out of the struct copies only the
+            // field's saved descriptor. It reads the field's slots where it is
             // used for more than that representation.
             list_reads.clearRetainingCapacity();
             while (true) {
@@ -7349,7 +7348,7 @@ const Certifier = struct {
                     const stmt = self.store.getCFStmtImmediate(stmt_id);
                     if (stmt.* != .assign_ref) continue;
                     const assign = stmt.assign_ref;
-                    if (!self.isListRepresentation(assign.target)) continue;
+                    if (!self.isSequenceRepresentation(assign.target)) continue;
                     const slots: u64 = if (aliases.contains(@backingInt(assign.op.source)) and assign.op.kind == .field)
                         arc_read_slots.fieldSlots(
                             self.layouts,
@@ -7376,14 +7375,14 @@ const Certifier = struct {
                     .assign_ref => |assign| blk: {
                         if (list_reads.get(@backingInt(assign.op.source))) |slots| {
                             break :blk switch (assign.op.kind) {
-                                .local, .list_reinterpret, .nominal => if (self.isListRepresentation(assign.target)) 0 else slots,
+                                .local, .list_reinterpret, .nominal => if (self.isSequenceRepresentation(assign.target)) 0 else slots,
                                 .field, .discriminant, .tag_payload, .tag_payload_struct => slots,
                             };
                         }
                         if (!aliases.contains(@backingInt(assign.op.source))) continue;
                         break :blk switch (assign.op.kind) {
                             .local => if (self.store.getLocal(assign.target).layout_idx == param_layout) continue else ~@as(u64, 0),
-                            .field => if (self.isListRepresentation(assign.target)) 0 else arc_read_slots.fieldSlots(
+                            .field => if (self.isSequenceRepresentation(assign.target)) 0 else arc_read_slots.fieldSlots(
                                 self.layouts,
                                 self.store.getLocal(assign.op.source).layout_idx,
                                 assign.op.index,
@@ -7472,7 +7471,7 @@ const Certifier = struct {
     }
 
     /// The slots a statement reads through the aliases of a parameter and
-    /// the lists read out of its fields.
+    /// the lists and strings read out of its fields.
     const AliasMention = struct {
         aliases: *const std.AutoHashMapUnmanaged(u32, void),
         list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
@@ -7674,8 +7673,8 @@ const Certifier = struct {
         const source_layout = self.store.getLocal(source).layout_idx;
         const source_value = if (self.isRc(source) and target_layout == source_layout and self.isInlineAggregateRepresentation(source))
             try self.requireAggregateRepresentation(state, source)
-        else if (self.isListRepresentation(source) and self.isListRepresentation(target))
-            try self.requireListRepresentation(state, source)
+        else if (self.isSequenceRepresentation(source) and self.isSequenceRepresentation(target))
+            try self.requireSequenceRepresentation(state, source)
         else
             try self.requireLive(state, source);
         if (!self.isRc(target)) return;
@@ -7692,8 +7691,8 @@ const Certifier = struct {
     }
 
     fn bindSameValue(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
-        const source_value = if (self.isListRepresentation(source) and self.isListRepresentation(target))
-            try self.requireListRepresentation(state, source)
+        const source_value = if (self.isSequenceRepresentation(source) and self.isSequenceRepresentation(target))
+            try self.requireSequenceRepresentation(state, source)
         else
             try self.requireLive(state, source);
         if (!self.isRc(target)) return;
@@ -7948,11 +7947,11 @@ const Certifier = struct {
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             if (index < 64 and consumes & (@as(u64, 1) << @intCast(index)) != 0) continue;
             const arg = GuardedList.at(arg_locals, index);
-            // Only a closed list's inline header outlives its buffer; a
-            // dynamic list operand is read through its address.
+            // Only a closed list's or string's inline words outlive its
+            // buffer; a dynamic operand is read through its address.
             const representation_only = index < 64 and (assign.op.representationArgs() & (@as(u64, 1) << @as(u6, @intCast(index)))) != 0 and
-                self.isListRepresentation(arg);
-            const value = if (representation_only) try self.requireListRepresentation(state, arg) else try self.requireLive(state, arg);
+                self.isSequenceRepresentation(arg);
+            const value = if (representation_only) try self.requireSequenceRepresentation(state, arg) else try self.requireLive(state, arg);
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
         }
 
@@ -8251,6 +8250,40 @@ test "certify list metadata survives release but payload and retain do not" {
                 try testing.expectError(error.Certification, f.certify());
                 try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
             }
+        }
+    }
+}
+
+test "certify string length survives release but payload and retain do not" {
+    const Use = enum { length, payload, retain };
+    for (std.enums.values(Use)) |use| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const str = try f.local(.str);
+        const alias = try f.local(.str);
+        const index = try f.local(.u64);
+        const result = try f.local(if (use == .payload) .u8 else .u64);
+        const op: LIR.LowLevel = if (use == .payload) .str_get_utf8_byte_unsafe else .str_count_utf8_bytes;
+        var read = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = result,
+            .op = op,
+            .rc_effect = try f.store.addRcEffect(op.rcEffect()),
+            .args = try f.store.addLocalSpan(if (use == .payload) &.{ alias, index } else &.{alias}),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        if (use == .retain) read = try f.increfStmt(alias, .str, read);
+        const copy = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = alias,
+            .op = .local(str),
+            .next = read,
+        } }, .test_fixture);
+        const release = try f.decrefStmt(str, .str, copy);
+        _ = try f.addProc(&.{ str, index }, release, if (use == .payload) .u8 else .u64);
+        if (use == .length) {
+            try f.certify();
+        } else {
+            try testing.expectError(error.Certification, f.certify());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
         }
     }
 }
@@ -10061,10 +10094,10 @@ test "certify flags branches that disagree at a join" {
     const cond_assign = try f.assignI64(cond, join_stmt);
     const body = try f.assignStr(value, cond_assign);
     _ = try f.addProc(&.{}, body, .i64);
-    // The disagreement weakens the join's entry assumption to unbound, and
-    // re-certifying the body flags the release of the unbound name.
+    // The disagreement weakens the join's entry assumption to the string's
+    // saved descriptor, and re-certifying the body flags its release.
     try testing.expectError(error.Certification, f.certify());
-    try testing.expect(std.mem.find(u8, f.diag.message(), "unbound") != null);
+    try testing.expect(std.mem.find(u8, f.diag.message(), "without an ownership unit") != null);
 }
 
 fn certifyDistinctBorrowLenders(release_last_lender: bool) (CertifyError || error{ TestUnexpectedResult, TestExpectedError, TestUnexpectedError, NoSpaceLeft })!void {
@@ -10081,9 +10114,9 @@ fn certifyDistinctBorrowLenders(release_last_lender: bool) (CertifyError || erro
     for (owners) |owner| body = try f.decrefStmt(owner, f.pair_str, body);
     body = try f.store.addCFStmt(.{ .assign_low_level = .{
         .target = result,
-        .op = .str_count_utf8_bytes,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
-        .args = try f.store.addLocalSpan(&.{field}),
+        .op = .str_is_eq,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_is_eq.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{ field, field }),
         .next = body,
     } }, .test_fixture);
 
@@ -10221,15 +10254,15 @@ test "issue 13305 certify carries a record field through its second read after b
     const outer = f.freshJoinPointId();
     const inner = f.freshJoinPointId();
 
-    // Both reads name the same string. Measuring its length borrows it;
+    // Both reads name the same string. Comparing it borrows it;
     // releasing the second read then spends the record's only stored unit.
     const release = try f.decrefStmt(owned, .str, try f.ret(length));
     const jump_outer = try f.store.addCFStmt(.{ .jump = .{ .target = outer } }, .test_fixture);
     const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
         .target = length,
-        .op = .str_count_utf8_bytes,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
-        .args = try f.store.addLocalSpan(&.{borrowed}),
+        .op = .str_is_eq,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_is_eq.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{ borrowed, borrowed }),
         .next = jump_outer,
     } }, .test_fixture);
     const jump_inner = try f.store.addCFStmt(.{ .jump = .{ .target = inner } }, .test_fixture);
@@ -10490,9 +10523,9 @@ fn checkProjectedRecordBorrow(spend_parent: bool) (CertifyError || error{ TestEx
     if (!spend_parent) body = try f.decrefStmt(record, record_layout, body);
     body = try f.store.addCFStmt(.{ .assign_low_level = .{
         .target = length,
-        .op = .str_count_utf8_bytes,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
-        .args = try f.store.addLocalSpan(&.{borrowed}),
+        .op = .str_is_eq,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_is_eq.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{ borrowed, borrowed }),
         .next = body,
     } }, .test_fixture);
     body = try fieldReadStmt(&f, borrowed, record, 0, body);
@@ -10691,7 +10724,7 @@ test "a fully claimed holder does not keep a stale alias live across a join" {
     _ = try f.addProc(&.{}, body, .i64);
 
     try testing.expectError(error.Certification, f.certify());
-    try testing.expect(std.mem.find(u8, f.diag.message(), "unbound") != null);
+    try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
 }
 
 test "certify drops a dead dormant lender from an owned join value" {
@@ -11080,6 +11113,11 @@ test "certify flags unbounded per-iteration balance accumulation" {
     try testing.expect(std.mem.find(u8, f.diag.message(), "accumulation") != null);
 }
 
+/// Reads `value` itself, including the allocation behind it.
+fn expectStmt(f: *CertifyTest, value: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    return try f.store.addCFStmt(.{ .expect = .{ .condition = value, .next = next } }, .test_fixture);
+}
+
 fn fieldReadStmt(f: *CertifyTest, target: LIR.LocalId, source: LIR.LocalId, field_idx: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
     return try f.store.addCFStmt(.{ .assign_ref = .{
         .target = target,
@@ -11267,7 +11305,8 @@ test "certify rejects an RC field read through a released struct representation"
     const result = try f.local(.i64);
     const ret = try f.ret(result);
     const assign_result = try f.assignI64(result, ret);
-    const read_field = try fieldReadStmt(&f, field, record, 0, assign_result);
+    const use_field = try expectStmt(&f, field, assign_result);
+    const read_field = try fieldReadStmt(&f, field, record, 0, use_field);
     const body = try f.decrefStmt(record, record_layout, read_field);
     _ = try f.addProc(&.{record}, body, .i64);
     try testing.expectError(error.Certification, f.certify());
@@ -11337,7 +11376,7 @@ test "certify rejects an RC field read after a take through its payload projecti
     const body = try f.assignStr(payload, make_record);
     _ = try f.addProc(&.{}, body, .i64);
     try testing.expectError(error.Certification, f.certify());
-    try testing.expect(std.mem.find(u8, f.diag.message(), "stored unit was taken") != null);
+    try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
 }
 
 test "certify accepts a retained payload field read twice through aliases of its projection" {
@@ -11984,20 +12023,21 @@ test "certify rejects repeated wide field takes and reads after a take" {
     for ([_]bool{ false, true }) |read_after_take| {
         var f = try CertifyTest.init(testing.allocator);
         defer f.deinit();
+        const boxed = try f.layouts.insertBox(.str);
         const record_layout = try f.layouts.putStructFields(&.{
-            .{ .index = 0, .layout = .str },
-            .{ .index = 128, .layout = .str },
+            .{ .index = 0, .layout = boxed },
+            .{ .index = 128, .layout = boxed },
         });
         const record = try f.local(record_layout);
-        const first = try f.local(.str);
-        const again = try f.local(.str);
+        const first = try f.local(boxed);
+        const again = try f.local(boxed);
         const result = try f.local(.i64);
         const end = try f.assignI64(result, try f.ret(result));
-        const release_again = try f.decrefStmt(again, .str, end);
-        const release_first = try f.decrefStmt(first, .str, release_again);
+        const release_again = try f.decrefStmt(again, boxed, end);
+        const release_first = try f.decrefStmt(first, boxed, release_again);
         const read_again = try fieldReadStmt(&f, again, record, 128, if (read_after_take) release_again else release_first);
         const body = try fieldReadStmt(&f, first, record, 128, if (read_after_take)
-            try f.decrefStmt(first, .str, read_again)
+            try f.decrefStmt(first, boxed, read_again)
         else
             read_again);
         _ = try f.addProc(&.{record}, body, .i64);
@@ -12450,7 +12490,7 @@ fn buildRetainedCopyDismantledAcrossJoin(f: *CertifyTest, variant: RetainedCopyV
 
     var cell_body = try f.store.addCFStmt(.{ .jump = .{ .target = join_out } }, .test_fixture);
     cell_body = try f.store.addCFStmt(.{ .set_local = .{ .target = out, .value = held, .mode = .initialize_join_param, .next = cell_body } }, .test_fixture);
-    if (variant == .read_spent) cell_body = try fieldReadStmt(f, record_first_peek, record, 0, cell_body);
+    if (variant == .read_spent) cell_body = try fieldReadStmt(f, record_first_peek, record, 0, try expectStmt(f, record_first_peek, cell_body));
     cell_body = try f.store.addCFStmt(.{ .assign_struct = .{ .target = held, .fields = try f.store.addLocalSpan(&.{cell_first}), .next = cell_body } }, .test_fixture);
     cell_body = try takeFieldStmt(f, cell_first, cell, 0, cell_body);
     cell_body = try f.store.addCFStmt(.{ .join = .{
@@ -12497,7 +12537,7 @@ test "certify flags a read of a field every unit of its value gave away" {
     defer f.deinit();
     try buildRetainedCopyDismantledAcrossJoin(&f, .read_spent);
     try testing.expectError(error.Certification, f.certify());
-    try testing.expect(std.mem.find(u8, f.diag.message(), "after the field's stored unit was taken") != null);
+    try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
 }
 
 test "certify flags a double take of one field" {
@@ -14100,7 +14140,7 @@ fn certifyBorrowedCallAfterTake(f: *CertifyTest, helper_reads: u32, row_slots: ?
     const read_count = try f.local(.i64);
     const helper_ret = try f.ret(read_count);
     const helper_one = try f.assignI64(read_count, helper_ret);
-    const helper_body = try fieldReadStmt(f, read, param, helper_reads, helper_one);
+    const helper_body = try fieldReadStmt(f, read, param, helper_reads, try expectStmt(f, read, helper_one));
     const helper = try f.addProc(&.{param}, helper_body, .i64);
 
     const a = try f.local(.str);

@@ -3318,7 +3318,7 @@ const Inserter = struct {
                         .payload_boxable = self.store.stmtRowOrDefault(assign.extra).payload_boxable,
                         .releases_recursion_box = step.take_assign_ref_target and
                             (self.readsBoxableField(assign.op) or self.store.stmtRowOrDefault(assign.extra).payload_boxable),
-                        .representation_list_field = self.solution.isRepresentationListField(assign.target),
+                        .representation_sequence_field = self.solution.isRepresentationSequenceField(assign.target),
                         .residual_shell_absent_fields = try self.materializeResidualShellAbsentFields(
                             assign,
                             step.residual_shell_absent_mask,
@@ -6656,7 +6656,7 @@ const Inserter = struct {
             if (i < 64 and consumes & argMaskBit(i) != 0) continue;
             const borrower = GuardedList.at(locals, i);
             if (!self.localContainsRefcounted(borrower)) continue;
-            if (i < 64 and representation & argMaskBit(i) != 0 and self.isClosedList(borrower)) continue;
+            if (i < 64 and representation & argMaskBit(i) != 0 and self.isClosedSequence(borrower)) continue;
             var remaining = consumes & ~lent;
             while (remaining != 0) : (remaining &= remaining - 1) {
                 const position = @ctz(remaining);
@@ -7123,7 +7123,7 @@ const Inserter = struct {
     /// Whether a projection into `target` uses the stored unit it reads, for
     /// `stmtPlaceUses`.
     pub fn placeReadUsesUnit(self: *const Inserter, target: LIR.LocalId) bool {
-        return self.localContainsRefcounted(target) and !self.solution.isRepresentationListField(target);
+        return self.localContainsRefcounted(target) and !self.solution.isRepresentationSequenceField(target);
     }
 
     /// An emission with an outcome convention hands each restituted
@@ -8167,7 +8167,7 @@ const Inserter = struct {
     /// only the raw bit through `noteReadBeforeRebindLocal`: they must not
     /// extend group or call-result liveness.
     fn noteLivenessUseLocal(self: *const Inserter, reads: *Row, local: LIR.LocalId) ResourceError!void {
-        if (self.solution.isRepresentationAlias(local) or self.solution.isRepresentationListField(local)) return;
+        if (self.solution.isRepresentationAlias(local) or self.solution.isRepresentationSequenceField(local)) return;
         if (self.rawLivenessBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.groupBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.valueUseBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
@@ -8354,7 +8354,7 @@ const Inserter = struct {
             switch (current) {
                 .assign_ref => |assign| {
                     if (!self.solution.isRepresentationAlias(assign.target) and
-                        !self.solution.isRepresentationListField(assign.target) and
+                        !self.solution.isRepresentationSequenceField(assign.target) and
                         !arc_solve.readsOnlyInlineRepresentation(self.store, self.layouts, assign.op, assign.target))
                     {
                         try self.noteLivenessUseRefOp(reads, assign.op);
@@ -8380,9 +8380,10 @@ const Inserter = struct {
                     const representation_args = assign.op.representationArgs();
                     for (0..GuardedList.borrowLen(args)) |index| {
                         const arg = GuardedList.at(args, index);
-                        // Only a closed list's inline header outlives its
-                        // buffer; a dynamic list is read through its address.
-                        if (index < 64 and (representation_args & argMaskBit(index)) != 0 and self.isClosedList(arg)) continue;
+                        // Only a closed list's or string's inline words
+                        // outlive its buffer; a dynamic value is read through
+                        // its address.
+                        if (index < 64 and (representation_args & argMaskBit(index)) != 0 and self.isClosedSequence(arg)) continue;
                         try self.noteLivenessUseLocal(reads, arg);
                     }
                 },
@@ -9217,9 +9218,8 @@ const Inserter = struct {
         };
     }
 
-    fn isClosedList(self: *const Inserter, local: LIR.LocalId) bool {
-        const tag = self.layouts.getLayout(self.store.getLocal(local).layout_idx).tag;
-        return tag == .list or tag == .list_of_zst;
+    fn isClosedSequence(self: *const Inserter, local: LIR.LocalId) bool {
+        return self.layouts.layoutIsSequence(self.store.getLocal(local).layout_idx);
     }
 
     fn localContainsRefcounted(self: *const Inserter, local: LIR.LocalId) bool {
@@ -10354,6 +10354,91 @@ test "RC list metadata through aliases does not preserve a consumed buffer" {
 
 test "RC list payload through aliases preserves a consumed buffer" {
     try testListObservationAfterReserve(.list_get_unsafe);
+}
+
+test "RC string length through aliases does not preserve a consumed buffer" {
+    try testStrObservationAfterConcat(.str_count_utf8_bytes);
+}
+
+test "RC string payload through aliases preserves a consumed buffer" {
+    try testStrObservationAfterConcat(.str_get_utf8_byte_unsafe);
+}
+
+/// `old = fresh; longer = str_concat(old, suffix); copy = old;
+/// again = copy; seen = op(again); ret longer`.
+fn testStrObservationAfterConcat(op: LIR.LowLevel) (Allocator.Error || error{TestExpectedEqual})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const old = try f.local(.str);
+    const suffix = try f.local(.str);
+    const longer = try f.local(.str);
+    const copy = try f.local(.str);
+    const again = try f.local(.str);
+    const index = try f.local(.u64);
+    const reads_payload = op == .str_get_utf8_byte_unsafe;
+    const seen = try f.local(if (reads_payload) .u8 else .u64);
+    const read = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = seen,
+        .op = op,
+        .rc_effect = try f.store.addRcEffect(op.rcEffect()),
+        .args = try f.span(if (reads_payload) &.{ again, index } else &.{again}),
+        .next = try f.ret(longer),
+    } }, .test_fixture);
+    const aliases = try f.assignRefLocal(copy, old, try f.assignRefLocal(again, copy, read));
+    const concat = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = longer,
+        .op = .str_concat,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_concat.rcEffect()),
+        .args = try f.span(&.{ old, suffix }),
+        .next = aliases,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ suffix, index }, try f.assignFreshStr(old, concat), .str);
+    try f.run();
+    try testing.expectEqual(@as(usize, if (reads_payload) 1 else 0), f.countRc(old, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(copy, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(again, .incref));
+}
+
+test "RC string field measured after its string is taken does not retain it" {
+    // pair = { a, b }; taken = pair.0; longer = str_concat(taken, suffix);
+    // view = pair.0; length = str_count_utf8_bytes(view);
+    // rest = pair.1; ret { longer, rest }
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const pair_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+    });
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const suffix = try f.local(.str);
+    const pair = try f.local(pair_layout);
+    const taken = try f.local(.str);
+    const longer = try f.local(.str);
+    const view = try f.local(.str);
+    const length = try f.local(.u64);
+    const rest = try f.local(.str);
+    const out = try f.local(pair_layout);
+    const make_out = try f.assignStruct(out, &.{ longer, rest }, try f.ret(out));
+    const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = length,
+        .op = .str_count_utf8_bytes,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+        .args = try f.span(&.{view}),
+        .next = try f.assignRefField(rest, pair, 1, make_out),
+    } }, .test_fixture);
+    const concat = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = longer,
+        .op = .str_concat,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_concat.rcEffect()),
+        .args = try f.span(&.{ taken, suffix }),
+        .next = try f.assignRefField(view, pair, 0, measure),
+    } }, .test_fixture);
+    const make_pair = try f.assignStruct(pair, &.{ a, b }, try f.assignRefField(taken, pair, 0, concat));
+    _ = try f.addProc(&.{suffix}, try f.assignFreshStr(a, try f.assignFreshStr(b, make_pair)), pair_layout);
+    try f.run();
+    try testing.expectEqual(@as(usize, 0), f.countRc(taken, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(view, .incref));
 }
 
 test "RC one unit consumed at two low-level positions is retained for the second" {
@@ -12342,7 +12427,7 @@ test "ARC lender-death query sees a live solver-only borrow anchor" {
     const ret = try f.ret(result);
     const assign_result = try f.assignI64(result, 0, ret);
     const use_anchor = try f.expectStmt(anchor, assign_result);
-    const body = try f.assignRefLocal(concrete, anchor, use_anchor);
+    const body = try f.assignRefLocal(concrete, anchor, try f.expectStmt(concrete, use_anchor));
     const proc = try f.addProc(&.{anchor}, body, .i64);
 
     const solver_rc = [_]bool{ true, true, false };
@@ -14647,24 +14732,24 @@ test "RC join param is released right after the body's last read, not at the bod
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const param = try f.local(.str);
-    const length = try f.local(.u64);
+    const same = try f.local(.bool);
     const result = try f.local(.i64);
     const join_id = f.freshJoinPointId();
 
-    // join j(param) { length = str_count_utf8_bytes(param); result = hosted(); ret result }
+    // join j(param) { same = str_is_eq(param, param); result = hosted(); ret result }
     // remainder: param = call(); jump j
     // Every arrival hands the param a fresh unit, so the body owns it, and
-    // its precise lifetime ends at the borrowed byte count. The release
+    // its precise lifetime ends at the borrowed comparison. The release
     // belongs right there, before the hosted call, exactly as it would for
     // an ordinary binding; a join that merges the arms of an inlined
     // conditional must not hold the value until the next split or exit.
     const ret = try f.ret(result);
     const hosted = try f.assignHostedCall(result, &.{}, ret);
     const read = try f.store.addCFStmt(.{ .assign_low_level = .{
-        .target = length,
-        .op = .str_count_utf8_bytes,
-        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
-        .args = try f.span(&.{param}),
+        .target = same,
+        .op = .str_is_eq,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_is_eq.rcEffect()),
+        .args = try f.span(&.{ param, param }),
         .next = hosted,
     } }, .test_fixture);
     const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
