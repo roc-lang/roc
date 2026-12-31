@@ -128,7 +128,10 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// polymorphic constant's instance and a literal's conversion at the nominal
 /// types their use has; and records the type each destructured use
 /// instantiates its declaration's lookup at.
-const checked_envelope_version: u32 = 74;
+/// Version 75 publishes a top-level constant whose type holds an uncommitted
+/// tag tail as a polymorphic constant, with an instance for each type its
+/// uses lift the tail's tag union into.
+const checked_envelope_version: u32 = 75;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
