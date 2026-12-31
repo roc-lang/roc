@@ -119,6 +119,9 @@ pub const ParallelMetrics = struct {
     prepared_statement_rows: u64 = 0,
     appended_statements: u64 = 0,
     peak_retained_shards: u64 = 0,
+    /// Tasks committed by the segments each phase leads: every task counts
+    /// once, under the first phase of its segment.
+    committed_by_leader: [phase_count]u64 = @splat(0),
     /// Procedures each phase ran on, admitted or checked.
     committed_by_phase: [phase_count]u64 = @splat(0),
     /// Procedures each phase changed that no earlier phase of its segment had.
@@ -131,6 +134,7 @@ pub const ParallelMetrics = struct {
         self.prepared_statement_rows +|= other.prepared_statement_rows;
         self.appended_statements +|= other.appended_statements;
         self.peak_retained_shards = @max(self.peak_retained_shards, other.peak_retained_shards);
+        for (&self.committed_by_leader, other.committed_by_leader) |*count, value| count.* +|= value;
         for (&self.committed_by_phase, other.committed_by_phase) |*count, value| count.* +|= value;
         for (&self.changed_by_phase, other.changed_by_phase) |*count, value| count.* +|= value;
     }
@@ -526,6 +530,7 @@ pub fn runSegmentTimed(
         const shard = &context.shard.?;
         if (parallel) if (metrics) |counts| {
             counts.tasks_committed +|= 1;
+            counts.committed_by_leader[leader] +|= 1;
             for (phases) |phase| {
                 if ((context.ran & phaseMask(phase)) != 0) counts.committed_by_phase[@backingInt(phase)] +|= 1;
             }

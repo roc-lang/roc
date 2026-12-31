@@ -437,9 +437,10 @@ test "LIR proc pass fusion relocates only generated joins in procedure order" {
             try testing.expectEqual(runner.accepted, runner.received);
             try testing.expectEqual(@as(u64, 8), metrics.tasks_submitted);
             try testing.expectEqual(@as(u64, 8), metrics.tasks_committed);
-            for (metrics.changed_by_phase, metrics.committed_by_phase, 0..) |changed, committed, index| {
+            for (metrics.changed_by_phase, metrics.committed_by_phase, metrics.committed_by_leader, 0..) |changed, committed, led, index| {
                 try testing.expectEqual(@as(u64, if (index == @backingInt(phase)) 8 else 0), changed);
                 try testing.expectEqual(changed, committed);
+                try testing.expectEqual(changed, led);
             }
             if (expected) |counts| try testing.expectEqualDeep(counts, metrics);
             expected = metrics;

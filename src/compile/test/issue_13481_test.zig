@@ -5,10 +5,10 @@
 //! segments: every phase before loop append promotion shares one task per
 //! procedure, loop append promotion runs alone because it reads the bodies of
 //! the procedures a loop calls, and range proving shares its tasks with box
-//! reuse. Each task runs every phase of its segment, so the tasks committed
-//! are exactly the tasks of the segments led by `trmc`, `loop_append`, and
-//! `box_reuse`. A separate segment for `tag_fusion`, for `scalarize` and
-//! `prune_join_params`, or for `range` commits tasks beyond those.
+//! reuse. Each committed task counts under the first phase of its segment, so
+//! the phases that lead tasks are exactly `trmc`, `loop_append` and `range`. A
+//! separate segment for `tag_fusion`, for `scalarize` and `prune_join_params`,
+//! or for `box_reuse` makes another phase lead tasks.
 const std = @import("std");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
@@ -49,16 +49,16 @@ test "issue 13481: procedure passes before and after loop append promotion each 
         .lir_pass_parallel_metrics_out = &metrics,
     });
     const Phase = lir.CheckedPipeline.LirPassPhase;
-    const by_phase = metrics.committed_by_phase;
-    const segment_tasks = by_phase[@backingInt(Phase.trmc)] +
-        by_phase[@backingInt(Phase.loop_append)] +
-        by_phase[@backingInt(Phase.box_reuse)];
-    try std.testing.expect(by_phase[@backingInt(Phase.trmc)] > 0);
-    if (metrics.tasks_committed != segment_tasks) {
-        std.debug.print("LIR passes committed {d} tasks; segments led by trmc, loop_append and box_reuse hold {d}\n", .{ metrics.tasks_committed, segment_tasks });
-        for (by_phase, 0..) |count, index| {
-            std.debug.print("  {s}: {d}\n", .{ @tagName(@as(Phase, @fromBackingInt(@intCast(index)))), count });
-        }
+    var led: u64 = 0;
+    for (metrics.committed_by_leader, 0..) |count, index| {
+        const phase: Phase = @fromBackingInt(@intCast(index));
+        const leads = switch (phase) {
+            .trmc, .loop_append, .range => true,
+            .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .box_reuse => false,
+        };
+        errdefer std.debug.print("LIR pass segments led by {s} committed {d} tasks\n", .{ @tagName(phase), count });
+        try std.testing.expectEqual(leads, count > 0);
+        led += count;
     }
-    try std.testing.expectEqual(segment_tasks, metrics.tasks_committed);
+    try std.testing.expectEqual(metrics.tasks_committed, led);
 }

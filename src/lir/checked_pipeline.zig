@@ -1378,6 +1378,7 @@ test "pipeline timing aggregates LIR pass totals and preserves peaks" {
         .prepared_statement_rows = 100,
         .appended_statements = 30,
         .peak_retained_shards = 7,
+        .committed_by_leader = @splat(2),
         .committed_by_phase = @splat(3),
         .changed_by_phase = @splat(1),
     };
@@ -1388,6 +1389,7 @@ test "pipeline timing aggregates LIR pass totals and preserves peaks" {
     try std.testing.expectEqual(@as(u64, 7), result.peak_retained_shards);
     try std.testing.expectEqual(@as(u64, 200), result.prepared_statement_rows);
     try std.testing.expectEqual(@as(u64, 60), result.appended_statements);
+    try std.testing.expectEqualDeep(@as(@TypeOf(result.committed_by_leader), @splat(4)), result.committed_by_leader);
     try std.testing.expectEqualDeep(@as(@TypeOf(result.committed_by_phase), @splat(6)), result.committed_by_phase);
     try std.testing.expectEqualDeep(@as(@TypeOf(result.changed_by_phase), @splat(2)), result.changed_by_phase);
     timing.addLirPassParallel(.{ .tasks_committed = std.math.maxInt(u64), .changed_by_phase = @splat(std.math.maxInt(u64)) });

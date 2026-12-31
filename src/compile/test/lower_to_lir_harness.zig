@@ -477,6 +477,7 @@ pub fn expectLirPassParallelismDeterministicLir(
         .prepared_statement_rows = 93,
         .appended_statements = 94,
         .peak_retained_shards = 95,
+        .committed_by_leader = @splat(98),
         .committed_by_phase = @splat(96),
         .changed_by_phase = @splat(97),
     };
@@ -504,6 +505,9 @@ pub fn expectLirPassParallelismDeterministicLir(
             try std.testing.expect(metrics.tasks_submitted > 0);
             try std.testing.expectEqual(metrics.tasks_submitted, metrics.tasks_committed);
             try std.testing.expect(metrics.prepared_statement_rows > 0);
+            var led: u64 = 0;
+            for (metrics.committed_by_leader) |count| led += count;
+            try std.testing.expectEqual(metrics.tasks_committed, led);
             var committed: u64 = 0;
             for (metrics.committed_by_phase, metrics.changed_by_phase) |count, changed| {
                 committed += count;

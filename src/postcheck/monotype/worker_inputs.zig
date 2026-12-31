@@ -172,9 +172,17 @@ fn AppendIndexHashed(comptime K: type, comptime V: type, comptime hashKey: fn (K
         const Self = @This();
         const Link = std.atomic.Value(?*Node);
         const Entry = struct { key: K, value: V, index: usize, next: ?*const Entry };
-        const Node = union(enum) {
-            branch: struct { bit: u6, children: [2]Link },
-            leaf: struct { hash: u64, entries: std.atomic.Value(?*const Entry) },
+        /// `kind` says which payload is active. It is a field of its own so
+        /// that telling a branch from a leaf reads only `kind`, which never
+        /// changes once the node is linked. An unoptimized build switches on
+        /// a tagged union by loading the whole union, atomic links included,
+        /// and that plain load races with an insert storing one of them.
+        const Node = struct {
+            kind: enum { branch, leaf },
+            payload: union {
+                branch: struct { bit: u6, children: [2]Link },
+                leaf: struct { hash: u64, entries: std.atomic.Value(?*const Entry) },
+            },
         };
         arena: collections.SingleThreadArena,
         root: Link = .init(null),
@@ -192,34 +200,37 @@ fn AppendIndexHashed(comptime K: type, comptime V: type, comptime hashKey: fn (K
             const allocator = self.arena.allocator();
             const hash = hashKey(key);
             var found = self.root.load(.acquire);
-            while (found) |node| switch (node.*) {
-                .branch => |*branch| found = branch.children[@as(usize, @intCast((hash >> branch.bit) & 1))].load(.acquire),
+            while (found) |node| switch (node.kind) {
+                .branch => {
+                    const branch = &node.payload.branch;
+                    found = branch.children[@as(usize, @intCast((hash >> branch.bit) & 1))].load(.acquire);
+                },
                 .leaf => break,
             };
             const entry = try allocator.create(Entry);
             entry.* = .{ .key = key, .value = value, .index = self.count, .next = null };
-            if (found) |node| if (node.leaf.hash == hash) {
-                entry.next = node.leaf.entries.load(.acquire);
-                node.leaf.entries.store(entry, .release);
+            if (found) |node| if (node.payload.leaf.hash == hash) {
+                entry.next = node.payload.leaf.entries.load(.acquire);
+                node.payload.leaf.entries.store(entry, .release);
                 self.count += 1;
                 return;
             };
             const leaf = try allocator.create(Node);
-            leaf.* = .{ .leaf = .{ .hash = hash, .entries = .init(entry) } };
+            leaf.* = .{ .kind = .leaf, .payload = .{ .leaf = .{ .hash = hash, .entries = .init(entry) } } };
             if (found == null) {
                 self.root.store(leaf, .release);
             } else {
-                const bit: u6 = @intCast(63 - @clz(hash ^ found.?.leaf.hash));
+                const bit: u6 = @intCast(63 - @clz(hash ^ found.?.payload.leaf.hash));
                 var link = &self.root;
                 while (link.load(.acquire)) |node| {
-                    if (node.* != .branch or node.branch.bit < bit) break;
-                    link = &node.branch.children[@as(usize, @intCast((hash >> node.branch.bit) & 1))];
+                    if (node.kind != .branch or node.payload.branch.bit < bit) break;
+                    link = &node.payload.branch.children[@as(usize, @intCast((hash >> node.payload.branch.bit) & 1))];
                 }
                 const branch = try allocator.create(Node);
                 const side: usize = @intCast((hash >> bit) & 1);
-                branch.* = .{ .branch = .{ .bit = bit, .children = .{ .init(null), .init(null) } } };
-                branch.branch.children[side] = .init(leaf);
-                branch.branch.children[1 - side] = .init(link.load(.acquire));
+                branch.* = .{ .kind = .branch, .payload = .{ .branch = .{ .bit = bit, .children = .{ .init(null), .init(null) } } } };
+                branch.payload.branch.children[side] = .init(leaf);
+                branch.payload.branch.children[1 - side] = .init(link.load(.acquire));
                 link.store(branch, .release);
             }
             self.count += 1;
@@ -242,9 +253,15 @@ fn AppendIndexHashed(comptime K: type, comptime V: type, comptime hashKey: fn (K
         pub fn get(self: *const Self, key: K, end: usize) Iterator {
             const hash = hashKey(key);
             var node = self.root.load(.acquire);
-            while (node) |current| switch (current.*) {
-                .branch => |*branch| node = branch.children[@as(usize, @intCast((hash >> branch.bit) & 1))].load(.acquire),
-                .leaf => |*leaf| return .{ .entry = if (leaf.hash == hash) leaf.entries.load(.acquire) else null, .key = key, .end = end },
+            while (node) |current| switch (current.kind) {
+                .branch => {
+                    const branch = &current.payload.branch;
+                    node = branch.children[@as(usize, @intCast((hash >> branch.bit) & 1))].load(.acquire);
+                },
+                .leaf => {
+                    const leaf = &current.payload.leaf;
+                    return .{ .entry = if (leaf.hash == hash) leaf.entries.load(.acquire) else null, .key = key, .end = end };
+                },
             };
             return .{ .entry = null, .key = key, .end = end };
         }

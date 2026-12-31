@@ -5270,8 +5270,12 @@ pub const Coordinator = struct {
             .lane_state = &allocs.post_check_lane_state,
         });
         allocs.resetArena();
+        // The owner may end the session, and another owner reuse the box, as
+        // soon as it receives its last completion, so nothing after the send
+        // may read the session's fields.
+        const wakes = box.wakes;
         box.completions.send(.{ .id = task.id, .worker_id = lane_id, .value = value }) catch base.invariant("{s}", .{"a post-check session's completions refused a completion within its window"});
-        if (box.wakes) |coordinator| if (lanes.worker) coordinator.wakeFrontendLoop();
+        if (wakes) |coordinator| if (lanes.worker) coordinator.wakeFrontendLoop();
     }
 
     /// Wake the frontend loop, while it waits for a worker's result, to take
