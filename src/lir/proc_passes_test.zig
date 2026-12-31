@@ -876,10 +876,75 @@ test "LIR proc pass prunes a join parameter whose only reader is a dead definiti
     const pruned = store.getCFStmtImmediate(join).join;
     try testing.expectEqual(@as(usize, 0), store.getLocalSpan(pruned.params).len);
     try testing.expectEqual(jump, pruned.remainder);
-    const kept_alias = store.getCFStmtImmediate(pruned.body).assign_ref;
-    try testing.expectEqual(kept, kept_alias.target);
-    try testing.expectEqual(value, kept_alias.op.source);
-    try testing.expectEqual(ret, kept_alias.next);
+    try testing.expectEqual(ret, pruned.body);
+    try testing.expectEqual(value, store.getCFStmtImmediate(ret).ret.value);
+}
+
+test "LIR proc pass keeps the name of a one-value join parameter only for an operand row that names it" {
+    const LIR = core.LIR;
+    var store = core.LirStore.init(testing.allocator);
+    defer store.deinit();
+    const body_mark = store.bodyMark();
+    var layouts = try layout.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    const erased_callable = try layouts.insertErasedCallable();
+    var join_ids = body_clone.JoinParamIndex.init(testing.allocator);
+    defer join_ids.deinit();
+    const join_id = join_ids.freshJoinPoint();
+
+    const start = try store.addLocal(.{ .layout_idx = .u64 });
+    const closure = try store.addLocal(.{ .layout_idx = erased_callable });
+    const amount = try store.addLocal(.{ .layout_idx = .u64 });
+    const callee = try store.addLocal(.{ .layout_idx = erased_callable });
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const sum = try store.addLocal(.{ .layout_idx = .u64 });
+
+    // join(amount, callee): { result = callee(); sum = result + amount; ret sum }
+    // amount := start; callee := closure; jump join
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const write_callee = try store.addCFStmt(.{ .set_local = .{ .target = callee, .value = closure, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const write_amount = try store.addCFStmt(.{ .set_local = .{ .target = amount, .value = start, .mode = .initialize_join_param, .next = write_callee } }, .test_fixture);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = sum } }, .test_fixture);
+    const add = try store.addLowLevelStmt(sum, .num_int_add_wrap, &.{ result, amount }, ret, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call_erased = .{
+        .target = result,
+        .data = try store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = callee,
+            .args = .empty(),
+            .arg_plan = try store.internErasedCallArgsPlan(&layouts, &.{}),
+        }),
+        .next = add,
+    } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{ amount, callee }),
+        .body = call,
+        .remainder = write_amount,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = try store.addLocalSpan(&.{ start, closure }),
+        .frame_locals = try store.addLocalSpan(&.{ start, closure, amount, callee, result, sum }),
+        .body = .some(join),
+        .ret_layout = .u64,
+    }, .none);
+    try store.recordBodyChunk(proc, body_mark);
+
+    try passes.run(testing.allocator, &store, &layouts, .prune_join_params, null, null);
+
+    const pruned = store.getCFStmtImmediate(join).join;
+    try testing.expectEqual(@as(usize, 0), store.getLocalSpan(pruned.params).len);
+    try testing.expectEqual(jump, pruned.remainder);
+    // The call's operands are in a row, so `callee` is bound once for it.
+    // The addition reads `start` itself, so `amount` is not bound at all.
+    const bind_callee = store.getCFStmtImmediate(pruned.body).assign_ref;
+    try testing.expectEqual(callee, bind_callee.target);
+    try testing.expectEqual(closure, bind_callee.op.source);
+    try testing.expectEqual(call, bind_callee.next);
+    const operands = store.getLocalSpan(store.getCFStmtImmediate(add).assign_low_level.args);
+    try testing.expectEqual(result, core.LirStore.GuardedList.at(operands, 0));
+    try testing.expectEqual(start, core.LirStore.GuardedList.at(operands, 1));
 }
 
 test "LIR proc pass prunes a loop's length that only feeds itself and the switch that updates it" {
