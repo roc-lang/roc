@@ -5800,13 +5800,23 @@ const EarlyReleases = struct {
     binding: *const BindingResult,
     representation: *const RepresentationAnalysis,
     walk: UnitWalk = .{},
-    order: ProcOrder = .{},
+    /// The use order of `order_proc`, in tables that every procedure's order
+    /// reuses.
+    order: ?UseOrder = null,
+    order_proc: u32 = 0,
+    order_tables: ?UseOrder.Scratch = null,
     /// The walk of the procedure whose return is being solved.
     return_walk: UnitWalk = .{},
     /// Procedures whose `RcSig.ret_shares_params` is final.
     shares_solved: std.bit_set.DynamicBitSetUnmanaged = .{},
-    /// Procedures the current return solve reached, in discovery order.
-    returns: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// Procedures the current return solve reached, in discovery order, and
+    /// whether each one's mask depends on another's.
+    returns: std.AutoArrayHashMapUnmanaged(u32, bool) = .empty,
+    /// The position in `returns` of the procedure being solved.
+    return_index: usize = 0,
+    /// Whether some procedure in `returns` depends on itself or on one
+    /// discovered before it.
+    returns_unordered: bool = false,
     /// The reads `collectHoldingReads` last found.
     reads: std.ArrayList(u32) = .empty,
 
@@ -5869,11 +5879,25 @@ const EarlyReleases = struct {
     fn deinit(self: *EarlyReleases) void {
         const allocator = self.solver.allocator;
         self.walk.deinit(allocator);
-        self.order.deinit();
+        // An order clears its entries out of the tables.
+        if (self.order) |*order| order.deinit();
+        if (self.order_tables) |*tables| tables.deinit(allocator);
         self.return_walk.deinit(allocator);
         self.shares_solved.deinit(allocator);
         self.returns.deinit(allocator);
         self.reads.deinit(allocator);
+    }
+
+    fn orderOf(self: *EarlyReleases, proc: u32) SolveError!*UseOrder {
+        if (self.order == null or self.order_proc != proc) {
+            const solver = self.solver;
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            if (self.order_tables == null) self.order_tables = try UseOrder.Scratch.init(solver.allocator, solver.store);
+            self.order = try UseOrder.initInScratch(solver.allocator, solver.store, &.{solver.proc_stmts.of(proc)}, &self.order_tables.?);
+            self.order_proc = proc;
+        }
+        return &self.order.?;
     }
 
     fn solve(solver: *Solver, binding: *const BindingResult, representation: *const RepresentationAnalysis) SolveError!EarlyReleaseSites {
@@ -5958,7 +5982,7 @@ const EarlyReleases = struct {
                     places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
                     further = try FurtherAnchorRows.build(allocator, binding);
                 }
-                const order = try self.order.of(solver, proc);
+                const order = try self.orderOf(proc);
                 var run: usize = 0;
                 while (run < candidates.items.len) {
                     const param = candidates.items[run].param;
@@ -6036,7 +6060,7 @@ const EarlyReleases = struct {
         // order to find.
         if (!try self.reachesParam(site)) return;
         const solver = self.solver;
-        const order = try self.order.of(solver, site.proc);
+        const order = try self.orderOf(site.proc);
         self.walk.begin();
         try self.walk.push(solver.allocator, .{ .index = solver.domain.indexOf(site.local).? });
         while (self.walk.work.pop()) |step| {
@@ -6083,27 +6107,37 @@ const EarlyReleases = struct {
         if (self.shares_solved.isSet(root)) return;
         const solver = self.solver;
         self.returns.clearRetainingCapacity();
-        try self.returns.put(solver.allocator, root, {});
+        self.returns_unordered = false;
+        try self.returns.put(solver.allocator, root, false);
         var next: usize = 0;
-        while (next < self.returns.count()) : (next += 1) {
-            solver.sigs[self.returns.keys()[next]].ret_shares_params = try self.returnShares(self.returns.keys()[next]);
-        }
-        // Callees are discovered after their callers, so without recursion one
-        // pass from the last discovered settles every mask.
-        var changed = self.returns.count() > 1;
-        while (changed) {
-            changed = false;
-            var index = self.returns.count();
+        while (next < self.returns.count()) : (next += 1) _ = try self.updateReturnShares(next);
+        // From the last discovered back, one pass settles every mask unless a
+        // procedure depends on one discovered before it. A mask that grew can
+        // lead a walk to further procedures, which need a pass of their own.
+        while (true) {
+            const reached = self.returns.count();
+            var changed = false;
+            var index = reached;
             while (index > 0) {
                 index -= 1;
-                const proc = self.returns.keys()[index];
-                const shares = try self.returnShares(proc);
-                if (shares == solver.sigs[proc].ret_shares_params) continue;
-                solver.sigs[proc].ret_shares_params = shares;
-                changed = true;
+                if (self.returns.values()[index] and try self.updateReturnShares(index)) changed = true;
             }
+            if (self.returns.count() == reached and !(changed and self.returns_unordered)) break;
         }
         for (self.returns.keys()) |proc| self.shares_solved.set(proc);
+    }
+
+    /// Solves the mask of the procedure at `index` in `returns` under the
+    /// callees' current masks. Returns whether it changed.
+    fn updateReturnShares(self: *EarlyReleases, index: usize) SolveError!bool {
+        const proc = self.returns.keys()[index];
+        self.return_index = index;
+        self.returns.values()[index] = false;
+        const shares = try self.returnShares(proc);
+        const sig = &self.solver.sigs[proc];
+        if (shares == sig.ret_shares_params) return false;
+        sig.ret_shares_params = shares;
+        return true;
     }
 
     /// The parameters `proc`'s returned values lead back to under the
@@ -6275,7 +6309,12 @@ const EarlyReleases = struct {
         // An external procedure's mask is the one its object solved.
         if (!lends and !solver.store.getProcSpecImmediate(callee_id).external and !self.shares_solved.isSet(callee)) switch (following) {
             .consumed => try self.solveReturnShares(callee),
-            .returned => try self.returns.put(solver.allocator, callee, {}),
+            .returned => {
+                // A procedure not solved yet is taken to depend on another.
+                const entry = try self.returns.getOrPutValue(solver.allocator, callee, true);
+                self.returns.values()[self.return_index] = true;
+                if (entry.index <= self.return_index) self.returns_unordered = true;
+            },
         };
         const sig = solver.sigs[callee];
         const mask = if (lends) sig.ret_lenders else sig.ret_shares_params;

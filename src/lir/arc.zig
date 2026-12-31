@@ -19313,6 +19313,51 @@ test "RC an item returned by a callee is updated after its list is released" {
     try x.expectTrace(reached, "pass list, release list, update item");
 }
 
+test "RC a callee reached only once a recursive return is solved shares its argument too" {
+    // `outer` returns `copied(outer_arg)`, so its return shares its argument.
+    // Only then does `back`, which returns `outer(late(back_arg))`, lead to
+    // `late`, after every other return is settled.
+    var x = try EarlyReleaseFixture.init();
+    defer x.deinit();
+    const record = try x.f.layouts.putStructFields(&.{ .{ .index = 0, .layout = x.f.list_str }, .{ .index = 1, .layout = x.f.list_str } });
+    const outer_arg = try x.f.local(record);
+    const choose = try x.f.local(.i64);
+    const back_result = try x.f.local(record);
+    const copied_result = try x.f.local(record);
+    const outer = try x.f.addProcPendingBody(&.{outer_arg}, record);
+    var copies: [2]LIR.LirProcSpecId = undefined;
+    for (&copies) |*copy| {
+        const from = try x.f.local(record);
+        const field = try x.f.local(x.f.list_str);
+        const made = try x.f.local(record);
+        copy.* = try x.f.addProc(&.{from}, try x.f.assignRefField(field, from, 0, try x.f.assignStruct(made, &.{ field, field }, try x.f.ret(made))), record);
+    }
+    const copied, const late = copies;
+
+    const back_arg = try x.f.local(record);
+    const late_result = try x.f.local(record);
+    const outer_result = try x.f.local(record);
+    const recurse = try x.call(late_result, late, &.{back_arg}, try x.call(outer_result, outer, &.{late_result}, try x.f.ret(outer_result)));
+    const back = try x.f.addProc(&.{back_arg}, recurse, record);
+
+    const either = try x.f.switchStmt(
+        choose,
+        try x.call(back_result, back, &.{outer_arg}, try x.f.ret(back_result)),
+        try x.call(copied_result, copied, &.{outer_arg}, try x.f.ret(copied_result)),
+        null,
+    );
+    x.f.store.setProcSpecBody(outer, try x.f.assignI64(choose, 0, either));
+    x.f.store.getProcSpecPtr(outer).exported = true;
+
+    const given = try x.f.local(record);
+    const result = try x.f.local(record);
+    const root = try x.f.addProc(&.{given}, try x.call(result, outer, &.{given}, try x.f.ret(result)), record);
+    _ = try insert(&x.f.store, &x.f.layouts, .{ .roots = &.{root} });
+    for ([_]LIR.LirProcSpecId{ outer, copied, back, late }) |proc| {
+        try testing.expectEqual(@as(u16, 1), x.f.store.getProcSpecImmediate(proc).rc_ret_shares_params);
+    }
+}
+
 test "RC a record item passed to a helper that updates its field is retained and its list released first" {
     // The helper takes the field out of a record it owns. The record is a
     // borrow of the list's item, so the caller retains it, and releasing the
