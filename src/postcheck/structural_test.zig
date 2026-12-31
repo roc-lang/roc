@@ -700,7 +700,8 @@ test "Monotype derived map match remains graph-native" {
         "fn lowerStructuralParser(",
     );
     try expectContains(map_source, "self.graph.functionNodes(callable_node)");
-    try expectContains(map_source, "self.graph.tagRowNodes(input_node)");
+    try expectContains(map_source, "self.graph.tagConstructionNodes(input_node)");
+    try expectContains(map_source, "self.graph.tagConstructionNodes(callable.ret)");
     try expectContains(map_source, "self.addConstructorPatAtNode(input_node");
     try expectNotContains(map_source, "resolvedTypeViewForNode");
     try expectNotContains(map_source, "activeTypeFromNode");
