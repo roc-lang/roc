@@ -9334,10 +9334,10 @@ pub const Builder = struct {
     /// A read of immutable target data. No runtime constructor exists.
     pub fn staticRead(self: *Builder, slot: LIR.StaticDataId) Allocator.Error!LocalId {
         const local = try self.closedLocal(self.program.result.static_data_values.items[@backingInt(slot)].layout_idx);
-        const facts = try self.store.addOptionalStmtRow(LIR.LiteralExtra, .{
+        const extra = try self.store.addOptionalStmtRow(LIR.LiteralExtra, .{
             .discriminant = self.program.result.static_data_values.items[@backingInt(slot)].discriminant.get(),
         });
-        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot, .facts = facts } }, .next = undefined } });
+        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot, .extra = extra } }, .next = undefined } });
         try self.constant_slots.put(self.allocator, local, slot);
         return local;
     }

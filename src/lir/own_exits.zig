@@ -44,7 +44,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
         .store = store,
         .built = .init(allocator),
         .exits = .init(allocator),
-        .writes = .init(allocator),
+        .before = .init(allocator),
         .entries = .init(allocator),
         .own = .init(allocator),
         .clones = .init(allocator),
@@ -75,9 +75,9 @@ const Pass = struct {
     exits: collections.DenseMap(LIR.JoinPointId, Exit),
     /// The jumps of the procedure, in the order the walk found them.
     jumps: std.ArrayList(CFStmtId) = .empty,
-    /// By the statement after it, each write of a join parameter, or null where
-    /// two writes come before one statement.
-    writes: collections.DenseMap(CFStmtId, ?CFStmtId),
+    /// The statement that goes straight on to each statement of the procedure,
+    /// or null where a branch, a join or more than one statement leads to it.
+    before: collections.DenseMap(CFStmtId, ?CFStmtId),
     /// The direct calls of the procedure.
     calls: std.ArrayList(CFStmtId) = .empty,
     /// How many returns and jumps the procedure has, and how many edges lead to
@@ -117,7 +117,7 @@ const Pass = struct {
         self.built.deinit();
         self.exits.deinit();
         self.jumps.deinit(self.allocator);
-        self.writes.deinit();
+        self.before.deinit();
         self.entries.deinit();
         self.shared.deinit(self.allocator);
         self.before_shared.deinit(self.allocator);
@@ -140,10 +140,15 @@ const Pass = struct {
             return;
         }
         if (try self.splitSharedTails(body, .all, walks)) try self.collect(body, walks);
+        var found_before = false;
         for (self.jumps.items) |jump| {
             const exit = self.exits.getPtr(store.getCFStmtImmediate(jump).jump.target) orelse continue;
             exit.jumps += 1;
             if (exit.jumps == 1 or exit.only_returns) continue;
+            if (!found_before and exit.params.len != 0) {
+                try self.collectBefore(body, walks);
+                found_before = true;
+            }
             try self.copyExit(jump, exit.*);
         }
         try BodyClone.addFrameLocals(self.allocator, store, proc_id, self.added.items);
@@ -156,7 +161,6 @@ const Pass = struct {
         self.built.clearRetainingCapacity();
         self.exits.clearRetainingCapacity();
         self.jumps.clearRetainingCapacity();
-        self.writes.clearRetainingCapacity();
         self.calls.clearRetainingCapacity();
         self.end_count = 0;
         self.end_entries = 0;
@@ -185,10 +189,6 @@ const Pass = struct {
             .assign_struct => |record| if (record.fields.len != 0) try self.built.put(record.target, {}),
             .assign_tag => |tag| if (tag.payload != null) try self.built.put(tag.target, {}),
             .assign_call => try self.calls.append(self.allocator, stmt_id),
-            .set_local => |write| if (write.mode == .initialize_join_param) {
-                const entry = try self.writes.getOrPut(write.next);
-                entry.value_ptr.* = if (entry.found_existing) null else stmt_id;
-            },
             .jump => try self.jumps.append(self.allocator, stmt_id),
             .join => |join| if (join.extra == .none and self.isExit(join.body)) {
                 const only_returns = store.getCFStmtImmediate(join.body).* == .ret;
@@ -201,6 +201,7 @@ const Pass = struct {
             .assign_packed_erased_fn,
             .assign_low_level,
             .assign_list,
+            .set_local,
             .store_struct,
             .store_tag,
             .dyn,
@@ -220,6 +221,23 @@ const Pass = struct {
             .ret,
             .crash,
             => {},
+        }
+    }
+
+    /// Find what goes straight on to each statement of `body`.
+    fn collectBefore(self: *Pass, body: CFStmtId, walks: *BodyClone.AnalysisScratch) Allocator.Error!void {
+        const store = self.store;
+        self.before.clearRetainingCapacity();
+        var reachable = try BodyClone.ReachableStmts.initWithScratch(store, body, walks);
+        defer reachable.deinit();
+        while (try reachable.next()) |stmt_id| {
+            const straight = BodyClone.linearNextOrNull(store.getCFStmtImmediate(stmt_id).*) != null;
+            self.follows.clearRetainingCapacity();
+            try BodyClone.appendSuccessorsInOrder(store, &self.follows, stmt_id, self.allocator, arrivals);
+            for (self.follows.items) |follower| {
+                const entry = try self.before.getOrPut(follower);
+                entry.value_ptr.* = if (entry.found_existing or !straight) null else stmt_id;
+            }
         }
     }
 
@@ -350,7 +368,8 @@ const Pass = struct {
     }
 
     /// Whether the code from `start` only makes values on the way to a return,
-    /// or to a jump to an exit that reads none of them under their own names.
+    /// or to a jump to an exit that reads none of them but its parameters under
+    /// their own names.
     fn isWayOut(self: *Pass, start: CFStmtId) bool {
         const store = self.store;
         var next = start;
@@ -394,6 +413,7 @@ const Pass = struct {
             const stmt = store.getCFStmtImmediate(next).*;
             if (stmt == .set_local) continue;
             const made = BodyClone.writtenLocal(stmt).?;
+            if (self.isParam(exit.params, made)) continue;
             var reader = exit.body;
             while (true) {
                 const read = store.getCFStmtImmediate(reader).*;
@@ -404,15 +424,29 @@ const Pass = struct {
         return true;
     }
 
+    fn isParam(self: *const Pass, params: LIR.LocalSpan, local: LocalId) bool {
+        const list = self.store.getLocalSpan(params);
+        for (0..list.len) |index| {
+            if (GuardedList.at(list, index) == local) return true;
+        }
+        return false;
+    }
+
     /// Copy the code from `start`, a way out, with locals of its own.
     fn copyTail(self: *Pass, start: CFStmtId) Allocator.Error!CFStmtId {
         const store = self.store;
         self.own.clearRetainingCapacity();
         var next = start;
+        while (BodyClone.linearNextOrNull(store.getCFStmtImmediate(next).*)) |after| next = after;
+        const end = store.getCFStmtImmediate(next).*;
+        const params = if (end == .jump) self.exits.get(end.jump.target).?.params else LIR.LocalSpan.empty();
+        next = start;
         while (BodyClone.linearNextOrNull(store.getCFStmtImmediate(next).*)) |after| : (next = after) {
             const stmt = store.getCFStmtImmediate(next).*;
             // A write of a join parameter gives the join its value.
-            if (stmt != .set_local) try self.own.put(BodyClone.writtenLocal(stmt).?, {});
+            if (stmt == .set_local) continue;
+            const made = BodyClone.writtenLocal(stmt).?;
+            if (!self.isParam(params, made)) try self.own.put(made, {});
         }
         var cloner = try BodyClone.BodyCloner(OwnLocals).initInScratch(store, .{ .own = &self.own }, &self.clones);
         defer cloner.deinit();
@@ -421,8 +455,9 @@ const Pass = struct {
         return copy;
     }
 
-    /// Put a copy of `exit` in the place of `jump`. The writes of its
-    /// parameters that lead to the jump name the copy's own locals instead.
+    /// Put a copy of `exit` in the place of `jump`. The statements that lead to
+    /// the jump and give its parameters their values define the copy's own
+    /// locals instead.
     fn copyExit(self: *Pass, jump: CFStmtId, exit: Exit) Allocator.Error!void {
         const store = self.store;
         self.own.clearRetainingCapacity();
@@ -431,10 +466,14 @@ const Pass = struct {
         for (0..params.len) |index| try self.own.put(GuardedList.at(params, index), {});
         var at = jump;
         while (self.run_writes.items.len < params.len) {
-            const write = (self.writes.get(at) orelse return) orelse return;
-            const assign = store.getCFStmtImmediate(write).set_local;
-            if (!self.own.contains(assign.target) or self.own.contains(assign.value)) return;
-            try self.run_writes.append(self.allocator, write);
+            const write = (self.before.get(at) orelse return) orelse return;
+            const stmt = store.getCFStmtImmediate(write).*;
+            for (0..params.len) |index| {
+                if (BodyClone.stmtReadsLocal(store, stmt, GuardedList.at(params, index))) return;
+            }
+            if (BodyClone.definedTarget(stmt)) |target| {
+                if (self.own.contains(target)) try self.run_writes.append(self.allocator, write);
+            }
             at = write;
         }
         var next = exit.body;
@@ -448,13 +487,9 @@ const Pass = struct {
         const first = try cloner.cloneStmt(exit.body);
         try store.replaceCFStmt(jump, store.getCFStmt(first), store.stmtOrigin(first));
         for (self.run_writes.items) |write| {
-            const assign = store.getCFStmt(write).set_local;
-            const target = try cloner.mapLocal(assign.target);
-            store.getCFStmtPtr(write).* = .{ .assign_ref = .{
-                .target = target,
-                .op = LIR.RefOp.local(assign.value),
-                .next = assign.next,
-            } };
+            const stmt = store.getCFStmt(write);
+            const target = try cloner.mapLocal(BodyClone.definedTarget(stmt).?);
+            store.getCFStmtPtr(write).* = BodyClone.defining(stmt, target);
         }
         try self.added.appendSlice(self.allocator, cloner.new_locals.items);
     }
@@ -580,6 +615,22 @@ const SharedWayOut = struct {
         try run(std.testing.allocator, &program.store, &program.layouts);
         return caller;
     }
+
+    /// Expect both failures of `caller` to give a payload to the error they
+    /// return: the one it holds, or `param` where the path jumps to the exit.
+    fn expectPayloads(self: SharedWayOut, program: *const TestProgram, caller: LIR.LirProcSpecId, param: LocalId) TestProgram.Error!void {
+        const decision = program.store.getCFStmt(program.bodyOf(caller)).join.remainder;
+        const paths = try program.arms(decision);
+        const called = try program.first(paths[1], .assign_call);
+        try std.testing.expectEqual(self.helper.proc, program.store.getCFStmt(called).assign_call.proc);
+        for ([_]CFStmtId{ paths[0], (try program.arms(called))[1] }) |failure| {
+            const held = if (program.first(failure, .assign_tag)) |tag|
+                program.store.getCFStmt(tag).assign_tag.payload.?
+            else |_|
+                param;
+            _ = try program.definitionFrom(failure, held);
+        }
+    }
 };
 
 test "branches that lead to one error each make their own" {
@@ -621,6 +672,48 @@ test "branches that share a jump to an exit each return on their own" {
     try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
     // The jump that is left still writes the exit's parameter.
     try std.testing.expectEqual(1, try program.count(caller, .set_local));
+}
+
+test "a failure returns on its own where any statement gives its exit the payload" {
+    const Maker = enum { alias, operation, call };
+    for ([_]Maker{ .alias, .operation, .call }) |maker| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const way = try SharedWayOut.init(&program);
+        const given = try program.local(program.list);
+        const same = try program.proc(&.{given}, try program.ret(given), program.list);
+        const payload = try program.local(program.list);
+        const between = try program.local(program.list);
+        const exit = try program.tag(way.failed, payload, try program.ret(way.failed));
+        const early = try program.set(payload, way.items, try program.jump(0));
+        // Another value is made between the payload and the jump.
+        const leaving = try program.alias(between, way.items, try program.jump(0));
+        const late = switch (maker) {
+            .alias => try program.alias(payload, way.items, leaving),
+            .operation => try program.lowLevel(payload, .list_reverse, &.{way.items}, leaving),
+            .call => try program.call(payload, same, &.{way.items}, leaving),
+        };
+        const body = try way.body(&program, early, late);
+        const caller = try way.finish(&program, try program.join(0, &.{payload}, exit, body));
+        try std.testing.expectEqual(1, try program.count(caller, .jump));
+        try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+        try std.testing.expectEqual(3, try program.count(caller, .ret));
+        try way.expectPayloads(&program, caller, payload);
+    }
+}
+
+test "branches that share a jump each return on their own where a read gives its exit the payload" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const way = try SharedWayOut.init(&program);
+    const payload = try program.local(program.list);
+    const exit = try program.tag(way.failed, payload, try program.ret(way.failed));
+    const failing = try program.alias(payload, way.items, try program.jump(0));
+    const body = try way.body(&program, failing, failing);
+    const caller = try way.finish(&program, try program.join(0, &.{payload}, exit, body));
+    try std.testing.expectEqual(1, try program.count(caller, .jump));
+    try std.testing.expectEqual(2, try program.count(caller, .assign_tag));
+    try way.expectPayloads(&program, caller, payload);
 }
 
 test "a shared jump stays shared where its exit reads what was made before it" {

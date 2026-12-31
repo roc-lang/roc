@@ -1418,7 +1418,7 @@ pub const StrMatchData = struct {
 pub const StaticDataLiteral = struct {
     id: StaticDataId,
     /// What the value's producer knows of it; `none` when nothing below is.
-    facts: StmtRowId(LiteralExtra) = .none,
+    extra: StmtRowId(LiteralExtra) = .none,
 };
 
 /// The reference-count helper of a `CFStmt.incref`, `decref`, or `free`:

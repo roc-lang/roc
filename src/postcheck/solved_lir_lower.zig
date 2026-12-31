@@ -6619,7 +6619,7 @@ const Lowerer = struct {
     fn staticDataRead(self: *Lowerer, slot: LIR.StaticDataId) Common.LowerError!LIR.LiteralValue {
         return .{ .static_data = .{
             .id = slot,
-            .facts = try self.result.store.addOptionalStmtRow(LIR.LiteralExtra, .{
+            .extra = try self.result.store.addOptionalStmtRow(LIR.LiteralExtra, .{
                 .discriminant = self.result.static_data_values.items[@backingInt(slot)].discriminant.get(),
             }),
         } };

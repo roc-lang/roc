@@ -31407,9 +31407,10 @@ After alias forwarding, in every mode, `own_exits.zig` gives each such path a
 return of its own. In a procedure that passes a value it built to a direct call, it
 finds the joins whose body is a straight line of reads, literals, records and tags
 ending in a return. Every jump to one takes a copy of the body, except one jump,
-which keeps the join. The writes of the exit's parameters that lead to a jump
-define the copy's own locals instead. An exit that runs an operation or a call stays
-shared.
+which keeps the join. The exit's parameters get their values on the straight line that
+leads to a jump, from a write or from the statement that makes the value, and those
+statements define the copy's own locals instead. An exit that runs an operation or a
+call stays shared.
 
 Paths can also share an exit without a jump, where the arms of a branch, or a
 branch and the body of a join, go on to one statement. What is left from there is
@@ -34451,7 +34452,7 @@ statements, writing a returned local, establish a replacement:
   payload needs a descriptor. Lowering emits those indices directly; when the row
   itself is open, a table-supplied index proves no outcome.
 - A read of a constant stored in static data. A stored tag union names its root
-  discriminant (`LIR.StaticDataLiteral.facts`), recorded when the value's image is
+  discriminant (`LIR.StaticDataLiteral.extra`), recorded when the value's image is
   written, so whether `Err(Full)` is built in place or read from static data makes
   no difference.
 - A pure alias or `set_local` of a value the witness names. When the statement

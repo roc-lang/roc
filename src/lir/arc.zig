@@ -11978,7 +11978,8 @@ const ArcTest = struct {
         const frame_locals = try self.allocator.alloc(LIR.LocalId, self.store.localCount());
         defer self.allocator.free(frame_locals);
         for (frame_locals, 0..) |*frame_local, index| frame_local.* = @fromBackingInt(@intCast(index));
-        self.store.getProcSpecPtr(proc).frame_locals = try self.span(frame_locals);
+        const inventory = try self.span(frame_locals);
+        self.store.getProcSpecPtr(proc).frame_locals = inventory;
     }
 
     fn addProcWithBody(self: *ArcTest, args: []const LIR.LocalId, body: ?LIR.CFStmtId, ret_layout: layout_mod.Idx) Allocator.Error!LIR.LirProcSpecId {

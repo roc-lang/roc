@@ -83,11 +83,12 @@ fn decide(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.Sto
         .branches = try store.addCFSwitchBranches(branches),
         .default_branch = call.next,
     } }, origin);
-    store.getCFStmtPtr(stmt).assign_call.next = try store.addCFStmt(.{ .assign_ref = .{
+    const read = try store.addCFStmt(.{ .assign_ref = .{
         .target = discriminant,
         .op = .discriminant(call.target),
         .next = decision,
     } }, origin);
+    store.getCFStmtPtr(stmt).assign_call.next = read;
     return discriminant;
 }
 

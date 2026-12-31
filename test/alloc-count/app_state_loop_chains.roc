@@ -1361,6 +1361,72 @@ w_held = |t| match t {
 w_t1 : { a : List(U64), c : [Has(List(U64)), Gone] }, U64 -> Try(List(U64), [Full])
 w_t1 = |x, k| if (k > 1000) Err(Full) else Ok(w_held(x.c).append(k))
 
+XHeld : [Has(List(U64)), Only(List(U64))]
+
+XState : { a : List(U64), c : XHeld, d : { b : List(U64) } }
+
+x_new : U64 -> XState
+x_new = |n| { a: fresh(n), c: if (n > 100) Only(fresh(n)) else Has(fresh(n)), d: { b: fresh(n) } }
+
+x_held : XHeld -> List(U64)
+x_held = |t| match t {
+	Has(v) => v
+	Only(v) => v
+}
+
+# Two failures share a way out. One helper was given a record holding the list,
+# and the other was given nothing yet.
+x_case! : XState => Str
+x_case! = |s| {
+	var $s = s
+	before = Host.alloc_count!()
+	for i in [4, 9, 6] {
+		$s = match x_t1($s, i) {
+			Ok(x2) => x2
+			Err(_) => $s
+		}
+	}
+	allocs = Host.alloc_count!() - before
+	check = sum($s.a) + sum(x_held($s.c)) + sum($s.d.b)
+	"x ${allocs.to_str()}/${check.to_str()}"
+}
+
+x_t1 : XState, U64 -> Try(XState, [Full, Bad(U64)])
+x_t1 = |x, k| {
+	x3 = x_t4(x, k)?
+	Ok(
+		match x_t4(x3, k) {
+			Ok(x5) => x5
+			Err(_) => x3
+		},
+	)
+}
+
+x_t4 : XState, U64 -> Try(XState, [Full, Bad(U64)])
+x_t4 = |x, k| if (k % 2 == 0) (
+	if (k == 7) Err(Full) else Ok({
+		..x,
+		a: match x_t6(x.a, k) {
+			Ok(x7) => x7
+			Err(_) => x.a
+		},
+	})
+) else (
+	match x_t8(x.d, k) {
+		Ok(x9) => Ok({ ..x, d: x9 })
+		Err(e) => Err(e)
+	}
+)
+
+x_t8 : { b : List(U64) }, U64 -> Try({ b : List(U64) }, [Full, Bad(U64)])
+x_t8 = |x, k| {
+	x10 = x_t6(x.b, k)?
+	Ok({ ..x, b: x10 })
+}
+
+x_t6 : List(U64), U64 -> Try(List(U64), [Full, Bad(U64)])
+x_t6 = |x, k| if (k > 1000) Err(Bad(k)) else Ok(x.append(k))
+
 run! : Str => Str
 run! = |input| {
 	n = Str.count_utf8_bytes(input)
@@ -1388,6 +1454,7 @@ run! = |input| {
 		u_case!({ w: { w: { a: { a: fresh(n), b: fresh(n), c: n, d: fresh(n) }, b: { a: fresh(n), b: fresh(n), c: fresh(n) } }, o: fresh(n) }, o: n }),
 		v_case!({ w: { w: { a: fresh(n), b: n, c: fresh(n) }, o: n } }),
 		w_case!({ a: fresh(n), c: Has(fresh(n)) }),
+		x_case!(x_new(n)),
 	]
 	Str.join_with(cases, ", ")
 }

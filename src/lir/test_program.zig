@@ -192,7 +192,8 @@ pub fn define(self: *TestProgram, declared: LIR.LirProcSpecId, body: CFStmtId) A
     const locals = try gpa.alloc(LocalId, self.store.localCount() - self.first_local);
     defer gpa.free(locals);
     for (locals, self.first_local..) |*slot, index| slot.* = @fromBackingInt(@intCast(index));
-    self.store.getProcSpecPtr(declared).frame_locals = try self.store.addLocalSpan(locals);
+    const frame_locals = try self.store.addLocalSpan(locals);
+    self.store.getProcSpecPtr(declared).frame_locals = frame_locals;
     self.store.setProcSpecBodyAndJoinPoints(declared, body, try self.store.addJoinPointSpan(self.joins.items));
     try self.store.recordBodyChunk(declared, self.mark);
     self.joins.clearRetainingCapacity();

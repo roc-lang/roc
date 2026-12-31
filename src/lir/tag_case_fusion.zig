@@ -2593,7 +2593,7 @@ fn splitEdges(
             } }, read_origin);
         };
         try store.replaceCFStmt(edge.jump, store.getCFStmt(block), store.stmtOrigin(block));
-        try store.replaceCFStmt(edge.producer, retargeted(store.getCFStmt(edge.producer), value), store.stmtOrigin(edge.producer));
+        try store.replaceCFStmt(edge.producer, body_clone.defining(store.getCFStmt(edge.producer), value), store.stmtOrigin(edge.producer));
     }
 }
 
@@ -2689,52 +2689,6 @@ fn unionJoinMatch(store: *LirStore, candidate: *const Candidate, split: *const S
         next = try store.addCFStmt(alias, store.stmtOrigin(alias_id));
     }
     return next;
-}
-
-/// `producer` defining `target` instead. A write of the join's parameter
-/// becomes the new local's definition.
-fn retargeted(producer: LIR.CFStmt, target: LIR.LocalId) LIR.CFStmt {
-    var result = producer;
-    switch (result) {
-        .set_local => |write| return .{ .assign_ref = .{
-            .target = target,
-            .op = LIR.RefOp.local(write.value),
-            .next = write.next,
-        } },
-        inline .init_uninitialized,
-        .assign_ref,
-        .assign_literal,
-        .assign_call,
-        .assign_call_erased,
-        .assign_packed_erased_fn,
-        .assign_low_level,
-        .assign_list,
-        .assign_struct,
-        .assign_tag,
-        .dyn,
-        => |*definition| definition.target = target,
-        .join,
-        .jump,
-        .store_struct,
-        .store_tag,
-        .debug,
-        .expect,
-        .expect_err,
-        .runtime_error,
-        .comptime_exhaustiveness_failed,
-        .incref,
-        .decref,
-        .decref_if_initialized,
-        .free,
-        .switch_stmt,
-        .switch_initialized_payload,
-        .str_match,
-        .str_match_set,
-        .ret,
-        .crash,
-        => unreachable, // Split.findEdges accepts only a producer that defines the parameter
-    }
-    return result;
 }
 
 /// A statement on a producer edge between the constructor and the edge's

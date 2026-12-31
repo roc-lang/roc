@@ -2143,7 +2143,7 @@ pub fn addStmtRowIfPresent(self: *Self, comptime T: type, value: ?T) Allocator.E
 /// literal itself: set only for a static data read.
 pub fn literalExtra(self: *const Self, value: lir_defs.LiteralValue) lir_defs.LiteralExtra {
     if (value != .static_data) return .{};
-    return self.stmtRowOrDefault(value.static_data.facts);
+    return self.stmtRowOrDefault(value.static_data.extra);
 }
 
 /// Adds the compact form of a reference-count helper for an `incref`,

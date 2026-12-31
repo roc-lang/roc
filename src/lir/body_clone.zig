@@ -908,6 +908,52 @@ pub fn definedTarget(stmt: LIR.CFStmt) ?LocalId {
     };
 }
 
+/// `producer`, a statement that defines a local, defining `target` instead. A
+/// write of a join parameter becomes the definition of `target`.
+pub fn defining(producer: LIR.CFStmt, target: LocalId) LIR.CFStmt {
+    var result = producer;
+    switch (result) {
+        .set_local => |write| return .{ .assign_ref = .{
+            .target = target,
+            .op = LIR.RefOp.local(write.value),
+            .next = write.next,
+        } },
+        inline .init_uninitialized,
+        .assign_ref,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .dyn,
+        => |*definition| definition.target = target,
+        .join,
+        .jump,
+        .store_struct,
+        .store_tag,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .ret,
+        .crash,
+        => base.invariant("body clone invariant violated: a {s} statement defines no local", .{@tagName(producer)}),
+    }
+    return result;
+}
+
 /// The one local a statement overwrites as a value: `definedTarget`, or the
 /// destination a `store_struct`/`store_tag` writes through.
 pub fn writtenLocal(stmt: LIR.CFStmt) ?LocalId {
