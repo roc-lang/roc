@@ -4559,7 +4559,9 @@ pub const Store = struct {
             store: *Self,
             rank: Rank,
 
-            fn visit(lowering: @This(), parts: []const Var) Allocator.Error!void {
+            const VisitError = Allocator.Error;
+
+            fn visit(lowering: @This(), parts: []const Var) VisitError!void {
                 const store = lowering.store;
                 for (parts) |part| {
                     const desc_idx = store.resolveDescIdx(part);
@@ -4582,7 +4584,9 @@ pub const Store = struct {
             store: *Self,
             rank: Rank,
 
-            fn visit(ownership: @This(), parts: []const Var) error{}!void {
+            const VisitError = error{};
+
+            fn visit(ownership: @This(), parts: []const Var) VisitError!void {
                 for (parts) |part| {
                     const word = ownership.store.descs.getWord(ownership.store.resolveDescIdx(part));
                     std.debug.assert(@backingInt(word.rank) <= @backingInt(ownership.rank) or word.kind == .rigid);
@@ -4598,7 +4602,7 @@ pub const Store = struct {
     /// generalization adjusts ranks through (`Generalizer`): the arguments of
     /// an alias or a nominal type stand for its backing, and a variable's
     /// constraints are no part of it.
-    fn visitRankedParts(self: *Self, desc_idx: DescStore.Idx, visitor: anytype) !void {
+    fn visitRankedParts(self: *Self, desc_idx: DescStore.Idx, visitor: anytype) @TypeOf(visitor).VisitError!void {
         switch (self.descs.getWord(desc_idx).kind) {
             .flex, .rigid, .field_presence, .err, .empty_record, .empty_tag_union => {},
             .alias => try visitor.visit(self.sliceAliasAllArgs(self.aliasAt(desc_idx))),
