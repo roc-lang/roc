@@ -10149,7 +10149,7 @@ fn certifyDistinctBorrowLenders(release_last_lender: bool) (CertifyError || erro
         try testing.expectError(error.Certification, f.certify());
         errdefer std.debug.print("{s}\n", .{f.diag.message()});
         var buffer: [96]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&buffer, "use of unbound refcounted local {d}", .{@backingInt(field)});
+        const expected = try std.fmt.bufPrint(&buffer, "use of dead refcounted local {d}", .{@backingInt(field)});
         try testing.expect(std.mem.find(u8, f.diag.message(), expected) != null);
     } else {
         f.certify() catch |err| {
