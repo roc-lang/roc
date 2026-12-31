@@ -61207,14 +61207,17 @@ fn normalizeDispatchStateRows(
 ) Allocator.Error!void {
     // Exact early exit: the walk below changes something only when the key
     // writer reports a row repeating a label, and `dispatchStateRepeatsRowLabel`
-    // finds every row that it could report.
-    if (!try self.dispatchStateRepeatsRowLabel(dispatcher_var, constraint_fn_var)) return;
-    self.canonical_key_writer.setReportDuplicateRows(true);
-    defer self.canonical_key_writer.setReportDuplicateRows(false);
-    for ([_]Var{ dispatcher_var, constraint_fn_var }) |root| {
-        while (true) {
-            try self.canonical_key_writer.visitIgnoringConstraints(root);
-            if (!try self.normalizeReportedDuplicateRow(value, env)) break;
+    // finds every row that it could report. Normalizing one root's rows can
+    // bind a row tail of the other and expose a repeat there, so the state is
+    // normalized only once neither root repeats a label.
+    while (try self.dispatchStateRepeatsRowLabel(dispatcher_var, constraint_fn_var)) {
+        self.canonical_key_writer.setReportDuplicateRows(true);
+        defer self.canonical_key_writer.setReportDuplicateRows(false);
+        for ([_]Var{ dispatcher_var, constraint_fn_var }) |root| {
+            while (true) {
+                try self.canonical_key_writer.visitIgnoringConstraints(root);
+                if (!try self.normalizeReportedDuplicateRow(value, env)) break;
+            }
         }
     }
 }
@@ -61237,11 +61240,13 @@ fn dispatchStateRepeatsRowLabel(self: *Self, dispatcher_var: Var, constraint_fn_
 /// constraints) holds what `sought` names. A `repeated_label` is a row
 /// `rowChainRepeatsLabel` accepts. `deduplication_work` is such a row or an
 /// identity with more than one constraint, and leaves out every class the
-/// store records as settled, which holds and reaches neither.
+/// store records as settled, which holds and reaches neither. An
+/// `unquantified_variable` is a flexible variable, a field's kind included,
+/// that no scheme generalizes.
 ///
 /// After an answer of false, `scratch_row_label_seen` holds every class the
 /// walk reached.
-fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work }) Allocator.Error!bool {
+fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work, unquantified_variable }) Allocator.Error!bool {
     const stack = &self.scratch_row_label_stack;
     const seen = &self.scratch_row_label_seen;
     stack.clearRetainingCapacity();
@@ -61252,7 +61257,11 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { r
         if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         if (sought == .deduplication_work and self.types.isSettledClass(resolved.desc_idx)) continue;
         switch (resolved.desc.content) {
-            .flex => |flex| if (sought == .deduplication_work and flex.constraints.len() > 1) return true,
+            .flex => |flex| switch (sought) {
+                .repeated_label => {},
+                .deduplication_work => if (flex.constraints.len() > 1) return true,
+                .unquantified_variable => if (resolved.desc.rank != .generalized) return true,
+            },
             .rigid => |rigid| if (sought == .deduplication_work and rigid.constraints.len() > 1) return true,
             .err, .field_presence => {},
             .alias => |alias| {
@@ -61268,14 +61277,17 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { r
                     try stack.append(self.gpa, func.ret);
                 },
                 .record => |record| {
-                    if (try self.rowChainRepeatsLabel(resolved.var_, .record)) return true;
+                    if (sought != .unquantified_variable and try self.rowChainRepeatsLabel(resolved.var_, .record)) return true;
                     for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
                         try stack.append(self.gpa, presence.var_);
+                        if (sought == .unquantified_variable) {
+                            if (presence.presenceVar()) |kind_var| try stack.append(self.gpa, kind_var);
+                        }
                     }
                     try stack.append(self.gpa, record.ext);
                 },
                 .tag_union => |tag_union| {
-                    if (try self.rowChainRepeatsLabel(resolved.var_, .tag_union)) return true;
+                    if (sought != .unquantified_variable and try self.rowChainRepeatsLabel(resolved.var_, .tag_union)) return true;
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
                         try stack.appendSlice(self.gpa, self.types.sliceVars(args));
                     }
@@ -65478,17 +65490,19 @@ fn closeRecursiveDispatch(
     return ancestor.method_var;
 }
 
-/// Whether inference has finished with `var_`: every variable it still
-/// exposes is quantified, and so takes its type from each instantiation.
-fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
-    const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(var_);
-    defer self.gpa.free(identity_vars);
-    for (identity_vars) |identity_var| {
-        const resolved = self.types.resolveVar(identity_var);
-        if (resolved.desc.content == .rigid or resolved.desc.rank == .generalized) continue;
-        return false;
-    }
-    return true;
+/// Whether inference has finished with a dispatch state: every variable its
+/// receiver and callable still expose is quantified, and so takes its type
+/// from each instantiation. Their rows are normalized first, since relating a
+/// repeated tag's occurrences can solve a variable of either.
+fn dispatchStateIsSettled(
+    self: *Self,
+    dispatcher_var: Var,
+    constraint_fn_var: Var,
+    value: ?Var,
+    env: *Env,
+) Allocator.Error!bool {
+    try self.normalizeDispatchStateRows(dispatcher_var, constraint_fn_var, value, env);
+    return !try self.structureWalkFinds(&.{ dispatcher_var, constraint_fn_var }, .unquantified_variable);
 }
 
 /// Inference has finished, so judge every repeated state it left undecided:
@@ -65514,8 +65528,9 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
         const open = self.open_recursive_dispatches.items[index];
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
-        if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
-            try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        const dispatch_expr = open.failure_expr.get() orelse constraintIntroExpr(open.constraint);
+        const dispatch_value: ?Var = if (dispatch_expr) |expr_idx| ModuleEnv.varFrom(expr_idx) else null;
+        if (try self.dispatchStateIsSettled(instantiation.receiver_var, open.constraint.fn_var, dispatch_value, env)) continue;
         if (inspect_uses.contains(self.dispatchDerivationRoot(open.constraint.fn_var))) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }

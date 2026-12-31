@@ -14168,6 +14168,10 @@ const local_type_codecs_stdout =
 ;
 
 /// `test/echo/recursive_literal_requirements.roc`'s output.
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive method returns an error that two methods it reaches add (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_method_repeated_error.roc", .exit = .success, .stdout_exact = "Ok(1)\nOk(45)\nErr(NearLimit)\nErr(NearLimit)\nErr(AtLimit)\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive method returns an error that two methods it reaches add (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_method_repeated_error.roc", .exit = .success, .stdout_exact = "Ok(1)\nOk(45)\nErr(NearLimit)\nErr(NearLimit)\nErr(AtLimit)\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive method returns an error that two methods it reaches add (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_method_repeated_error.roc", .exit = .success, .stdout_exact = "Ok(1)\nOk(45)\nErr(NearLimit)\nErr(NearLimit)\nErr(AtLimit)\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive method returns an error that two methods it reaches add (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_method_repeated_error.roc", .exit = .success, .stdout_exact = "Ok(1)\nOk(45)\nErr(NearLimit)\nErr(NearLimit)\nErr(AtLimit)\n" } } },
 const recursive_literal_requirements_stdout =
     \\big True
     \\10 10.0 True
