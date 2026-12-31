@@ -94,3 +94,25 @@ test "issue 15305: a method requirement can hold a repeated error when a recursi
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "issue 15305: a conflicting repeated error in a recursive method is reported once" {
+    // `twice` gives its `Near` a `Str`, and `thrice` gives its own a `U64`.
+    var env = try TestEnv.init("Test",
+        \\Walker := [Walker].{
+        \\    step = |_, n| if n == 9.U64 Err(AtLimit) else Ok(n)
+        \\    twice = |w, n| {
+        \\        m = w.step(n)?
+        \\        if m == 8 Err(Near("a".Str)) else Ok(m)
+        \\    }
+        \\    thrice = |w, n| {
+        \\        m = w.twice(n)?
+        \\        if m == 7 Err(Near(1.U64)) else Ok(m)
+        \\    }
+        \\    walk = |w, n| if n > 90 w.walk(n - 50) else w.thrice(n)
+        \\}
+        \\
+        \\main = |n| Str.inspect(Walker.Walker.walk(n))
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Conflicting Tag");
+}

@@ -62737,6 +62737,10 @@ fn cachedDispatchTargetInstantiationIndex(
     return raw_index;
 }
 
+/// Reject a dispatch that repeats an ancestor's state, or that grows from the
+/// receiver `grown_from_receiver` names. A repeated state whose types hold an
+/// error is undecided because of that error, which has its own report, so the
+/// dispatch is rejected without another.
 fn rejectRecursiveStaticDispatch(
     self: *Self,
     dispatcher_var: Var,
@@ -62746,6 +62750,11 @@ fn rejectRecursiveStaticDispatch(
     grown_from_receiver: ?Var,
 ) Allocator.Error!void {
     if (self.failsDerivedNeeds()) return;
+    if (grown_from_receiver == null and try self.dispatchStateContainsError(dispatcher_var, constraint, env, failure_expr)) {
+        try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
+        try self.markStaticDispatchRejected(constraint);
+        return;
+    }
     const snapshot = try self.snapshotVarForError(dispatcher_var);
     const grown_from_snapshot = if (grown_from_receiver) |ancestor_receiver|
         try self.snapshotVarForError(ancestor_receiver)
@@ -65428,16 +65437,30 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 28);
 }
 
-/// Whether `var_`, or a type a method requirement of its variables names, is
-/// erroneous. Inference is still running, so a row that repeats a label is
-/// normalized and the question asked again. A conflict is reported at `value`.
-fn inferredTypeContainsError(self: *Self, var_: Var, value: ?Var, env: *Env) Allocator.Error!bool {
+/// Whether a dispatch's receiver or callable, or a type a method requirement
+/// of their variables names, is erroneous. Inference is still running, so a
+/// row that repeats a label is normalized, reporting a conflict at the
+/// dispatch's expression, and the question asked again.
+fn dispatchStateContainsError(
+    self: *Self,
+    dispatcher_var: Var,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+    failure_expr: ?CIR.Expr.Idx,
+) Allocator.Error!bool {
+    const dispatch_expr = failure_expr orelse constraintIntroExpr(constraint);
+    const value: ?Var = if (dispatch_expr) |expr_idx| ModuleEnv.varFrom(expr_idx) else null;
     self.canonical_key_writer.setReportDuplicateRows(true);
     defer self.canonical_key_writer.setReportDuplicateRows(false);
-    while (true) {
-        const contains_error = try self.canonical_key_writer.containsError(var_);
-        if (!try self.normalizeReportedDuplicateRow(value, env)) return contains_error;
+    for ([_]Var{ dispatcher_var, constraint.fn_var }) |root| {
+        while (true) {
+            const contains_error = try self.canonical_key_writer.containsError(root);
+            if (try self.normalizeReportedDuplicateRow(value, env)) continue;
+            if (contains_error) return true;
+            break;
+        }
     }
+    return false;
 }
 
 /// POLICY: recursive dispatch (design.md). A state that restates its
@@ -65457,10 +65480,7 @@ fn closeRecursiveDispatch(
     failure_expr: ?CIR.Expr.Idx,
     env: *Env,
 ) Allocator.Error!?Var {
-    const dispatch_expr = failure_expr orelse constraintIntroExpr(constraint);
-    const dispatch_value: ?Var = if (dispatch_expr) |expr_idx| ModuleEnv.varFrom(expr_idx) else null;
-    if (try self.inferredTypeContainsError(dispatcher_var, dispatch_value, env) or
-        try self.inferredTypeContainsError(constraint.fn_var, dispatch_value, env)) return null;
+    if (try self.dispatchStateContainsError(dispatcher_var, constraint, env, failure_expr)) return null;
 
     const scheme_root = if (method_lookup.is_this_module)
         predeclared_scheme_for_method orelse ModuleEnv.varFrom(method_lookup.binding.type_node_idx)

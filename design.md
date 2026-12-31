@@ -17829,7 +17829,7 @@ Five consumers keep the rule exact, and instances keep it after checking:
   validates the application's opening (`validateSettledNominalBackings`) and the
   application becomes `err`. A conflicting repeat is reported once, as the row's
   conflicting-label report, never also as a mismatch of the relation that found
-  it.
+  it, nor as a recursive dispatch whose types hold the row.
 - `normalizeRowUnion` returns a record row's first repeated field as the row's
   conflict. In a tag row it relates each repeated occurrence to the next one out,
   then rewrites the row part that holds the outer copy to omit it. Inner
