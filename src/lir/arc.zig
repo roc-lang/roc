@@ -90,8 +90,8 @@ pub const InsertOptions = struct {
     /// queued variant. Each wave costs three coordinator synchronizations, so
     /// production keeps it wide; wave-structure tests narrow it.
     emission_wave_size: usize = default_emission_wave_size,
-    /// Receives, in procedure order, each exported worker's published
-    /// outcome-restitution variant (`publishOutcomeVariants`), appended with
+    /// Receives, in procedure order, each outcome-restitution variant published
+    /// for an exported worker (`publishOutcomeVariants`), appended with
     /// the store's allocator.
     published_variants_out: ?*std.ArrayList(PublishedOutcomeVariant) = null,
 };
@@ -245,8 +245,9 @@ const SourceLiveness = struct {
     }
 
     fn graphFor(self: *const SourceLiveness, sig: arc_sig.RcSig) *const Inserter.ReadBeforeRebindGraph {
-        const slot = if (sig.outcomes.isEmpty()) &self.graph else &self.restitution_graph;
-        return if (slot.*) |*graph| graph else arcInvariant("ARC liveness lacked its exact calling-convention graph");
+        // Rows that hand nothing back add no reads, so they have no graph.
+        if (!sig.outcomes.isEmpty()) if (self.restitution_graph) |*graph| return graph;
+        return if (self.graph) |*graph| graph else arcInvariant("ARC liveness lacked its exact calling-convention graph");
     }
 };
 
@@ -881,13 +882,14 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     return .{ .deferred_erased_calls = deferred_erased_calls };
 }
 
-/// Queue the outcome-restitution variant of every exported procedure that
-/// publishes one (`Solution.publishesOutcomeVariant`), whether or not a call
-/// here demands it, export it, and record its outcome table on the
-/// procedure for the export interface (design.md "Outcome-Conditioned
-/// Argument Restitution"). The variant's demand is exactly the base
-/// signature with the complete capability, which is what a call from
-/// another unit demands of it. Each one is appended to `published_out`.
+/// Record the outcome table of every exported procedure that publishes one
+/// (`Solution.publishesOutcomeTable`) on the procedure, for the export
+/// interface, and queue and export its outcome-restitution variant, whether or
+/// not a call here demands it (design.md "Outcome-Conditioned Argument
+/// Restitution"). A procedure whose own signature carries its table needs no
+/// variant. The variant's demand is exactly the base signature with the
+/// complete capability, which is what a call from another unit demands of it.
+/// Each one is appended to `published_out`.
 fn publishOutcomeVariants(store: *LirStore, solution: *const arc_solve.Solution, variants: *VariantTable, base_proc_count: usize, published_out: ?*std.ArrayList(PublishedOutcomeVariant)) ResourceError!void {
     var words = std.ArrayList(u32).empty;
     defer words.deinit(store.allocator);
@@ -895,17 +897,19 @@ fn publishOutcomeVariants(store: *LirStore, solution: *const arc_solve.Solution,
         const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
         const spec = store.getProcSpecImmediate(proc);
         if (!spec.exported or spec.external) continue;
-        if (!solution.publishesOutcomeVariant(store, proc)) continue;
+        if (!solution.publishesOutcomeTable(store, proc)) continue;
         var demanded = solution.sigOf(proc);
+        const base_carries_rows = !demanded.outcomes.isEmpty();
         demanded.outcomes = solution.availableOutcomeSpanOf(proc);
-        const variant = try variants.intern(store, .{ .source = proc, .demanded = demanded });
         words.clearRetainingCapacity();
         for (solution.sigTable().outcomesOf(demanded)) |outcome| {
             try words.appendSlice(store.allocator, &.{ outcome.discriminant, outcome.restituted_params });
         }
         const outcomes = try store.addU32Span(words.items);
-        store.getProcSpecPtr(variant).exported = true;
         store.getProcSpecPtr(proc).rc_outcomes = outcomes;
+        if (base_carries_rows) continue;
+        const variant = try variants.intern(store, .{ .source = proc, .demanded = demanded });
+        store.getProcSpecPtr(variant).exported = true;
         if (published_out) |published| try published.append(store.allocator, .{ .worker = proc, .variant = variant });
     }
 }
@@ -8508,7 +8512,7 @@ const Inserter = struct {
         if (demanded.borrowed_params == solved.borrowed_params and
             demanded.ret_mode == solved.ret_mode and
             demanded.unique_params == 0 and
-            demanded.outcomes.isEmpty())
+            std.meta.eql(demanded.outcomes, solved.outcomes))
         {
             return null;
         }
@@ -8981,7 +8985,8 @@ const Inserter = struct {
         // and uniqueness specialization do not change these raw reads.
         // Clone only row-bearing nodes; topology and ordinal metadata remain
         // shared. Ordinary emissions must never see restitution-only reads.
-        if (!self.solution.availableOutcomeSpanOf(self.current_source_proc).isEmpty()) {
+        const available = self.solution.sigTable().outcomesOf(.{ .outcomes = self.solution.availableOutcomeSpanOf(self.current_source_proc) });
+        if (!arc_sig.handsNothingBack(available)) {
             var restitution = graph;
             restitution.nodes = .empty;
             try restitution.nodes.appendSlice(graph_allocator, graph.nodes.items);
@@ -24074,7 +24079,9 @@ test "RC outcome restitution holds an argument again on an arm no outcome reache
 test "RC outcome restitution hands an argument back from a callee that never fails" {
     // `change = |xs| Ok(reversed(xs))`, whose result type also has a failure.
     // The caller reads `input` again only where the call failed, so the callee
-    // gets the only reference to it.
+    // gets the only reference to it. The table asks nothing of the body of
+    // `change`, so the caller calls it as it is, and its object publishes the
+    // table without a variant.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_i64 });
@@ -24111,8 +24118,20 @@ test "RC outcome restitution hands an argument back from a callee that never fai
         .{ .discriminant = arc_sig.Outcome.never_returned, .restituted_params = 1 },
     }, rows.items);
 
-    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+    const worker = f.store.getProcSpecPtr(change);
+    worker.exported = true;
+    worker.module_worker = true;
+    const base_proc_count = f.store.procSpecCount();
+    var published: std.ArrayList(PublishedOutcomeVariant) = .empty;
+    defer published.deinit(testing.allocator);
+    _ = try insert(&f.store, &f.layouts, .{ .published_variants_out = &published });
     try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    try testing.expectEqual(@as(usize, 0), published.items.len);
+    const table = [_]u32{ 1, 0, arc_sig.Outcome.never_returned, 1 };
+    try expectU32Span(&f.store, f.store.getProcSpec(change).rc_outcomes, &table);
+    try testing.expect(!LIR.outcomeTableHasVariant(&table));
+    try testing.expect(LIR.outcomeTableHasVariant(&.{ 0, 1, 1, 0 }));
 }
 
 test "RC unrefined outcome uses the unconditional base ownership schedule" {

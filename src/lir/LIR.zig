@@ -1109,6 +1109,22 @@ pub const ProcAbi = enum {
     erased_record,
 };
 
+/// The discriminant word of an outcome table's last row, which stands for
+/// every variant of the result type that its procedure never returns
+/// (design.md "Variants Never Returned"). No union has this many variants.
+pub const never_returned_outcome: u32 = std.math.maxInt(u32);
+
+/// Whether a published outcome table (`LirProcSpec.rc_outcomes`) hands a
+/// parameter back on some variant its procedure returns, and so belongs to a
+/// variant of its own. One that does not describes the procedure itself.
+pub fn outcomeTableHasVariant(words: []const u32) bool {
+    var row: usize = 0;
+    while (row < words.len) : (row += 2) {
+        if (words[row] != never_returned_outcome and words[row + 1] != 0) return true;
+    }
+    return false;
+}
+
 /// The unit a procedure is emitted with (design.md "Mode Specialization",
 /// emission units). A direct call demands an ownership variant of its callee
 /// only when the two procedures share a unit, except the outcome-restitution
@@ -2266,14 +2282,16 @@ pub const LirProcSpec = struct {
     /// position receives no unit of them. A body-less `external` proc gets
     /// the ones its object published.
     rc_param_unread_slots: U32Span = U32Span.empty(),
-    /// The outcome table of the outcome-restitution variant this procedure's
-    /// object publishes (design.md "Outcome-Conditioned Argument
-    /// Restitution", emission units), as one discriminant word and one
-    /// restituted-parameter mask word per row, sorted by discriminant; empty
-    /// when it publishes none. ARC sets it on a published exported worker,
-    /// whose object always emits that variant, and a body-less `external`
-    /// proc gets it back from the export record, so a call in any unit may
-    /// demand the variant (`ProcIdentity.ownershipVariant` names it).
+    /// The outcome table this procedure's object publishes (design.md
+    /// "Outcome-Conditioned Argument Restitution", emission units), as one
+    /// discriminant word and one restituted-parameter mask word per row,
+    /// sorted by discriminant; empty when it publishes none. ARC sets it on a
+    /// published exported worker, and a body-less `external` proc gets it back
+    /// from the export record. Where the table hands something back
+    /// (`outcomeTableHasVariant`), the object always emits an
+    /// outcome-restitution variant, which a call in any unit may demand
+    /// (`ProcIdentity.ownershipVariant` names it). Any other table describes
+    /// this procedure as it is.
     rc_outcomes: U32Span = U32Span.empty(),
     /// Bit `i` set: parameter `i` is a function value this procedure never
     /// lets outlive its call (design.md "Frame Callables"), so a caller may

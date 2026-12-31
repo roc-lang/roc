@@ -8463,6 +8463,7 @@ const Certifier = struct {
         }
         if (outcomes.len != 0) {
             if (target_value == no_value) {
+                if (restitutable_mask == 0) return;
                 return self.fail("outcome-conditioned call result was not reference-counted", .{});
             }
             const receipt_len = @min(GuardedList.borrowLen(arg_locals), arc_sig.tracked_param_count);

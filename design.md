@@ -23936,7 +23936,7 @@ Nothing a module emits depends on a module that imports it:
 - ARC solves each of its procedures' ownership signatures from the procedure's
   body and its callees, and a call from another module demands no ownership
   variant of it except the outcome-restitution variant of an exported worker
-  with a nonempty restitution capability, which the module always emits and
+  whose outcome table hands something back, which the module always emits and
   publishes whether or not any module calls it (Mode Specialization, emission
   units; Outcome-Conditioned Argument Restitution). That capability is a
   function of the worker's own body, so the variants a module carries are
@@ -34250,7 +34250,8 @@ Restitution is an ARC calling-convention declaration, not a source tag conventio
 not a runtime value. A solved source procedure keeps its ordinary
 unconditional base `RcSig`; a separate available-outcome span may be demanded
 only by a proved call site, selecting an opt-in procedure variant. `RcSig`
-carries that span only on the selected variant. Each row contains
+carries that span only on the selected variant, or on a base signature whose rows
+hand nothing back ("Variants Never Returned" below). Each row contains
 one committed top-level result discriminant and a mask of owned parameter
 positions whose exact entry units are present again after that outcome. The
 rows cover every normally returned discriminant admitted by the signature;
@@ -34274,13 +34275,13 @@ dictionary-entry and default workers a module unit defines for other
 objects, of which the erased-ABI dictionary entries are pinned) is an
 outcome publisher (`LIR.LirProcSpec.module_worker`), and a publisher
 whose signature nothing pins and whose solved capability is nonempty
-publishes its outcome-restitution variant
-(`Solution.publishesOutcomeVariant`). ARC reserves an exported worker's
-variant before any
+publishes its outcome table (`Solution.publishesOutcomeTable`) and, where the
+table hands something back on a returned variant, its outcome-restitution
+variant. ARC reserves an exported worker's variant before any
 planning, with exactly the worker's base signature and its complete
 capability as its demand, so the module always emits it, whether or not any
 call demands it; marks it exported, so its symbol is global and it is a root
-of reachability; and records the capability on the worker
+of reachability. It records the capability on the worker
 (`LIR.LirProcSpec.rc_outcomes`, one discriminant word and one mask word per
 row). The unit's export record for the worker carries that table, and the
 variant has an export record of its own under the identity its demand names
@@ -34318,8 +34319,8 @@ in such a program is exported, so the variant is emitted only when a call
 demands it; a program and the per-module objects of the same sources select
 the same calling conventions.
 
-A complete outcome table whose restitution masks are all zero declares no
-additional ownership convention. The solver commits an empty capability for
+A complete outcome table whose restitution masks are all zero, with no row for
+variants never returned, declares no additional ownership convention. The solver commits an empty capability for
 it: no caller can demand a restituting variant, no second source-liveness graph
 is needed. A nonempty
 capability retains every outcome row, including zero masks on consuming paths.
@@ -34431,6 +34432,14 @@ Only code that places or releases units on a caller's arms reads the row
 (`arc_sig.heldAtValue`, `heldAtDefault`). A procedure that returns its callee's
 result as its own, and the certifier, which follows the outcomes that do come
 back, read the rows of the returned variants alone (`returnedOutcomes`).
+
+A procedure that hands nothing back on any variant it returns still has a table
+when this row is in it. That table asks nothing of the procedure's body, so no
+variant is made for it: the procedure's base signature carries the table
+(`arc_sig.handsNothingBack`), and a call that relies on it calls the base
+procedure. An object publishes such a table on its worker and exports no variant
+beside it (`LIR.outcomeTableHasVariant`). A procedure pinned for stability keeps
+a base signature without one, since code that outlives its body calls it.
 
 #### What Says Which Outcome It Is
 

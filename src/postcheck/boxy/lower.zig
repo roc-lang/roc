@@ -189,9 +189,10 @@ pub const ExportInterface = struct {
     rc_param_unread_slots: []const u32 = &.{},
     may_leave_pending: bool = false,
     tail_carry: bool = false,
-    /// The outcome table of the outcome-restitution variant the worker's
-    /// object outputs (`LIR.LirProcSpec.rc_outcomes`); empty when it
-    /// outputs none. That variant has an interface of its own, under the
+    /// The outcome table the worker's object outputs for it
+    /// (`LIR.LirProcSpec.rc_outcomes`); empty when it outputs none. The
+    /// outcome-restitution variant of a table that has one
+    /// (`LIR.outcomeTableHasVariant`) has an interface of its own, under the
     /// identity its demand names (`LIR.ProcIdentity.ownershipVariant`).
     rc_outcomes: []const u32 = &.{},
     /// The worker's function parameters that never outlive its call
@@ -1973,7 +1974,7 @@ pub const Program = struct {
         proc.rc_outcomes = self.result.store.addU32Span(interface.rc_outcomes) catch |err| switch (err) {
             error.OutOfMemory => invariant("out of memory binding an imported worker's interface"),
         };
-        if (@import("builtin").mode == .debug and interface.rc_outcomes.len != 0) {
+        if (@import("builtin").mode == .debug and LIR.outcomeTableHasVariant(interface.rc_outcomes)) {
             // A call here may demand the worker's published outcome variant,
             // which its object exports under the identity that demand names.
             var variant = proc.identity.ownershipVariant(@intCast(interface.rc_borrowed_params), @intFromBool(!interface.rc_ret_borrowed), 0);

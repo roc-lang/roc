@@ -888,22 +888,22 @@ pub const Solution = struct {
     /// a code key does not change with, so only a caller with one may demand
     /// them. A call within the callee's emission unit may demand them, and
     /// so may every call of a procedure whose object publishes its outcome
-    /// variant (`publishesOutcomeVariant`).
+    /// table (`publishesOutcomeTable`).
     pub fn outcomeSpanForCall(self: *const Solution, store: *const LirStore, caller: LIR.LirProcSpecId, callee: LIR.LirProcSpecId) arc_sig.OutcomeSpan {
         const index = @backingInt(callee);
         if (index < self.stability_pinned.capacity() and self.stability_pinned.isSet(index) and store.getProcSpecImmediate(caller).code_key == null) return .empty;
-        if (!sharesEmissionUnit(store, caller, callee) and !self.publishesOutcomeVariant(store, callee)) return .empty;
+        if (!sharesEmissionUnit(store, caller, callee) and !self.publishesOutcomeTable(store, callee)) return .empty;
         return self.availableOutcomeSpanOf(callee);
     }
 
-    /// Whether a call from any emission unit may demand `proc`'s
-    /// outcome-restitution variant (design.md "Outcome-Conditioned Argument
-    /// Restitution", published outcome variants): a publishing worker
+    /// Whether a call from any emission unit may use `proc`'s outcome table
+    /// (design.md "Outcome-Conditioned Argument Restitution", published
+    /// outcome variants): a publishing worker
     /// (`LIR.LirProcSpec.module_worker`) this program emits whose solved
     /// capability is nonempty and whose signature nothing pins, or an
     /// external procedure whose object published one
     /// (`LIR.LirProcSpec.rc_outcomes`).
-    pub fn publishesOutcomeVariant(self: *const Solution, store: *const LirStore, proc: LIR.LirProcSpecId) bool {
+    pub fn publishesOutcomeTable(self: *const Solution, store: *const LirStore, proc: LIR.LirProcSpecId) bool {
         if (self.availableOutcomeSpanOf(proc).isEmpty()) return false;
         const spec = store.getProcSpec(proc);
         return spec.external or (spec.module_worker and !self.isPinnedProc(proc));
@@ -3963,6 +3963,13 @@ fn computeOutcomeRestitution(
         try solver.solveRows(.{ .solution = solution }, proc_id, solution);
     }
     solution.outcomes = try solver.outcomes.toOwnedSlice(allocator);
+    // Rows that hand nothing back describe the base procedure as it is, so its
+    // own signature carries them and no variant is made for them. A procedure
+    // pinned for stability is called by code that outlives its body.
+    for (solution.sigs, solution.available_outcome_spans, 0..) |*sig, span, proc_index| {
+        if (span.isEmpty() or sig.ret_mode != .owned or solution.stability_pinned.isSet(proc_index)) continue;
+        if (arc_sig.handsNothingBack(solution.sigTable().outcomesOf(.{ .outcomes = span }))) sig.outcomes = span;
+    }
 }
 
 /// Append the outcome table an external procedure's object published with

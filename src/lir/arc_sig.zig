@@ -48,13 +48,22 @@ pub const Outcome = struct {
     /// type the procedure never returns, where there may be any. An arm for
     /// one never runs, so its caller has every owned argument back there. No
     /// union has this many variants, and the row sorts last.
-    pub const never_returned: u32 = std.math.maxInt(u32);
+    pub const never_returned: u32 = LIR.never_returned_outcome;
 };
 
 /// The rows of the variants a procedure does return.
 pub fn returnedOutcomes(outcomes: []const Outcome) []const Outcome {
     if (outcomes.len == 0 or outcomes[outcomes.len - 1].discriminant != Outcome.never_returned) return outcomes;
     return outcomes[0 .. outcomes.len - 1];
+}
+
+/// Whether a procedure with these rows returns nothing to its caller on any
+/// variant that comes back, so that its base signature can carry them.
+pub fn handsNothingBack(outcomes: []const Outcome) bool {
+    for (returnedOutcomes(outcomes)) |outcome| {
+        if (outcome.restituted_params != 0) return false;
+    }
+    return true;
 }
 
 /// The parameters the row for the variants never returned holds.
@@ -224,7 +233,8 @@ pub const RcSig = struct {
     unique_params: ParamMask = 0,
     /// Complete normally-returned discriminants and their exact argument
     /// restitution masks. Empty means the proc has no conditional ownership
-    /// convention.
+    /// convention. A solved base signature carries rows only when no variant
+    /// the procedure returns hands anything back (`handsNothingBack`).
     outcomes: OutcomeSpan = .empty,
 
     pub const all_owned: RcSig = .{};

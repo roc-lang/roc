@@ -145,10 +145,11 @@ pub const ExportRecord = struct {
     /// (`LIR.LirProcSpec.rc_param_unread_slots`), which an importer's call
     /// may have given away, and never transfers.
     rc_param_unread_slots: []const u32 = &.{},
-    /// The outcome table of the outcome-restitution variant the object
-    /// publishes for the worker, as discriminant and mask word pairs
-    /// (`LIR.LirProcSpec.rc_outcomes`); empty when it publishes none. The
-    /// variant is an export of its own, with its own record.
+    /// The outcome table the object publishes for the worker, as
+    /// discriminant and mask word pairs (`LIR.LirProcSpec.rc_outcomes`);
+    /// empty when it publishes none. The outcome-restitution variant of a
+    /// table that has one (`LIR.outcomeTableHasVariant`) is an export of its
+    /// own, with its own record.
     rc_outcomes: []const u32 = &.{},
     /// The worker's function parameters that never outlive its call
     /// (`LIR.LirProcSpec.nonescaping_fn_params`): an importer's calls build
