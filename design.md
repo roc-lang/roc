@@ -18946,30 +18946,29 @@ waits the same way while one of its inputs is at the boundary's own rank. In
 `h` returns, which belongs to `f`, so `g`'s scheme takes the relation. This is
 explicit producer data; no later pass may recover ownership from reachability,
 creation order, rank shape, or source syntax. An explicit owner index lets each
-boundary consume only its own candidates instead of rescanning module-wide dispatch sites; the backing arena
-is cleared when the last active owner is consumed. Exact duplicate
-receiver/relation roots are stored once. A newly created relation needs the
-side table only when its receiver belongs to an outer rank. An attached
-constraint copied by instantiating a constrained scheme lives on its fresh
-receiver's descriptor exactly like a creation-site attached constraint and is
-indexed as a creation candidate under the same owner rule: it becomes an
-explicit requirement only when that fresh receiver unifies outward to an outer
-rank—the argument-routed transitive case—while a receiver that generalizes
-with the owner's root keeps the relation structurally. Literal-conversion
-constraints settle through the open-literal worklist and stay out of the
-candidate index. A relation copied
-from another scheme is already detached from the receiver descriptor, so it
-remains explicit even when the receiver happens to share the enclosing
-boundary's rank. Every copied candidate also retains the exact structurally
-attached creation relation from which it descends. An intervening
-instantiation maps that recorded origin only when it substitutes the origin
-receiver: the attached creation relation is copied exactly when its receiver
-is, so a substitution that leaves the receiver shared keeps the recorded
-origin fn var original rather than pointing it at the use's independent
-callable copy, which is never attached to the shared receiver. This carries
-requirements transitively through
-helper definitions without turning ordinary same-rank creation sites into
-schemes or reconstructing ownership from solved type shape.
+boundary consume only its own candidates instead of rescanning module-wide
+dispatch sites; the backing arena is cleared when the last active owner is
+consumed. Exact duplicate receiver/relation roots are stored once. A newly
+created relation needs the side table only when its receiver belongs to an outer
+rank. An attached constraint copied by instantiating a constrained scheme lives
+on its fresh receiver's descriptor exactly like a creation-site attached
+constraint and is indexed as a creation candidate under the same owner rule: it
+becomes an explicit requirement only when that fresh receiver unifies outward to
+an outer rank—the argument-routed transitive case—while a receiver that
+generalizes with the owner's root keeps the relation structurally.
+Literal-conversion constraints settle through the open-literal worklist and stay
+out of the candidate index. A relation copied from another scheme is already
+detached from the receiver descriptor, so it remains explicit even when the
+receiver happens to share the enclosing boundary's rank. Every copied candidate
+also retains the exact structurally attached creation relation from which it
+descends. An intervening instantiation maps that recorded origin only when it
+substitutes the origin receiver: the attached creation relation is copied
+exactly when its receiver is, so a substitution that leaves the receiver shared
+keeps the recorded origin fn var original rather than pointing it at the use's
+independent callable copy, which is never attached to the shared receiver. This
+carries requirements transitively through helper definitions without turning
+ordinary same-rank creation sites into schemes or reconstructing ownership from
+solved type shape.
 
 A boundary whose root does not generalize outputs no scheme, and no use of
 its monomorphic binding instantiates one, so `retireNonGeneralizedTypeSchemes`
