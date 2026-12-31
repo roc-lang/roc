@@ -12,8 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        commit: [7c3fc1863f, c54e76d9e5]
-        mode: [ReleaseFast, ReleaseSafe]
+        commit: [7c3fc1863f]
+        mode: [ReleaseFast]
+        copy: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
@@ -40,6 +41,7 @@ jobs:
             zig-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the test binary and run the test once
         run: |
+          for attempt in 1 2 3 4 5 6; do zig build --fetch=needed && break; sleep 30; done
           zig build run-test-zig-module-compile -Doptimize=${{ matrix.mode }} -Dfuzz -Dsystem-afl=false -Ddebug-gpa-traces=${{ matrix.mode == 'ReleaseSafe' }} -- --test-filter "issue 13419" || true
           ls -l .zig-cache/o/*/compile
       - name: Loop the test and print crash reports
@@ -50,6 +52,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: diagnosis-${{ matrix.commit }}-${{ matrix.mode }}
+          name: diagnosis-${{ matrix.commit }}-${{ matrix.mode }}-${{ matrix.copy }}
           path: diagnosis
           if-no-files-found: ignore
