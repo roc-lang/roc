@@ -8740,7 +8740,12 @@ Pinned by `platform_required_value_test.zig` and the CLI test building
 
 A top-level constant generalizes over every type variable of its type that
 carries no requirement, whether or not it is annotated. Open tag rows and
-open record rows count as such variables. A variable that carries a
+open record rows count as such variables. An uncommitted tag tail in its type
+generalizes with them (Uncommitted Tag Tails), so each use copies the tag
+union ending in it and may lift its copy into a nominal type: with
+`show = |c| match c { Red => Str.inspect(c), Blue => Str.inspect(c) }`,
+`pair = (show, 1.U64)` holds a function that one use calls with the plain
+`Red` and another with a nominal type over `[Red, Blue]`. A variable that carries a
 requirement does not generalize: the constant keeps it weak, exactly as a
 weak value keeps every variable, so number literals keep one shared type. A
 local value binding is weak, including one the compiler hoists into a
@@ -8968,7 +8973,21 @@ signature (Methods On Open Rows), so the function's callers give it their whole
 types in turn. A forwarded type keeps each record of an enclosing function
 that an instantiation does not change (`SubstitutionReach`), so it stays that
 function's row node through any number of scopes, and two row nodes with the
-same fields forward two instances (`RequirementRows`). Uses at a nominal type
+same fields forward two instances (`RequirementRows`). A constant whose type
+has no quantified variable but holds an uncommitted tag tail
+(`TemplateTagTail.held`) is polymorphic in the same way: its canonical instance
+is the one at the plain tag union, and each nominal type a use lifts that union
+into has an instance of its own. The relation reads every type a use varies
+(`rootVariesByUse`), whatever varies it, and gives a record or tag union that
+only a requirement of the scheme mentions its type in the method that answers
+the requirement at the edge. An instantiated type that reaches a tag union
+which a scheme around the edge copies at each use is forwarded, as one naming a
+variable of that scheme is (`SchemeTagUnions`); any other tag union ending in
+such a tail is the plain one, and leaves the type closed. The tail is no
+identity variable, so checking records no substitution for it, and an edge
+relates its types only when its callee has a requirement at a type that varies
+by use. Another module's requirement types keep their tails when an edge
+projects them (`CheckedTypeStoreImportProjector.initKeepingTagTails`). Uses at a nominal type
 and at the plain record of its fields are two instances. A literal whose type
 is built from such a record (Literal Arguments) is converted at the nominal
 type in the same way.
@@ -10233,6 +10252,26 @@ members of a completed component then take one answer together
 the same question while solving is still changing types scans its type on its
 own at each call, and a debug build compares every shared answer with that
 scan's.
+
+For a root, a tag union ending in an uncommitted tag tail that a scheme
+reaches is not concrete either (Uncommitted Tag Tails). Each use of that
+scheme's binding copies the tail and may lift its tag unions into a nominal
+type, so a value of such a type inside the binding differs between uses: in
+`beside = |c| { fixed = Blue ... [fixed, c] ... }`, where a match closes the
+row of `c`, `Str.inspect(fixed)` prints what `c`'s nominal type prints. A
+quantified tail that no scheme reaches keeps no root out, because it is the
+same closed row in every use. The pass finds the tails the module's binding
+schemes and their captured requirements reach with one walk, made when a root
+first reaches an uncommitted tag tail (`SchemeTagTails`). The
+recursive-dispatch check stores no value and does not ask about tails.
+
+A function a top-level destructuring binds has a callable binding root whether
+or not its type is concrete, and the root gets no request when its type holds
+a tag union ending in an uncommitted tag tail: each use of the name
+instantiates the function, as it does one whose type has a variable. Pinned
+by `src/check/test/hoist_roots_test.zig`,
+`test/cli/printing_follows_use/LocalFunctions.roc`, and
+`test/cli/printing_follows_use/FunctionsInConstants.roc`.
 
 Hoisted-root selection is positional as well as dependency-based, and the
 checker carries that position as explicit checking context while computing
@@ -18706,7 +18745,9 @@ use as a value, an alias, and an edge handing a requirement on. A lambda
 instantiated where it is constructed fills them from the checked type of the
 instance the construction stores
 (`StaticDispatchPlanTable.siteInstanceType`), since its own substitution
-gives each variable a type but no row node its nominal. Its body binds the
+gives each variable a type but no row node its nominal. Checking therefore
+writes a `nested_function_use` scheme-use record for every generalized lambda a
+value stores, with an empty substitution when its scheme has no variable. Its body binds the
 scheme's variables to the construction's types. A row node the construction
 fills with the plain record or tag union those types spell is that type in the
 body, at its fixed layout. One filled with anything else, a nominal type, is
@@ -23171,6 +23212,10 @@ is filed per strategy only because of its stored images, Stored Images).
   descriptors, and a construction passes its edge's; a derived parser
   materializing the default for a missing field, which checking recorded
   no edge for, derives them from the field's type.
+  A construction copies no tag union of a default's type: every tag row
+  of it met the one the field's declaration writes, which commits an
+  uncommitted tail (Uncommitted Tag Tails), so the substitution is the
+  whole instantiation.
 - A use of an exact procedure alias is an edge to the alias's entry wrapper,
   whose literal requirements are those its forwarded lookup, itself an edge,
   gives it. Boxy passes each alias's arguments down the chain as it does
