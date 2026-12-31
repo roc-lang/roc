@@ -260,6 +260,41 @@ keep the loop going.
 
 A loop where every path through the body leaves it needs nothing else.
 
+### Bounding a `while` Loop With a Nested Loop
+
+A `while True` loop nested inside another `while` loop can make the outer
+loop's progress for it:
+
+```roc
+var $i = 0
+var $runs = 0
+while $i < List.len(items) {
+    first = List.get(items, $i) ?? 0
+    while True {
+        $i = $i + 1
+        match List.get(items, $i) {
+            Ok(item) => if item != first {
+                break
+            }
+            Err(_) => break
+        }
+    }
+    $runs = $runs + 1
+}
+```
+
+With `--experimental-terminator`, the outer loop here is accepted because of
+the `$i = $i + 1` in the nested one. The only way to get past a `while True`
+loop is one of its `break`s, and `$i` has gone up before either of them, so
+`$i` has gone up by the time `$runs = $runs + 1` runs.
+
+Every `break` of the nested loop has to come after the step. If one path
+breaks first, the nested loop doesn't count. A nested loop with any other
+condition doesn't count either, and neither does a nested `for`, because
+those can finish without running their bodies at all.
+
+The nested loop still has to be bounded on its own, like every other loop.
+
 ## `break` Statement
 
 `break` exits the innermost loop immediately:

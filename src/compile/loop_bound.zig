@@ -8,6 +8,9 @@
 //! condition tests to the value that fails the test, provided the loop never
 //! sets that variable any other way: the condition is then false the next
 //! time it is evaluated.
+//! A nested `while True` loop counts as a step of the loop around it when
+//! every path to one of its `break`s changes the outer measure first: nothing
+//! after the nested loop runs any other way.
 //! No counter or check is added by the compiler. Only the checked builtin
 //! operations on the exact binder establish progress, never a name or a value
 //! of the same type.
@@ -89,10 +92,15 @@ const Summary = struct {
     // a strict update. A `continue` returns to the condition, so unlike an
     // exit it needs the update to have happened already.
     early_continue: bool = false,
+    // Some path reaches a `break` of the innermost loop around this node
+    // before performing a strict update. Whatever follows that loop then
+    // runs without the update.
+    early_break: bool = false,
 
     fn alternative(self: *Summary, other: Summary) void {
         self.progress = self.progress and other.progress;
         self.early_continue = self.early_continue or other.early_continue;
+        self.early_break = self.early_break or other.early_break;
         self.value = self.value.join(other.value);
     }
 };
@@ -337,6 +345,7 @@ pub const Analysis = struct {
                 result.writes = result.writes or self.summaries[child].writes;
                 result.progress = result.progress or self.summaries[child].progress;
                 result.early_continue = result.early_continue or self.summaries[child].early_continue;
+                result.early_break = result.early_break or self.summaries[child].early_break;
             }
             switch (index.nodeKind(raw)) {
                 .statement => switch (bodies.statementData(@fromBackingInt(raw))) {
@@ -362,21 +371,41 @@ pub const Analysis = struct {
                     .expr => |expr| if (self.summary(expr).value.level == .exits) {
                         result.value = .exits;
                     },
-                    .break_, .return_, .crash, .runtime_error => {
+                    .return_, .crash, .runtime_error => {
                         result.value = .exits;
                         result.progress = true;
+                    },
+                    .break_ => {
+                        result.value = .exits;
+                        result.progress = true;
+                        result.early_break = true;
                     },
                     .continue_ => {
                         result.value = .exits;
                         result.progress = true;
                         result.early_continue = true;
                     },
-                    // A nested loop can run zero times, and its break or
-                    // continue belongs to it, not to this loop. Expects may
-                    // be omitted.
-                    .while_, .breakable_loop, .infinite_loop, .for_, .expect, .promoted_proc => {
+                    // A nested loop's break or continue belongs to it, not
+                    // to this loop. One with no condition never ends without
+                    // a break, so nothing runs after it.
+                    .infinite_loop => {
+                        result.value = .exits;
+                        result.progress = true;
+                        result.early_continue = false;
+                        result.early_break = false;
+                    },
+                    // What follows it runs only after one of its breaks.
+                    .breakable_loop => |nested| {
+                        result.progress = !self.summary(nested.body).early_break;
+                        result.early_continue = false;
+                        result.early_break = false;
+                    },
+                    // A loop with a condition can run zero times. Expects
+                    // may be omitted.
+                    .while_, .for_, .expect, .promoted_proc => {
                         result.progress = false;
                         result.early_continue = false;
+                        result.early_break = false;
                     },
                     else => {},
                 },
@@ -386,9 +415,14 @@ pub const Analysis = struct {
                         .lookup_local => |pattern| if (binder != null and pattern == binder.?) {
                             result.value = .{ .level = .original };
                         },
-                        .break_, .return_, .crash, .ellipsis, .runtime_error => {
+                        .return_, .crash, .ellipsis, .runtime_error => {
                             result.value = .exits;
                             result.progress = true;
+                        },
+                        .break_ => {
+                            result.value = .exits;
+                            result.progress = true;
+                            result.early_break = true;
                         },
                         .continue_ => {
                             result.value = .exits;
@@ -401,18 +435,26 @@ pub const Analysis = struct {
                         },
                         .block => |block| {
                             result.value = self.summary(block.final_expr).value;
-                            // Statements run in order, so a `continue` is
-                            // early only if no statement before it made
-                            // progress on every path.
+                            // Statements run in order, so a `continue` or
+                            // `break` is early only if no statement before
+                            // it made progress on every path.
                             var made_progress = false;
                             result.early_continue = false;
+                            result.early_break = false;
                             for (block.statements) |statement| {
                                 const step = self.summaries[@backingInt(statement)];
                                 if (step.value.level == .exits) result.value = .exits;
-                                if (step.early_continue and !made_progress) result.early_continue = true;
+                                if (!made_progress) {
+                                    result.early_continue = result.early_continue or step.early_continue;
+                                    result.early_break = result.early_break or step.early_break;
+                                }
                                 made_progress = made_progress or step.progress;
                             }
-                            if (self.summary(block.final_expr).early_continue and !made_progress) result.early_continue = true;
+                            if (!made_progress) {
+                                const last = self.summary(block.final_expr);
+                                result.early_continue = result.early_continue or last.early_continue;
+                                result.early_break = result.early_break or last.early_break;
+                            }
                         },
                         .if_ => |if_| {
                             var paths = self.summary(if_.final_else);
@@ -450,6 +492,7 @@ pub const Analysis = struct {
                         .lambda, .closure, .hosted_lambda, .for_, .expect => {
                             result.progress = false;
                             result.early_continue = false;
+                            result.early_break = false;
                         },
                         else => {},
                     }

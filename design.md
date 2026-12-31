@@ -37328,6 +37328,15 @@ variable tested only under `or` is never one of these.
 
 A loop needs no measure at all when every path through its body leaves it.
 
+A nested `while True` loop is one step of the loop around it when every path
+to a `break` of the nested loop strictly changes the outer measure, or exits,
+first. Control reaches the statement after such a loop only through one of
+those breaks, and a nested loop that canonicalization classified as having no
+break is never followed by anything. A nested loop with any other condition
+earns nothing, since it may run zero times; neither does a `for`. Writes
+inside nested loops are held to the same rules as writes anywhere else in the
+outer loop, so the measure cannot move back between the step and the break.
+
 All of these rules also apply to `while True` loops, which canonicalization
 classifies separately.
 
