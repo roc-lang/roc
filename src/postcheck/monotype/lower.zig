@@ -63301,6 +63301,8 @@ const BodyContext = struct {
     /// Lower derived `map`/`map!` into the exhaustive tag match selected by
     /// checking. The payload-slot plan is explicit evidence; Monotype never
     /// re-runs eligibility or guesses which payload should be transformed.
+    /// The match takes the operand apart and constructs the result, so both are
+    /// read as constructions, which an opaque type's own `map` may do.
     /// Deriving closed the operand's row, so its tags are known here. A
     /// payload, or a quantified tag tail (design.md "Uncommitted Tag Tails"),
     /// can still be open, so every part has its graph node as its type.
@@ -63330,8 +63332,8 @@ const BodyContext = struct {
 
         const selected_name = try tagName(self.nameStoreMut(), self.view, map_plan.tag);
         const selected_index: usize = @intCast(map_plan.payload_index);
-        const input_tags = (try self.graph.tagRowNodes(input_node)).tags;
-        const output_tags = (try self.graph.tagRowNodes(callable.ret)).tags;
+        const input_tags = (try self.graph.tagConstructionNodes(input_node)).tags;
+        const output_tags = (try self.graph.tagConstructionNodes(callable.ret)).tags;
         const mapped_tags = try self.allocator.alloc(InstTag, input_tags.len);
         defer self.allocator.free(mapped_tags);
         for (input_tags, mapped_tags) |input_tag, *mapped| {

@@ -313,6 +313,70 @@ test "derived map: nominal unions with declared map (boxy)" {
     try expectRunsWith(.boxy, nominal_program);
 }
 
+// An opaque union's derived `map` maps its payload under both strategies.
+const opaque_program =
+    \\Maybe(a) :: [Just(a), Nothing].{
+    \\    map : _
+    \\}
+    \\
+    \\main! = |_args| {
+    \\    value : Maybe(U64)
+    \\    value = Just(42)
+    \\    out = match value.map(U64.to_str) {
+    \\        Just(text) => text
+    \\        Nothing => "nothing"
+    \\    }
+    \\    if out == "42" { Ok({}) } else { Err(Exit(1)) }
+    \\}
+    \\
+;
+
+test "derived map: opaque union with declared map (lss)" {
+    try expectRunsWith(.lss, opaque_program);
+}
+
+test "derived map: opaque union with declared map (boxy)" {
+    try expectRunsWith(.boxy, opaque_program);
+}
+
+// An opaque union maps in a generic function, with an effectful transform, and
+// while its payload's own type is still undecided.
+const opaque_uses_program =
+    \\Maybe(a) :: [Just(a), Nothing].{
+    \\    map : _
+    \\    map! : _
+    \\}
+    \\
+    \\wrap : a -> Maybe(a)
+    \\wrap = |a| Just(a)
+    \\
+    \\twice = |w, f| w.map(f).map(f)
+    \\
+    \\double! = |w| w.map!(|n| n * 2)
+    \\
+    \\or_zero : Maybe(U64) -> U64
+    \\or_zero = |m| match m {
+    \\    Just(n) => n
+    \\    Nothing => 0
+    \\}
+    \\
+    \\main! = |_args| {
+    \\    generic = or_zero(twice(wrap(40), |n| n + 1))
+    \\    effectful = or_zero(double!(wrap(21)))
+    \\    undecided = or_zero(wrap([]).map(|list| List.len(list)))
+    \\    if generic == 42 and effectful == 42 and undecided == 0 { Ok({}) } else { Err(Exit(1)) }
+    \\}
+    \\
+;
+
+test "derived map: uses of an opaque union (lss)" {
+    try expectRunsWith(.lss, opaque_uses_program);
+}
+
+test "derived map: uses of an opaque union (boxy)" {
+    try expectRunsWith(.boxy, opaque_uses_program);
+}
+
 const effectful_program =
     \\status : U64 -> [Ready({}, U64), Waiting({}), Done]
     \\status = |n| if n == 0 Done else if n == 1 Waiting({}) else Ready({}, n)

@@ -6147,11 +6147,7 @@ pub const InstGraph = struct {
     /// Read every explicit tag and payload cell when the node is tag-row
     /// shaped, without materializing a Monotype or exposing its row extension.
     pub fn tagRowNodesOrNull(self: *InstGraph, raw_row: NodeId) Allocator.Error!?TagRowNodes {
-        const structural = try self.shapeRoot(raw_row, "tag row", .inspectable);
-        const structural_content = (try self.content(structural));
-        if (structural_content == .tag_union) return .{ .tags = (try self.flattenTagRow(structural)).tags };
-        if (structural_content == .empty_tag_union) return .{ .tags = &.{} };
-        return null;
+        return self.structuralTagRowNodes(try self.shapeRoot(raw_row, "tag row", .inspectable));
     }
 
     /// Read every explicit tag and payload cell from a tag-union-shaped node
@@ -6159,6 +6155,22 @@ pub const InstGraph = struct {
     pub fn tagRowNodes(self: *InstGraph, raw_row: NodeId) Allocator.Error!TagRowNodes {
         return try self.tagRowNodesOrNull(raw_row) orelse
             Common.invariant("instantiation tag-row read had a non-tag-union node");
+    }
+
+    /// Project the explicit runtime backing tags needed to emit constructors
+    /// and patterns for every tag of a union. This is construction-layout
+    /// access, not structural type inspection, so it reads an opaque type's
+    /// backing.
+    pub fn tagConstructionNodes(self: *InstGraph, raw_union: NodeId) Allocator.Error!TagRowNodes {
+        return try self.structuralTagRowNodes(try self.shapeRoot(raw_union, "tag constructor", .runtime_layout)) orelse
+            Common.invariant("instantiation tag constructor had a non-tag-union runtime backing");
+    }
+
+    fn structuralTagRowNodes(self: *InstGraph, structural: NodeId) Allocator.Error!?TagRowNodes {
+        const structural_content = (try self.content(structural));
+        if (structural_content == .tag_union) return .{ .tags = (try self.flattenTagRow(structural)).tags };
+        if (structural_content == .empty_tag_union) return .{ .tags = &.{} };
+        return null;
     }
 
     /// Normalize a structural tag row before a relation producer reads its
