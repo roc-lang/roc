@@ -229,6 +229,7 @@ pub const CliCtx = struct {
     exit_code: u8,
     /// Explicit CLI override. This is folded into `color_policy` on first use.
     no_color: bool,
+    experimental_terminator: bool = false,
     /// Lazily loaded once because color environment variables are process-wide.
     color_policy: ?ColorPolicy,
     /// When replayed by a watcher, color is rendered for its destinations,

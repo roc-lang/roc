@@ -2796,6 +2796,7 @@ fn registerTypeDecl(self: *Self, decl_idx: CIR.Statement.Idx) std.mem.Allocator.
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_where_alias_decl,
@@ -4988,6 +4989,7 @@ const HoistSelectionTransaction = struct {
             .e_for,
             .e_return,
             .e_break,
+            .e_continue,
             .e_run_low_level,
             => {},
             .e_str => try self.pushStageExprs(run, store.sliceExpr(store.exprView(expr).e_str.get(.span))),
@@ -5025,6 +5027,7 @@ const HoistSelectionTransaction = struct {
                         .s_infinite_loop,
                         .s_breakable_loop,
                         .s_break,
+                        .s_continue,
                         .s_return,
                         .s_runtime_error,
                         => {},
@@ -6073,7 +6076,7 @@ fn noteTypeVarAliasForLocalProcedures(self: *Self, type_var_anno: CIR.TypeAnno.I
 fn noteTypeDeclReferenceForLocalProcedures(self: *Self, decl_idx: CIR.Statement.Idx) Allocator.Error!void {
     switch (self.cir.store.statementKind(decl_idx)) {
         .s_type_var_alias => return try self.noteTypeVarAliasForLocalProcedures(self.cir.store.statementView(decl_idx).s_type_var_alias.get(.type_var_anno)),
-        .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_crash, .s_dbg, .s_expr, .s_expect, .s_for, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_type_anno, .s_runtime_error => {},
+        .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_crash, .s_dbg, .s_expr, .s_expect, .s_for, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_continue, .s_return, .s_import, .s_type_anno, .s_runtime_error => {},
     }
     if (try self.isModuleTypeDecl(decl_idx)) return;
     // The reference is recorded for the functions being checked around it.
@@ -6105,6 +6108,7 @@ fn typeDeclHeaderArgs(self: *const Self, decl_idx: CIR.Statement.Idx) []const CI
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_type_anno,
@@ -6482,6 +6486,7 @@ fn decideLocalTypeContexts(self: *Self) Allocator.Error!void {
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_type_anno,
@@ -6535,6 +6540,7 @@ fn decideLocalTypeContexts(self: *Self) Allocator.Error!void {
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_type_anno,
@@ -6695,6 +6701,7 @@ fn walkLocalTypeContextItem(
                         .s_infinite_loop,
                         .s_breakable_loop,
                         .s_break,
+                        .s_continue,
                         .s_return,
                         .s_import,
                         .s_alias_decl,
@@ -6754,6 +6761,7 @@ fn walkLocalTypeContextItem(
                 .e_derived_method,
                 .e_return,
                 .e_break,
+                .e_continue,
                 .e_for,
                 .e_hosted_lambda,
                 .e_run_low_level,
@@ -6869,6 +6877,7 @@ fn noteLocalTypeContextStatement(
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_type_anno,
@@ -8544,6 +8553,7 @@ fn conditionOutcome(
             .e_derived_method,
             .e_return,
             .e_break,
+            .e_continue,
             .e_for,
             .e_hosted_lambda,
             .e_run_low_level,
@@ -9498,6 +9508,7 @@ fn visitStatementChildrenIn(self: *const Self, comptime form: TreeForm, statemen
         .s_return => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_return).expr),
         .s_crash,
         .s_break,
+        .s_continue,
         .s_import,
         .s_alias_decl,
         .s_nominal_decl,
@@ -9641,6 +9652,7 @@ fn visitExprChildrenIn(self: *const Self, comptime form: TreeForm, expr: CIR.Exp
         .e_anno_only,
         .e_derived_method,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         => {},
         .e_deferred_import_ref => base.invariant("check invariant violated: deferred import reference reached checking", .{}),
@@ -9839,6 +9851,7 @@ fn firstHoistSelectionTestExpr(checker: *Self) error{ExpectedHoistSelectionTestE
             .e_for,
             .e_return,
             .e_break,
+            .e_continue,
             .e_run_low_level,
             .e_runtime_error,
             .e_ellipsis,
@@ -10228,6 +10241,7 @@ fn exprHoistRoles(self: *Self, expr: CIR.Expr.Idx, want_binding_root: bool) Allo
         .e_for,
         .e_return,
         .e_break,
+        .e_continue,
         .e_run_low_level,
         => .root_only,
         .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
@@ -13163,6 +13177,7 @@ fn poisonRejectedStatementBinders(self: *Self, statement: CIR.Statement.Idx) All
         .s_return,
         .s_crash,
         .s_break,
+        .s_continue,
         .s_import,
         .s_alias_decl,
         .s_nominal_decl,
@@ -13298,6 +13313,7 @@ fn exprIsNameUse(kind: CIR.Expr.Kind) bool {
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -13323,6 +13339,7 @@ fn statementValueExpr(self: *const Self, statement: CIR.Statement.Idx) ?CIR.Expr
         .s_breakable_loop,
         .s_crash,
         .s_break,
+        .s_continue,
         .s_import,
         .s_alias_decl,
         .s_nominal_decl,
@@ -14126,6 +14143,7 @@ fn poisonInvalidTypeDeclarations(self: *Self, poisoned: []bool) std.mem.Allocato
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_where_alias_decl,
@@ -17252,6 +17270,7 @@ fn mkBuiltinNominalContent(
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_where_alias_decl,
@@ -17450,6 +17469,7 @@ fn builtinNominalDeclForSourceDecl(source_env: *const ModuleEnv, source_decl: ?u
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_where_alias_decl,
@@ -17568,6 +17588,7 @@ fn findLocalTypeDeclByNameInSpan(
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_where_alias_decl,
@@ -19026,6 +19047,7 @@ pub fn checkInterface(self: *Self) std.mem.Allocator.Error!bool {
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_where_alias_decl,
@@ -19076,6 +19098,7 @@ pub fn checkInterface(self: *Self) std.mem.Allocator.Error!bool {
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_type_var_alias,
@@ -19122,6 +19145,7 @@ pub fn checkInterface(self: *Self) std.mem.Allocator.Error!bool {
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_type_var_alias,
@@ -19217,6 +19241,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_alias_decl,
@@ -20186,7 +20211,7 @@ fn exprIsErroneous(self: *Self, errors: *ErroneousTypeMemo, expr_idx: CIR.Expr.I
             const dispatch = @field(self.cir.store.exprView(expr_idx), @tagName(kind)).decode();
             if (self.types.varStaticDispatchRejected(dispatch.constraint_fn_var)) return true;
         },
-        .e_runtime_error, .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_structural_eq, .e_structural_hash, .e_type_method_call, .e_tuple_access, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => {},
+        .e_runtime_error, .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_structural_eq, .e_structural_hash, .e_type_method_call, .e_tuple_access, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_continue, .e_for, .e_hosted_lambda, .e_run_low_level => {},
     }
     if (self.cir.rowCoercedResultWideVar(ModuleEnv.nodeIdxFrom(expr_idx))) |wide_var| {
         if (try errors.contains(wide_var)) return true;
@@ -21572,7 +21597,7 @@ fn selectedRootBindingRead(self: *const Self, root: hoist_roots.SelectedHoistedR
             const read = oracle.pattern_roots.get(local.pattern_idx) orelse return null;
             return if (oracle.keep_roots[read]) read else null;
         },
-        .e_num, .e_dec, .e_dec_small, .e_typed_int, .e_typed_frac, .e_str, .e_str_segment, .e_empty_list, .e_empty_record, .e_zero_argument_tag, .e_list, .e_tuple, .e_tag, .e_record, .e_nominal, .e_nominal_external, .e_frac_f32, .e_frac_f64, .e_num_from_numeral, .e_typed_num_from_numeral, .e_bytes_literal, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_match, .e_if, .e_call, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => return null,
+        .e_num, .e_dec, .e_dec_small, .e_typed_int, .e_typed_frac, .e_str, .e_str_segment, .e_empty_list, .e_empty_record, .e_zero_argument_tag, .e_list, .e_tuple, .e_tag, .e_record, .e_nominal, .e_nominal_external, .e_frac_f32, .e_frac_f64, .e_num_from_numeral, .e_typed_num_from_numeral, .e_bytes_literal, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_match, .e_if, .e_call, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_continue, .e_for, .e_hosted_lambda, .e_run_low_level => return null,
     };
 }
 
@@ -21763,6 +21788,7 @@ fn hoistedRootExprStep(
         .e_for,
         .e_return,
         .e_break,
+        .e_continue,
         .e_run_low_level,
         => false,
         .e_str => try self.pushHoistedKeptExprs(pending, self.cir.store.exprView(expr).e_str.get(.span)),
@@ -22178,6 +22204,7 @@ const StoredConstScan = struct {
                     .s_type_var_alias,
                     .s_crash,
                     .s_break,
+                    .s_continue,
                     .s_runtime_error,
                     => return .{ .value = true },
                 }
@@ -22308,6 +22335,7 @@ const StoredConstScan = struct {
             .e_expect_err,
             .e_expect,
             .e_break,
+            .e_continue,
             => return .{ .value = false },
             // Checking already reported the problem this code has. Evaluating a
             // root that reaches it would report that problem a second time, so
@@ -22450,6 +22478,7 @@ fn hoistedCallableDefForExpr(
         .e_crash,
         .e_return,
         .e_break,
+        .e_continue,
         => null,
         .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
     };
@@ -22551,6 +22580,7 @@ fn hoistedRootStatementStep(
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_runtime_error,
         => false,
@@ -23204,7 +23234,7 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
     const stmt_idx: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(owner)));
     switch (self.cir.store.statementKind(stmt_idx)) {
         .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_for => {},
-        .s_crash, .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => unreachable, // pattern-failure owners that are not expressions or defs are binding or loop statements
+        .s_crash, .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_continue, .s_return, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => unreachable, // pattern-failure owners that are not expressions or defs are binding or loop statements
     }
     try self.rejectStatement(stmt_idx, .none);
 }
@@ -23884,6 +23914,7 @@ fn replaceRejectedOperationWithRuntimeError(
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         => false,
     };
@@ -25591,6 +25622,7 @@ fn localProcedureTargetPattern(self: *Self, env: *const ModuleEnv, binding: Modu
             .e_derived_method,
             .e_return,
             .e_break,
+            .e_continue,
             .e_for,
             .e_hosted_lambda,
             .e_run_low_level,
@@ -32874,6 +32906,7 @@ fn resolveWhereAliasReference(
                 .s_infinite_loop,
                 .s_breakable_loop,
                 .s_break,
+                .s_continue,
                 .s_return,
                 .s_import,
                 .s_alias_decl,
@@ -32988,7 +33021,7 @@ fn rejectUnappliedTypeConstructorInDeclaration(
 fn isWholeAliasBody(self: *const Self, statement_idx: CIR.Statement.Idx, anno_idx: CIR.TypeAnno.Idx) bool {
     var body = switch (self.cir.store.statementKind(statement_idx)) {
         .s_alias_decl => self.cir.store.statementView(statement_idx).s_alias_decl.get(.anno),
-        .s_nominal_decl, .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_crash, .s_dbg, .s_expr, .s_expect, .s_for, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => return false,
+        .s_nominal_decl, .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_crash, .s_dbg, .s_expr, .s_expect, .s_for, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_continue, .s_return, .s_import, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => return false,
     };
     while (true) {
         if (body == anno_idx) return true;
@@ -33494,6 +33527,7 @@ fn beginTypeGen(self: *Self, frames: *std.ArrayList(TypeGenFrame), request: Type
                         .s_infinite_loop,
                         .s_breakable_loop,
                         .s_break,
+                        .s_continue,
                         .s_return,
                         .s_import,
                         .s_type_anno,
@@ -33745,6 +33779,7 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
                 .s_infinite_loop,
                 .s_breakable_loop,
                 .s_break,
+                .s_continue,
                 .s_return,
                 .s_import,
                 .s_where_alias_decl,
@@ -33798,6 +33833,7 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
                 .s_infinite_loop,
                 .s_breakable_loop,
                 .s_break,
+                .s_continue,
                 .s_return,
                 .s_import,
                 .s_type_anno,
@@ -35235,6 +35271,7 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_alias_decl,
@@ -37677,7 +37714,7 @@ fn literalRuleMatches(self: *Self, expr_idx: CIR.Expr.Idx, var_: Var) Allocator.
             const nominal = content.unwrapNominalType() orelse return false;
             return self.nominalIsBuiltinStrType(nominal);
         },
-        .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_match, .e_if, .e_call, .e_block, .e_nominal, .e_nominal_external, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => return false,
+        .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_match, .e_if, .e_call, .e_block, .e_nominal, .e_nominal_external, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_continue, .e_for, .e_hosted_lambda, .e_run_low_level => return false,
     }
 }
 
@@ -37929,7 +37966,7 @@ fn literalRuleLeaf(expr: CIR.Expr) ?LiteralRuleLeaf {
         .e_empty_record => .empty_record,
         .e_empty_list => .empty_list,
         .e_zero_argument_tag => .zero_argument_tag,
-        .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_tuple, .e_record, .e_tag, .e_match, .e_if, .e_call, .e_block, .e_nominal, .e_nominal_external, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => null,
+        .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_tuple, .e_record, .e_tag, .e_match, .e_if, .e_call, .e_block, .e_nominal, .e_nominal_external, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_continue, .e_for, .e_hosted_lambda, .e_run_low_level => null,
     };
 }
 
@@ -38717,6 +38754,7 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
         .e_anno_only,
         .e_derived_method,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         .e_deferred_import_ref,
         => null,
@@ -39492,6 +39530,10 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             // registry after checking.
         },
         .e_break => {
+            // Nothing to do. `break` diverges, so this expression can unify with
+            // any surrounding expected type.
+        },
+        .e_continue => {
             // Nothing to do. `break` diverges, so this expression can unify with
             // any surrounding expected type.
         },
@@ -40806,6 +40848,7 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_import,
             .s_type_var_alias,
@@ -41202,6 +41245,10 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
             block_state.diverges = true;
             return .done;
         },
+        .s_continue => {
+            block_state.diverges = true;
+            return .done;
+        },
     }
 }
 
@@ -41560,6 +41607,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
         .s_type_var_alias,
         .s_runtime_error,
         .s_break,
+        .s_continue,
         => unreachable, // startStatement requests no child for these statements, so they never resume
     }
 }
@@ -44696,6 +44744,7 @@ fn operandIsErroneousValue(self: *Self, operand: CIR.Expr.Idx) Allocator.Error!b
             .e_derived_method,
             .e_return,
             .e_break,
+            .e_continue,
             .e_for,
             .e_hosted_lambda,
             .e_run_low_level,
@@ -44813,6 +44862,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         => {},
     }
@@ -45666,7 +45716,7 @@ fn exprAlwaysCrashes(self: *const Self, expr_idx: CIR.Expr.Idx, erroneous_values
     var current = expr_idx;
     while (true) {
         const expr = self.cir.store.getExpr(current);
-        const crashes = expr == .e_crash or expr == .e_ellipsis or expr == .e_expect_err or expr == .e_break or
+        const crashes = expr == .e_crash or expr == .e_ellipsis or expr == .e_expect_err or expr == .e_break or expr == .e_continue or
             (erroneous_values == .erroneous_values_crash and self.branchValueIsErroneous(current)) or
             (expr == .e_run_low_level and expr.e_run_low_level.op == .crash);
         if (!crashes) {
@@ -46530,7 +46580,7 @@ fn unchangedTryErrorReturn(module: *const ModuleEnv, match: CIR.Expr.Match) ?CIR
     const backing = switch (module.store.exprKind(ret.expr)) {
         .e_nominal => module.store.exprView(ret.expr).e_nominal.get(.backing_expr),
         .e_nominal_external => module.store.exprView(ret.expr).e_nominal_external.get(.backing_expr),
-        .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => return null,
+        .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_continue, .e_for, .e_hosted_lambda, .e_run_low_level => return null,
     };
     const tag = module.store.exprAs(backing, .e_tag) orelse return null;
     const args = module.store.sliceExpr(tag.args);
@@ -46626,7 +46676,7 @@ fn traceHostedErrorOrigin(self: *Self, condition: CIR.Expr.Idx, called: bool, me
                 defer self.gpa.free(name);
                 break :walk try self.cir.insertIdent(Ident.for_text(name));
             },
-            .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_break, .e_for, .e_run_low_level => break :walk null,
+            .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_break, .e_continue, .e_for, .e_run_low_level => break :walk null,
         }
     };
     if (memo) |cache| {
@@ -48255,6 +48305,7 @@ fn derivedComparisonOperands(self: *const Self, entry: DerivedComparisonExpr) ?D
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -49122,7 +49173,7 @@ fn ownedExprConstructorTag(self: *Self, expr_idx: CIR.Expr.Idx) ?ConstructorTag 
             break :tag_blk .{ .name = tag.name, .arity = self.cir.store.sliceExpr(tag.args).len };
         },
         .e_zero_argument_tag => .{ .name = self.cir.store.exprView(expr_idx).e_zero_argument_tag.get(.name), .arity = 0 },
-        .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_nominal, .e_nominal_external, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => null,
+        .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_nominal, .e_nominal_external, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_continue, .e_for, .e_hosted_lambda, .e_run_low_level => null,
     };
 }
 
@@ -49709,6 +49760,7 @@ fn exprStepRelation(expr_idx: CIR.Expr.Idx, expr: CIR.Expr) problem.RelationOwne
         .e_anno_only,
         .e_derived_method,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         => .none,
     };
@@ -49794,6 +49846,7 @@ fn recordRelationOperands(self: *Self, expr_idx: CIR.Expr.Idx, expr: CIR.Expr) A
         .e_anno_only,
         .e_derived_method,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         => return,
     };
@@ -49868,6 +49921,7 @@ fn recordRelationOperands(self: *Self, expr_idx: CIR.Expr.Idx, expr: CIR.Expr) A
         .e_anno_only,
         .e_derived_method,
         .e_break,
+        .e_continue,
         .e_hosted_lambda,
         => unreachable, // the first switch returns for these expressions
     }
@@ -50158,6 +50212,7 @@ fn settledCauseSources(
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -52451,6 +52506,7 @@ fn defaultMaterializationIsRecursive(
                 .e_derived_method,
                 .e_return,
                 .e_break,
+                .e_continue,
                 .e_for,
                 .e_hosted_lambda,
                 .e_run_low_level,
@@ -52684,6 +52740,7 @@ fn defaultMaterializationIsRecursive(
             .e_anno_only,
             .e_derived_method,
             .e_break,
+            .e_continue,
             .e_hosted_lambda,
             => {},
             .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
@@ -52750,6 +52807,7 @@ fn recordDefaultWalkStmtBindings(
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_alias_decl,
@@ -52800,6 +52858,7 @@ fn appendDefaultWalkStmtExprs(
         .s_crash,
         .s_runtime_error,
         .s_break,
+        .s_continue,
         => {},
     }
 }
@@ -59885,6 +59944,7 @@ fn tailTrySuffixStep(self: *const Self, expr_idx: CIR.Expr.Idx, pending: *std.Ar
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -62715,7 +62775,7 @@ fn localValueMethodBinding(self: *Self, method_lookup: StaticDispatchMethodBindi
                 const def_pattern = def_types.definitionPattern(def.def);
                 return def_types.store().resolveThroughAliases(def_types.varOf(ModuleEnv.nodeIdxFrom(def_pattern))).desc.content.unwrapFunc() == null;
             },
-            .e_lookup_associated_local, .e_lookup_associated, .e_lookup_required, .e_deferred_import_ref, .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_call, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_return, .e_break, .e_for, .e_run_low_level => return true,
+            .e_lookup_associated_local, .e_lookup_associated, .e_lookup_required, .e_deferred_import_ref, .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_call, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_return, .e_break, .e_continue, .e_for, .e_run_low_level => return true,
         }
     }
     return true;
@@ -63752,6 +63812,7 @@ fn recordCalleeUseConsumer(self: *Self, uses_start: u32, callee: CIR.Expr.Idx, c
             .e_derived_method,
             .e_return,
             .e_break,
+            .e_continue,
             .e_for,
             .e_lambda,
             .e_closure,
@@ -78562,6 +78623,7 @@ pub fn createImportMapping(
                         .s_infinite_loop,
                         .s_breakable_loop,
                         .s_break,
+                        .s_continue,
                         .s_return,
                         .s_import,
                         .s_where_alias_decl,

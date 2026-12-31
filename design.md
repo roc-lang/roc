@@ -1516,7 +1516,7 @@ expression is compile-time-known and effect-free, the enclosing expression may
 be selected as the root and the evaluator follows the same branch choices as
 the source program.
 
-Non-local control-transfer expressions such as `return` and `break` are not
+Non-local control-transfer expressions such as `return`, `break`, and `continue` are not
 standalone value roots and cannot cover child candidates by themselves. Their
 payloads may still contribute to an enclosing eligible root or be selected as
 ordinary child expressions when they are reached through checked control data.
@@ -5034,9 +5034,10 @@ kinds of `expect` agree. Directly inside an `expect` body (that is, not inside a
 lambda nested within it):
 
 - `return` is a compile error in both top-level and inline `expect`s.
-- `break` with no loop written inside the `expect` body is a compile error in
-  both top-level and inline `expect`s. A `break` inside a loop written within
-  the `expect` body is allowed, because it cannot leave the `expect`.
+- `break` or `continue` with no loop written inside the `expect` body is a
+  compile error in both top-level and inline `expect`s. Either one inside a loop
+  written within the `expect` body is allowed, because it cannot leave the
+  `expect`.
 - `?` (both `expr?` and `expr ? handler`) is a compile error in inline
   `expect`s. In top-level `expect`s it emits `e_expect_err`, which fails the
   test; there is no enclosing function, and a failing test is the intended
@@ -5051,7 +5052,7 @@ including inside loops written within it. A `for` or `match` pattern never binds
 a var anywhere (canonicalization reports `var_in_binder_pattern`), so it cannot
 reassign one either.
 
-Inside a lambda nested within an `expect`, `return`, `break`, and `?` have their
+Inside a lambda nested within an `expect`, `return`, `break`, `continue`, and `?` have their
 ordinary meaning, since leaving the lambda does not leave the `expect`.
 (Reassigning a var declared outside the lambda is already rejected by the
 function-boundary rule for vars.)
@@ -10241,7 +10242,7 @@ their parent's position. There are three positions in a runtime body:
   conditional branches, loop bodies, and expect bodies. Roots selected here are
   guarded roots (see below).
 - Suppressed: statements and block finals after an unconditionally diverging
-  statement (`return`, `crash`, `break`, an infinite loop, or an all-crash
+  statement (`return`, `crash`, `break`, `continue`, an infinite loop, or an all-crash
   conditional). This code never runs, so it selects no roots; it may still prove
   top-level-equivalent for enclosing expressions or warnings.
 
@@ -13991,10 +13992,14 @@ Range(num) :: {
 }
 ```
 
-Adapters, custom sources (`Iter.custom` for pure unfolds, `Stream.custom` for
-sources whose advance and end-of-input discovery are effectful), and consumers
-remain ordinary Roc functions. There is
-no public chain type, iterator trait, extra public step tag, or source-visible
+Adapters, sources, and consumers remain ordinary Roc functions. `Iter.custom`
+and `Stream.custom` accept a length hint; `Iter.bounded` and `Stream.bounded`
+instead cap calls to the advance function along a chain of steps. The source
+owns the remaining budget independently of the caller's state, and stops at
+zero without another call. A positive budget is not a known length: the
+advance function can end the sequence early.
+
+There is no public chain type, iterator trait, extra public step tag, or source-visible
 compiler representation, and no stage after checking treats an iterator
 differently from any other nominal record holding a function: an `Iter` or
 `Stream` value is its public record, and lambda-set specialization alone
@@ -37252,6 +37257,62 @@ several of its programs with it set to a few dozen bytes, under both
 strategies and at both CPU levels, and requires the same output as the same
 programs emitted directly, and its runner checks every function of every
 program it runs against the limits, which bytebox does not enforce.
+
+## Experimental termination checking
+
+`--experimental-terminator` asks whether Roc code terminates, not whether it
+returns successfully. `crash`, unimplemented expressions and arithmetic
+traps are allowed. The guarantee assumes sufficient resources and terminating
+host calls. It trusts the builtin implementations, not Roc sources in a
+platform or a package.
+
+The check covers the entire checked dependency graph before evaluation,
+including unused definitions. A violation prevents evaluation and execution:
+even evaluating a closed subexpression of an unused function can otherwise
+hang `roc check`. The restriction is a policy of the invocation, not a change
+to inference or to the checked artifact. Warm and cold builds check the same
+facts, and ordinary builds never inherit the policy's diagnostics.
+
+Reject unbounded `while`, recursive value references (including through methods),
+and references to `Iter.custom`, `Stream.custom` and `List.cycle`. A length
+hint does not bound a source. Finite sources allow `for` and `for!`, since
+even a skipped step advances the source. A generated container parser driven
+by a custom format is not known to be finite: the format can repeatedly
+request another entry without consuming any input.
+
+A `while` condition must require a nonempty `Fuel` variable, either directly
+or as a conjunct. The condition may not write that variable. Every write in
+the body must derive from the current binding through known fuel operations,
+including writes in nested loops. Spending zero is non-increasing, not proof
+of progress. Every path back to the condition must spend at least one unit;
+an exit from this loop has no such obligation. A `continue` is a path back
+to the condition, not an exit, so the progress must come before it. A nested
+loop may perform no iterations and a break from it does not leave the outer
+loop. These checks
+use resolved builtin identities, not the spelling of method calls. `Fuel`
+is otherwise an ordinary immutable value; no counter is inserted at runtime.
+
+A `while` without a fuel guard is also bounded when some list variable,
+declared with `var` outside the loop, grows on every path back to the
+condition. A list has a maximum length, and exceeding it or running out of
+memory crashes, which counts as terminating; the rule adds no runtime state
+or check. The fuel analysis performs this check too, with "longer" in place
+of "smaller": `List.append` on the current binding is strict growth, and so
+is the `Ok` payload of `List.append_nonempty_range_within`, extracted by a
+`match` whose `Ok(next) => next` branch yields exactly the bound payload and
+whose other branches exit. `List.append_range_within` can append nothing,
+so its payload is only not shorter; it is a permitted write but never
+progress on its own. Leaving the list unchanged is likewise permitted but
+not progress. Any other write of the variable, anywhere in the loop or its
+condition, rejects it as a measure. The condition need not mention the list.
+Both rules also apply to `while True` loops, which canonicalization
+classifies separately.
+
+Recursive data must be strictly positive. A cycle through a function
+argument can encode self-application without a recursive binding. This
+restriction follows type arguments through their declarations, including
+aliases; crossing a second argument does not undo the first. Recursion
+through a function result alone is allowed.
 
 ## Compile-Time Constants
 

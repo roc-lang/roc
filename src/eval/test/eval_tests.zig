@@ -6978,6 +6978,42 @@ const core_tests = [_]TestCase{
         .expected = .{ .crash = {} },
     },
     .{
+        .name = "Iter.bounded: zero never calls advance",
+        .source =
+        \\{
+        \\    advance : U64 -> Try((U64, U64), [NoMore])
+        \\    advance = |_n| crash "unexpected advance"
+        \\    List.from_iter(Iter.bounded(7, 0, advance))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[]" },
+    },
+    .{
+        .name = "Iter.bounded: a fresh custom iterator as the next state cannot reset the limit",
+        .source =
+        \\{
+        \\    fresh : U64 -> Iter(U64)
+        \\    fresh = |n| Iter.custom(n, Err(Unknown), |i| if i < 10 Ok((i, i + 1)) else Err(NoMore))
+        \\    advance = |source| match Iter.next(source) {
+        \\        One({ item, .. }) => Ok((item, fresh(item + 2)))
+        \\        _ => Err(NoMore)
+        \\    }
+        \\    List.from_iter(Iter.bounded(fresh(1), 3, advance))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[1, 3, 5]" },
+    },
+    .{
+        .name = "Iter.bounded: NoMore ends iteration before the limit",
+        .source =
+        \\{
+        \\    iter = Iter.bounded(0.U64, 18446744073709551615, |n| if n < 2 Ok((n, n + 1)) else Err(NoMore))
+        \\    (iter.len_if_known() == Err(Unknown), List.from_iter(iter))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [0, 1])" },
+    },
+    .{
         .name = "inspect: Iter.step_by yields first then every nth",
         .source =
         \\{

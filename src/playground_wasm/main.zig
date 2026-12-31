@@ -842,6 +842,7 @@ fn resolveReplInputKind(line: []const u8) std.mem.Allocator.Error!?ReplInputKind
         .@"while",
         .@"return",
         .@"break",
+        .@"continue",
         => .expression,
     };
 }
@@ -892,7 +893,7 @@ fn replDefinitionIdentity(line: []const u8) std.mem.Allocator.Error!?ReplDefinit
             .name = ast.resolveImportTarget(import.target),
         },
         .file_import => |file_import| .{ .kind = .file_import, .name = ast.resolve(file_import.name_tok) },
-        .expr, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .malformed => null,
+        .expr, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .@"continue", .malformed => null,
     };
 }
 

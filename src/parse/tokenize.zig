@@ -166,6 +166,7 @@ pub const Token = struct {
         KwWhere,
         KwWhile,
         KwBreak,
+        KwContinue,
 
         MalformedUnknownToken,
 
@@ -269,6 +270,7 @@ pub const Token = struct {
                 .KwWhere,
                 .KwWhile,
                 .KwBreak,
+                .KwContinue,
                 => false,
 
                 .MalformedDotUnicodeIdent,
@@ -425,6 +427,7 @@ pub const Token = struct {
                 .KwWhere,
                 .KwWhile,
                 .KwBreak,
+                .KwContinue,
                 => .keyword,
 
                 .UpperIdent,
@@ -565,6 +568,7 @@ pub const Token = struct {
         .{ "and", .OpAnd },
         .{ "as", .KwAs },
         .{ "break", .KwBreak },
+        .{ "continue", .KwContinue },
         .{ "crash", .KwCrash },
         .{ "dbg", .KwDbg },
         .{ "else", .KwElse },
@@ -2676,6 +2680,7 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwWhere,
             .KwWhile,
             .KwBreak,
+            .KwContinue,
             => try buf2.appendSlice(Token.keywordText(token.tag).?),
 
             // If the input has malformed tokens, we don't want to assert anything about it (yet)

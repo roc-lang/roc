@@ -520,6 +520,9 @@ pub const Diagnostic = union(enum) {
     break_outside_loop: struct {
         region: Region,
     },
+    continue_outside_loop: struct {
+        region: Region,
+    },
     /// An `expect!` written anywhere but the top level of a module or of a
     /// module-visible associated block.
     effectful_expect_not_top_level: struct {
@@ -557,7 +560,7 @@ pub const Diagnostic = union(enum) {
             try_suffix,
         };
     },
-    /// A `return`, `break`, or `?` that would move control flow out of an
+    /// A `return`, `break`, `continue`, or `?` that would move control flow out of an
     /// `expect` body (outside any lambda nested within it). `?` is only reported
     /// in inline `expect`s; in top-level `expect`s it fails the test instead.
     control_flow_in_expect: struct {
@@ -567,6 +570,7 @@ pub const Diagnostic = union(enum) {
         pub const Kind = enum(u8) {
             return_keyword,
             break_keyword,
+            continue_keyword,
             try_suffix,
         };
     },
@@ -687,6 +691,7 @@ pub const Diagnostic = union(enum) {
             .type_var_starting_with_dollar => |d| d.region,
             .underscore_in_type_declaration => |d| d.region,
             .break_outside_loop => |d| d.region,
+            .continue_outside_loop => |d| d.region,
             .effectful_expect_not_top_level => |d| d.region,
             .infinite_loop_never_exits => |d| d.region,
             .trailing_try_suffix => |d| d.region,

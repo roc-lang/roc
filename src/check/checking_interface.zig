@@ -513,6 +513,7 @@ const Publication = struct {
             .s_type_var_alias,
             .s_crash,
             .s_break,
+            .s_continue,
             => base.invariant("checking interface type declarations have canonical declaration kinds", .{}),
         }
     }

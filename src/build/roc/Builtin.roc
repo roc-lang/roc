@@ -3312,6 +3312,36 @@ Builtin :: [].{
 		}
 	}
 
+	## A finite budget for a `while` loop. The unit is a type parameter, not a
+	## second value stored alongside the remaining count.
+	Fuel(_unit) :: { left : U64 }.{
+
+		## Start with `n` units of fuel.
+		from_u64 : U64 -> Fuel(U64)
+		from_u64 = |n| Fuel.{ left: n }
+
+		## How many units are left.
+		remaining : Fuel(U64) -> U64
+		remaining = |fuel| fuel.left
+
+		## Whether the budget is exhausted.
+		is_empty : Fuel(U64) -> Bool
+		is_empty = |fuel| fuel.left == 0
+
+		## Spend one unit. Empty fuel stays empty.
+		decrement : Fuel(U64) -> Fuel(U64)
+		decrement = |fuel| Fuel.{ left: fuel.left.minus_saturated(1) }
+
+		## Spend up to `n` units. Spending zero leaves the budget unchanged.
+		consume : Fuel(U64), U64 -> Fuel(U64)
+		consume = |fuel, n| Fuel.{ left: fuel.left.minus_saturated(n) }
+
+		## Like [Fuel.consume], but spend one unit even if `n` is zero.
+		## This guarantees progress whenever the budget isn't empty.
+		consume_at_least_one : Fuel(U64), U64 -> Fuel(U64)
+		consume_at_least_one = |fuel, n| Fuel.{ left: fuel.left.minus_saturated(n.max(1)) }
+	}
+
 	Iter(item) :: {
 		# The sequence being iterated, or e.g. a range, is captured in the step thunk.
 		# Every builtin `Iter` and `Stream` value is a record literal whose step
@@ -3353,6 +3383,31 @@ Builtin :: [].{
 									),
 								})
 							Err(NoMore) => Done
+						}
+				},
+			}
+
+		## Like [Iter.custom], but `limit` caps calls to `advance` instead of predicting the length.
+		## Each `Ok((item, next_state))` yields `item` and leaves one fewer call in `rest`,
+		## regardless of `next_state`. At zero, the iterator ends without calling `advance`.
+		## Returning `Err(NoMore)` ends it early.
+		## ```roc
+		## expect List.from_iter(Iter.bounded(1.U64, 3, |n| Ok((n, n * 2)))) == [1, 2, 4]
+		## ```
+		bounded : state, U64, (state -> Try((item, state), [NoMore])) -> Iter(item)
+		bounded = |seed, limit, advance|
+			Iter.{
+				# The limit isn't a length: advance may end the sequence on any step.
+				len_if_known: if (limit == 0) Ok(0) else Err(Unknown),
+				step: {
+					||
+						if limit == 0 {
+							Done
+						} else {
+							match advance(seed) {
+								Ok((item, next_seed)) => One({ item, rest: Iter.bounded(next_seed, limit - 1, advance) })
+								Err(NoMore) => Done
+							}
 						}
 				},
 			}
@@ -3969,6 +4024,27 @@ Builtin :: [].{
 									),
 								})
 							Err(NoMore) => Done
+						}
+				},
+			}
+
+		## Like [Stream.custom], but `limit` caps calls to `advance!` instead of predicting the length.
+		## Building the stream runs no effects. Each `Ok((item, next_state))` yields `item`
+		## and leaves one fewer call in `rest`, regardless of `next_state`. At zero, the
+		## stream ends without calling `advance!`. Returning `Err(NoMore)` ends it early.
+		bounded : state, U64, (state => Try((item, state), [NoMore])) -> Stream(item)
+		bounded = |seed, limit, advance!|
+			Stream.{
+				len_if_known: if (limit == 0) Ok(0) else Err(Unknown),
+				step!: {
+					||
+						if limit == 0 {
+							Done
+						} else {
+							match advance!(seed) {
+								Ok((item, next_seed)) => One({ item, rest: Stream.bounded(next_seed, limit - 1, advance!) })
+								Err(NoMore) => Done
+							}
 						}
 				},
 			}
@@ -4656,6 +4732,32 @@ Builtin :: [].{
 		append_range_within = |list, start, count| {
 			if count == 0 {
 				Ok(list)
+			} else if start >= List.len(list) {
+				Err(OutOfBounds)
+			} else {
+				Ok(list_append_range_within(list, start, count))
+			}
+		}
+
+		## Append `count` items copied from this list, starting at index `start`.
+		## Unlike `append_range_within`, the result is always longer than the
+		## original list.
+		##
+		## Returns `Err(EmptyRange)` if `count` is zero, and `Err(OutOfBounds)` if
+		## `start` is not an index in the list.
+		## ```roc
+		## expect [1, 2, 3].append_nonempty_range_within(1, 2) == Ok([1, 2, 3, 2, 3])
+		##
+		## expect [1, 2].append_nonempty_range_within(0, 3) == Ok([1, 2, 1, 2, 1])
+		##
+		## expect [1, 2].append_nonempty_range_within(0, 0) == Err(EmptyRange)
+		##
+		## expect [1, 2].append_nonempty_range_within(5, 1) == Err(OutOfBounds)
+		## ```
+		append_nonempty_range_within : List(a), U64, U64 -> Try(List(a), [EmptyRange, OutOfBounds])
+		append_nonempty_range_within = |list, start, count| {
+			if count == 0 {
+				Err(EmptyRange)
 			} else if start >= List.len(list) {
 				Err(OutOfBounds)
 			} else {

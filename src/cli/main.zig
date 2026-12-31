@@ -315,6 +315,7 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     errdefer build_env.deinit();
 
     build_env.compiler_version = compiler_identity.compiler_compatibility_id;
+    build_env.experimental_terminator = ctx.experimental_terminator;
     build_env.source_pin_version = @import("compiler_version").compiler_version;
     build_env.detailed_monotype_diagnostics = opts.timings;
     build_env.resolution_config = opts.resolution_config;
@@ -1377,6 +1378,10 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
     // Create CLI context at the top level - this is passed to all command handlers
     var ctx = CliCtx.init(gpa, arena, &io, command);
     ctx.setNoColor(parsed.no_color);
+    ctx.experimental_terminator = switch (parsed_args) {
+        inline .check, .build, .test_cmd, .run => |args_for_command| args_for_command.experimental_terminator,
+        else => false,
+    };
     ctx.replay_ansi = parsed_args.watchReplayAnsi();
     ctx.initIo(); // Must be called after ctx is at its final stack location
     defer ctx.deinit(); // deinit flushes I/O
@@ -2242,6 +2247,10 @@ fn rocRunUrl(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8) CliMainErro
 /// the entire artifact, so this works even with the package cache deleted.
 fn rocRunInstalled(ctx: *CliCtx, args: cli_args.RunArgs) CliMainError!void {
     const name = args.path;
+    if (ctx.experimental_terminator) {
+        try ctx.io.stderr().print("Error: --experimental-terminator needs source code, not an installed executable.\n", .{});
+        return error.InvalidArguments;
+    }
     if (args.explicit_watch) {
         try ctx.io.stderr().print("Error: --watch is not supported for installed shorthands.\n", .{});
         return error.UnsupportedWatchMode;
@@ -4234,6 +4243,7 @@ fn buildHotReloadChildArgv(
     if (args.max_threads) |jobs| try appendOwnedArg(ctx.gpa, &argv, &owned, "--jobs={}", .{jobs});
     if (args.no_cache) try appendOwnedArg(ctx.gpa, &argv, &owned, "--no-cache={}", .{@as(u8, 1)});
     try appendOwnedArg(ctx.gpa, &argv, &owned, "--no-color={}", .{if (ctx.no_color) @as(u8, 1) else @as(u8, 0)});
+    if (ctx.experimental_terminator) try argv.append(ctx.gpa, "--experimental-terminator");
     try appendResolveLimitArgs(ctx.gpa, &argv, &owned, args.resolve_limits);
     try appendHotReloadReplaceDepArgs(ctx.gpa, &argv, &owned, &args.resolve_limits.replace_deps);
 
@@ -5940,6 +5950,7 @@ const HotReloadDevWorkerArgs = struct {
     max_threads: ?usize,
     no_cache: bool,
     no_color: bool,
+    experimental_terminator: bool = false,
     resolve_limits: cli_args.ResolveLimitArgs,
 };
 
@@ -5988,6 +5999,7 @@ fn parseHotReloadDevWorkerArgs(args: []const []const u8) error{InvalidArguments}
     var max_threads: ?usize = null;
     var no_cache: bool = false;
     var no_color: bool = false;
+    var experimental_terminator = false;
     var resolve_limits = cli_args.ResolveLimitArgs{};
     // `--replace-dep-old` must be followed by its `--replace-dep-new`.
     var pending_replace_old: ?[]const u8 = null;
@@ -6033,6 +6045,8 @@ fn parseHotReloadDevWorkerArgs(args: []const []const u8) error{InvalidArguments}
             no_cache = try parseHotReloadBool(value);
         } else if (hotReloadFlagValue(arg, "--no-color")) |value| {
             no_color = try parseHotReloadBool(value);
+        } else if (std.mem.eql(u8, arg, "--experimental-terminator")) {
+            experimental_terminator = true;
         } else if (hotReloadFlagValue(arg, "--max-package-mb")) |value| {
             resolve_limits.max_package_mb = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArguments;
         } else if (hotReloadFlagValue(arg, "--max-transitive-mb")) |value| {
@@ -6073,6 +6087,7 @@ fn parseHotReloadDevWorkerArgs(args: []const []const u8) error{InvalidArguments}
         .max_threads = max_threads,
         .no_cache = no_cache,
         .no_color = no_color,
+        .experimental_terminator = experimental_terminator,
         .resolve_limits = resolve_limits,
     };
 }
@@ -6083,6 +6098,7 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         return err;
     };
     ctx.setNoColor(args.no_color);
+    ctx.experimental_terminator = args.experimental_terminator;
 
     const selected_target = RocTarget.fromString(args.target) orelse {
         try ctx.io.stderr().print("Error: invalid internal hot-reload target: {s}\n", .{args.target});
@@ -10850,6 +10866,10 @@ fn typeCheckBuildCommand(
     };
 
     const diag = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
+    if (build_env.termination_failed) {
+        reporter.fail();
+        return error.CompilationFailed;
+    }
     const total_warning_count = diag.warnings + try optimizedDbgWarningsForBuild(ctx, build_env, args.opt);
     const resolved_targets_config = build_env.getPlatformTargetsConfig() orelse {
         try renderProblem(ctx, .{
@@ -14539,6 +14559,7 @@ fn collectExpectBindingPatterns(
                         .s_type_var_alias,
                         .s_runtime_error,
                         .s_break,
+                        .s_continue,
                         .s_while,
                         .s_infinite_loop,
                         .s_breakable_loop,
@@ -14638,6 +14659,7 @@ fn collectExpectBindingPatterns(
             .e_anno_only,
             .e_derived_method,
             .e_break,
+            .e_continue,
             .e_hosted_lambda,
             => {},
             .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
@@ -18049,6 +18071,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
             try appendReplaceDepArgs(ctx.gpa, &argv, &args.resolve_limits.replace_deps);
         },
     }
+    if (ctx.experimental_terminator) try argv.append(ctx.gpa, "--experimental-terminator");
     if (ctx.streamSupportsAnsi(.stdout)) try argv.append(ctx.gpa, "--watch-ansi-stdout");
     if (ctx.streamSupportsAnsi(.stderr)) try argv.append(ctx.gpa, "--watch-ansi-stderr");
     try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
@@ -18403,6 +18426,11 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
 
     if (args.watch_inputs_file) |file_path| {
         try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
+    }
+    if (build_env.termination_failed) {
+        reporter.fail();
+        _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
+        return error.CompilationFailed;
     }
     const modules = try build_env.getCompiledModules(ctx.gpa);
     defer ctx.gpa.free(modules);

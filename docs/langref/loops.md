@@ -113,7 +113,7 @@ Getting each item runs an effect, so a `for!` loop can only be used in an
 
 `for!` calls the `stream` method on the value it loops over, so it works on any `Stream`, and also
 on any `Iter` (through `Iter.stream`). Everything else about it is the same as a `for` loop:
-the pattern between `for!` and `in` must be exhaustive, and `break` and `return` work the same way.
+the pattern between `for!` and `in` must be exhaustive, and `break`, `continue` and `return` work the same way.
 
 A plain `for` loop can't go through a `Stream`, because a `for` loop only gets its items
 from pure iterators. (A plain `for` loop can still call effectful functions in its body, though.)
@@ -132,6 +132,71 @@ while $i < 5 {
 ```
 
 The condition must evaluate to a boolean value.
+
+### Bounding a `while` Loop
+
+When you don't know exactly how many steps a loop will take, you can give it a budget
+using [`Fuel`](../Fuel). For example, this loop takes at most ten steps, even if
+`finished` never becomes `True`:
+
+```roc
+var $fuel = Fuel.from_u64(10)
+var $finished = False
+while !$fuel.is_empty() and !$finished {
+    $finished = step()
+    $fuel = $fuel.decrement()
+}
+```
+
+`decrement` spends one unit. `consume(n)` spends `n` units, and `consume_at_least_one(n)`
+spends one if `n` is zero and `n` otherwise. None of these can go below zero.
+
+With `--experimental-terminator`, Roc checks that the condition requires nonempty fuel
+and that every path back to the condition spends at least one unit. `break`, `return`,
+and `crash` don't have to spend anything because they leave the loop. A `continue`
+goes back to the condition, so fuel has to be spent before reaching it. `consume` alone
+isn't enough because it can spend zero.
+
+The condition can't change the fuel. Inside the loop, each update must spend from the
+current variable. For example, `$fuel = original.decrement()` could keep giving you
+the same amount every time around, so it gives an error even if `original` is what
+you initialized `$fuel` with.
+
+### Bounding a `while` Loop by Growing a List
+
+A loop that makes a list longer every time around doesn't need fuel. Lists have a
+maximum length, and going past it (or running out of memory first) crashes the
+program, so a loop like this one can't run forever:
+
+```roc
+var $out = []
+while !done($out) {
+    $out = $out.append(next_byte($out))
+}
+```
+
+With `--experimental-terminator`, this is allowed when there's a list variable,
+declared with `var` outside the loop, that every path back to the condition makes
+longer. The condition doesn't have to mention the list. As with fuel, `break`,
+`return`, and `crash` don't have to grow anything, a `continue` has to come after
+the growth, and growth inside a nested loop
+or a function doesn't count, because those might run zero times. Nothing extra
+happens at runtime; the length limit the list already has is what bounds the loop.
+
+These updates grow the list:
+
+- `$out = $out.append(x)` (or `List.append($out, x)`)
+- `$out = match $out.append_nonempty_range_within(start, count) { Ok(next) => next, Err(_) => ... }`, where every `Err` branch leaves the loop
+- an `if` or `match` whose every branch is one of these or leaves the loop
+
+`append_range_within` isn't on that list, because it gives back the same list when
+`count` is zero. That's why `append_nonempty_range_within` exists: it returns
+`Err(EmptyRange)` in that case instead, so its `Ok` result is always longer.
+
+An assignment that could make the list shorter, like `$out = []` or
+`$out = other_list`, is an error anywhere in the loop, even on a path that already
+grew it. Otherwise the loop could empty the list every few iterations and never
+reach the limit.
 
 ## `break` Statement
 
@@ -161,6 +226,40 @@ for i in [1, 2, 3] {
     }
 }
 ```
+
+## `continue` Statement
+
+`continue` skips the rest of the current iteration and moves on to the next one:
+
+```roc
+var $sum = 0
+for i in [1, 2, 3, 4, 5] {
+    if i == 4 {
+        continue
+    }
+    $sum = $sum + i
+}
+# $sum is 11 (1 + 2 + 3 + 5, skipping 4)
+```
+
+In a `for` loop, the next iteration starts with the next item. In a `while` loop, it starts by
+checking the condition again:
+
+```roc
+var $n = 0
+var $odds = 0
+while $n < 10 {
+    $n = $n + 1
+    if $n % 2 == 0 {
+        continue
+    }
+    $odds = $odds + 1
+}
+# $odds is 5
+```
+
+Like `break`, `continue` only affects the innermost loop, and using it outside a loop gives a
+compile error.
 
 Loops are typically used for [variable reassignment](statements#reassignment) or for calling [effectful functions](functions#effectful-functions).
 

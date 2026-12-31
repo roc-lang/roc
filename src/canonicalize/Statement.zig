@@ -159,6 +159,14 @@ pub const Statement = union(enum) {
     /// break
     /// ```
     s_break: struct {},
+    /// A jump to the next iteration of the nearest enclosing loop.
+    ///
+    /// Not valid at the top level of a module
+    ///
+    /// ```roc
+    /// continue
+    /// ```
+    s_continue: struct {},
     /// A early return of the enclosing function.
     ///
     /// Not valid at the top level of a module
@@ -400,6 +408,10 @@ pub const Statement = union(enum) {
             },
             .s_break => {
                 const begin = try tree.beginNamedNode("s-break");
+                try tree.endNodeWithoutChildren(begin);
+            },
+            .s_continue => {
+                const begin = try tree.beginNamedNode("s-continue");
                 try tree.endNodeWithoutChildren(begin);
             },
             .s_return => |s| {

@@ -36,6 +36,7 @@ test "tokenTagToSemanticType maps keywords" {
         .KwAs,
         .KwReturn,
         .KwBreak,
+        .KwContinue,
     };
 
     for (keyword_tags) |tag| {

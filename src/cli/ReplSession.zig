@@ -1860,6 +1860,7 @@ pub fn inputStatusWithAllocator(allocator: Allocator, line: []const u8) Allocato
         .dbg,
         .@"return",
         .@"break",
+        .@"continue",
         => .{ .kind = .expression },
         .expect,
         .@"for",

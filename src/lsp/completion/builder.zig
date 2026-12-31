@@ -1319,7 +1319,7 @@ fn getStatementParts(stmt: CIR.Statement) StatementParts {
         .s_dbg => |dbg_stmt| .{ .pattern = null, .expr = dbg_stmt.expr, .expr2 = null },
         .s_return => |return_stmt| .{ .pattern = null, .expr = return_stmt.expr, .expr2 = null },
         .s_crash => .{ .pattern = null, .expr = null, .expr2 = null },
-        .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_break, .s_type_anno, .s_type_var_alias, .s_runtime_error => .{ .pattern = null, .expr = null, .expr2 = null },
+        .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_break, .s_continue, .s_type_anno, .s_type_var_alias, .s_runtime_error => .{ .pattern = null, .expr = null, .expr2 = null },
     };
 }
 

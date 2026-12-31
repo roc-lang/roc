@@ -117,6 +117,7 @@ pub fn sourceDeclarationKind(env: *const ModuleEnv, statement: CIR.Statement.Idx
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_type_anno,

@@ -495,12 +495,12 @@ Since programs should never depend on an `expect` running, an `expect` cannot ch
 the program goes next. These give a compile error when used directly inside an `expect`:
 
 - [`return`](#return), in both top-level and inline `expect`s
-- [`break`](#break) to exit a loop that's outside the `expect`, in both top-level and inline `expect`s
+- [`break`](#break) or [`continue`](#continue) in a loop that's outside the `expect`, in both top-level and inline `expect`s
 - the [`?` operator](operators#-unwrap-if-ok-early-return-if-err), in inline `expect`s
   (in top-level `expect`s, it makes the `expect` fail instead, as described above)
 
 These rules don't apply inside a function defined within the `expect`, since leaving that
-function doesn't leave the `expect`. Similarly, `break` is allowed inside a loop that's
+function doesn't leave the `expect`. Similarly, `break` and `continue` are allowed inside a loop that's
 written within the `expect`:
 
 ```roc
@@ -555,7 +555,7 @@ my_func = |arg| {
 
 Code written after a `return` in the same block can never run, so the compiler gives
 a warning for it. The same goes for code after an `if` or `match` where every branch
-returns, and code after a [`crash`](#crash) or [`break`](#break).
+returns, and code after a [`crash`](#crash), [`break`](#break) or [`continue`](#continue).
 
 ```roc
 my_func = |arg| {
@@ -571,7 +571,7 @@ The `break` statement immediately exits the innermost `for` or `while` loop. See
 
 ## `continue` {#continue}
 
-⚠️ `continue` is planned for after 0.1.0 and has not been implemented yet. It is intended to skip to the next iteration of a `for` or `while` loop.
+The `continue` statement skips the rest of the current iteration of the innermost `for` or `while` loop. See [loops](loops#continue-statement) for details.
 
 ## `crash` {#crash}
 

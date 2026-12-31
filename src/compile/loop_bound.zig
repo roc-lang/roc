@@ -1,0 +1,405 @@
+//! A `while` loop is bounded when every path back to its condition strictly
+//! changes a measure that cannot change forever. The measure is either a
+//! `Fuel` variable the condition requires to be nonempty, or a list variable
+//! that only grows: a list has a maximum length, and exceeding it crashes.
+//! No counter or check is added by the compiler. Only the checked builtin
+//! operations on the exact binder establish progress, never a name or a value
+//! of the same type.
+
+const std = @import("std");
+const can = @import("can");
+const check = @import("check");
+const collections = @import("collections");
+const Allocator = std.mem.Allocator;
+const Artifact = check.CheckedArtifact.CheckedModuleArtifact;
+const CIR = can.CIR;
+const Expr = CIR.Expr.Idx;
+const Binder = CIR.Pattern.Idx;
+const Def = CIR.Def.Idx;
+const Groups = collections.CsrGroups(u32);
+
+pub const Operations = struct {
+    builtin: check.CheckedArtifact.ModuleId,
+    not: Def,
+    is_empty: Def,
+    decrement: Def,
+    consume: Def,
+    consume_at_least_one: Def,
+    append: Def,
+    append_range_within: Def,
+    append_nonempty_range_within: Def,
+};
+
+pub const Verdict = enum { bounded, unguarded, fuel_write, fuel_progress, list_write, list_progress };
+
+/// Which builtin operations change the measured binder. The binder's type
+/// admits only one family, but a fuel operation must never count as list
+/// growth, so the family is chosen by the measure rather than by the call.
+const Measure = enum { fuel, list };
+
+const Outcome = enum { bounded, unsafe_write, no_progress };
+
+// Ordered by the guarantee common to all paths returning a value. An exit
+// (break, return, crash) imposes no obligation on a continuing path. For
+// fuel, `strict` is smaller and `weak` is not larger; for a list, `strict`
+// is longer and `weak` is not shorter.
+const Level = enum(u8) { unknown, original, weak, strict, exits };
+
+const Value = struct {
+    level: Level = .unknown,
+    /// The value is a `Try` whose `Ok` payload has `level`.
+    in_ok: bool = false,
+
+    const exits: Value = .{ .level = .exits };
+
+    fn join(a: Value, b: Value) Value {
+        if (a.level == .exits) return b;
+        if (b.level == .exits) return a;
+        if (a.in_ok != b.in_ok) return .{};
+        return .{ .level = @fromBackingInt(@min(@backingInt(a.level), @backingInt(b.level))), .in_ok = a.in_ok };
+    }
+};
+
+const Summary = struct {
+    value: Value = .{},
+    writes: bool = false,
+    // Every path either exits or performs a strict update.
+    progress: bool = false,
+    // Some path reaches a `continue` of the analyzed loop before performing
+    // a strict update. A `continue` returns to the condition, so unlike an
+    // exit it needs the update to have happened already.
+    early_continue: bool = false,
+
+    fn alternative(self: *Summary, other: Summary) void {
+        self.progress = self.progress and other.progress;
+        self.early_continue = self.early_continue or other.early_continue;
+        self.value = self.value.join(other.value);
+    }
+};
+
+/// Module-local scratch. The parent index lets us check *all* writes, even
+/// those in a nested loop, a condition, or a subexpression of another write.
+pub const Analysis = struct {
+    arena: Allocator,
+    artifact: *const Artifact,
+    ops: Operations,
+    children: Groups,
+    summaries: []Summary,
+    // The loop's condition and body and all their descendants, each after
+    // the node whose children include it.
+    order: std.ArrayList(u32) = .empty,
+    guards: std.ArrayList(Expr) = .empty,
+    binders: std.ArrayList(Binder) = .empty,
+    candidates: std.ArrayList(Binder) = .empty,
+    // An operation of the measure was applied to the binder.
+    recognized: bool = false,
+
+    pub fn init(arena: Allocator, artifact: *const Artifact, ops: Operations) Allocator.Error!Analysis {
+        const index = artifact.bodies().index();
+        return .{
+            .arena = arena,
+            .artifact = artifact,
+            .ops = ops,
+            .children = try Groups.fromKeyColumn(arena, index.parent_of.len, index.parent_of, 0),
+            .summaries = try arena.alloc(Summary, index.parent_of.len),
+        };
+    }
+
+    const Call = struct { def: Def, first: Expr };
+
+    fn builtinCall(self: *const Analysis, expr: Expr) ?Call {
+        const store = &self.artifact.moduleEnvConst().store;
+        const first = switch (store.getExpr(expr)) {
+            .e_call => |call| {
+                const args = store.sliceExpr(call.args);
+                if (args.len == 0) return null;
+                const refs = &self.artifact.resolved_value_refs;
+                const ref = refs.ref(refs.lookupIdByExpr(call.func) orelse return null);
+                if (ref != .imported_proc) return null;
+                const imported = ref.imported_proc.binding.imported;
+                if (!imported.artifact.eql(self.ops.builtin)) return null;
+                return .{ .def = imported.def, .first = args[0] };
+            },
+            .e_dispatch_call => |call| call.receiver,
+            .e_type_dispatch_call => |call| blk: {
+                const args = store.sliceExpr(call.args);
+                if (args.len == 0) return null;
+                break :blk args[0];
+            },
+            else => return null,
+        };
+        const plans = &self.artifact.static_dispatch_plans;
+        const id = plans.lookupByExpr(expr) orelse return null;
+        const target = switch (plans.plans.items()[@backingInt(id)].resolution) {
+            .direct_closed, .direct_parametric => |call| plans.evidenceNode(call.evidence).target,
+            else => return null,
+        };
+        if (target.alias != null or target.kind != .procedure or !target.kind.procedure.proc.artifact.eql(self.ops.builtin)) return null;
+        return .{ .def = target.def_idx, .first = first };
+    }
+
+    /// A fuel guard takes precedence in the report: a loop that names one
+    /// is meant to be bounded by it.
+    pub fn verify(self: *Analysis, loop: CIR.Statement.Idx) Allocator.Error!Verdict {
+        const store = &self.artifact.moduleEnvConst().store;
+        const bodies = self.artifact.bodies();
+        // `while True` is classified as one of the unconditional forms.
+        const parts = switch (bodies.statementData(loop)) {
+            .while_, .infinite_loop, .breakable_loop => |parts| parts,
+            else => unreachable, // Only loops with a condition are verified.
+        };
+        self.order.clearRetainingCapacity();
+        try self.order.appendSlice(self.arena, &.{ @backingInt(parts.cond), @backingInt(parts.body) });
+        var i: usize = 0;
+        while (i < self.order.items.len) : (i += 1) {
+            try self.order.appendSlice(self.arena, self.children.group(self.order.items[i]));
+        }
+
+        // Only conjunctions require both operands to be true on entry.
+        self.guards.clearRetainingCapacity();
+        try self.guards.append(self.arena, parts.cond);
+        var verdict: Verdict = .unguarded;
+        while (self.guards.pop()) |guard| {
+            if (store.exprKind(guard) == .e_if) {
+                const if_ = store.exprView(guard).e_if.decode();
+                if (if_.origin == .short_circuit_and) {
+                    const branch = store.getIfBranch(store.sliceIfBranches(if_.branches)[0]);
+                    try self.guards.appendSlice(self.arena, &.{ branch.cond, branch.body });
+                }
+                continue;
+            }
+            const negation = self.builtinCall(guard) orelse continue;
+            if (negation.def != self.ops.not) continue;
+            const empty = self.builtinCall(negation.first) orelse continue;
+            if (empty.def != self.ops.is_empty or store.exprKind(empty.first) != .e_lookup_local) continue;
+            const binder = store.exprView(empty.first).e_lookup_local.get(.pattern_idx);
+            if (store.patternKind(binder) != .var_assign) continue;
+            verdict = switch (try self.verifyBinder(parts, binder, .fuel)) {
+                .bounded => return .bounded,
+                .unsafe_write => .fuel_write,
+                .no_progress => .fuel_progress,
+            };
+        }
+
+        // A growing list needs no guard: any variable declared outside the
+        // loop and written inside it is a candidate.
+        self.candidates.clearRetainingCapacity();
+        for (self.order.items) |raw| {
+            if (bodies.index().nodeKind(raw) != .statement) continue;
+            const update = switch (bodies.statementData(@fromBackingInt(raw))) {
+                .reassign => |update| update,
+                else => continue,
+            };
+            if (store.patternKind(update.pattern) != .var_assign) continue;
+            if (std.mem.findScalar(Binder, self.candidates.items, update.pattern) != null or self.declaredInLoop(update.pattern)) continue;
+            try self.candidates.append(self.arena, update.pattern);
+        }
+        var list_failure: ?Verdict = null;
+        for (self.candidates.items) |binder| {
+            const outcome = try self.verifyBinder(parts, binder, .list);
+            if (outcome == .bounded) return .bounded;
+            if (self.recognized and list_failure == null) list_failure = switch (outcome) {
+                .bounded => unreachable, // Returned above.
+                .unsafe_write => .list_write,
+                .no_progress => .list_progress,
+            };
+        }
+        if (verdict != .unguarded) return verdict;
+        return list_failure orelse .unguarded;
+    }
+
+    /// Whether a `var` statement within the loop declares the binder. A
+    /// reassignment shares its pattern node with the declaration, so the
+    /// pattern's parent does not locate the declaration.
+    fn declaredInLoop(self: *const Analysis, binder: Binder) bool {
+        const bodies = self.artifact.bodies();
+        for (self.order.items) |raw| {
+            if (bodies.index().nodeKind(raw) != .statement) continue;
+            switch (bodies.statementData(@fromBackingInt(raw))) {
+                .var_ => |declaration| if (declaration.pattern == binder) return true,
+                .var_uninitialized => |declaration| if (declaration.pattern == binder) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn verifyBinder(self: *Analysis, parts: check.CheckedBodies.ConditionLoop, binder: Binder, measure: Measure) Allocator.Error!Outcome {
+        const bodies = self.artifact.bodies();
+        const index = bodies.index();
+        self.recognized = false;
+        var unsafe = false;
+        var remaining = self.order.items.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const raw = self.order.items[remaining];
+            var result: Summary = .{};
+            for (self.children.group(raw)) |child| {
+                result.writes = result.writes or self.summaries[child].writes;
+                result.progress = result.progress or self.summaries[child].progress;
+                result.early_continue = result.early_continue or self.summaries[child].early_continue;
+            }
+            switch (index.nodeKind(raw)) {
+                .statement => switch (bodies.statementData(@fromBackingInt(raw))) {
+                    .reassign => |update| {
+                        self.binders.clearRetainingCapacity();
+                        try bodies.appendReassignedBinders(self.arena, update.pattern, &self.binders);
+                        if (std.mem.findScalar(Binder, self.binders.items, binder) != null) {
+                            const value = self.summary(update.expr).value;
+                            // A nested write can change the current version after
+                            // the receiver has already been read.
+                            if (update.pattern != binder or result.writes or value.in_ok) {
+                                unsafe = true;
+                            } else switch (value.level) {
+                                .unknown => unsafe = true,
+                                .original, .weak => {},
+                                .strict, .exits => result.progress = true,
+                            }
+                            result.writes = true;
+                        }
+                    },
+                    .expr => |expr| if (self.summary(expr).value.level == .exits) {
+                        result.value = .exits;
+                    },
+                    .break_, .return_, .crash, .runtime_error => {
+                        result.value = .exits;
+                        result.progress = true;
+                    },
+                    .continue_ => {
+                        result.value = .exits;
+                        result.progress = true;
+                        result.early_continue = true;
+                    },
+                    // A nested loop can run zero times, and its break or
+                    // continue belongs to it, not to this loop. Expects may
+                    // be omitted.
+                    .while_, .breakable_loop, .infinite_loop, .for_, .expect, .promoted_proc => {
+                        result.progress = false;
+                        result.early_continue = false;
+                    },
+                    else => {},
+                },
+                .expr => {
+                    const expr: Expr = @fromBackingInt(raw);
+                    switch (bodies.exprData(expr)) {
+                        .lookup_local => |pattern| if (pattern == binder) {
+                            result.value = .{ .level = .original };
+                        },
+                        .break_, .return_, .crash, .ellipsis, .runtime_error => {
+                            result.value = .exits;
+                            result.progress = true;
+                        },
+                        .continue_ => {
+                            result.value = .exits;
+                            result.progress = true;
+                            result.early_continue = true;
+                        },
+                        .run_low_level => |run| if (run.op == .crash) {
+                            result.value = .exits;
+                            result.progress = true;
+                        },
+                        .block => |block| {
+                            result.value = self.summary(block.final_expr).value;
+                            // Statements run in order, so a `continue` is
+                            // early only if no statement before it made
+                            // progress on every path.
+                            var made_progress = false;
+                            result.early_continue = false;
+                            for (block.statements) |statement| {
+                                const step = self.summaries[@backingInt(statement)];
+                                if (step.value.level == .exits) result.value = .exits;
+                                if (step.early_continue and !made_progress) result.early_continue = true;
+                                made_progress = made_progress or step.progress;
+                            }
+                            if (self.summary(block.final_expr).early_continue and !made_progress) result.early_continue = true;
+                        },
+                        .if_ => |if_| {
+                            var paths = self.summary(if_.final_else);
+                            var n = if_.branches.len;
+                            while (n != 0) {
+                                n -= 1;
+                                const branch = bodies.ifBranch(if_.branches[n]);
+                                paths.alternative(self.summary(branch.body));
+                                paths.progress = paths.progress or self.summary(branch.cond).progress;
+                            }
+                            result.value = paths.value;
+                            result.progress = paths.progress;
+                        },
+                        .match_ => |match| {
+                            const scrutinee = self.summary(match.cond).value;
+                            var paths: Summary = .{ .value = .exits, .progress = true };
+                            for (match.branches) |id| {
+                                const branch = bodies.matchBranch(id);
+                                var path = self.summary(branch.value);
+                                if (scrutinee.in_ok and path.value.level != .exits and self.unwrapsOk(branch)) {
+                                    path.value = .{ .level = scrutinee.level };
+                                }
+                                paths.alternative(path);
+                            }
+                            result.value = paths.value;
+                            result.progress = paths.progress or self.summary(match.cond).progress;
+                        },
+                        .call, .dispatch_call, .type_dispatch_call => if (self.builtinCall(expr)) |call| {
+                            const source = self.summary(call.first).value;
+                            if (source.level != .unknown and !source.in_ok) {
+                                result.value = self.apply(measure, call, source.level);
+                                if (result.value.level != .unknown) self.recognized = true;
+                            }
+                        },
+                        .lambda, .closure, .hosted_lambda, .for_, .expect => {
+                            result.progress = false;
+                            result.early_continue = false;
+                        },
+                        else => {},
+                    }
+                },
+                .pattern => {},
+                .unreached => unreachable, // Only indexed children enter the walk.
+            }
+            self.summaries[raw] = result;
+        }
+        if (unsafe or self.summary(parts.cond).writes) return .unsafe_write;
+        const body = self.summary(parts.body);
+        return if (body.progress and !body.early_continue and !self.summary(parts.cond).early_continue) .bounded else .no_progress;
+    }
+
+    /// The value of a builtin call whose first argument derives from the
+    /// binder at `source`.
+    fn apply(self: *const Analysis, measure: Measure, call: Call, source: Level) Value {
+        switch (measure) {
+            .fuel => {
+                if (call.def == self.ops.decrement or call.def == self.ops.consume_at_least_one) return .{ .level = .strict };
+                if (call.def == self.ops.consume) return .{ .level = if (source == .strict) .strict else .weak };
+            },
+            .list => {
+                if (call.def == self.ops.append) return .{ .level = .strict };
+                if (call.def == self.ops.append_nonempty_range_within) return .{ .level = .strict, .in_ok = true };
+                // A zero count returns the list unchanged.
+                if (call.def == self.ops.append_range_within) return .{ .level = if (source == .strict) .strict else .weak, .in_ok = true };
+            },
+        }
+        return .{};
+    }
+
+    /// A match branch `Ok(payload) => payload` with no guard.
+    fn unwrapsOk(self: *const Analysis, branch: check.CheckedBodies.MatchBranch) bool {
+        const bodies = self.artifact.bodies();
+        const env = self.artifact.moduleEnvConst();
+        if (branch.guard != null or branch.patterns.len != 1) return false;
+        var pattern = bodies.matchBranchPattern(branch.patterns[0]).pattern;
+        if (bodies.patternData(pattern) == .nominal) pattern = bodies.patternData(pattern).nominal.backing_pattern;
+        const tag = switch (bodies.patternData(pattern)) {
+            .applied_tag => |tag| tag,
+            else => return false,
+        };
+        if (!tag.name.eql(env.idents.ok) or tag.args.len != 1 or env.store.patternKind(tag.args[0]) != .assign) return false;
+        return switch (bodies.exprData(branch.value)) {
+            .lookup_local => |used| used == tag.args[0],
+            else => false,
+        };
+    }
+
+    fn summary(self: *const Analysis, expr: Expr) Summary {
+        return self.summaries[@backingInt(expr)];
+    }
+};

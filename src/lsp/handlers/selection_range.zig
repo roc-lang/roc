@@ -307,7 +307,7 @@ fn collectContainingRegionsFromStatement(
         .@"return" => |r| {
             try collectContainingRegionsFromExpr(allocator, ast, r.expr, target_offset, regions);
         },
-        .@"break", .import, .file_import, .type_anno, .type_decl, .malformed => {},
+        .@"break", .@"continue", .import, .file_import, .type_anno, .type_decl, .malformed => {},
     }
 }
 
@@ -321,6 +321,7 @@ fn getStatementRegion(stmt: AST.Statement) ?TokenizedRegion {
         .@"while" => |w| w.region,
         .@"return" => |r| r.region,
         .@"break" => |b| b.region,
+        .@"continue" => |b| b.region,
         inline .import, .type_decl, .malformed, .file_import => |i| i.region,
         .type_anno => null, // Type annotations don't have a simple region
     };
@@ -488,7 +489,7 @@ fn collectContainingRegionsFromExpr(
             try collectContainingRegionsFromExpr(allocator, ast, r.expr, target_offset, regions);
         },
         // Leaf expressions - no children to recurse into
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .ident, .record_updater, .ellipsis, .@"break", .malformed => {},
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .ident, .record_updater, .ellipsis, .@"break", .@"continue", .malformed => {},
     }
 }
 
