@@ -173,6 +173,7 @@ fn runProc(
     pass.order.join_entry = .keeps_params;
     try pass.collectAliases(builds[0].proc);
     for (sites.items) |site| try pass.rereadAt(site);
+    pass.enterArms();
     try BodyClone.addFrameLocals(allocator, store, builds[0].proc, pass.added.items);
 }
 
@@ -245,6 +246,12 @@ const Redirect = struct {
     }
 };
 
+/// Statements added in a row.
+const Chain = struct { first: CFStmtId, last: CFStmtId };
+
+/// What goes in front of `arm` where `result_switch` leads to it.
+const ArmEntry = struct { result_switch: CFStmtId, arm: CFStmtId, chain: Chain };
+
 const Pass = struct {
     allocator: Allocator,
     store: *LirStore,
@@ -291,9 +298,13 @@ const Pass = struct {
     current_build: CFStmtId = undefined, // set for each site
     /// The switch on the current call's result.
     result_switch: CFStmtId = undefined, // set for each site
-    /// Whether uses were changed since `order` was built.
+    /// Whether the procedure was changed since `order` was built, other than by
+    /// what `entries` still has to put in front of arms.
     is_stale: bool = false,
-    /// The switches that go to an arm added since `order` was built.
+    /// What goes in front of arms once `order` is built again: `order` can
+    /// answer only for the statements it was built from.
+    entries: std.ArrayList(ArmEntry) = .empty,
+    /// The switches in `entries`.
     changed_switches: collections.DenseMap(CFStmtId, void),
     /// Locals added to the procedure.
     added: std.ArrayList(LocalId) = .empty,
@@ -303,6 +314,7 @@ const Pass = struct {
         self.aliases.deinit(self.allocator);
         self.between.deinit(self.allocator);
         self.is_between.deinit();
+        self.entries.deinit(self.allocator);
         self.changed_switches.deinit();
         self.reread.deinit(self.allocator);
         self.before.deinit(self.allocator);
@@ -366,17 +378,29 @@ const Pass = struct {
         return true;
     }
 
-    fn rereadAt(self: *Pass, site: Site) Allocator.Error!void {
-        if (self.is_stale or self.changed_switches.contains(site.result_switch)) {
-            const order = try UseOrder.initFromStore(self.allocator, self.store, site.build.proc);
-            self.order.deinit();
-            self.order = order;
-            self.order.join_entry = .keeps_params;
-            self.aliases.clearRetainingCapacity();
-            try self.collectAliases(site.build.proc);
-            self.is_stale = false;
-            self.changed_switches.clearRetainingCapacity();
+    /// Have the switches lead to what was put in front of their arms.
+    fn enterArms(self: *Pass) void {
+        for (self.entries.items) |entry| {
+            BodyClone.redirectSuccessors(self.store, entry.result_switch, Redirect{ .from = entry.arm, .to = entry.chain.first }, Redirect.resolve);
         }
+        self.entries.clearRetainingCapacity();
+    }
+
+    /// Take in every change made to the procedure so far.
+    fn refresh(self: *Pass, proc: LIR.LirProcSpecId) Allocator.Error!void {
+        self.enterArms();
+        const order = try UseOrder.initFromStore(self.allocator, self.store, proc);
+        self.order.deinit();
+        self.order = order;
+        self.order.join_entry = .keeps_params;
+        self.aliases.clearRetainingCapacity();
+        try self.collectAliases(proc);
+        self.is_stale = false;
+        self.changed_switches.clearRetainingCapacity();
+    }
+
+    fn rereadAt(self: *Pass, site: Site) Allocator.Error!void {
+        if (self.is_stale or self.changed_switches.contains(site.result_switch)) try self.refresh(site.build.proc);
         self.result_switch = site.result_switch;
         self.current_build = site.build.build;
         self.front.clearRetainingCapacity();
@@ -392,14 +416,19 @@ const Pass = struct {
             try self.addArm(&arms, result_switch.default_branch);
         }
         for (arms.items) |arm| {
+            // A loop can lead from one arm to what was changed on another.
+            if (self.is_stale) try self.refresh(site.build.proc);
             try self.readBack(arms.items, arm, site);
             if (!self.changesArm()) continue;
             try self.applyEdits(site.build.proc, arm);
-            const head = try self.chainStmts(self.before.items, arm, self.store.stmtOrigin(site.build.call));
-            BodyClone.redirectSuccessors(self.store, site.result_switch, Redirect{ .from = arm, .to = head }, Redirect.resolve);
+            if (self.before.items.len == 0) continue;
+            const chain = try self.chainStmts(self.before.items, arm, self.store.stmtOrigin(site.build.call));
+            try self.entries.append(self.allocator, .{ .result_switch = site.result_switch, .arm = arm, .chain = chain });
             try self.changed_switches.put(site.result_switch, {});
         }
         if (self.front.items.len == 0) return;
+        if (self.is_stale) try self.refresh(site.build.proc);
+        self.is_stale = true;
         try self.nameFront(site.build);
         self.before.clearRetainingCapacity();
         for (self.front.items) |front| {
@@ -1008,8 +1037,9 @@ const Pass = struct {
         return target;
     }
 
-    /// Add `stmts` in a row in front of `next`. The first of them, or `next`.
-    fn chainStmts(self: *Pass, stmts: []const LIR.CFStmt, next: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+    /// Add `stmts`, one or more, in a row in front of `next`.
+    fn chainStmts(self: *Pass, stmts: []const LIR.CFStmt, next: CFStmtId, origin: LIR.StmtOrigin) Allocator.Error!Chain {
+        var chain: Chain = undefined; // set by the first statement added
         var head = next;
         var remaining = stmts.len;
         while (remaining > 0) {
@@ -1017,16 +1047,22 @@ const Pass = struct {
             var stmt = stmts[remaining];
             BodyClone.linearNextPtr(&stmt).?.* = head;
             head = try self.store.addCFStmt(stmt, origin);
+            if (remaining == stmts.len - 1) chain.last = head;
         }
-        return head;
+        chain.first = head;
+        return chain;
     }
 
     /// Have everything that goes on to `stmt` go through `stmts` first.
     fn insertBefore(self: *Pass, proc: LIR.LirProcSpecId, stmt: CFStmtId, stmts: []const LIR.CFStmt) Allocator.Error!void {
-        const redirect = Redirect{ .from = stmt, .to = try self.chainStmts(stmts, stmt, self.store.stmtOrigin(stmt)) };
+        if (stmts.len == 0) return;
+        const redirect = Redirect{ .from = stmt, .to = (try self.chainStmts(stmts, stmt, self.store.stmtOrigin(stmt))).first };
         const tables = self.order.topology.tables;
         for (self.order.topology.preds.rowAt(@backingInt(stmt))) |pred| {
-            const pred_stmt: CFStmtId = @fromBackingInt(pred);
+            var pred_stmt: CFStmtId = @fromBackingInt(pred);
+            for (self.entries.items) |entry| {
+                if (entry.result_switch == pred_stmt and entry.arm == stmt) pred_stmt = entry.chain.last;
+            }
             if (self.store.getCFStmtImmediate(pred_stmt).* != .jump) {
                 BodyClone.redirectSuccessors(self.store, pred_stmt, redirect, Redirect.resolve);
                 continue;

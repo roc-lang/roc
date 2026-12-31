@@ -168,13 +168,8 @@ pub fn runWithCalls(
 }
 
 fn startWalk(store: *const LirStore, proc_id: LirProcSpecId, scratch: *BodyClone.AnalysisScratch) Allocator.Error!?BodyClone.ReachableStmts {
-    const proc = store.getProcSpecImmediate(proc_id);
-    const body = proc.body.get() orelse return null;
-    var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
-    errdefer walk.deinit();
-    const join_points = store.getJoinPointSpan(proc.join_points);
-    for (0..join_points.len) |index| try walk.work.append(walk.allocator, GuardedList.at(join_points, index).body);
-    return walk;
+    const body = store.getProcSpecImmediate(proc_id).body.get() orelse return null;
+    return try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
 }
 
 /// One argument position of a procedure whose parameters may change, chained

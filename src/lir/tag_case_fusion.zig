@@ -1196,11 +1196,15 @@ const Discovery = struct {
                     break;
                 }
             }
-            // A statement the consumer jumps out to may read the union too.
+            // A statement the match jumps out to may read the union too: one
+            // outside the consumer, or in the continuation a wrapper declares.
             if (aliases_are_linear) {
                 const proc_reads = &(try self.graph.get()).reads;
+                var match_facts: ?RegionFacts = if (wrappers.items.len == 0) null else try RegionFacts.init(store, match_start, stats, allocator, analysis);
+                defer if (match_facts) |*facts| facts.deinit();
+                const match_reads = if (match_facts) |*facts| &facts.reads else join_reads;
                 for (union_locals.items) |local| {
-                    if (join_reads.get(local) != proc_reads.get(local)) aliases_are_linear = false;
+                    if (match_reads.get(local) != proc_reads.get(local)) aliases_are_linear = false;
                 }
             }
             if (!aliases_are_linear) {
@@ -4715,5 +4719,55 @@ test "tag case fusion leaves a match behind work that both arms need the same li
         const left = try matchAfterWork(work);
         try std.testing.expectEqual(1, left.matches);
         try std.testing.expectEqual(1, left.operations);
+    }
+}
+
+test "tag case fusion keeps a tag built under another name that the join both arms go on to reads" {
+    for ([_]bool{ false, true }) |read_at_end| {
+        var program = try TestProgram.init();
+        defer program.deinit();
+        const tag_layout = try program.result(program.list);
+        const x = try program.local(program.list);
+        const y = try program.local(program.list);
+        const cond = try program.local(.u64);
+        const t = try program.local(tag_layout);
+        const some = try program.local(tag_layout);
+        const none = try program.local(tag_layout);
+        const held = try program.local(program.list);
+        const other_held = try program.local(program.list);
+        const end = try program.local(program.list);
+
+        // `t = if cond Has(x) else None`, `end = match t { Has(h) => h, None => y }`,
+        // and then the end, which may match `t` once more.
+        const match = try program.match(
+            t,
+            try program.payload(held, t, try program.set(end, held, try program.jump(2))),
+            try program.set(end, y, try program.jump(2)),
+        );
+        const at_end = if (read_at_end) try program.match(
+            t,
+            try program.payload(other_held, t, try program.ret(other_held)),
+            try program.ret(end),
+        ) else try program.ret(end);
+        const entered = try program.branch(
+            cond,
+            try program.tag(some, x, try program.set(t, some, try program.jump(0))),
+            try program.tag(none, null, try program.set(t, none, try program.jump(0))),
+        );
+        const body = try program.join(2, &.{end}, at_end, match);
+        const proc = try program.proc(&.{ x, y, cond }, try program.join(0, &.{t}, body, entered), program.list);
+        try run(&program.store, &program.layouts);
+
+        const joins: usize = if (read_at_end) 1 else 0;
+        var union_joins: usize = 0;
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&program.store, program.bodyOf(proc), std.testing.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = program.store.getCFStmtImmediate(stmt_id);
+            if (stmt.* != .join) continue;
+            const params = program.store.getLocalSpan(stmt.join.params);
+            union_joins += @intFromBool(params.len == 1 and GuardedList.at(params, 0) == t);
+        }
+        try std.testing.expectEqual(joins, union_joins);
     }
 }

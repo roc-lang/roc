@@ -3165,7 +3165,7 @@ const Inserter = struct {
                 cause,
                 next,
             ),
-            .slots => |partial| try self.releaseSlots(partial.source, partial.source, self.chosenSlots(partial.source, partial.choice, partial.pieces, cause.stmt), cause, next),
+            .slots => |partial| try self.releaseSlotsFrom(partial.source, partial.source, self.sourceSlotBase(partial.source, partial.choice), self.chosenSlots(partial.source, partial.choice, partial.pieces, cause.stmt), cause, next),
             .unkept => |unkept| try self.releaseSlots(unkept.record, unkept.record, .{ .only = unkept.slots }, cause, next),
         };
     }
@@ -3250,7 +3250,7 @@ const Inserter = struct {
         if ((absent_mask & ~container.everyPiece()) != 0) {
             arcInvariant("ARC representation-shell alias exceeded its committed field domain");
         }
-        const first: u32 = if (placement) |view| view.base else switch (self.completeProjectionPlace(container, target_layout)) {
+        const first: u32 = if (placement) |view| view.base else switch (self.completeProjectionPlace(container, if (assign.op.kind == .field) assign.target else self.solution.representationSourceOf(assign.op.source), target_layout)) {
             .fields_from => |slot| slot,
             .within => |slot| {
                 const piece = container.pieceOf(slot) orelse arcInvariant("ARC container pieces missed a projection's slot");
@@ -3312,13 +3312,18 @@ const Inserter = struct {
         within: u32,
     };
 
-    /// Where a struct of `layout_idx` sits in `container`, when it is the
-    /// container or a complete projection of it. A complete projection covers
+    /// Where a struct of `layout_idx` sits in `container`, when `local`, which
+    /// holds it, is the container or a complete projection of it. A complete projection covers
     /// every stored unit of its root, so it lies along the one refcounted
     /// field of each struct on the way to it.
-    fn completeProjectionPlace(self: *const Inserter, container: arc_dismantle.Container, layout_idx: layout_mod.Idx) ProjectionPlace {
+    fn completeProjectionPlace(self: *const Inserter, container: arc_dismantle.Container, local: LIR.LocalId, layout_idx: layout_mod.Idx) ProjectionPlace {
         var slot: u32 = 0;
         var cursor = container.layout_idx;
+        if (container.payload_views.len != 0) {
+            const payload = self.payloadBehind(container, local) orelse arcInvariant("ARC complete projection of a tag union read no variant it dismantles through");
+            slot = payload.variant.slot_base;
+            cursor = self.store.getLocal(payload.view).layout_idx;
+        }
         while (cursor != layout_idx) {
             const cursor_layout = self.layouts.getLayout(cursor);
             if (cursor_layout.tag != .struct_) return .{ .within = slot };
@@ -3398,7 +3403,7 @@ const Inserter = struct {
         for (post_release, 0..) |release, index| {
             if (release != .residual or release.residual.value != target or release.residual.extent != .fields) continue;
             const container = self.dismantleFor(target) orelse arcInvariant("ARC field death had no committed container");
-            if (container.payload_view != null) return null;
+            if (container.payload_views.len != 0) return null;
             return .{ .release = index, .kept = container.everyPiece() & ~release.residual.field_mask };
         }
         return null;
@@ -8388,6 +8393,15 @@ const Inserter = struct {
         };
     }
 
+    /// Where the slots of `source` start among those `choice` numbers: past
+    /// zero only for a payload of a tag union that dismantles through several
+    /// variants.
+    fn sourceSlotBase(self: *const Inserter, source: LIR.LocalId, choice: SlotChoice) u32 {
+        if (!choice.committed_pieces) return 0;
+        const container = self.dismantleFor(self.unitOf(source)) orelse arcInvariant("ARC partial operation had no committed container");
+        return if (container.payloadOf(source)) |payload| payload.slot_base else 0;
+    }
+
     /// Move the unit of argument `local` into the call being planned. A
     /// callee that reads only some slots (`partly_read`) receives only those
     /// units, and the call releases the others that the argument still holds.
@@ -8398,34 +8412,64 @@ const Inserter = struct {
             // out of it, or never arrived.
             const residual = owned.residualMask(owner);
             const container = self.dismantleFor(owner);
-            const slot_base = if (container) |committed| try self.completeProjectionBase(committed, owner, local) else null;
-            if (slot_base) |first| {
+            const place = if (container) |committed| try self.completeProjectionWithin(committed, owner, local) else null;
+            if (place) |within| {
                 try self.arg_release_scratch.append(self.lane_allocator, .{ .slots = .{
-                    .source = owner,
+                    .source = within.product,
                     .pieces = residual,
-                    .choice = .{ .committed_pieces = true, .call = .unread, .position = @intCast(position), .slot_base = first },
+                    .choice = .{ .committed_pieces = true, .call = .unread, .position = @intCast(position), .slot_base = within.local_base },
                 } });
-            } else if (container == null or residual != 0) {
+            } else if (container == null or self.holdsProjectedUnits(container.?, local, residual)) {
                 try self.releaseUnreadSlots(local, position);
             }
         }
         try owned.unset(owner);
     }
 
-    /// The slot of the product `container` dismantles, `owner`'s value or the
-    /// payload of the union it is, where the slots of the product `local`
-    /// start. `local` is `owner` itself or a complete projection of it, so
+    /// Whether a value that `container` dismantles still holds units that
+    /// `local`, a complete projection of it, reads, where the pieces in
+    /// `residual` are left of it. A tag union has pieces only for the variants
+    /// it dismantles through, and holds the payload of any other whole.
+    fn holdsProjectedUnits(self: *const Inserter, container: arc_dismantle.Container, local: LIR.LocalId, residual: u64) bool {
+        if (container.payload_views.len == 0) return residual != 0;
+        const payload = self.payloadBehind(container, local) orelse return true;
+        return residual & payload.variant.piece_mask != 0;
+    }
+
+    /// The variant of the tag union `container` whose payload `local` was read
+    /// out of, and the struct on the way there that the payload was read into.
+    fn payloadBehind(self: *const Inserter, container: arc_dismantle.Container, local: LIR.LocalId) ?struct { variant: arc_dismantle.PayloadView, view: LIR.LocalId } {
+        var cursor = local;
+        while (true) {
+            if (container.payloadOf(cursor)) |variant| return .{ .variant = variant, .view = cursor };
+            cursor = self.solution.borrowSourceOf(cursor) orelse return null;
+        }
+    }
+
+    /// Where a complete projection of a dismantled value lies in it.
+    const ProjectionWithin = struct {
+        /// The product whose fields the container's slots are: the value
+        /// itself, or the payload of the union it is.
+        product: LIR.LocalId,
+        /// The slot of the container where the projection's slots start.
+        local_base: @FieldType(SlotChoice, "slot_base"),
+    };
+
+    /// Where the product `local` lies in `owner`, which `container`
+    /// dismantles. `local` is `owner` itself or a complete projection of it, so
     /// the two hold the same units in the same order. Null where the product
     /// holds one unit, which `local` can be read out of, with slots only of
     /// its own.
-    fn completeProjectionBase(self: *Inserter, container: arc_dismantle.Container, owner: LIR.LocalId, local: LIR.LocalId) ResourceError!?@FieldType(SlotChoice, "slot_base") {
-        const product = if (container.payload_view) |payload| payload.view else owner;
-        if (arc_read_slots.sameSlots(self.store, local, product)) return 0;
+    fn completeProjectionWithin(self: *Inserter, container: arc_dismantle.Container, owner: LIR.LocalId, local: LIR.LocalId) ResourceError!?ProjectionWithin {
+        const payload = if (container.payload_views.len != 0) self.payloadBehind(container, local) orelse return null else null;
+        const product = if (payload) |read| read.view else owner;
+        const product_base: u32 = if (payload) |read| read.variant.slot_base else 0;
+        if (arc_read_slots.sameSlots(self.store, local, product)) return .{ .product = product, .local_base = @intCast(product_base) };
         const whole = try self.unitSlots(product);
         if (whole.count == 1) return null;
         const part = try self.unitSlots(local);
         if (whole.count != part.count) arcInvariant("ARC complete projection holds other units than its owner");
-        return @intCast(whole.first - part.first);
+        return .{ .product = product, .local_base = @intCast(product_base + whole.first - part.first) };
     }
 
     /// The first slot of `product` that holds a stored unit, and how many do.
@@ -9235,11 +9279,11 @@ const Inserter = struct {
         if (span) |operands| {
             if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
+        if (container.payload_views.len != 0) arcInvariant("ARC move site was solved for a tag union payload view");
         const residual = owned.residualMask(root);
         const moved = if (plan.part) |part| part.mask & container.full_mask else container.full_mask;
         const slots = call_slots orelse {
             if ((residual & moved) != moved or (plan.part == null and residual != moved)) return null;
-            if (container.payload_view != null) arcInvariant("ARC move site was solved for a tag union payload view");
             try owned.takeResidualField(root, plan.field_mask & moved);
             return .{
                 .local = root,
@@ -9352,7 +9396,7 @@ const Inserter = struct {
     /// the whole-struct helper would have.
     fn dismantleContainer(self: *Inserter, local: LIR.LocalId, container: arc_dismantle.Container, residual_mask: u64, extent: ReleaseExtent, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
         if ((residual_mask & ~container.full_mask) != 0) arcInvariant("ARC residual release exceeded its committed aggregate field domain");
-        if (container.payload_view) |view| return try self.dismantleUnion(local, container, view, residual_mask, extent, cause, next);
+        if (container.payload_views.len != 0) return try self.dismantleUnion(local, container, residual_mask, extent, cause, next);
         // A path that took nothing of a container that arrived whole still
         // holds every stored unit, which one whole release covers exactly.
         if (residual_mask == container.everyPiece()) return try self.store.addCFStmt(.{ .decref = .{
@@ -9366,19 +9410,17 @@ const Inserter = struct {
 
     /// Release a dismantled tag union. The death point cannot name the
     /// variant statically, so the residual release dispatches at runtime:
-    /// the discriminant is read fresh, the taken variant's arm releases its
-    /// residual fields through the payload view the takes went through, and
-    /// the default arm holds the ordinary whole release for every variant the
-    /// takes never addressed. The view is assigned on every path with a
-    /// residual to release, since only its takes leave one. Where the death
-    /// point sits inside the matched arm, the discriminant is a known
-    /// constant there and the dispatch folds away. A path that took nothing
-    /// still holds the intact unit, which one whole release covers exactly.
+    /// the discriminant is read fresh, the arm of each variant with a taken
+    /// field releases that variant's residual fields, and the default arm
+    /// holds the ordinary whole release for every variant no path to here took
+    /// from. Where the death point sits inside the matched arm, the
+    /// discriminant is a known constant there and the dispatch folds away. A
+    /// path that took nothing still holds the intact unit, which one whole
+    /// release covers exactly.
     fn dismantleUnion(
         self: *Inserter,
         local: LIR.LocalId,
         container: arc_dismantle.Container,
-        view: arc_dismantle.PayloadView,
         residual_mask: u64,
         extent: ReleaseExtent,
         cause: RcCause,
@@ -9390,17 +9432,24 @@ const Inserter = struct {
             .atomicity = self.rcAtomicity(local),
             .next = next,
         } }, self.rcOrigin(cause, .decref, local));
-        if (extent == .container and residual_mask == container.full_mask) return other_variant;
 
-        const arm = try self.releaseSlots(local, view.view, .{ .pieces = .{ .container = container, .mask = residual_mask } }, cause, next);
+        var arms = std.ArrayList(LIR.CFSwitchBranch).empty;
+        defer arms.deinit(self.emission_allocator);
+        for (container.payload_views) |payload| {
+            const residual = residual_mask & payload.piece_mask;
+            if (residual == if (extent == .fields) 0 else payload.piece_mask) continue;
+            try arms.append(self.emission_allocator, .{
+                .value = payload.tag_discriminant,
+                .body = if (residual == 0) next else try self.releasePayload(local, container, payload, residual, cause, next),
+            });
+        }
+        if (arms.items.len == 0) return other_variant;
+
         const discriminant = try self.store.addLocal(.{ .layout_idx = .u32 });
         try self.dismantle_temps.append(self.lane_allocator, discriminant);
-        const branches = try self.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
-            .{ .value = view.tag_discriminant, .body = arm },
-        });
         const dispatch = try self.store.addCFStmt(.{ .switch_stmt = .{
             .cond = discriminant,
-            .branches = branches,
+            .branches = try self.store.addCFSwitchBranches(arms.items),
             .default_branch = other_variant,
             .default_is_cold = false,
             .continuation = next,
@@ -9409,6 +9458,30 @@ const Inserter = struct {
             .target = discriminant,
             .op = .discriminant(local),
             .next = dispatch,
+        } }, self.dismantleOrigin(cause, local));
+    }
+
+    /// Release the pieces in `residual` of one variant's payload, where that
+    /// variant is active. Its fields are read out of the struct the takes went
+    /// through, or, where a path to here can have taken them through another
+    /// one or none, out of the payload read again.
+    fn releasePayload(
+        self: *Inserter,
+        local: LIR.LocalId,
+        container: arc_dismantle.Container,
+        payload: arc_dismantle.PayloadView,
+        residual: u64,
+        cause: RcCause,
+        next: LIR.CFStmtId,
+    ) ResourceError!LIR.CFStmtId {
+        const slots: SlotSet = .{ .pieces = .{ .container = container, .mask = residual } };
+        if (payload.view_assigned) return try self.releaseSlotsFrom(local, payload.view, payload.slot_base, slots, cause, next);
+        const view = try self.store.addLocal(self.store.getLocal(payload.view));
+        try self.dismantle_temps.append(self.lane_allocator, view);
+        return try self.store.addCFStmt(.{ .assign_ref = .{
+            .target = view,
+            .op = LIR.RefOp.tagPayloadStruct(local, @intCast(payload.variant_index), @intCast(payload.tag_discriminant)),
+            .next = try self.releaseSlotsFrom(local, view, payload.slot_base, slots, cause, next),
         } }, self.dismantleOrigin(cause, local));
     }
 

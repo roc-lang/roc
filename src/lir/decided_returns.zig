@@ -108,31 +108,34 @@ const CallGraph = struct {
         var edges = std.ArrayList(Edge).empty;
         var leaves_call = std.ArrayList(bool).empty;
         for (calls) |call| _ = try number(arena, &numbers, &procs, call.proc);
+        // The body of each join of the procedure at hand.
+        var joins = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(arena);
         var next: u32 = 0;
         while (next < procs.items.len) : (next += 1) {
             try leaves_call.append(arena, false);
             const proc = store.getProcSpecImmediate(procs.items[next]);
             const body = proc.body.get() orelse continue;
-            const joins = store.getJoinPointSpan(proc.join_points);
+            // A join encloses every jump to it, so the walk comes to it first.
+            joins.clearRetainingCapacity();
             var walk = try BodyClone.ReachableStmts.initWithAllocator(store, body, arena);
-            for (0..joins.len) |index| try walk.work.append(walk.allocator, GuardedList.at(joins, index).body);
             while (try walk.next()) |stmt_id| {
                 const stmt = store.getCFStmtImmediate(stmt_id);
                 switch (stmt.*) {
                     .assign_call => |call| try edges.append(arena, .{
                         .caller = next,
                         .callee = try number(arena, &numbers, &procs, call.proc),
-                        .returned = returns(store, proc.join_points, call.target, call.next),
+                        .returned = returns(store, &joins, call.target, call.next),
                     }),
-                    .assign_call_erased => |call| if (returns(store, proc.join_points, call.target, call.next)) {
+                    .assign_call_erased => |call| if (returns(store, &joins, call.target, call.next)) {
                         leaves_call.items[next] = true;
                     },
                     .dyn => |dyn| if (store.stmtRow(dyn.data) == .call_erased and
-                        (dyn.target == null or returns(store, proc.join_points, dyn.target.?, dyn.next)))
+                        (dyn.target == null or returns(store, &joins, dyn.target.?, dyn.next)))
                     {
                         leaves_call.items[next] = true;
                     },
-                    .init_uninitialized, .assign_ref, .assign_literal, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .set_local, .store_struct, .store_tag, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+                    .join => |join| try joins.put(join.id, join.body),
+                    .init_uninitialized, .assign_ref, .assign_literal, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .set_local, .store_struct, .store_tag, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => {},
                 }
             }
         }
@@ -176,18 +179,14 @@ const CallGraph = struct {
 
     /// Whether the procedure returns `result` from `next` on, past copies of it
     /// and jumps.
-    fn returns(store: *const LirStore, joins: LIR.JoinPointSpan, result: LIR.LocalId, next: CFStmtId) bool {
+    fn returns(store: *const LirStore, joins: *const collections.DenseMap(LIR.JoinPointId, CFStmtId), result: LIR.LocalId, next: CFStmtId) bool {
         var value = result;
         var cursor = next;
         while (true) {
             const stmt = store.getCFStmtImmediate(cursor);
             if (stmt.* == .ret) return stmt.ret.value == value;
             if (stmt.* == .jump) {
-                const points = store.getJoinPointSpan(joins);
-                cursor = for (0..points.len) |index| {
-                    const point = GuardedList.at(points, index);
-                    if (point.id == stmt.jump.target) break point.body;
-                } else return false;
+                cursor = joins.get(stmt.jump.target).?;
                 // Only a return of the value or another jump is followed on, so
                 // a loop ends the walk at its first other statement.
                 if (store.getCFStmtImmediate(cursor).* != .ret) return false;

@@ -259,14 +259,26 @@ pub fn projectionOwnsAllRc(
     }
 }
 
-/// The payload view a tag-union container dismantles through: its fields are
-/// the view struct's, and its residual release reads the discriminant fresh
-/// and releases the variant's residual fields through that same view. One
-/// view means one claim chain: a second view of the union would compete with
-/// the first for the union's single ownership-complete claim.
+/// One variant a tag-union container dismantles through. Its fields are those
+/// of the payload struct `view`, and its slots and pieces follow those of the
+/// variants before it in the container's one numbering. A value has one active
+/// variant, so the pieces of every other one stand for nothing it holds: a
+/// residual release reads the discriminant and releases only what remains of
+/// the active one.
 pub const PayloadView = struct {
+    /// The first struct the variant's payload was read into.
     view: LIR.LocalId,
+    /// The others it was read into, which name the same stored units.
+    rereads: []const LIR.LocalId,
+    variant_index: u32,
     tag_discriminant: u32,
+    /// Where the payload's slots start among the container's.
+    slot_base: u32,
+    /// The bits of the payload's pieces.
+    piece_mask: u64,
+    /// Every path that takes a field of the variant assigned `view` first:
+    /// nothing else reads the payload, and no other variant is taken apart.
+    view_assigned: bool,
 };
 
 /// A contiguous range of a struct's ownership slots (see
@@ -298,8 +310,7 @@ pub const SlotRange = struct {
 /// slots no read separates share one piece. Residual ownership is path
 /// state in ARC, not a global property of this descriptor.
 pub const Container = struct {
-    /// The struct layout whose ownership slots the pieces cover: the
-    /// container's own, or its payload view's for a tag union.
+    /// The container's own layout.
     layout_idx: layout_mod.Idx,
     pieces: []const SlotRange,
     /// The pieces the container holds when it is defined: every one, except
@@ -309,8 +320,17 @@ pub const Container = struct {
     /// For a parameter, the ranges of several pieces that some read or operand
     /// takes in one move. Such a move needs every piece of its range held.
     moved_ranges: []const SlotRange = &.{},
-    /// Set for a tag-union container, whose fields belong to this view.
-    payload_view: ?PayloadView = null,
+    /// The variants a tag-union container dismantles through, whose payloads
+    /// its slots are. Empty for any other container.
+    payload_views: []const PayloadView = &.{},
+
+    /// The variant whose payload was read into `view`.
+    pub fn payloadOf(self: Container, view: LIR.LocalId) ?PayloadView {
+        for (self.payload_views) |payload| {
+            if (payload.view == view or std.mem.findScalar(LIR.LocalId, payload.rereads, view) != null) return payload;
+        }
+        return null;
+    }
 
     /// Every piece, held at the definition or not.
     pub fn everyPiece(self: Container) u64 {
@@ -672,23 +692,18 @@ const ProjectionAlias = struct {
 /// the local whose list holds the edge.
 const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
 
-/// A tag union whose stored units may be taken through one payload view. Any
-/// occurrence of the root other than its definition, a discriminant read, a
-/// payload read holding no refcounted data, a borrowed pure alias, the view
-/// itself, or an operand-position whole use disqualifies it.
+/// A tag union whose stored units may be taken through its payload views, one
+/// for each variant some match reads. Any occurrence of the root other than its
+/// definition, a discriminant read, a payload read holding no refcounted data,
+/// a borrowed pure alias, a view, an owned read of a variant's complete
+/// payload, or an operand-position whole use disqualifies it.
 const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
     def_count: u32 = 0,
     disqualified: bool = false,
-    /// A second payload view or variant appeared, so the union has no single
-    /// payload view.
-    view_ambiguous: bool = false,
-    /// The single payload view, absent before one is seen and once
-    /// `view_ambiguous` is set.
-    view: OptionalU32 = .none,
-    variant_index: u32 = 0,
-    tag_discriminant: u32 = 0,
+    /// The variants read, in the order their first reads were scanned.
+    views: std.ArrayList(VariantRead) = .empty,
     /// Statements consuming or observing the union as one value: moved into
     /// an aggregate or a call, returned, join-carried, or bound by an owned
     /// same-value binding. Each observes every slot of the payload view, so
@@ -700,6 +715,23 @@ const UnionRoot = struct {
     /// it, observes every slot of the payload view, exactly as a struct
     /// container's lent results do.
     lent_results: std.ArrayList(LIR.LocalId) = .empty,
+
+    /// The payload struct one variant was first read into. Every other read of
+    /// that variant is an alias of it.
+    const VariantRead = struct {
+        view: u32,
+        variant_index: u32,
+        tag_discriminant: u32,
+        /// The structs it was read into again.
+        rereads: std.ArrayList(LIR.LocalId) = .empty,
+    };
+
+    fn readOf(self: *const UnionRoot, view: u32) *VariantRead {
+        for (self.views.items) |*read| {
+            if (read.view == view) return read;
+        }
+        dismantleInvariant("ARC dismantle payload view was no read of its union");
+    }
 };
 
 /// The nearest candidate above an access-path read, once a walk has passed
@@ -738,6 +770,9 @@ const Candidate = struct {
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
     def_count: u32 = 0,
     join_starts: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// For a tag union's payload, what follows each later read of the same
+    /// variant.
+    reread_starts: std.ArrayList(LIR.CFStmtId) = .empty,
     disqualified: bool = false,
     reads: std.ArrayList(Read) = .empty,
     /// Complete reads canonicalized to a dominating representative. Once the
@@ -855,6 +890,7 @@ const Analysis = struct {
             candidate.reads.deinit(self.gpa);
             candidate.equivalenced_reads.deinit(self.gpa);
             candidate.join_starts.deinit(self.gpa);
+            candidate.reread_starts.deinit(self.gpa);
             candidate.whole_uses.deinit(self.gpa);
             candidate.lent_results.deinit(self.gpa);
             candidate.alias_defs.deinit(self.gpa);
@@ -865,6 +901,7 @@ const Analysis = struct {
             candidate.reads.deinit(self.gpa);
             candidate.equivalenced_reads.deinit(self.gpa);
             candidate.join_starts.deinit(self.gpa);
+            candidate.reread_starts.deinit(self.gpa);
             candidate.whole_uses.deinit(self.gpa);
             candidate.lent_results.deinit(self.gpa);
             candidate.alias_defs.deinit(self.gpa);
@@ -872,6 +909,8 @@ const Analysis = struct {
         self.view_candidates.deinit(self.gpa);
         var union_roots = self.union_roots.valueIterator();
         while (union_roots.next()) |entry| {
+            for (entry.views.items) |*read| read.rereads.deinit(self.gpa);
+            entry.views.deinit(self.gpa);
             entry.whole_uses.deinit(self.gpa);
             entry.lent_results.deinit(self.gpa);
         }
@@ -1071,22 +1110,25 @@ const Analysis = struct {
         return head;
     }
 
-    /// The payload view a held tag-union view dismantles through, when the
-    /// view has exactly one, nothing else uses the union whole, and some
-    /// refcounted field read through that payload view binds an owned target.
-    fn heldUnionPayload(self: *const Analysis, view: u32) ?LIR.LocalId {
-        const entry = self.union_roots.getPtr(view) orelse return null;
-        if (entry.disqualified or entry.view_ambiguous) return null;
-        const payload_view = entry.view.get() orelse return null;
-        if (self.state[view] != .view or self.state[payload_view] != .candidate) return null;
-        const payload = self.candidates.getPtr(payload_view) orelse return null;
-        if (payload.disqualified or payload.def_count != 1) return null;
-        for (payload.reads.items) |read| {
-            if (self.rc_local[@backingInt(read.target)] and !self.solution.isBorrowed(read.target)) {
-                return @fromBackingInt(@intCast(payload_view));
-            }
+    /// The variants a held tag-union view was read as, when nothing else uses
+    /// the union whole. `dismantlesHeldUnion` says which of them it dismantles
+    /// through.
+    fn heldUnionReads(self: *const Analysis, view: u32) []const UnionRoot.VariantRead {
+        const entry = self.union_roots.getPtr(view) orelse return &.{};
+        if (entry.disqualified or self.state[view] != .view) return &.{};
+        return entry.views.items;
+    }
+
+    /// Whether some refcounted field read through the payload `read` of a held
+    /// tag-union view binds an owned target.
+    fn dismantlesHeldUnion(self: *const Analysis, read: UnionRoot.VariantRead) bool {
+        if (self.state[read.view] != .candidate) return false;
+        const payload = self.candidates.getPtr(read.view) orelse return false;
+        if (payload.disqualified or payload.def_count != 1) return false;
+        for (payload.reads.items) |field| {
+            if (self.rc_local[@backingInt(field.target)] and !self.solution.isBorrowed(field.target)) return true;
         }
-        return null;
+        return false;
     }
 
     /// A whole use of a tag union (or of an alias sharing its unit) ends its
@@ -1135,32 +1177,59 @@ const Analysis = struct {
         return true;
     }
 
+    /// An owned read of the complete payload of a union root receives the
+    /// union's one unit, so it is a whole use of the union.
+    fn noteWholePayloadRead(self: *Analysis, stmt: LIR.CFStmtId, target: LIR.LocalId, op: LIR.RefOp) Error!bool {
+        if (self.solution.isBorrowed(target) or self.unionRootOf(op.source) == null) return false;
+        if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, encodeProjection(op).?)) return false;
+        try self.useWholeAt(op.source, stmt);
+        return true;
+    }
+
+    const PayloadRead = enum { none, first, again };
+
     /// A borrowed payload view of a union root that owns every refcounted
-    /// byte of the union's active variant. The view is the struct candidate
-    /// the union dismantles through; a second view or variant leaves the
-    /// union whole-released.
-    fn notePayloadView(self: *Analysis, stmt: LIR.CFStmtId, target: LIR.LocalId, op: anytype) Error!bool {
-        if (!self.solution.isBorrowed(target)) return false;
+    /// byte of the union's active variant. The first view of a variant is the
+    /// struct candidate the union dismantles that variant through, and any
+    /// later one names the same stored units, as an alias of the first.
+    fn notePayloadView(self: *Analysis, stmt: LIR.CFStmtId, next: LIR.CFStmtId, target: LIR.LocalId, op: LIR.RefOp) Error!PayloadRead {
+        if (!self.solution.isBorrowed(target)) return .none;
         const root_index = self.unionRootOf(op.source) orelse blk: {
             // A payload view of a tag-union view observes the container's
             // slot until that view's take is committed.
-            const view = self.unionViewOf(op.source) orelse return false;
+            const view = self.unionViewOf(op.source) orelse return .none;
             try self.noteMention(stmt, op.source);
             break :blk view;
         };
         const projection = encodeProjection(op).?;
-        if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, projection)) return false;
+        if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, projection)) return .none;
         const entry = try self.unionEntryOf(root_index);
-        if (entry.view == .none and !entry.view_ambiguous) {
-            entry.view = .some(@backingInt(target));
-            entry.variant_index = op.variant_index;
-            entry.tag_discriminant = op.tag_discriminant;
-        } else {
-            entry.view = .none;
-            entry.view_ambiguous = true;
+        const target_index = @backingInt(target);
+        for (entry.views.items) |*read| {
+            if (read.variant_index != op.variant_index) continue;
+            const view: LIR.LocalId = @fromBackingInt(read.view);
+            const candidate = (try self.entryOf(view)) orelse {
+                entry.disqualified = true;
+                return .first;
+            };
+            if (self.state[target_index] != .unknown) {
+                entry.disqualified = true;
+                return .first;
+            }
+            try read.rereads.append(self.gpa, target);
+            self.state[target_index] = .transparent_alias;
+            self.alias_root.set(target_index, read.view);
+            try candidate.alias_defs.append(self.gpa, stmt);
+            try candidate.reread_starts.append(self.gpa, next);
+            return .again;
         }
-        self.view_root.items[@backingInt(target)] = .some(root_index);
-        return true;
+        try entry.views.append(self.gpa, .{
+            .view = target_index,
+            .variant_index = op.variant_index,
+            .tag_discriminant = op.tag_discriminant,
+        });
+        self.view_root.items[target_index] = .some(root_index);
+        return .first;
     }
 
     /// A definition of `local` by `stmt`: one value-producing assignment,
@@ -2802,7 +2871,7 @@ fn unreadAfterCall(
             if (look.view.get()) |part| try views.append(gpa, part);
         }
     }
-    if (reads.items.len == 0) return true;
+    // The call reads it too, where a loop comes back to it.
     try reads.append(gpa, call_stmt);
     // The call can look at the value in one position and take it in another.
     const args = store.getLocalSpan(store.getCFStmtImmediate(call_stmt).assign_call.args);
@@ -3621,9 +3690,14 @@ fn classifyStatement(
                             }
                         }
                     } else if (!try analysis.noteOwnedPayloadRead(current, stmt.target, stmt.op) and
-                        !(stmt.op.kind == .tag_payload_struct and try analysis.notePayloadView(current, stmt.target, stmt.op)))
+                        !try analysis.noteWholePayloadRead(current, stmt.target, stmt.op))
                     {
-                        try analysis.useWhole(current, stmt.op.source);
+                        const read: Analysis.PayloadRead = if (stmt.op.kind == .tag_payload_struct)
+                            try analysis.notePayloadView(current, stmt.next, stmt.target, stmt.op)
+                        else
+                            .none;
+                        if (read == .again) return;
+                        if (read == .none) try analysis.useWhole(current, stmt.op.source);
                     }
                     try analysis.noteDef(stmt.target, current);
                 },
@@ -3973,6 +4047,12 @@ fn holdBoxedPayload(gpa: Allocator, analysis: *const Analysis, solution: *const 
     }
 }
 
+/// `mask`, a mask of the pieces of one variant of a tag union, among the
+/// union's own, where the variant's start at `first_piece`.
+fn shiftedPieces(mask: u64, first_piece: u32) u64 {
+    return if (mask == 0) 0 else mask << @intCast(first_piece);
+}
+
 /// The parameter position a local is bound by.
 const ParamInfo = struct { proc: u32, position: u16, ambiguous: bool = false };
 
@@ -3990,6 +4070,8 @@ const UndoEntry = union(enum) {
     field_death: FieldDeathPoint,
     container: LIR.LocalId,
     owned_only_container: LIR.LocalId,
+    /// A tag union that dismantles through one more variant than `prior`.
+    union_container: struct { union_local: LIR.LocalId, owned_only: bool, prior: ?Container },
     path_take: LIR.LocalId,
     reread_alias: u32,
     benefit_slots: struct { key: u32, previous: ?[]const SlotRange },
@@ -4979,7 +5061,9 @@ fn readsRecordView(store: *const LirStore, layouts: *const layout_mod.Store, sol
 }
 
 /// The outermost record whose every unit `record` holds, where `record` is a
-/// view read out of one through fields alone.
+/// view read out of one through fields alone. A record can lend another one
+/// only as a field, under another name, or as what a call returns, and that
+/// last one can lie anywhere in the first.
 fn coveredRecord(store: *const LirStore, layouts: *const layout_mod.Store, solution: *const arc_solve.Solution, record: LIR.LocalId) LIR.LocalId {
     var covered = record;
     while (solution.isBorrowed(covered) and !solution.multiple_definitions.isSet(@backingInt(covered))) {
@@ -4987,7 +5071,9 @@ fn coveredRecord(store: *const LirStore, layouts: *const layout_mod.Store, solut
         const outer = store.getLocal(@fromBackingInt(source));
         const inner = store.getLocal(covered);
         if (outer.product != .none or inner.product != .none) break;
-        if (outer.layout_idx != inner.layout_idx and !onlyFieldIs(layouts, outer.layout_idx, inner.layout_idx)) break;
+        if (solution.isBorrowedCallResult(covered)) break;
+        if (solution.alias_source[@backingInt(covered)].get() != source and
+            (layouts.getLayout(inner.layout_idx).tag != .struct_ or !onlyFieldIs(layouts, outer.layout_idx, inner.layout_idx))) break;
         covered = @fromBackingInt(source);
     }
     return covered;
@@ -5689,14 +5775,9 @@ fn representativeHoldsTake(
     {
         return true;
     }
-    if (analysis.view_root.items[@backingInt(representative)].get()) |view_root| {
-        if (result.containers.get(@fromBackingInt(view_root))) |container| {
-            if (container.payload_view) |payload_view| {
-                return payload_view.view == representative;
-            }
-        }
-    }
-    return false;
+    const view_root = analysis.view_root.items[@backingInt(analysis.resolveRoot(representative))].get() orelse return false;
+    const container = result.containers.get(@fromBackingInt(view_root)) orelse return false;
+    return container.payloadOf(representative) != null;
 }
 
 /// The place link a reference read has once projection aliases and rereads
@@ -6635,6 +6716,10 @@ fn computeInto(
                         .field_death => |point| _ = result.field_deaths.remove(point),
                         .container => |local| _ = result.containers.remove(local),
                         .owned_only_container => |local| _ = result.owned_only_containers.remove(local),
+                        .union_container => |entry| {
+                            const containers = if (entry.owned_only) &result.owned_only_containers else &result.containers;
+                            if (entry.prior) |prior| try containers.put(entry.union_local, prior) else _ = containers.remove(entry.union_local);
+                        },
                         .benefit_slots => |entry| if (entry.previous) |previous| {
                             (param_benefit_slots.getPtr(entry.key) orelse dismantleInvariant("ARC dismantle lost a parameter's benefit slots")).* = previous;
                         } else {
@@ -6740,7 +6825,7 @@ fn computeInto(
                         root_entry.def_count == 0
                     else
                         root_entry.def_count == 1;
-                    if (root_entry.disqualified or !single_binding or root_entry.view != OptionalU32.some(@backingInt(local))) continue :candidates;
+                    if (root_entry.disqualified or !single_binding) continue :candidates;
                     break :blk root_entry;
                 } else null;
 
@@ -6926,7 +7011,9 @@ fn computeInto(
                     // is held so that view's reads can take its fields, in the
                     // emissions this container's takes apply to.
                     if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target)) {
-                        demanded = analysis.heldUnionPayload(@backingInt(read.target)) != null;
+                        demanded = for (analysis.heldUnionReads(@backingInt(read.target))) |payload| {
+                            if (analysis.dismantlesHeldUnion(payload)) break true;
+                        } else false;
                     }
                     try view_demand.append(gpa, demanded);
                 }
@@ -7509,6 +7596,9 @@ fn computeInto(
                         body_states.clearRetainingCapacity();
                         flow_frames.clearRetainingCapacity();
                         try flow_frames.append(gpa, .{ .cursor = spine_start, .state = .{ .may = 0, .must = 0 } });
+                        for (candidate.reread_starts.items) |start| {
+                            try flow_frames.append(gpa, .{ .cursor = start, .state = .{ .may = 0, .must = 0 } });
+                        }
                         for (candidate.join_starts.items, 0..) |start, index| {
                             if (index == 0) continue;
                             try flow_frames.append(gpa, .{ .cursor = start, .state = .{ .may = 0, .must = 0 } });
@@ -7735,6 +7825,19 @@ fn computeInto(
                 // would otherwise gain an owned variant whose one difference
                 // is where a retained unit is released.
                 if (taken_mask == 0 and owned_only and feeding_move_mask == 0 and kept_death_mask == 0) continue;
+                // The variants committed for this payload's union, whose
+                // slots and pieces come before this one's. A mask has no room
+                // for the pieces of one more variant past its last bit, so
+                // that variant keeps its whole release.
+                const containers = if (owned_only) &result.owned_only_containers else &result.containers;
+                const union_local: ?LIR.LocalId = if (union_root != null) @fromBackingInt(analysis.view_root.items[@backingInt(local)].get().?) else null;
+                const prior_variants: ?Container = if (union_local) |root| containers.get(root) else null;
+                const first_piece: u32 = if (prior_variants) |prior| @intCast(prior.pieces.len) else 0;
+                if (first_piece + pieces.items.len > 64) continue;
+                const first_slot: u32 = if (prior_variants) |prior| blk: {
+                    const last = prior.payload_views[prior.payload_views.len - 1];
+                    break :blk last.slot_base + ProductFields.of(store, layouts, last.view).?.slotCount();
+                } else 0;
                 // A parameter whose every stored unit is taken on every
                 // returning path: borrowing it saves no caller any work.
                 if (owned_only and !entry.view and !projected and is_param[candidate_index] and
@@ -7792,7 +7895,7 @@ fn computeInto(
                     // owned or it defines a held view; its take spares the retain
                     // the target would pay.
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
-                    const take = Take{ .root = take_root, .field_mask = bit };
+                    const take = Take{ .root = take_root, .field_mask = shiftedPieces(bit, first_piece) };
                     if (is_param[candidate_index] and @popCount(bit) > 1) try moved_ranges.append(result.arena.allocator(), read.slots);
                     if (owned_only) {
                         try result.owned_only_takes.put(read.stmt, take);
@@ -7821,7 +7924,7 @@ fn computeInto(
                     if ((taken_mask & site.bit) != site.bit) continue;
                     const kind = read_kinds.get(site.stmt) orelse continue;
                     if (!kind.consuming) continue;
-                    const take = Take{ .root = take_root, .field_mask = site.bit };
+                    const take = Take{ .root = take_root, .field_mask = shiftedPieces(site.bit, first_piece) };
                     if (is_param[candidate_index] and @popCount(site.bit) > 1) try moved_ranges.append(result.arena.allocator(), maskRange(pieces.items, site.bit));
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     if (owned_only) {
@@ -7848,17 +7951,19 @@ fn computeInto(
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
                     if (!solution.isBorrowed(read.target)) continue;
                     try solve_queue.append(gpa, .{ .local = @backingInt(read.target), .view = true });
-                    if (analysis.heldUnionPayload(@backingInt(read.target))) |payload| {
-                        try solve_queue.append(gpa, .{ .local = @backingInt(payload), .view = false, .held_union_payload = true });
+                    for (analysis.heldUnionReads(@backingInt(read.target))) |payload| {
+                        if (!analysis.dismantlesHeldUnion(payload)) continue;
+                        try solve_queue.append(gpa, .{ .local = payload.view, .view = false, .held_union_payload = true });
                     }
                 }
                 for (field_restitutions.items) |receipt| {
                     const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
                     if (!kind.consuming or (taken_mask & receipt.field_mask) != receipt.field_mask) dismantleInvariant("ARC dismantle committed a receipt whose read is no take");
+                    const receipt_mask = shiftedPieces(receipt.field_mask, first_piece);
                     const slot = try result.field_restitution_args.getOrPut(gpa, receipt.call_arg);
                     if (slot.found_existing) {
                         if (slot.value_ptr.place.root != local or
-                            slot.value_ptr.place.field_mask != receipt.field_mask or
+                            slot.value_ptr.place.field_mask != receipt_mask or
                             slot.value_ptr.projection != receipt.projection or
                             slot.value_ptr.refinement != receipt.switch_stmt)
                         {
@@ -7866,7 +7971,7 @@ fn computeInto(
                         }
                     } else {
                         slot.value_ptr.* = .{
-                            .place = .{ .root = local, .field_mask = receipt.field_mask },
+                            .place = .{ .root = local, .field_mask = receipt_mask },
                             .projection = receipt.projection,
                             .refinement = receipt.switch_stmt,
                         };
@@ -7874,23 +7979,35 @@ fn computeInto(
                     }
                 }
                 if (union_root) |view_root_entry| {
-                    const root_local: LIR.LocalId = @fromBackingInt(analysis.view_root.items[@backingInt(local)].get().?);
-                    const container = Container{
-                        .layout_idx = local_layout_idx,
-                        .pieces = stored_pieces,
-                        .full_mask = rc_mask,
-                        .payload_view = .{
-                            .view = local,
-                            .tag_discriminant = view_root_entry.tag_discriminant,
-                        },
-                    };
-                    if (owned_only) {
-                        try result.owned_only_containers.put(root_local, container);
-                        try undo.append(gpa, .{ .owned_only_container = root_local });
-                    } else {
-                        try result.containers.put(root_local, container);
-                        try undo.append(gpa, .{ .container = root_local });
+                    const variant = view_root_entry.readOf(@backingInt(local));
+                    const variant_mask = shiftedPieces(rc_mask, first_piece);
+                    const arena = result.arena.allocator();
+                    const every_piece = try arena.alloc(SlotRange, first_piece + pieces.items.len);
+                    if (prior_variants) |prior| @memcpy(every_piece[0..first_piece], prior.pieces);
+                    for (every_piece[first_piece..], pieces.items) |*placed, piece| {
+                        placed.* = .{ .first = first_slot + piece.first, .count = piece.count };
                     }
+                    const variants = try arena.alloc(PayloadView, if (prior_variants) |prior| prior.payload_views.len + 1 else 1);
+                    if (prior_variants) |prior| {
+                        @memcpy(variants[0..prior.payload_views.len], prior.payload_views);
+                        for (variants[0..prior.payload_views.len]) |*earlier| earlier.view_assigned = false;
+                    }
+                    variants[variants.len - 1] = .{
+                        .view = local,
+                        .rereads = try arena.dupe(LIR.LocalId, variant.rereads.items),
+                        .variant_index = variant.variant_index,
+                        .tag_discriminant = variant.tag_discriminant,
+                        .slot_base = first_slot,
+                        .piece_mask = variant_mask,
+                        .view_assigned = prior_variants == null and variant.rereads.items.len == 0,
+                    };
+                    try containers.put(union_local.?, .{
+                        .layout_idx = store.getLocal(union_local.?).layout_idx,
+                        .pieces = every_piece,
+                        .full_mask = variant_mask | if (prior_variants) |prior| prior.full_mask else 0,
+                        .payload_views = variants,
+                    });
+                    try undo.append(gpa, .{ .union_container = .{ .union_local = union_local.?, .owned_only = owned_only, .prior = prior_variants } });
                 } else if (owned_only) {
                     try result.owned_only_containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask, .moved_ranges = moved_ranges.items });
                     try undo.append(gpa, .{ .owned_only_container = local });
@@ -8422,7 +8539,15 @@ fn computeInto(
         if (state != .view) continue;
         const root_index = analysis.alias_root.get(local_index);
         const key: LIR.LocalId = @fromBackingInt(analysis.view_root.items[root_index].get() orelse root_index);
-        if (!result.containers.contains(key) and !result.owned_only_containers.contains(key)) continue;
+        const container = result.containers.get(key) orelse result.owned_only_containers.get(key) orelse continue;
+        // The slots of a tag union's payload start past those of the variants
+        // before it. A variant the union keeps whole numbers no slots.
+        const variant_base: u32 = if (container.payload_views.len == 0)
+            0
+        else if (container.payloadOf(@fromBackingInt(root_index))) |payload|
+            payload.slot_base
+        else
+            continue;
         // Takes nested in a view's take apply in exactly its emissions, so
         // the innermost view whose definition is a take decides them all.
         const head = analysis.view_head.get(local_index);
@@ -8436,9 +8561,9 @@ fn computeInto(
         if (holder == head and result.take_bindings[head]) continue;
         try result.views.put(@fromBackingInt(@intCast(@as(u32, @intCast(local_index)))), .{
             .root = key,
-            .base = analysis.view_base[local_index],
+            .base = variant_base + analysis.view_base[local_index],
             .holder = if (holder) |view| @fromBackingInt(@intCast(view)) else null,
-            .holder_base = if (holder) |view| analysis.view_base[view] else 0,
+            .holder_base = if (holder) |view| variant_base + analysis.view_base[view] else 0,
             .is_holder = holder == head,
         });
     }

@@ -1117,6 +1117,10 @@ const ValueInfo = struct {
     /// the value gives the container it was read from, through any chain of
     /// supply reads, one more unit of the slots it reaches.
     payload_supply: bool = false,
+    /// The last value read out of this one as a tag union's payload struct, and
+    /// for such a value the one read before it, or `no_value`.
+    last_payload_struct: ValueId = no_value,
+    earlier_payload_struct: ValueId = no_value,
     /// Complete outcome rows and exact argument-transfer receipts for a
     /// direct call result. Empty for every other value.
     call_outcomes: arc_sig.OutcomeSpan = .empty,
@@ -3817,8 +3821,9 @@ const Certifier = struct {
         if (result == no_value or result >= self.values.items.len) return self.fail("outcome refinement named an unknown call result", .{});
         const receipts = self.values.items[result].call_restitution;
         var bits = mask;
+        // The call took its arguments in order, so the last goes back first.
         while (bits != 0) {
-            const position: usize = @intCast(@ctz(bits));
+            const position: usize = @bitSizeOf(arc_sig.ParamMask) - 1 - @clz(bits);
             const bit = arc_sig.paramBit(position).?;
             bits &= ~bit;
             if (position < receipts.len and receipts[position].unitless) continue;
@@ -3830,10 +3835,17 @@ const Certifier = struct {
             // same container, and those changes commute with this one's.
             const mutations = receipts[position].mutations;
             var mutation_index = mutations.len;
-            while (mutation_index > 0) {
+            undo: while (mutation_index > 0) {
                 mutation_index -= 1;
                 switch (mutations[mutation_index]) {
                     .balance => |mutation| {
+                        // The argument was the first field taken out of its
+                        // container, whose own unit was then claimed from its
+                        // parent. A field another argument took is still gone
+                        // from that unit, so it stays the container's.
+                        if (mutation.after > mutation.before and
+                            state.balanceOf(mutation.value) + mutation.before - mutation.after == 0 and
+                            !state.claimsOf(mutation.value).isEmpty()) break :undo;
                         if (state.balanceOf(mutation.value) + mutation.before - mutation.after < 0) {
                             return self.fail("outcome restitution argument {d} balance changed before refinement", .{position});
                         }
@@ -4221,7 +4233,7 @@ const Certifier = struct {
             _ = try self.appendSummaryDependencyReprs(state, holder, &self.provenance_holder_scratch);
         }
 
-        const payload_source: OptionalU32 = if (info.payload_source == no_value or !try self.valueIsLive(state, info.payload_source))
+        const payload_source: OptionalU32 = if (!try self.namesPayloadSource(state, value))
             .none
         else
             .of(self.repr_scratch.get(info.payload_source));
@@ -4246,6 +4258,18 @@ const Certifier = struct {
             .payload_in_box = payload_source != .none and info.payload_in_box,
         });
         return .{ .provenance = provenance, .uncarried_live_lender = uncarried_live_lender };
+    }
+
+    /// Whether what `value` was read out of matters past a join: it lives, or
+    /// it is a tag union whose unit went to `value`, its payload. That
+    /// payload read again out of the union's own bytes is `value`
+    /// (`earlierPayloadStruct`), with the fields `value` still holds.
+    fn namesPayloadSource(self: *Certifier, state: *const State, value: ValueId) Allocator.Error!bool {
+        const info = self.values.items[value];
+        if (info.payload_source == no_value) return false;
+        if (try self.valueIsLive(state, info.payload_source)) return true;
+        return info.payload_projection.kind == .tag_payload_struct and !info.payload_taken and state.balanceOf(value) != 0 and
+            self.isInlineAggregateRepresentation(self.values.items[info.payload_source].origin);
     }
 
     /// The canonical provenance equal to `candidate`, whose slices may be
@@ -4430,8 +4454,7 @@ const Certifier = struct {
                 if (container == no_value) {
                     return self.fail("local {d} crossed a join without its payload source", .{@backingInt(origin)});
                 }
-                self.values.items[value].payload_source = container;
-                self.values.items[value].payload_projection = provenance.payload_projection;
+                self.setPayloadSource(value, container, provenance.payload_projection);
                 self.values.items[value].payload_taken = provenance.payload_taken;
                 self.values.items[value].payload_in_box = provenance.payload_in_box;
             }
@@ -5755,6 +5778,7 @@ const Certifier = struct {
         // negative balance failing below.
         try self.settleNegativeClaims(state);
         try self.addUnclaimedSelectionCarriers(state);
+        try self.addSpentUnionCarriers(state);
 
         // Every bound value's lowest carrier names provenance anchors.
         self.repr_scratch.clearRetainingCapacity();
@@ -5785,7 +5809,7 @@ const Certifier = struct {
                 const value = state.valueAtDense(dense);
                 if (value == no_value) continue;
                 const info = self.values.items[value];
-                if (info.payload_source != no_value and try self.valueIsLive(state, info.payload_source)) {
+                if (try self.namesPayloadSource(state, value)) {
                     try self.markSummaryDependencyRelevant(state, info.payload_source);
                 }
                 var lenders_live = info.lenders.len != 0;
@@ -6059,6 +6083,28 @@ const Certifier = struct {
                 try self.relevant_bound_scratch.append(self.allocator, carrier);
                 try self.carrier_scratch.put(link, carrier);
             }
+        }
+        if (self.relevant_bound_scratch.items.len != relevant_len) {
+            std.mem.sort(u32, self.relevant_bound_scratch.items, {}, std.sort.asc(u32));
+        }
+    }
+
+    /// A relevant tag union whose unit went to its payload is read again
+    /// through its own bytes, which hold what the payload does. The local that
+    /// carries the payload then joins the relevant bound positions, though the
+    /// join's body names only the union.
+    fn addSpentUnionCarriers(self: *Certifier, state: *const State) Allocator.Error!void {
+        const relevant_len = self.relevant_bound_scratch.items.len;
+        var bound = state.local_value.iterator();
+        while (bound.next()) |binding| {
+            const value = binding.value;
+            const info = self.values.items[value];
+            if (info.payload_projection.kind != .tag_payload_struct or info.payload_source == no_value) continue;
+            if (!self.carrier_scratch.contains(info.payload_source) or self.carrier_scratch.contains(value)) continue;
+            if (!try self.namesPayloadSource(state, value) or state.balanceOf(value) == 0) continue;
+            try self.provenance_carrier_scratch.put(binding.index, {});
+            try self.relevant_bound_scratch.append(self.allocator, binding.index);
+            try self.carrier_scratch.put(value, binding.index);
         }
         if (self.relevant_bound_scratch.items.len != relevant_len) {
             std.mem.sort(u32, self.relevant_bound_scratch.items, {}, std.sort.asc(u32));
@@ -7559,6 +7605,14 @@ const Certifier = struct {
             }
             return;
         }
+        if (projection.kind == .tag_payload_struct and take_kind == .none and self.isRc(target) and self.isInlineAggregateRepresentation(source)) {
+            // Reading the payload again reads the tag union's inline bytes, so
+            // it needs no unit that a take through the first read has moved.
+            const representation = try self.requireAggregateRepresentation(state, source);
+            if (representation != no_value) {
+                if (self.earlierPayloadStruct(state, representation, projection)) |earlier| return try state.bindValue(target, earlier);
+            }
+        }
         const source_value = try self.requireLive(state, source);
         if (tag_discriminant) |discriminant| {
             if (source_value != no_value and self.isRc(source)) {
@@ -7573,11 +7627,32 @@ const Certifier = struct {
         else
             try self.bindFresh(state, target, 0, &.{source_value});
         const info = &self.values.items[value];
-        info.payload_source = source_value;
-        info.payload_projection = projection;
+        self.setPayloadSource(value, source_value, projection);
         info.payload_taken = take_kind == .take;
         info.payload_supply = take_kind == .supply;
         info.payload_in_box = in_box;
+    }
+
+    fn setPayloadSource(self: *Certifier, value: ValueId, source: ValueId, projection: arc_dismantle.Projection) void {
+        const info = &self.values.items[value];
+        info.payload_source = source;
+        info.payload_projection = projection;
+        if (projection.kind != .tag_payload_struct or source == no_value) return;
+        const source_info = &self.values.items[source];
+        info.earlier_payload_struct = source_info.last_payload_struct;
+        source_info.last_payload_struct = value;
+    }
+
+    /// The payload struct that `projection` read out of the tag union `source`
+    /// earlier on this path. The payload read again is the same struct, less
+    /// the fields that were taken through the first read.
+    fn earlierPayloadStruct(self: *const Certifier, state: *const State, source: ValueId, projection: arc_dismantle.Projection) ?ValueId {
+        var value = self.values.items[source].last_payload_struct;
+        while (value != no_value) : (value = self.values.items[value].earlier_payload_struct) {
+            const info = self.values.items[value];
+            if (std.meta.eql(info.payload_projection, projection) and !info.payload_taken and state.valueOf(info.origin) == value) return value;
+        }
+        return null;
     }
 
     /// A default edge proves a variant when the explicit arms name every

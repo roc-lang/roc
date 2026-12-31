@@ -2120,8 +2120,12 @@ const EntryUnit = enum(u8) {
     spent,
 
     /// The state of a unit that is `self` on one path and `other` on another.
+    /// Only `present` leaves the other state as it is: a unit whose components
+    /// moved on along one path is not in the record that holds it along the
+    /// other, so neither path's way to hand it back works for both.
     fn meet(self: EntryUnit, other: EntryUnit) EntryUnit {
-        return @fromBackingInt(@max(@backingInt(self), @backingInt(other)));
+        if (self == other or other == .present) return self;
+        return if (self == .present) other else .spent;
     }
 
     /// Whether an outcome in this state hands the unit back.
@@ -3770,8 +3774,13 @@ const OutcomeSolver = struct {
                                 // One jump, or one return outside a join, can
                                 // hand the unit back only one way.
                                 if (bit_escape_units[stmt_index].handedBack() and next_state.unit.handedBack() and
-                                    bit_escape_records[stmt_index] != next_state.record) try self.unkept_discriminants.append(allocator, discriminant);
-                                bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
+                                    bit_escape_records[stmt_index] != next_state.record)
+                                {
+                                    try self.unkept_discriminants.append(allocator, discriminant);
+                                    bit_escape_units[stmt_index] = .spent;
+                                } else {
+                                    bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
+                                }
                             } else {
                                 if (old.single()) |other| try self.addSharedEscape(current, other, if (bit_escape_units[stmt_index] == .carried) param_bit else 0);
                                 try self.addSharedEscape(current, discriminant, if (next_state.unit == .carried) param_bit else 0);

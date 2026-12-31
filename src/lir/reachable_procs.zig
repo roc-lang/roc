@@ -339,13 +339,9 @@ const Pass = struct {
     }
 
     fn markProcBodyEdges(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
-        const proc = self.store.getProcSpecImmediate(proc_id);
+        const proc = self.store.getProcSpecPtr(proc_id);
         if (proc.body.get()) |body| try self.stmt_stack.append(self.allocator, body);
-        const join_points = self.store.getJoinPointSpan(proc.join_points);
-        for (0..join_points.len) |index| {
-            const join_point = GuardedList.at(join_points, index);
-            try self.stmt_stack.append(self.allocator, join_point.body);
-        }
+        defer self.dropDeadJoinPoints(proc);
 
         while (self.stmt_stack.pop()) |stmt_id| {
             const stmt_index = @backingInt(stmt_id);
@@ -363,6 +359,20 @@ const Pass = struct {
             if (refs.static_data) |id| try self.markStaticData(id);
             try BodyClone.appendSuccessors(self.store, &self.stmt_stack, stmt_id, self.allocator);
         }
+    }
+
+    /// Take the joins that an earlier rewrite left behind, whose bodies `proc`
+    /// no longer reaches, out of its inventory. A call in one is never made.
+    fn dropDeadJoinPoints(self: *Pass, proc: *LIR.LirProcSpec) void {
+        const join_points = self.store.getJoinPointSpanMut(proc.join_points);
+        var kept: u32 = 0;
+        for (0..join_points.len) |index| {
+            const join_point = GuardedList.at(join_points, index);
+            if (!self.visited_stmts.isSet(@backingInt(join_point.body))) continue;
+            GuardedList.atPtr(join_points, kept).* = join_point;
+            kept += 1;
+        }
+        proc.join_points.len = kept;
     }
 
     /// Marks every procedure a const plan reaches. Reachability is a set, so

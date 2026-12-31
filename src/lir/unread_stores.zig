@@ -303,6 +303,9 @@ const Pass = struct {
     is_spliced: bool = false,
     /// Locals added to the procedure being rewritten.
     added: std.ArrayList(LocalId) = .empty,
+    /// The records and tags the current `shareOf` has looked into, and the slots
+    /// it was asked about in each.
+    shared_builds: collections.DenseMapUnmanaged(LocalId, u64) = .empty,
 
     const Site = struct { proc: u32, stmt: CFStmtId };
     const Call = struct { proc: u32, stmt: CFStmtId, arg: LocalId, position: u32 };
@@ -339,6 +342,7 @@ const Pass = struct {
         self.before.deinit(self.allocator);
         self.operands.deinit(self.allocator);
         self.added.deinit(self.allocator);
+        self.shared_builds.deinit(self.allocator);
     }
 
     fn layoutKind(self: *Pass, layout_idx: layout_mod.Idx) Kind {
@@ -498,8 +502,6 @@ const Pass = struct {
             if (proc.erased_capture_arg.get()) |marker| try self.take(marker);
             var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, &scratch);
             defer walk.deinit();
-            const join_points = store.getJoinPointSpan(proc.join_points);
-            for (0..join_points.len) |index| try walk.work.append(walk.allocator, GuardedList.at(join_points, index).body);
             while (try walk.next()) |stmt_id| {
                 try self.note(@intCast(proc_index), stmt_id);
             }
@@ -870,7 +872,14 @@ const Pass = struct {
     /// How much of `param` the value of `local` holds, as itself or in what it
     /// was built of. Of a record built here only the slots in `read` count: the
     /// others will hold nothing.
-    fn shareOf(self: *Pass, local: LocalId, param: LocalId, read: u64) Allocator.Error!enum { nothing, part, whole } {
+    fn shareOf(self: *Pass, local: LocalId, param: LocalId, read: u64) Allocator.Error!Share {
+        self.shared_builds.clearRetainingCapacity();
+        return self.shareWithin(local, param, read);
+    }
+
+    const Share = enum { nothing, part, whole };
+
+    fn shareWithin(self: *Pass, local: LocalId, param: LocalId, read: u64) Allocator.Error!Share {
         const origin = try self.originOf(local) orelse return .nothing;
         if (origin.value == param) {
             if (self.defs[@backingInt(param)] != no_def) return .nothing;
@@ -878,8 +887,17 @@ const Pass = struct {
             return if (try self.isAll(param, read)) .whole else .part;
         }
         const build = self.definition(origin.value) orelse return .nothing;
-        if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.shareOf(payload, param, Use.everything) else .nothing;
-        if (build.* != .assign_struct) return .nothing;
+        if (build.* != .assign_tag and build.* != .assign_struct) return .nothing;
+        // A loop can build a value out of what it built the last time around,
+        // and one value can lie in another in several places.
+        const seen = try self.shared_builds.getOrPut(self.allocator, origin.value);
+        if (!seen.found_existing) {
+            seen.value_ptr.* = read;
+        } else {
+            if (read & ~seen.value_ptr.* == 0) return .nothing;
+            seen.value_ptr.* |= read;
+        }
+        if (build.* == .assign_tag) return if (build.assign_tag.payload) |payload| self.shareWithin(payload, param, Use.everything) else .nothing;
         const is_product = self.localKind(origin.value) == .product;
         const fields = self.store.getLocalSpan(build.assign_struct.fields);
         for (0..fields.len) |index| {
@@ -891,7 +909,7 @@ const Pass = struct {
                 if (shown == 0) continue;
                 break :within if (shown == slots) Use.everything else shown;
             } else Use.everything;
-            const share = try self.shareOf(field, param, within);
+            const share = try self.shareWithin(field, param, within);
             if (share != .nothing) return share;
         }
         return .nothing;

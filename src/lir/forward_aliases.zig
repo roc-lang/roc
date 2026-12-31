@@ -160,8 +160,6 @@ const Pass = struct {
         self.payload_reads.clearRetainingCapacity();
         var walk = try BodyClone.ReachableStmts.initWithScratch(store, body, scratch);
         defer walk.deinit();
-        const join_points = store.getJoinPointSpan(store.getProcSpecImmediate(proc_id).join_points);
-        for (0..join_points.len) |index| try walk.work.append(walk.allocator, GuardedList.at(join_points, index).body);
         while (try walk.next()) |stmt_id| {
             try self.stmts.append(self.allocator, stmt_id);
             try self.note(stmt_id);
