@@ -10833,6 +10833,21 @@ another CIR traversal. Eligibility for compile-time condition warnings remains
 independent of whether a condition is selected as an independent root or covered
 by an enclosing root.
 
+A condition warning says the condition has one value, so checking withdraws it
+when a caller of a function around the condition can change that value
+(`CallerDependence`). A condition that reads no runtime value depends on a
+caller only through a type the caller chooses: a dispatch in it, a literal's
+conversion included, takes evidence for a constrained variable a binding's
+scheme quantifies, or it dispatches on or passes to a function a tag union
+ending in an uncommitted tail a scheme copies. In
+`parse_into = |fallback| match Json.parse("5") { ... }`, where `fallback` has
+the parsed type, one caller can see `Ok` and another `Err`. A value that merely
+has such a type keeps its warning: the `[]` of a `List(a)` is empty for every
+caller. The question is asked once checking has settled, about only the
+conditions already warned about, so a module with no condition warning does no
+work for it. Pinned by the issue 15297 tests in
+`src/check/test/hoist_roots_test.zig`.
+
 Unguarded hoisted roots use the same compile-time constant rules as ordinary
 top-level constants. A failure produced while evaluating one is a checking-time
 failure reported at the hoisted expression's original source region.

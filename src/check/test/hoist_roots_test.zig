@@ -2687,3 +2687,146 @@ test "hoist roots keep a recursive call of a pure function" {
     try test_env.assertNoErrors();
     try std.testing.expectEqual(@as(usize, 1), test_env.checker.selectedHoistedRoots().len);
 }
+
+// Each caller of `parse_into` chooses the type that "5" is parsed as, so the
+// match inspects `Ok(5)` for one caller and `Err(_)` for the other. It must not
+// be reported as always inspecting the same value.
+test "issue 15297 - match on a value whose type the caller chooses does not warn" {
+    var test_env = try TestEnv.init("Test",
+        \\parse_into = |fallback| match Json.parse("5") {
+        \\    Ok(value) => value
+        \\    Err(_) => fallback
+        \\}
+        \\
+        \\number = parse_into(9.U8)
+        \\string = parse_into("not a string")
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "issue 15297 - condition depending on a type the caller chooses does not warn" {
+    inline for (.{
+        // Through a binding, a destructure and a helper.
+        \\parse_into = |fallback| {
+        \\    parsed = Json.parse("5")
+        \\    again = parsed
+        \\    match again {
+        \\        Ok(value) => value
+        \\        Err(_) => fallback
+        \\    }
+        \\}
+        ,
+        \\parse_into = |fallback| {
+        \\    (parsed, _) = (Json.parse("5"), 1.U8)
+        \\    match parsed {
+        \\        Ok(value) => value
+        \\        Err(_) => fallback
+        \\    }
+        \\}
+        ,
+        \\parse_into = |fallback| {
+        \\    read = |text| Json.parse(text)
+        \\    match read("5") {
+        \\        Ok(value) => value
+        \\        Err(_) => fallback
+        \\    }
+        \\}
+        ,
+        // The condition's own type is `Bool` for every caller.
+        \\label : a -> Str where [a.Json.Parseable([InvalidJson(Str)])]
+        \\label = |_| {
+        \\    parsed : Try(a, [InvalidJson(Str)])
+        \\    parsed = Json.parse("5")
+        \\    if parsed.is_ok() { "yes" } else { "no" }
+        \\}
+        ,
+        \\label : a, Bool -> Str where [a.Json.Parseable([InvalidJson(Str)])]
+        \\label = |_, flag| {
+        \\    parsed : Try(a, [InvalidJson(Str)])
+        \\    parsed = Json.parse("5")
+        \\    match flag {
+        \\        _ if parsed.is_ok() => "yes"
+        \\        _ => "no"
+        \\    }
+        \\}
+        ,
+        // The caller chooses for a function inside another.
+        \\outer = |text| {
+        \\    inner = |fallback| match Json.parse("5") {
+        \\        Ok(value) => value
+        \\        Err(_) => fallback
+        \\    }
+        \\    (text, inner(1.U8), inner("s"))
+        \\}
+        ,
+        // The dispatch's receiver is concrete, and the method it selects
+        // takes the caller's evidence.
+        \\Decoder := [Decoder].{
+        \\    decode : Decoder, Str -> Try(a, [InvalidJson(Str)]) where [a.Json.Parseable([InvalidJson(Str)])]
+        \\    decode = |_, text| Json.parse(text)
+        \\}
+        \\
+        \\parse_into = |fallback| match Decoder.Decoder.decode("5") {
+        \\    Ok(value) => value
+        \\    Err(_) => fallback
+        \\}
+        ,
+        // A literal converts to the type the caller chooses.
+        \\pick = |x| match 5 {
+        \\    6 => x
+        \\    other => other
+        \\}
+        ,
+        // `fixed` prints as the nominal type a caller can lift it into.
+        \\beside = |c| {
+        \\    fixed = Blue
+        \\    word = if Str.inspect(fixed) == "Blue" { "plain" } else { "custom" }
+        \\    pair = [fixed, c]
+        \\    match c {
+        \\        Blue => (word, pair)
+        \\        Red => (word, pair)
+        \\    }
+        \\}
+    }) |source| {
+        var test_env = try TestEnv.init("Test", source);
+        defer test_env.deinit();
+
+        try test_env.assertNoErrors();
+    }
+}
+
+test "issue 15297 - condition with one value for every caller still warns" {
+    inline for (.{
+        // The item type is the caller's, but the list is empty for each.
+        \\pick = |x| match [] {
+        \\    [] => [x + 1]
+        \\    rest => rest
+        \\}
+        ,
+        \\pick = |x| {
+        \\    none = []
+        \\    if List.is_empty(none) { [x + 1] } else { none }
+        \\}
+        ,
+        // The parsed type is fixed here.
+        \\label = |text| match Json.parse("5") {
+        \\    Ok(5.U8) => text
+        \\    _ => "other"
+        \\}
+        ,
+        // The helper's own uses choose its type, and this use fixes it.
+        \\label = |text| {
+        \\    read = |t| Json.parse(t)
+        \\    if read("5") == Ok(5.U8) { text } else { "other" }
+        \\}
+        ,
+        \\label = |text| if 1 == 2 { text } else { "x" }
+    }) |source| {
+        var test_env = try TestEnv.init("Test", source);
+        defer test_env.deinit();
+
+        try test_env.assertTypeErrorTitles(&.{"Unconditional Condition"});
+    }
+}

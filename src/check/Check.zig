@@ -7464,13 +7464,26 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
 /// Mark the dispatch edge of `constraint_fn_var` and each edge it was derived
 /// from as needing their definition's context (`finalizeContextualDispatches`).
 fn markContextualDispatch(self: *Self, constraint_fn_var: Var) Allocator.Error!void {
+    try self.markDispatchLineage(constraint_fn_var, &self.contextual_dispatch_fn_vars, &self.contextual_dispatch_exprs);
+}
+
+/// Add the dispatch edge of `constraint_fn_var` and each edge it was derived
+/// from to `fn_vars`, and the expression that introduced each to `exprs`:
+/// evaluating that expression evaluates the edge. An edge already in
+/// `fn_vars` has its whole lineage there.
+fn markDispatchLineage(
+    self: *Self,
+    constraint_fn_var: Var,
+    fn_vars: *collections.DenseMapUnmanaged(Var, void),
+    exprs: *collections.DenseMapUnmanaged(CIR.Expr.Idx, void),
+) Allocator.Error!void {
     var current: ?Var = constraint_fn_var;
     while (current) |fn_var| {
-        const entry = try self.contextual_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
+        const entry = try fn_vars.getOrPut(self.gpa, fn_var);
         if (entry.found_existing) break;
         if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
             if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
-                try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
+                try exprs.put(self.gpa, expr, {});
             }
         }
         current = self.dispatchDerivationParent(fn_var);
@@ -8404,24 +8417,45 @@ fn emitComptimeCondition(self: *Self, expr: CIR.Expr.Idx, kind: @FieldType(probl
     } });
 }
 
+fn hasConditionWarning(self: *const Self) bool {
+    for (self.problems.problems.items) |item| {
+        if (item == .comptime_condition) return true;
+    }
+    return false;
+}
+
+/// Withdraw each condition warning the settled module does not support. Only
+/// a module with a condition warning does any work.
+///
+/// A condition whose value depends on something each caller of a function
+/// around it chooses has no one value (`CallerDependence`).
+///
 /// A condition's type can be Bool even when evaluation of a required
-/// operand fails. Filter only warning candidates, and only in modules with
-/// rejections. A diagnostic on a skipped operand remains a source error
+/// operand fails. A diagnostic on a skipped operand remains a source error
 /// without preventing the operator itself from returning a value.
-fn withdrawUnavailableConditionWarnings(self: *Self) Allocator.Error!void {
-    if (self.erroneous_value_exprs.count() == 0) return;
+fn withdrawUnsupportedConditionWarnings(self: *Self) Allocator.Error!void {
+    if (!self.hasConditionWarning()) return;
+
+    var dependence = CallerDependence.init(self);
+    defer dependence.deinit();
+    var walk = CallerDependence.Walk.init(self.gpa, &dependence);
+    defer walk.deinit();
+    try dependence.collectEvidenceExprs(&walk);
+
     const items = self.problems.problems.items;
+    const has_rejections = self.erroneous_value_exprs.count() != 0;
     var outcomes = std.AutoHashMapUnmanaged(CIR.Expr.Idx, ConditionOutcome).empty;
     defer outcomes.deinit(self.gpa);
     var kept: usize = 0;
     for (items, 0..) |item, i| {
         if (item == .comptime_condition) {
             const condition = item.comptime_condition;
+            if (try walk.visit(.{ .expr = condition.expr })) continue;
             const boolean = condition.kind != .match_scrutinee or bool_scrutinee: {
                 const nominal = self.resolvedNominalOrNull(ModuleEnv.varFrom(condition.expr)) orelse break :bool_scrutinee false;
                 break :bool_scrutinee self.nominalIsBuiltinBoolType(nominal);
             };
-            if (boolean and try self.conditionOutcome(condition.expr, &outcomes) == .unavailable) continue;
+            if (has_rejections and boolean and try self.conditionOutcome(condition.expr, &outcomes) == .unavailable) continue;
         }
         items[kept] = item;
         if (i < self.problem_owners.items.len) self.problem_owners.items[kept] = self.problem_owners.items[i];
@@ -8429,6 +8463,259 @@ fn withdrawUnavailableConditionWarnings(self: *Self) Allocator.Error!void {
     }
     self.truncateProblems(kept);
 }
+
+/// Whether a condition's value depends on something each use of a binding
+/// around it supplies, so that two callers can see two values (design.md
+/// "Compile-Time Constants and Hoisted Roots"). A condition is only warned
+/// about when it reads no runtime value, which leaves two ways to depend on a
+/// caller, both through a type the caller chooses:
+///
+/// - A dispatch in it, a literal's conversion included, takes evidence for a
+///   constrained variable a binding's scheme quantifies.
+/// - It dispatches on, or passes to a function, a tag union ending in an
+///   uncommitted tail a scheme copies, which a use can lift into a nominal
+///   type with its own methods.
+///
+/// A value that merely has such a type, like the `[]` of a `List(a)`, is the
+/// same for every caller.
+///
+/// Checking has settled and this writes no type, so one set of answers serves
+/// every condition of the module: each expression and each type is expanded
+/// once.
+const CallerDependence = struct {
+    check: *Self,
+    /// The variables binding schemes reach, collected when a condition first
+    /// reaches a constrained quantified variable.
+    scheme_vars: ?collections.EpochBitSet(Var, .unlisted) = null,
+    scheme_tails: SchemeTagTails,
+    /// Expressions that take a caller's evidence for a dispatch other than
+    /// the one they state: a lookup that instantiated a requirement, and an
+    /// expression whose selected method has one.
+    evidence_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+
+    const Walk = checked_reachability.AnyReachable(Node, CallerDependence);
+
+    const Node = union(enum) {
+        expr: CIR.Expr.Idx,
+        /// A type a dispatch selects its method on.
+        dispatched: Var,
+        /// The type of a function the condition reads. The requirements it
+        /// was instantiated with are `evidence_exprs`, so only its tails
+        /// matter here.
+        function: Var,
+    };
+
+    const TypeRole = enum { dispatched, function };
+
+    fn init(check: *Self) CallerDependence {
+        return .{ .check = check, .scheme_tails = .{ .check = check } };
+    }
+
+    fn deinit(self: *CallerDependence) void {
+        if (self.scheme_vars) |*vars| self.check.reach_marks.release(vars);
+        self.scheme_tails.deinit();
+        self.evidence_exprs.deinit(self.check.gpa);
+    }
+
+    /// Find each expression that supplies a caller's evidence to a
+    /// requirement it instantiated, or to one its selected method derives.
+    fn collectEvidenceExprs(self: *CallerDependence, walk: *Walk) Allocator.Error!void {
+        const check = self.check;
+        var fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty;
+        defer fn_vars.deinit(check.gpa);
+        for (check.instantiation_dispatchers.items) |dispatcher| {
+            if (!try walk.visit(self.typeNode(.dispatched, dispatcher.dispatcher_var))) continue;
+            if (dispatcher.instantiation_expr.get()) |expr| try self.evidence_exprs.put(check.gpa, expr, {});
+            for (check.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
+                try check.markDispatchLineage(constraint.fn_var, &fn_vars, &self.evidence_exprs);
+            }
+        }
+        for (check.instantiated_literal_conversion_uses.items) |copied| {
+            if (!try walk.visit(self.typeNode(.dispatched, copied.fn_var))) continue;
+            try self.evidence_exprs.put(check.gpa, copied.use_expr, {});
+        }
+    }
+
+    fn typeNode(self: *const CallerDependence, comptime role: TypeRole, var_: Var) Node {
+        return @unionInit(Node, @tagName(role), self.check.types.resolveVarWord(var_).var_);
+    }
+
+    pub fn visit(self: *CallerDependence, children: Walk.Children, node: Node) Allocator.Error!?bool {
+        return switch (node) {
+            .expr => |expr| try self.visitExpr(children, expr),
+            .dispatched => |var_| try self.visitType(children, .dispatched, var_),
+            .function => |var_| try self.visitType(children, .function, var_),
+        };
+    }
+
+    fn visitExpr(self: *CallerDependence, children: Walk.Children, expr: CIR.Expr.Idx) Allocator.Error!?bool {
+        const check = self.check;
+        if (self.evidence_exprs.contains(expr) or check.contextual_dispatch_exprs.contains(expr)) return true;
+        const store = &check.cir.store;
+        switch (store.exprKind(expr)) {
+            .e_lookup_local => {
+                const pattern = store.exprView(expr).e_lookup_local.get(.pattern_idx);
+                if (check.varIsFunctionType(ModuleEnv.varFrom(expr))) try children.add(self.typeNode(.function, ModuleEnv.varFrom(expr)));
+                if (check.patternIsTopLevel(pattern)) return null;
+                const source = check.binder_source_exprs.get(pattern) orelse
+                    try check.localDeclExprForPattern(pattern) orelse return null;
+                // A local function a condition reads was promoted, so it takes
+                // nothing from the function around it, and its body dispatches
+                // on what its own uses supply.
+                if (!isFunctionDef(store, source)) try children.add(.{ .expr = source });
+                return null;
+            },
+            .e_lookup_external,
+            .e_lookup_associated_local,
+            .e_lookup_associated,
+            .e_lookup_associated_resolved,
+            .e_lookup_required,
+            => if (check.varIsFunctionType(ModuleEnv.varFrom(expr))) try children.add(self.typeNode(.function, ModuleEnv.varFrom(expr))),
+            // A literal converts to its own type.
+            .e_num,
+            .e_num_from_numeral,
+            .e_frac_f32,
+            .e_frac_f64,
+            .e_dec,
+            .e_dec_small,
+            .e_typed_int,
+            .e_typed_frac,
+            .e_typed_num_from_numeral,
+            .e_str_segment,
+            .e_str,
+            => try children.add(self.typeNode(.dispatched, ModuleEnv.varFrom(expr))),
+            .e_interpolation => try children.add(self.typeNode(
+                .dispatched,
+                store.exprView(expr).e_interpolation.decode().dispatcher_var orelse ModuleEnv.varFrom(expr),
+            )),
+            .e_dispatch_call => try children.add(self.typeNode(.dispatched, ModuleEnv.varFrom(store.exprView(expr).e_dispatch_call.decode().receiver))),
+            .e_type_dispatch_call => try children.add(self.typeNode(
+                .dispatched,
+                static_dispatch.typeDispatchCallDispatcherVar(check.cir, store.exprView(expr).e_type_dispatch_call.decode().owner),
+            )),
+            .e_method_eq => try children.add(self.typeNode(.dispatched, ModuleEnv.varFrom(store.exprView(expr).e_method_eq.decode().lhs))),
+            .e_structural_eq => try children.add(self.typeNode(.dispatched, ModuleEnv.varFrom(store.exprView(expr).e_structural_eq.decode().lhs))),
+            .e_structural_hash => try children.add(self.typeNode(.dispatched, ModuleEnv.varFrom(store.exprView(expr).e_structural_hash.decode().value))),
+            .e_block => {
+                const block = store.exprView(expr).e_block.decode();
+                for (store.sliceStatements(block.stmts)) |statement| {
+                    // As for a lookup, a function's body is not this
+                    // condition's own evaluation.
+                    if (store.statementKind(statement) == .s_decl and
+                        isFunctionDef(store, store.statementView(statement).s_decl.decode().expr)) continue;
+                    try check.visitStatementChildrenIn(.checked, statement, ExprChildren{ .children = children });
+                }
+                try children.add(.{ .expr = block.final_expr });
+                return null;
+            },
+            .e_bytes_literal,
+            .e_deferred_import_ref,
+            .e_list,
+            .e_empty_list,
+            .e_tuple,
+            .e_match,
+            .e_if,
+            .e_call,
+            .e_record,
+            .e_empty_record,
+            .e_tag,
+            .e_nominal,
+            .e_nominal_external,
+            .e_zero_argument_tag,
+            .e_closure,
+            .e_lambda,
+            .e_binop,
+            .e_unary_minus,
+            .e_field_access,
+            .e_method_call,
+            .e_type_method_call,
+            .e_tuple_access,
+            .e_runtime_error,
+            .e_crash,
+            .e_dbg,
+            .e_expect_err,
+            .e_expect,
+            .e_ellipsis,
+            .e_anno_only,
+            .e_derived_method,
+            .e_return,
+            .e_break,
+            .e_for,
+            .e_hosted_lambda,
+            .e_run_low_level,
+            => {},
+        }
+        try check.visitExprChildren(expr, ExprChildren{ .children = children });
+        return null;
+    }
+
+    const ExprChildren = struct {
+        children: Walk.Children,
+
+        fn expr(self: ExprChildren, child: CIR.Expr.Idx) Allocator.Error!void {
+            try self.children.add(.{ .expr = child });
+        }
+
+        fn boundPattern(_: ExprChildren, _: CIR.Pattern.Idx) Allocator.Error!void {}
+
+        fn reassignTarget(_: ExprChildren, _: CIR.Pattern.Idx) Allocator.Error!void {}
+    };
+
+    fn visitType(self: *CallerDependence, children: Walk.Children, comptime role: TypeRole, var_: Var) Allocator.Error!?bool {
+        const types = self.check.types;
+        const resolved = types.resolveVar(var_);
+        if (try self.scheme_tails.holds(resolved)) return true;
+        const Components = struct {
+            scan: *const CallerDependence,
+            children: Walk.Children,
+
+            fn add(components: @This(), component: Var) Allocator.Error!void {
+                try components.children.add(components.scan.typeNode(role, component));
+            }
+
+            fn addSlice(components: @This(), list: []const Var) Allocator.Error!void {
+                for (list) |component| try components.add(component);
+            }
+        };
+        const components = Components{ .scan = self, .children = children };
+        switch (resolved.desc.content) {
+            .flex, .rigid => return role == .dispatched and
+                isConstrainedGeneralizedVar(resolved.desc) and
+                try self.schemesReach(resolved.var_),
+            .err, .field_presence => return false,
+            .alias => |alias| {
+                try components.addSlice(types.sliceAliasArgs(alias));
+                try components.add(types.getAliasBackingVar(alias));
+            },
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return false,
+                .tuple => |tuple| try components.addSlice(types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try components.addSlice(types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try components.addSlice(types.sliceVars(func.args));
+                    try components.add(func.ret);
+                },
+                .record => |record| {
+                    for (types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| try components.add(presence.typeVar());
+                    try components.add(record.ext);
+                },
+                .tag_union => |tag_union| {
+                    for (types.getTagsSlice(tag_union.tags).items(.args)) |args| try components.addSlice(types.sliceVars(args));
+                    try components.add(tag_union.ext);
+                },
+            },
+        }
+        return null;
+    }
+
+    fn schemesReach(self: *CallerDependence, var_: Var) Allocator.Error!bool {
+        if (self.scheme_vars == null) {
+            self.scheme_vars = self.check.reach_marks.acquire();
+            try self.check.collectBindingSchemeVars(&self.scheme_vars.?);
+        }
+        return self.scheme_vars.?.contains(var_);
+    }
+};
 
 const ConditionOutcome = enum { unavailable, ordinary, true_literal, false_literal };
 
@@ -19348,7 +19635,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.finalizePlatformRequirementSolutions();
     try self.extendSubstitutionsWithLateSettledRequirements();
     try self.finishFreezes();
-    try self.withdrawUnavailableConditionWarnings();
+    try self.withdrawUnsupportedConditionWarnings();
     try self.withdrawSupersededLiteralDefaultWarnings();
     self.decidePendingStrMethodHints();
     try self.recordDerivedMethodNeeds(env);
@@ -21097,6 +21384,17 @@ const HoistedConstWalk = enum { value_graph, decl_template };
 /// function types in argument and result positions.
 const HoistedRootTypePurpose = enum { data_constant, callable_binding };
 
+/// Collect, into `out`, every variable the module's binding schemes and their
+/// captured requirements reach.
+fn collectBindingSchemeVars(self: *Self, out: anytype) Allocator.Error!void {
+    var schemes = self.binding_scheme_nodes.iterator(.{});
+    while (schemes.next()) |raw_node| try self.collectReachableVars(@fromBackingInt(@intCast(raw_node)), out);
+    for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        try self.collectReachableVars(@fromBackingInt(@intCast(requirement.receiver_var)), out);
+        try self.collectReachableVars(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var, out);
+    }
+}
+
 /// The uncommitted tag tails a use of one of the module's schemes copies: the
 /// ones a binding scheme's type, a constraint on it, or a requirement
 /// captured with it reaches. Each use may lift its copy of a tag union ending
@@ -21121,14 +21419,7 @@ const SchemeTagTails = struct {
         if (!resolved.desc.flags.uncommitted_tag_tail) return false;
         if (tails.reached == null) {
             tails.reached = tails.check.reach_marks.acquire();
-            const self = tails.check;
-            const reached = &tails.reached.?;
-            var schemes = self.binding_scheme_nodes.iterator(.{});
-            while (schemes.next()) |raw_node| try self.collectReachableVars(@fromBackingInt(@intCast(raw_node)), reached);
-            for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
-                try self.collectReachableVars(@fromBackingInt(@intCast(requirement.receiver_var)), reached);
-                try self.collectReachableVars(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var, reached);
-            }
+            try tails.check.collectBindingSchemeVars(&tails.reached.?);
         }
         return tails.reached.?.contains(resolved.var_);
     }
@@ -26824,8 +27115,9 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
 
     try self.finalizeExpectEffectSlots();
     // Expression checking suppresses root selection, but constant-condition
-    // warnings still need the same finalized procedure-availability proof.
-    if (self.pending_comptime_conditions.items.len != 0) {
+    // warnings still need the same finalized procedure-availability proof and
+    // the same settled dispatch evidence.
+    if (self.pending_comptime_conditions.items.len != 0 or self.hasConditionWarning()) {
         try self.finalizePromotedLocalProcedures();
         try self.finalizeComptimeConditions();
     }
@@ -26834,7 +27126,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.finalizeBindingSchemeNodes();
     try self.extendSubstitutionsWithLateSettledRequirements();
     try self.finishFreezes();
-    try self.withdrawUnavailableConditionWarnings();
+    try self.withdrawUnsupportedConditionWarnings();
     self.decidePendingStrMethodHints();
 
     self.debugAssertNominalDeclTableComplete();
