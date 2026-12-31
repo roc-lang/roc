@@ -6,6 +6,7 @@
 //! the LIR interpreter.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const invariant = @import("base").invariant;
 const builtins = @import("builtins");
 const eval = @import("eval");
@@ -17,6 +18,14 @@ const TargetUsize = @import("base").target.TargetUsize;
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
 const stack_probe = @import("shim_stack_probe");
+/// The shim's own compiler-rt helpers, which the build supplies on Linux x86
+/// and arm (`shimNeedsPrivateCompilerRt` in build.zig).
+const private_compiler_rt = if (builtin.os.tag == .linux and (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
+    @import("private_compiler_rt")
+else
+    struct {};
+
+pub const panic = shim_host_abi.panic;
 
 /// Route std.debug.print / std.debug.panic through the minimal shim_io vtable so
 /// the shim archive does not pull in `std.Io.Threaded`.
@@ -318,15 +327,23 @@ fn shimGetOps() callconv(.c) *anyopaque {
     return shim_host_abi.getOpsOpaque();
 }
 
+/// Keeps the shim's own stack probe and compiler-rt helpers, which code
+/// generation calls after source reachability is settled, bound inside the
+/// shim. Not inlined, so each helper's local name is defined once.
+noinline fn retainPrivateRuntime() void {
+    stack_probe.retain();
+    if (!builtin.is_test and builtin.os.tag == .linux and
+        (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
+        private_compiler_rt.retain();
+}
+
 fn shimEntrypoint(
     entry_idx: u32,
     ops: *RocOps,
     ret_ptr: ?*anyopaque,
     arg_ptr: ?*anyopaque,
 ) callconv(.c) void {
-    // Keeps the shim's own stack probe, which code generation calls after
-    // source reachability is settled, bound inside the shim.
-    stack_probe.retain();
+    retainPrivateRuntime();
     evaluateEntrypoint(entry_idx, ops, ret_ptr, arg_ptr);
 }
 
@@ -338,9 +355,7 @@ fn shimEntrypointFromImage(
     image_base: ?*anyopaque,
     image_len: usize,
 ) callconv(.c) void {
-    // Keeps the shim's own stack probe, which code generation calls after
-    // source reachability is settled, bound inside the shim.
-    stack_probe.retain();
+    retainPrivateRuntime();
     const base = image_base orelse {
         ops.crash("LIR shim received no embedded LIR image");
     };

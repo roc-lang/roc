@@ -15,6 +15,7 @@ pub const macho = @import("macho.zig");
 pub const coff = @import("coff.zig");
 pub const eh_frame = @import("eh_frame.zig");
 pub const gnu_property = @import("gnu_property.zig");
+pub const arm_exidx = @import("arm_exidx.zig");
 
 /// A section referenced by a field in a DWARF debug section.
 pub const DebugRelocTarget = enum {

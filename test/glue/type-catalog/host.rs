@@ -99,29 +99,38 @@ fn fail(message: &str) {
     }
 }
 
+// Each allocation keeps malloc's pointer and its alignment in the two words
+// below it, so a free at another alignment is reported instead of made.
 #[no_mangle]
 pub extern "C" fn roc_alloc(length: usize, alignment: usize) -> NonNull<c_void> {
-    let total = length + alignment - 1 + core::mem::size_of::<usize>();
+    let word = core::mem::size_of::<usize>();
+    let total = length + alignment - 1 + 2 * word;
     let raw = unsafe { malloc(total.max(1)) as *mut u8 };
     if raw.is_null() {
         fail("malloc failed");
         exit_failure();
     }
-    let aligned = align_forward(unsafe { raw.add(core::mem::size_of::<usize>()) } as usize, alignment);
+    let aligned = align_forward(unsafe { raw.add(2 * word) } as usize, alignment);
     unsafe {
-        *((aligned - core::mem::size_of::<usize>()) as *mut usize) = raw as usize;
+        *((aligned - word) as *mut usize) = raw as usize;
+        *((aligned - 2 * word) as *mut usize) = alignment;
         ALLOC_COUNT += 1;
     }
     unsafe { NonNull::new_unchecked(aligned as *mut c_void) }
 }
 
 #[no_mangle]
-pub extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
+pub extern "C" fn roc_dealloc(ptr: *mut c_void, alignment: usize) {
     if ptr.is_null() {
         return;
     }
+    let word = core::mem::size_of::<usize>();
     unsafe {
-        let raw = *((ptr as usize - core::mem::size_of::<usize>()) as *const usize) as *mut c_void;
+        if *((ptr as usize - 2 * word) as *const usize) != alignment {
+            fail("freed an allocation at another alignment than it was made with");
+            return;
+        }
+        let raw = *((ptr as usize - word) as *const usize) as *mut c_void;
         free(raw);
         DEALLOC_COUNT += 1;
     }
@@ -215,11 +224,33 @@ fn run_contract() {
     if unsafe { abi::roc_dec(dec) }.num != dec.num {
         fail("Dec identity mismatch");
     }
-    if unsafe { abi::roc_i128(-123456789) } != -123456789 {
+    if i128::from(unsafe { abi::roc_i128(abi::RocI128::from(-123456789_i128)) }) != -123456789 {
         fail("I128 identity mismatch");
     }
-    if unsafe { abi::roc_u128(123456789) } != 123456789 {
+    if u128::from(unsafe { abi::roc_u128(abi::RocU128::from(123456789_u128)) }) != 123456789 {
         fail("U128 identity mismatch");
+    }
+
+    // 128-bit values are 16-aligned: releasing the list and the box must free
+    // the allocations Roc made, at the alignment Roc made them with.
+    let deallocs_before_wide = unsafe { DEALLOC_COUNT };
+    {
+        let wide_list = unsafe { abi::roc_wide_list_owned(abi::RocI128::from(-1_i128)) };
+        let items = wide_list.as_slice();
+        if items.len() != 3 || i128::from(items[0]) != -1 || i128::from(items[1]) != 2 || i128::from(items[2]) != -3 {
+            fail("I128 list mismatch");
+        }
+        let wide_box = unsafe { abi::roc_wide_box_owned(abi::RocI128::from(-7_i128)) };
+        if i128::from(unsafe { **wide_box }) != -7 {
+            fail("I128 box mismatch");
+        }
+    }
+    if unsafe { DEALLOC_COUNT } != deallocs_before_wide + 2 {
+        fail("I128 list and box were not freed");
+    }
+    let wide_record = unsafe { abi::roc_wide_record() };
+    if wide_record.byte != 7 || i128::from(wide_record.wide) != -5 || u128::from(wide_record.count) != 9 {
+        fail("wide record mismatch");
     }
 
     let stepped = unsafe { abi::roc_multi_payload() };

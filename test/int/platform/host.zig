@@ -82,6 +82,7 @@ extern fn roc_test_simple_pure(input: SimpleInput) callconv(.c) SimpleInput;
 extern fn roc_test_simple_effectful(input: SimpleInput) callconv(.c) SimpleInput;
 extern fn roc_test_three_floats_pure(input: ThreeFloats) callconv(.c) ThreeFloats;
 extern fn roc_test_three_floats_effectful(input: ThreeFloats) callconv(.c) ThreeFloats;
+extern fn roc_test_f64_three_floats(first: f64, floats: ThreeFloats) callconv(.c) f64;
 extern fn roc_test_two_u32_args(first: u32, second: u32) callconv(.c) TwoU32;
 extern fn roc_counter_init(factor: i64) callconv(.c) Box;
 extern fn roc_counter_step(boxed_counter: Box, event: i64) callconv(.c) Box;
@@ -430,12 +431,25 @@ fn platform_main() void {
         print("\x1b[31mFAILED\x1b[0m: expected total=192\n", .{});
     }
 
+    // Test 14: an F64, then ThreeFloats. On arm32 the F64 takes s0 and s1,
+    // so the record's F32s take s2, s3 and s4.
+    print("\n=== Test 14: test_f64_three_floats(F64, ThreeFloats) -> F64 ===\n", .{});
+    const f64_three_output = roc_test_f64_three_floats(0.5, .{ .aaa = 1.0, .bbb = 2.0, .ccc = 3.0 });
+    print("Input: first=0.5, aaa=1, bbb=2, ccc=3\n", .{});
+    print("Output: {d}\n", .{f64_three_output});
+    if (f64_three_output == 3210.5) {
+        print("\x1b[32mSUCCESS\x1b[0m: F64 and ThreeFloats args passed correctly!\n", .{});
+        success_count += 1;
+    } else {
+        print("\x1b[31mFAILED\x1b[0m: F64 and ThreeFloats args corrupted! Expected 3210.5\n", .{});
+    }
+
     // Final summary
     print("\n=== FINAL RESULT ===\n", .{});
-    if (success_count == 13) {
+    if (success_count == 14) {
         print("\x1b[32mALL TESTS PASSED\x1b[0m: Box(model) and mixed args work correctly across host boundary!\n", .{});
     } else {
-        print("\x1b[31mSOME TESTS FAILED\x1b[0m: {}/13 tests passed\n", .{success_count});
+        print("\x1b[31mSOME TESTS FAILED\x1b[0m: {}/14 tests passed\n", .{success_count});
         std.process.exit(1);
     }
 }

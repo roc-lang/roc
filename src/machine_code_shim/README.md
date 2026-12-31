@@ -12,11 +12,12 @@ Source references retain the implementations, while assembler-local aliases
 preserve libcall names through LLVM's late libcall generation. Whole public
 compiler-rt archives are not shim inputs.
 
-Linux ARM instruction publication uses the kernel cache-flush ABI. The Linux
-ARM shim emits no exception-unwind tables: its host crash contract aborts and
-its std options disable stack tracing, so it must not depend on EHABI
-personalities or pretend to implement them with empty routines. This policy
-does not change Windows unwind metadata or other architectures' stack walking.
+Linux ARM instruction publication uses the kernel cache-flush ABI. On Linux
+ARM neither shim, machine-code or interpreter, emits exception-unwind tables:
+the host crash contract aborts and the std options disable stack tracing, so a
+shim must not depend on EHABI personalities or pretend to implement them with
+empty routines. This policy does not change Windows unwind metadata or other
+architectures' stack walking.
 
 `zig build check-selected-machine-code-shim -Dtarget=x86-linux-musl` (or
 `arm-linux-musleabihf`) checks the actual archive and links it with deliberate

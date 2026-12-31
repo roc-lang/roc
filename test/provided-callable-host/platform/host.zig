@@ -22,6 +22,8 @@ pub const std_options: std.Options = .{
     .logFn = std.log.defaultLog,
     .log_level = .warn,
     .allow_stack_tracing = false,
+    .queryPageSize = shim_io.queryPageSize,
+    .page_size_max = shim_io.page_size_max,
 };
 
 const RocOps = builtins.host_abi.RocOps;

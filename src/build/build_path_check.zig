@@ -17,12 +17,11 @@
 //! Usage: build_path_check <stamp> <binary> <checkout> <zig>
 
 const std = @import("std");
+const zig_env = @import("zig_env.zig");
 
 const MainError = std.process.Args.ToSliceError || std.Io.Dir.ReadFileAllocError ||
-    std.Io.Dir.RealPathFileAllocError || std.Io.Dir.WriteFileError || std.process.RunError || error{
+    std.Io.Dir.RealPathFileAllocError || std.Io.Dir.WriteFileError || zig_env.Error || error{
     ExpectedStampBinaryCheckoutAndZig,
-    ZigEnvFailed,
-    ParseZon,
     BuildPathInBinary,
 };
 
@@ -33,12 +32,6 @@ const min_path_len = 8;
 /// Shown per path, so one leak repeated across many embedded objects does not
 /// bury the others.
 const max_reported_hits = 5;
-
-/// The part of `zig env`'s output this tool reads.
-const ZigEnv = struct {
-    lib_dir: []const u8,
-    global_cache_dir: []const u8,
-};
 
 /// Check `args[2]` for every build-machine directory, writing `args[1]` once it
 /// passes so the build caches the result.
@@ -55,7 +48,7 @@ pub fn main(init: std.process.Init) MainError!void {
     const binary_real = try std.Io.Dir.cwd().realPathFileAlloc(io, binary_path, arena);
     if (localCacheOf(binary_real)) |cache| try paths.append(arena, cache);
     // `zig env` prints directories under the cwd relative to it.
-    const env = try zigEnv(gpa, arena, io, args[4]);
+    const env = try zig_env.read(gpa, arena, io, args[4], .{});
     try paths.append(arena, try std.Io.Dir.cwd().realPathFileAlloc(io, env.global_cache_dir, arena));
     try paths.append(arena, try std.Io.Dir.cwd().realPathFileAlloc(io, env.lib_dir, arena));
     if (init.environ_map.get("ZIG_LOCAL_PKG_DIR")) |dir| {
@@ -101,27 +94,6 @@ fn localCacheOf(path: []const u8) ?[]const u8 {
     const objects_dir = std.fs.path.dirname(artifact_dir) orelse return null;
     if (!std.mem.eql(u8, std.fs.path.basename(objects_dir), "o")) return null;
     return std.fs.path.dirname(objects_dir);
-}
-
-fn zigEnv(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, zig_exe: []const u8) MainError!ZigEnv {
-    const result = try std.process.run(gpa, io, .{ .argv = &.{ zig_exe, "env" } });
-    defer gpa.free(result.stderr);
-    defer gpa.free(result.stdout);
-    if (!result.term.success()) return error.ZigEnvFailed;
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    return std.zon.parse.fromSlice(ZigEnv, .{
-        .gpa = gpa,
-        .arena = arena,
-        .source = try arena.dupeSentinel(u8, result.stdout, 0),
-        .diagnostics = &diagnostics,
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.ParseZon => {
-            diagnostics.log("zig env");
-            return err;
-        },
-        error.OutOfMemory => return err,
-    };
 }
 
 /// The printable run of bytes around `at`, which for a leaked path is usually

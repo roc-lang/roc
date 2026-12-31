@@ -155,8 +155,6 @@ fn check(gpa: Allocator, out: *std.Io.Writer, page: []const u8) !usize {
     for (std.enums.values(RocTarget)) |target| {
         // A `v1` target runs on the systems its twin's row gives.
         if (target.cpuLevel() == .default) try checker.expectListedOnce(target);
-        // `roc` rejects every build for 32-bit Arm, so it has no CPU level.
-        if (roc_target.classifyCpuArch(target.toCpuArch()) == .arm) continue;
         const cpu = if (target == .arm64mac)
             "any Apple Silicon Mac"
         else
@@ -197,7 +195,8 @@ fn cpuRowName(target: RocTarget) []const u8 {
         .x86_64 => if (target.cpuLevel() == .v1) "`x64v1*`" else "`x64*`",
         .aarch64, .aarch64_be => if (target.cpuLevel() == .v1) "`arm64v1*`" else "`arm64*`",
         .wasm32 => if (target.cpuLevel() == .v1) "`wasm32v1`" else "`wasm32`",
-        .arm, .other => unreachable, // check skips 32-bit Arm, and no Roc target has any other architecture
+        .arm => "`arm32*`",
+        .other => unreachable, // no Roc target has any other architecture
     };
 }
 
@@ -244,8 +243,9 @@ fn cpuText(allocator: Allocator, arch: std.Target.Cpu.Arch, features: FeatureSet
     if (features.isEmpty()) return switch (class) {
         .x86_64 => "any x86-64 CPU",
         .aarch64 => "any Armv8.0-A CPU",
+        .arm => "any ARMv7-A CPU with VFPv3-D32 and NEON",
         .wasm32 => "any WebAssembly 1.0 engine",
-        .aarch64_be, .arm, .other => error.UnnamedArchitecture,
+        .aarch64_be, .other => error.UnnamedArchitecture,
     };
 
     var names: std.ArrayList([]const u8) = .empty;
@@ -310,6 +310,7 @@ test "CPU requirements are worded from the features each target is built with" {
         .{ .x64v1musl, "any x86-64 CPU" },
         .{ .arm64musl, "Armv8.0-A with AES, SHA-256, and DotProd" },
         .{ .arm64v1musl, "any Armv8.0-A CPU" },
+        .{ .arm32musl, "any ARMv7-A CPU with VFPv3-D32 and NEON" },
         .{ .wasm32, "an engine with 128-bit SIMD" },
         .{ .wasm32v1, "any WebAssembly 1.0 engine" },
     };

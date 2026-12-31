@@ -52,19 +52,21 @@ don't need the target's SDK, C compiler, or libc installed.
 
 | Target | Runs on |
 | --- | --- |
-| `x64musl`, `arm64musl` | Linux, with no libc needed |
-| `x64glibc`, `arm64glibc`, `x64linux`, `arm64linux` | Linux with glibc |
+| `x64musl`, `arm64musl`, `arm32musl` | Linux, with no libc needed |
+| `x64glibc`, `arm64glibc`, `x64linux`, `arm64linux`, `arm32linux` | Linux with glibc |
 | `x64mac`, `arm64mac` | macOS 11 or later |
 | `x64win`, `arm64win` | Windows 10 or later, for hosts built with MSVC |
 | `x64mingw`, `arm64mingw` | Windows 10 or later, for hosts built with MinGW |
 | `x64freebsd`, `x64netbsd`, `x64openbsd` | FreeBSD, NetBSD, and OpenBSD |
 | `x64elf` | x86-64 with no operating system |
 | `wasm32` | WebAssembly engines |
-| `arm32musl`, `arm32linux` | nothing, because `roc build` gives an error for them |
 
 A platform chooses which of these targets it supports, and its host can need
 more than this table says, such as a newer operating system or a shared library.
 Check your platform's documentation too.
+
+Programs for the `arm32*` targets can only be built with `--opt=dev`, which is
+their default.
 
 ### CPU Levels
 
@@ -78,6 +80,7 @@ target runs on older CPUs:
 | `arm64*` | Armv8.0-A with AES, SHA-256, and DotProd: most arm64 servers, and the Raspberry Pi 5 |
 | `arm64v1*` | any Armv8.0-A CPU, including the Raspberry Pi 3 and 4 |
 | `arm64mac` | any Apple Silicon Mac |
+| `arm32*` | any ARMv7-A CPU with VFPv3-D32 and NEON, including the Raspberry Pi 2, 3, 4, and 5 |
 | `wasm32` | an engine with 128-bit SIMD |
 | `wasm32v1` | any WebAssembly 1.0 engine |
 
@@ -91,7 +94,8 @@ roc build --target=x64v1musl app.roc
 
 A program started on a CPU below its level is killed with `Illegal instruction`.
 It can't report the problem first, because the instructions can be anywhere in
-it.
+it. The exception is a 32-bit Arm program built without a platform, which checks
+the CPU when it starts and says what is missing.
 
 ## Building the Compiler
 

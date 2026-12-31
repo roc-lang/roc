@@ -12,6 +12,26 @@ static size_t dealloc_count = 0;
 static size_t failure_count = 0;
 static char report[512];
 
+/* RocI128 and RocU128 are 128-bit integers where the compiler has them, and
+ * two 64-bit halves otherwise (32-bit Arm). */
+static RocI128 make_i128(uint64_t hi, uint64_t lo) {
+#if defined(__SIZEOF_INT128__)
+    return (RocI128)(((unsigned __int128)hi << 64) | lo);
+#else
+    RocI128 value = { .lo = lo, .hi = (int64_t)hi };
+    return value;
+#endif
+}
+
+static RocU128 make_u128(uint64_t hi, uint64_t lo) {
+#if defined(__SIZEOF_INT128__)
+    return ((RocU128)hi << 64) | lo;
+#else
+    RocU128 value = { .lo = lo, .hi = hi };
+    return value;
+#endif
+}
+
 static uintptr_t align_forward(uintptr_t value, size_t alignment) {
     return (value + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
 }
@@ -36,22 +56,29 @@ static _Noreturn void abort_allocation(void) {
     exit(1);
 }
 
+/* Each allocation keeps malloc's pointer and its alignment in the two words
+ * below it, so a free at another alignment is reported instead of made. */
 void *roc_alloc(size_t length, size_t alignment) {
-    const size_t total = length + alignment - 1u + sizeof(void *);
+    const size_t total = length + alignment - 1u + 2u * sizeof(void *);
     uint8_t *raw = (uint8_t *)malloc(total == 0 ? 1 : total);
     if (raw == NULL) {
         record_failure("malloc failed");
         abort_allocation();
     }
-    uintptr_t aligned = align_forward((uintptr_t)(raw + sizeof(void *)), alignment);
+    uintptr_t aligned = align_forward((uintptr_t)(raw + 2u * sizeof(void *)), alignment);
     ((void **)aligned)[-1] = raw;
+    ((size_t *)aligned)[-2] = alignment;
     alloc_count += 1;
     return (void *)aligned;
 }
 
 void roc_dealloc(void *ptr, size_t alignment) {
-    (void)alignment;
     if (ptr == NULL) {
+        return;
+    }
+    const size_t allocated_alignment = ((size_t *)ptr)[-2];
+    if (allocated_alignment != alignment) {
+        record_failure("freed with alignment %zu an allocation made with %zu", alignment, allocated_alignment);
         return;
     }
     free(((void **)ptr)[-1]);
@@ -121,6 +148,23 @@ static int roc_str_eq(const RocStr *str, const char *expected) {
     return roc_str_len(str) == expected_len && memcmp(roc_str_bytes(str), expected, expected_len) == 0;
 }
 
+/* Release one owned reference to a list or box of 16-aligned values that
+ * hold nothing refcounted. Roc keeps the refcount in the word below the data,
+ * pads the header to the values' 16-byte alignment, and allocates at 16. */
+static void roc_wide_release(void *data) {
+    if (data == NULL) {
+        return;
+    }
+    intptr_t *rc = (intptr_t *)data - 1;
+    if (*rc == 0) {
+        return;
+    }
+    *rc -= 1;
+    if (*rc == 0) {
+        roc_dealloc((uint8_t *)data - 16, 16);
+    }
+}
+
 static void run_contract(void) {
     __typeof__(roc_point()) point = roc_point();
     if (point.x != -17 || point.y != 42) {
@@ -159,15 +203,50 @@ static void run_contract(void) {
         record_failure("B.Result message mismatch");
     }
 
-    RocDec dec = { .num = (__int128)1250000000000000000LL };
-    if (roc_dec(dec).num != dec.num) {
+    RocDec dec = { .num = make_i128(0, 1250000000000000000ULL) };
+    RocDec dec_back = roc_dec(dec);
+    if (memcmp(&dec_back, &dec, sizeof(dec)) != 0) {
         record_failure("Dec identity mismatch");
     }
-    if (roc_i128((__int128)-123456789) != (__int128)-123456789) {
+    const RocI128 i128_value = make_i128(UINT64_MAX, (uint64_t)-123456789LL);
+    const RocI128 i128_back = roc_i128(i128_value);
+    if (memcmp(&i128_back, &i128_value, sizeof(i128_value)) != 0) {
         record_failure("I128 identity mismatch");
     }
-    if (roc_u128((unsigned __int128)123456789u) != (unsigned __int128)123456789u) {
+    const RocU128 u128_value = make_u128(0, 123456789u);
+    const RocU128 u128_back = roc_u128(u128_value);
+    if (memcmp(&u128_back, &u128_value, sizeof(u128_value)) != 0) {
         record_failure("U128 identity mismatch");
+    }
+
+    /* 128-bit values are 16-aligned: releasing the list and the box must free
+     * the allocations Roc made, at the alignment Roc made them with. */
+    const size_t deallocs_before_wide = dealloc_count;
+    RocList wide_list = roc_wide_list(make_i128(UINT64_MAX, UINT64_MAX));
+    const RocI128 wide_items[3] = {
+        make_i128(UINT64_MAX, UINT64_MAX),
+        make_i128(0, 2),
+        make_i128(UINT64_MAX, (uint64_t)-3LL),
+    };
+    if (wide_list.length != 3 || memcmp(wide_list.elements, wide_items, sizeof(wide_items)) != 0) {
+        record_failure("I128 list mismatch");
+    }
+    roc_wide_release(wide_list.elements);
+    const RocI128 wide_box_value = make_i128(UINT64_MAX, (uint64_t)-7LL);
+    RocI128 *wide_box = roc_wide_box(wide_box_value);
+    if (memcmp(wide_box, &wide_box_value, sizeof(wide_box_value)) != 0) {
+        record_failure("I128 box mismatch");
+    }
+    roc_wide_release(wide_box);
+    if (dealloc_count != deallocs_before_wide + 2) {
+        record_failure("I128 list and box were not freed");
+    }
+    const __typeof__(roc_wide_record()) wide_record = roc_wide_record();
+    const RocI128 wide_record_wide = make_i128(UINT64_MAX, (uint64_t)-5LL);
+    const RocU128 wide_record_count = make_u128(0, 9);
+    if (wide_record.byte != 7 || memcmp(&wide_record.wide, &wide_record_wide, sizeof(RocI128)) != 0 ||
+        memcmp(&wide_record.count, &wide_record_count, sizeof(RocU128)) != 0) {
+        record_failure("wide record mismatch");
     }
 
     Stepped stepped = roc_multi_payload();

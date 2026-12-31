@@ -6,6 +6,13 @@ const check = @import("check");
 const layout = @import("layout");
 const lir = @import("lir");
 const postcheck = @import("postcheck");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const GuardedList = collections.GuardedList;
 const Allocator = std.mem.Allocator;

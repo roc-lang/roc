@@ -13,6 +13,14 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
+
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const eval = @import("eval");
@@ -62,7 +70,7 @@ const has_fork = harness.has_fork;
 
 const NUM_BACKENDS = 2;
 const BACKEND_NAMES = [NUM_BACKENDS][]const u8{ "interpreter", "dev" };
-const DEV_BACKEND_IMPLEMENTED = eval.backendAvailable(.dev);
+const DEV_BACKEND_AVAILABLE = eval.backendAvailable(.dev);
 
 const BackendEvalError = helpers.TestHelperError || Interpreter.Error || Allocator.Error || error{ DevBackendUnavailable, StaticDataImageFailed };
 const StatsJsonError = Allocator.Error || std.Io.Dir.AccessError || std.Io.Dir.CreateDirPathError || std.Io.File.OpenError || std.Io.File.Writer.Error;
@@ -74,7 +82,7 @@ const BackendStatus = enum(u8) {
     fail,
     crash,
     skip,
-    not_implemented,
+    unavailable,
 };
 
 const BackendDetail = struct {
@@ -366,7 +374,7 @@ fn runInterpreter(allocator: std.mem.Allocator, lowered: *const LoweredProgram) 
 }
 
 fn runDev(allocator: std.mem.Allocator, lowered: *const LoweredProgram) BackendEvalError!RuntimeHostEnv.RecordedRun {
-    if (comptime !DEV_BACKEND_IMPLEMENTED) {
+    if (comptime !DEV_BACKEND_AVAILABLE) {
         return error.DevBackendUnavailable;
     } else {
         var static_strings = try backend.StaticStringData.build(
@@ -526,8 +534,8 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase) TestOut
     };
 
     for (backend_specs, 0..) |backend_spec, i| {
-        if (i == 1 and !DEV_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
+        if (i == 1 and !DEV_BACKEND_AVAILABLE) {
+            backends[i] = .{ .status = .unavailable };
             continue;
         }
         if (backend_spec.skip) {
@@ -938,7 +946,7 @@ fn writeFailureDetail(tc: TestCase, result: TestResult) void {
                 std.debug.print("\n", .{});
             },
             .skip => std.debug.print("SKIP\n", .{}),
-            .not_implemented => std.debug.print("NOT_IMPLEMENTED\n", .{}),
+            .unavailable => std.debug.print("UNAVAILABLE\n", .{}),
         }
     }
 }
@@ -958,7 +966,7 @@ fn backendStatsStatus(status: BackendStatus) []const u8 {
         .pass => "pass",
         .wrong, .fail => "fail",
         .crash => "crash",
-        .skip, .not_implemented => "skip",
+        .skip, .unavailable => "skip",
     };
 }
 
@@ -1116,6 +1124,7 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
     var args_arena = collections.SingleThreadArena.init(gpa);
     defer args_arena.deinit();
     const cli = try harness.parseStandardArgs(args_arena.allocator(), init.minimal.args);
+    cli.rejectPartition();
 
     if (cli.help_requested) {
         printHelp();

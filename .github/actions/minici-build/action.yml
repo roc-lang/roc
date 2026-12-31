@@ -104,14 +104,22 @@ runs:
     # One slot per shard on the host with the most shards; a slot past this
     # host's last shard does nothing, and a host with more shards fails.
     - uses: ./.github/actions/pack-minici-shard
-      with: { slot: 0, slots: 6 }
+      with: { slot: 0, slots: 10 }
     - uses: ./.github/actions/pack-minici-shard
-      with: { slot: 1, slots: 6 }
+      with: { slot: 1, slots: 10 }
     - uses: ./.github/actions/pack-minici-shard
-      with: { slot: 2, slots: 6 }
+      with: { slot: 2, slots: 10 }
     - uses: ./.github/actions/pack-minici-shard
-      with: { slot: 3, slots: 6 }
+      with: { slot: 3, slots: 10 }
     - uses: ./.github/actions/pack-minici-shard
-      with: { slot: 4, slots: 6 }
+      with: { slot: 4, slots: 10 }
     - uses: ./.github/actions/pack-minici-shard
-      with: { slot: 5, slots: 6 }
+      with: { slot: 5, slots: 10 }
+    - uses: ./.github/actions/pack-minici-shard
+      with: { slot: 6, slots: 10 }
+    - uses: ./.github/actions/pack-minici-shard
+      with: { slot: 7, slots: 10 }
+    - uses: ./.github/actions/pack-minici-shard
+      with: { slot: 8, slots: 10 }
+    - uses: ./.github/actions/pack-minici-shard
+      with: { slot: 9, slots: 10 }

@@ -4,9 +4,11 @@ const std = @import("std");
 const signal_handler = @import("base").signal_handler;
 const stack_overflow = @import("base").stack_overflow;
 const sljmp = @import("sljmp");
+const shim_io = @import("shim_io");
 
 pub const std_options: std.Options = .{
     .enable_segfault_handler = false,
+    .page_size_max = shim_io.page_size_max,
 };
 
 /// Install the compiler crash handler and trigger the requested crash mode so

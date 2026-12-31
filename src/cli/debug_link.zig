@@ -148,7 +148,7 @@ test "a link keeps the debug information of the procedures it places" {
         entry.* = .{ .offset = @intCast(index * 16), .loc = loc, .region = base.Region.zero() };
         proc.* = .{ .name = name, .code_start = index * 16, .code_size = 16, .loc = loc };
     }
-    var dwarf = try Dwarf.build(allocator, "roc test", &.{"main"}, &entries, &procs, text.len);
+    var dwarf = try Dwarf.build(allocator, "roc test", .eight, &.{"main"}, &entries, &procs, text.len);
     defer dwarf.deinit(allocator);
     const object = try UnitImage.TestObject.encode(allocator, &.{
         .{ .name = ".text", .flags = shf_alloc | shf_execinstr, .bytes = &text, .addralign = 16 },

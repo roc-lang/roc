@@ -42,6 +42,13 @@ const compile = @import("compile");
 const eval = @import("eval");
 const lowering_policy = @import("lowering_policy");
 const RocTarget = @import("roc_target").RocTarget;
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const boxy_unit = compile.boxy_unit;
 const embedded_units = compile.boxy_embedded_units;

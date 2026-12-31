@@ -103,6 +103,25 @@ TypeTable := { entries : List(TypeInfo) }.{
 			_ => Bool.False
 		}
 
+	## Whether the platform exchanges any SIMD vector with Roc.
+	uses_vectors : TypeTable -> Bool
+	uses_vectors = |table|
+		List.any(
+			table.entries(),
+			|info|
+				match info.repr {
+					RocU8x16 => Bool.True
+					RocI8x16 => Bool.True
+					RocU16x8 => Bool.True
+					RocI16x8 => Bool.True
+					RocU32x4 => Bool.True
+					RocI32x4 => Bool.True
+					RocU64x2 => Bool.True
+					RocI64x2 => Bool.True
+					_ => Bool.False
+				},
+		)
+
 	## Classify the tag union at row `type_id`, whose repr is `tu`.
 	single_variant_payload : TypeTable, U64, TagUnionRepr -> SingleVariantPayload
 	single_variant_payload = |table, type_id, tu|
@@ -373,6 +392,12 @@ expect sample_table.is_refcounted(2)
 
 ## Checks the sample `TypeTable.is_refcounted` behavior.
 expect sample_table.is_refcounted(3)
+
+## No row of the sample table is a vector.
+expect !sample_table.uses_vectors()
+
+## One vector row is enough.
+expect TypeTable.from_list([sample_info(RocU8, 0), sample_info(RocI32x4, 1)]).uses_vectors()
 
 ## Checks the sample `TypeTable.is_anonymous_record` behavior.
 expect sample_table.is_anonymous_record(4) == Bool.False

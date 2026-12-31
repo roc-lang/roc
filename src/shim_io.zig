@@ -1,4 +1,5 @@
-//! Minimal std.Io implementation for shim and platform-host code.
+//! A minimal std.Io implementation for shim and platform-host code, and the
+//! shared `page_size_max`.
 //!
 //! The shims only need std.Io for std.Io.Mutex and for reading the small
 //! shared-memory coordination file. The test platform hosts also use
@@ -6,6 +7,9 @@
 //! std.Io.Threaded in those static archives pulls the full threaded vtable into
 //! user program links, including filesystem/stat/timestamp code that user
 //! programs should not have to link.
+//!
+//! It also holds `page_size_max`, which every root built for the target sets.
+//! It imports only std and builtin, so any root can import it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -72,10 +76,21 @@ pub fn elfDebugInfoSearchPaths(_: []const u8) if (builtin.object_format == .elf)
     return;
 }
 
+/// `std.Options.page_size_max` for every root built for the target: 64 KiB on
+/// 32-bit Arm Linux, Zig's default elsewhere.
+///
+/// Zig fixes 32-bit Arm Linux pages at 4 KiB, so `std.heap.pageSize()` never
+/// asks the kernel. An arm64 kernel with 16 KiB or 64 KiB pages also runs
+/// 32-bit Arm programs, and rejects a munmap that starts on a 4 KiB boundary;
+/// `std.posix.munmap` treats that as unreachable. 64 KiB is the largest arm64
+/// page, so with it as the maximum `pageSize()` asks the kernel, as on arm64.
+pub const page_size_max: ?usize = if (builtin.os.tag == .linux and builtin.cpu.arch.isArm()) 64 << 10 else null;
+
 /// Shared `std.Options` value for the shims, the builtins static libraries and
 /// the platform hosts—every static archive roc links into a program it
-/// produces. Both settings keep std from reaching for a symbol that link cannot
-/// resolve.
+/// produces. Its first two settings keep std from reaching for a symbol that
+/// link cannot resolve; the third is `page_size_max`, which every root built
+/// for the target sets.
 ///
 /// Zig 0.16's `std.debug.SelfInfo` on Windows references
 /// `ntdll.LdrRegisterDllNotification`, which isn't linked into roc-compiled
@@ -87,13 +102,16 @@ pub fn elfDebugInfoSearchPaths(_: []const u8) if (builtin.object_format == .elf)
 /// emits only for executables, so a static archive is left referencing it and
 /// the `-nostdlib` link of a roc program has nothing to bind it to. Only
 /// targets whose page size is not comptime-known query it at all, which is why
-/// aarch64 Linux hits this and x86-64 does not. See `queryPageSize`.
+/// aarch64 Linux and 32-bit Arm Linux (see `page_size_max`) hit this and
+/// x86-64 does not. See `queryPageSize`.
 ///
 /// Hosts that need extra fields (e.g. `logFn`, `log_level`) should declare
-/// their own `std.Options` literal rather than alias this one.
+/// their own `std.Options` literal rather than alias this one, and set both
+/// `page_size_max` and `queryPageSize` in it from this file.
 pub const std_options_static_archive: std.Options = .{
     .allow_stack_tracing = false,
     .queryPageSize = queryPageSize,
+    .page_size_max = page_size_max,
 };
 
 /// Page size for code linked into roc-produced programs.
@@ -104,8 +122,10 @@ pub const std_options_static_archive: std.Options = .{
 /// populates `std.os.linux.elf_aux_maybe`—so report the target's largest
 /// supported page size. Allocations rounded up to it stay page-aligned for
 /// whatever smaller page size the kernel actually uses, which is also what std
-/// itself settles on when the auxiliary vector is unavailable.
-fn queryPageSize() usize {
+/// itself settles on when the auxiliary vector is unavailable. On 32-bit Arm
+/// this rounds every `page_allocator` allocation in these archives up to
+/// 64 KiB of address space (not RAM), as on arm64.
+pub fn queryPageSize() usize {
     if (comptime builtin.link_libc) return std.heap.defaultQueryPageSize();
     return std.heap.page_size_max;
 }

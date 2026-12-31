@@ -5,6 +5,7 @@
 //! value over host-provided runtime symbols.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const builtins = @import("builtins");
 const roc_args = @import("roc_args");
 
@@ -15,6 +16,19 @@ const RocStr = builtins.str.RocStr;
 
 const extern_host = builtins.host_abi.extern_host;
 const shim_symbols = builtins.shim_symbols;
+
+/// The shims' panic handler. Freestanding Linux has no TLS startup, including
+/// the TLS used by Zig's default panic handler. Its fatal errors use the
+/// existing host crash ABI.
+pub const panic = std.debug.FullPanic(if (builtin.os.tag == .linux and !builtin.link_libc)
+    panicThroughHost
+else
+    std.debug.defaultPanic);
+
+fn panicThroughHost(message: []const u8, _: ?usize) noreturn {
+    extern_host.roc_crashed(message.ptr, message.len);
+    @trap();
+}
 
 /// Hosted dispatch table defined by the generated platform shim module, in
 /// hosted-section order.

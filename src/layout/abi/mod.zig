@@ -15,6 +15,7 @@ const Store = store_mod.Store;
 const Idx = layout.Idx;
 
 pub const aarch64 = @import("aarch64.zig");
+pub const arm32 = @import("arm32.zig");
 pub const x86_64 = @import("x86_64.zig");
 pub const wasm = @import("wasm.zig");
 
@@ -32,6 +33,7 @@ pub const lower = call.lower;
 pub const AssignedRegPiece = call.AssignedRegPiece;
 pub const StackValue = call.StackValue;
 pub const PointerLocation = call.PointerLocation;
+pub const Split = call.Split;
 pub const PhysicalArg = call.PhysicalArg;
 pub const PhysicalCall = call.PhysicalCall;
 pub const assignPhysicalArgs = call.assignPhysicalArgs;
@@ -42,6 +44,8 @@ pub const sysv_gp_registers = call.sysv_gp_registers;
 pub const aarch64_gp_registers = call.aarch64_gp_registers;
 pub const simd_argument_registers = call.simd_argument_registers;
 pub const win64_argument_registers = call.win64_argument_registers;
+pub const arm32_core_registers = call.arm32_core_registers;
+pub const arm32_vfp_s_registers = call.arm32_vfp_s_registers;
 
 /// Whether a hosted function with these argument and return layouts must be passed a leading
 /// `*RocOps`—i.e. whether it could allocate or free Roc-managed memory. True exactly when
@@ -63,6 +67,7 @@ pub fn needsRocOps(store: *const Store, arg_idxs: []const Idx, ret_idx: Idx) boo
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(aarch64);
+    std.testing.refAllDecls(arm32);
     std.testing.refAllDecls(x86_64);
     std.testing.refAllDecls(wasm);
     std.testing.refAllDecls(call);

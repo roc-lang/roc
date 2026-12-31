@@ -91,9 +91,12 @@ fn scaledI128ToFloat(comptime F: type, scaled: i128) F {
 ///
 /// `num` stores the decimal value scaled by 10^18, so `1.0` is represented as
 /// `1_000_000_000_000_000_000`. The extern layout is part of the C ABI used by
-/// generated code and builtin exports.
+/// generated code and builtin exports. Roc lays out Dec 16-aligned on every
+/// target; `align(16)` keeps that on 32-bit Arm, where `i128` is 8-aligned.
+/// It does not change how a Dec is passed: AAPCS32 passes a composite aligned
+/// to more than 8 bytes as if it were 8-aligned.
 pub const RocDec = extern struct {
-    num: i128,
+    num: i128 align(16),
 
     pub const decimal_places: u5 = 18;
     pub const max_digits: u6 = 39;

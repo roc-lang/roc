@@ -180,7 +180,7 @@ pub const FunctionInfo = struct {
     uses_frame_pointer: bool, // Whether function uses RBP as frame pointer
     stack_alloc: u32, // Stack allocation size (for UWOP_ALLOC_*)
     frame_size: u32 = 0, // Full AArch64 frame size
-    callee_saved_mask: u32 = 0, // AArch64 callee-saved register mask
+    callee_saved_mask: u32 = 0, // Callee-saved registers the prologue stores (AArch64 and arm32)
     epilogue_offset: u32 = 0, // AArch64 epilogue offset from function start
     has_epilogue: bool = true, // Whether `epilogue_offset` names an epilogue inside this range
     // The function's run of frame marks (`eh_frame.FrameMark`, offsets from
@@ -381,6 +381,7 @@ pub const CoffWriter = struct {
         std.debug.assert(self.arch == switch (kind) {
             .x86_call_rel32 => Architecture.x86_64,
             .aarch64_call26 => Architecture.aarch64,
+            .arm32_call => invariant("COFF invariant violated: arm32 call relocation, but arm32 code is written only as ELF", .{}),
         });
         try self.text_relocs.append(self.allocator, .{
             .offset = offset,
@@ -388,6 +389,7 @@ pub const CoffWriter = struct {
             .reloc_type = switch (kind) {
                 .x86_call_rel32 => COFF.IMAGE_REL_AMD64_REL32,
                 .aarch64_call26 => COFF.IMAGE_REL_ARM64_BRANCH26,
+                .arm32_call => invariant("COFF invariant violated: arm32 call relocation, but arm32 code is written only as ELF", .{}),
             },
         });
     }
@@ -415,6 +417,7 @@ pub const CoffWriter = struct {
                 .aarch64 => invariant("COFF invariant violated: abs32_field data relocation in aarch64 code, which only an x86_64 test unit emits", .{}),
             },
             .abs64_field => self.arch.absolutePointerRelocType(),
+            .arm32_movw_prel, .arm32_movt_prel => invariant("COFF invariant violated: arm32 data relocation, but arm32 code is written only as ELF", .{}),
         };
         try self.text_relocs.append(self.allocator, .{
             .offset = offset,

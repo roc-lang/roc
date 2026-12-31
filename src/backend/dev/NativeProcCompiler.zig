@@ -14,6 +14,7 @@ const layout = @import("layout");
 const roc_target = @import("roc_target");
 const Emitter = @import("LirCodeGen.zig");
 const Excerpt = @import("CodeExcerpt.zig");
+const arm32 = @import("arm32/mod.zig");
 const StackPlan = lir.StackPlan;
 const tasks = base.post_check_task_executor;
 const Allocator = std.mem.Allocator;
@@ -253,7 +254,7 @@ fn Job(comptime CG: type) type {
         fragment: ?Excerpt.Fragment = null,
         reused: bool = false,
 
-        fn compile(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker) Excerpt.ExtractError!void {
+        fn compile(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker) (CG.GenerateError || Excerpt.ExtractError)!void {
             const source = shared.source;
             if (shared.timing) |timing| return self.compileTimed(shared, worker, timing, &timing.lanes[worker.id]);
             const cg = try shared.generator(worker);
@@ -265,7 +266,7 @@ fn Job(comptime CG: type) type {
 
         /// `compile`, attributing its time to setup, emission, and
         /// extraction in `lane`, and its code to the lane's histogram.
-        fn compileTimed(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker, timing: *const Timing, lane: *Timing.Lane) Excerpt.ExtractError!void {
+        fn compileTimed(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker, timing: *const Timing, lane: *Timing.Lane) (CG.GenerateError || Excerpt.ExtractError)!void {
             const source = shared.source;
             var started = timing.now();
             const cg = try shared.generator(worker);
@@ -308,7 +309,7 @@ fn destroyStackPlanIndexes(opaque_indexes: *anyopaque) void {
 /// job before it is appended (`tasks.runOrdered`).
 fn Batch(comptime CG: type) type {
     return struct {
-        pub const Error = Allocator.Error;
+        pub const Error = RunError(CG);
 
         shared: *const Shared(CG),
         jobs: []Job(CG),
@@ -324,7 +325,14 @@ fn Batch(comptime CG: type) type {
         pub fn runItem(self: *@This(), index: usize, worker: tasks.Worker) Error!void {
             const job = &self.jobs[index];
             if (job.reused) return;
-            job.compile(self.shared, worker) catch |err| return invariant(err);
+            job.compile(self.shared, worker) catch |err| switch (comptime CG.code_abi.isa()) {
+                // A jump inside the procedure does not reach its target.
+                .arm32 => switch (err) {
+                    error.CodeTooLarge => return error.CodeTooLarge,
+                    else => |other| return invariant(other),
+                },
+                .aarch64, .x86_64 => return invariant(err),
+            };
         }
 
         pub fn commitItem(self: *@This(), index: usize) Error!void {
@@ -378,7 +386,7 @@ fn runBatch(
     committer: *Committer(CG),
     executor: ?tasks.Executor,
     sequential_lane: *tasks.LaneState,
-) Allocator.Error!void {
+) RunError(CG)!void {
     for (jobs) |job| if (!job.reused) {
         committer.metrics.tasks_submitted +|= 1;
     };
@@ -424,11 +432,20 @@ fn account(metrics: *Metrics, fragment: *const Excerpt.Fragment, reused: bool, h
     }
 }
 
+/// What `run` can fail with. On arm32 also `error.CodeTooLarge`: a jump
+/// inside a procedure does not reach its target.
+pub fn RunError(comptime CG: type) type {
+    return switch (CG.code_abi.isa()) {
+        .arm32 => Allocator.Error || error{CodeTooLarge},
+        .aarch64, .x86_64 => Allocator.Error,
+    };
+}
+
 /// Compile and append demanded procedures and their explicit helper closure.
 /// On failure all accepted tasks drain; the partially appended destination must
 /// be discarded. Returned fragments own their data independently of destination,
 /// except payload bytes `options.export_payload` borrows.
-pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []const ProcId, options: Options) Allocator.Error!Retained {
+pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []const ProcId, options: Options) RunError(CG)!Retained {
     const timing = options.timing;
     if (timing) |active| {
         active.lanes = try allocator.alloc(Timing.Lane, if (options.executor) |executor| @max(executor.lane_count, 1) else 1);
@@ -629,6 +646,62 @@ fn testProc(store: *lir.LirStore, value: i64) Allocator.Error!ProcId {
         .body = .some(body),
         .ret_layout = .i64,
     }, .none);
+}
+
+test "native driver builds arm32 code larger than its calls reach" {
+    const a = std.testing.allocator;
+    var store = lir.LirStore.init(a);
+    defer store.deinit();
+    var layouts = try layout.Store.init(a, .u32);
+    defer layouts.deinit();
+    const CG = Emitter.LirCodeGen(.arm32_aapcs_vfp);
+    var demand: [64]ProcId = undefined;
+    for (&demand, 0..) |*id, index| {
+        // Each procedure after the first two calls both of them, so calls go
+        // back and, once the list is reversed, ahead.
+        if (index < 2) {
+            id.* = try testProc(&store, @intCast(index));
+            continue;
+        }
+        const local = try store.addLocal(.{ .layout_idx = .i64 });
+        var next = try store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+        for (demand[0..2]) |callee| next = try store.addCFStmt(.{ .assign_call = .{
+            .target = local,
+            .proc = callee,
+            .args = .empty(),
+            .next = next,
+        } }, .test_fixture);
+        id.* = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.ProcIdentity.forTest(@intCast(store.getProcSpecs().len + 1)),
+            .args = lir.LIR.LocalSpan.empty(),
+            .body = .some(next),
+            .ret_layout = .i64,
+        }, .none);
+    }
+    const callees = demand[0..2].*;
+    for (0..2) |_| {
+        var destination = try CG.init(a, &store, &layouts, .{}, .default);
+        defer destination.deinit();
+        destination.codegen.branches.reach_limit = 1024;
+        var retained = try run(CG, a, &destination, &demand, .{ .target = .arm32musl });
+        defer retained.deinit();
+        try destination.finishImage();
+        const code = destination.getGeneratedCode();
+        try std.testing.expect(code.len > 4 * destination.codegen.branches.reach_limit);
+        const starts = [_]usize{
+            destination.proc_registry.get(@backingInt(callees[0])).?.code_start.get().?,
+            destination.proc_registry.get(@backingInt(callees[1])).?.code_start.get().?,
+        };
+        var calls: usize = 0;
+        for (destination.codeRefs()) |ref| {
+            const target = arm32.callTarget(code, ref.site);
+            try std.testing.expect(target == starts[0] or target == starts[1]);
+            calls += 1;
+        }
+        try std.testing.expectEqual(2 * (demand.len - 2), calls);
+        std.mem.reverse(ProcId, &demand);
+    }
 }
 
 test "native driver serial reverse lanes own identical executable excerpts and reuse" {
@@ -907,7 +980,7 @@ test "native driver helper runs keep the serial queue order at every lane count"
     }
 }
 
-fn testCoordinatorAllocationFailure(a: Allocator) Allocator.Error!void {
+fn testCoordinatorAllocationFailure(a: Allocator) RunError(Emitter.HostLirCodeGen)!void {
     const backing = std.testing.allocator;
     var store = lir.LirStore.init(backing);
     defer store.deinit();

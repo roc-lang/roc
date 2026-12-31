@@ -141,8 +141,8 @@ pub const Pool = struct {
 
     /// How many pointer words the kept entries hold: the absolute words a
     /// loader relocates.
-    pub fn pointerCount(self: *const Pool) u64 {
-        var count: u64 = 0;
+    pub fn pointerCount(self: *const Pool) usize {
+        var count: usize = 0;
         for (self.kept.items) |index| count += self.entries.items[index].image.pointers.len;
         return count;
     }

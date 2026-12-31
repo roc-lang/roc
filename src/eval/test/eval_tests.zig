@@ -59,6 +59,24 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        // On 32-bit Arm both procedures pass most of their arguments on the
+        // stack, and each tail call replaces its frame with one whose
+        // argument area has another size. `nested` reaches the cycle one
+        // frame deeper.
+        .name = "tail calls between procedures with different stack argument sizes, at two call depths",
+        .source_kind = .module,
+        .source =
+        \\five : U64, U64, U64, U64, U64 -> U64
+        \\five = |n, a, b, c, d| if n == 0 a + b + c + d else seven(n - 1, a, b, c, d, n, 1)
+        \\seven : U64, U64, U64, U64, U64, U64, U64 -> U64
+        \\seven = |n, a, b, c, d, e, f| if n == 0 a + b + c + d + e + f else five(n - 1, b + f, c, d, a + e)
+        \\nested : U64 -> U64
+        \\nested = |n| five(n, 1, 2, 3, 4) + 1
+        \\main = (five(10_000, 1, 2, 3, 4), nested(10_001))
+        ,
+        .expected = .{ .inspect_str = "(25010010, 25015013)" },
+    },
+    .{
         .name = "issue 11271: polymorphic record constructions materialize all defaults",
         .source_kind = .module,
         .source =

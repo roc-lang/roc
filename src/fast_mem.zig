@@ -21,9 +21,11 @@ comptime {
 
 const Block = @Vector(16, u8);
 
-/// Fill `len` bytes at `dest` with `c`.
-pub fn memset(dest: ?[*]u8, c: u8, len: usize) callconv(.c) ?[*]u8 {
+/// Fill `len` bytes at `dest` with the low byte of `fill`. C passes it as an
+/// `int`, and a caller may leave any value in the upper bits.
+pub fn memset(dest: ?[*]u8, fill: c_int, len: usize) callconv(.c) ?[*]u8 {
     @setRuntimeSafety(false);
+    const c: u8 = @truncate(@as(c_uint, @bitCast(fill)));
     if (len == 0) return dest;
     const d = dest.?;
     if (len < 16) {

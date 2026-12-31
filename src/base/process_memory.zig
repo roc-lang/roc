@@ -129,3 +129,15 @@ extern "kernel32" fn K32GetProcessMemoryInfo(
     counters: *WindowsProcessMemoryCounters,
     cb: u32,
 ) callconv(.winapi) i32;
+
+test "std.heap.pageSize() is the page size /proc/self/statm counts in" {
+    // `/proc/self/statm` counts pages of the size the kernel runs with, which
+    // the auxiliary vector reports. Ask libc for it when libc is linked: Zig's
+    // own lookup answers 0 then (see `getauxval` in src/target/host_cpu.zig).
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const kernel_page_size: usize = if (comptime builtin.link_libc)
+        @intCast(std.c.getauxval(std.elf.AT.PAGESZ))
+    else
+        std.os.linux.getauxval(std.elf.AT.PAGESZ);
+    try std.testing.expectEqual(kernel_page_size, std.heap.pageSize());
+}

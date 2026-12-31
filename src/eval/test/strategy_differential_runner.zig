@@ -30,6 +30,13 @@ const base = @import("base");
 const collections = @import("collections");
 const test_harness = @import("test_harness");
 const build_options = @import("build_options");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const helpers = eval.test_helpers;
 const InspectedRun = eval.InspectedRun;
@@ -53,7 +60,9 @@ const strategies = [_]Strategy{ .lss, .boxy };
 const Backend = enum { interpreter, dev, wasm };
 const backends = [_]Backend{ .interpreter, .dev, .wasm };
 
-const dev_backend_available = eval.backendAvailable(.dev);
+/// Which of the backends that can be missing this host runs.
+const HostBackends = struct { dev: bool, wasm: bool };
+const host_backends: HostBackends = .{ .dev = eval.backendAvailable(.dev), .wasm = eval.backendAvailable(.wasm) };
 
 /// Where a case came from.
 const Origin = enum { eval, host_effects, harness };
@@ -180,6 +189,21 @@ const Label = struct {
     }
 };
 
+/// Why `backend` does not run `case` on a host whose backends are
+/// `available`, or null when it does.
+fn skipReason(backend: Backend, case: Case, available: HostBackends) ?[]const u8 {
+    return switch (backend) {
+        .interpreter => if (case.skip_interpreter) "case skips the interpreter backend" else null,
+        .wasm => if (!available.wasm) "wasm backend unavailable on this host" else null,
+        .dev => if (!available.dev)
+            "dev backend unavailable on this host"
+        else if (case.skip_dev)
+            "case skips the dev backend"
+        else
+            null,
+    };
+}
+
 fn runCase(gpa: std.mem.Allocator, io: std.Io, case: Case) std.mem.Allocator.Error!CaseResult {
     var unsupported = std.ArrayList(u8).empty;
     defer unsupported.deinit(gpa);
@@ -191,7 +215,7 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, case: Case) std.mem.Allocator.Err
     for (strategies, 0..) |strategy, strategy_index| {
         var compiled = helpers.compileInspectedProgramWithOptions(gpa, io, case.source_kind, case.source, case.imports, .{
             .specialization_strategy = strategy,
-            .wasm = .lower,
+            .wasm = if (host_backends.wasm) .lower else .skip,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -218,22 +242,12 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, case: Case) std.mem.Allocator.Err
         for (backends, 0..) |backend, backend_index| {
             const slot = strategy_index * backends.len + backend_index;
             labels[slot] = .{ .strategy = strategy, .backend = backend };
-            switch (backend) {
-                .interpreter => if (case.skip_interpreter) {
-                    if (strategy_index == 0) try unsupported.appendSlice(gpa, "case skips the interpreter backend\n");
-                    continue;
-                },
-                .wasm => {},
-                .dev => {
-                    if (!dev_backend_available) {
-                        if (strategy_index == 0) try unsupported.appendSlice(gpa, "dev backend unavailable on this host\n");
-                        continue;
-                    }
-                    if (case.skip_dev) {
-                        if (strategy_index == 0) try unsupported.appendSlice(gpa, "case skips the dev backend\n");
-                        continue;
-                    }
-                },
+            if (skipReason(backend, case, host_backends)) |reason| {
+                if (strategy_index == 0) {
+                    try unsupported.appendSlice(gpa, reason);
+                    try unsupported.append(gpa, '\n');
+                }
+                continue;
             }
             attempts[slot] = try execute(gpa, backend, if (backend == .wasm) &compiled.wasm_lowered.? else &compiled.lowered);
         }
@@ -631,6 +645,7 @@ pub fn main(init: std.process.Init) RunnerError!void {
     var args_arena = collections.SingleThreadArena.init(gpa);
     defer args_arena.deinit();
     const cli = try test_harness.parseStandardArgs(args_arena.allocator(), init.minimal.args);
+    cli.rejectPartition();
 
     if (cli.help_requested) {
         printHelp();
@@ -777,4 +792,22 @@ fn printHelp() void {
             "                      in-process (no crash isolation) for debugging\n",
         .{},
     );
+}
+
+test "a backend runs a case unless the host lacks it or the case skips it" {
+    const runs_everywhere: Case = .{ .name = "runs everywhere", .source = "1", .origin = .harness };
+    const skips_both: Case = .{ .name = "skips both", .source = "1", .origin = .harness, .skip_interpreter = true, .skip_dev = true };
+    const every_backend: HostBackends = .{ .dev = true, .wasm = true };
+    const no_wasm: HostBackends = .{ .dev = true, .wasm = false };
+    const no_dev: HostBackends = .{ .dev = false, .wasm = true };
+    const rows = [_]struct { backend: Backend, case: Case, available: HostBackends, reason: ?[]const u8 }{
+        .{ .backend = .wasm, .case = runs_everywhere, .available = every_backend, .reason = null },
+        .{ .backend = .wasm, .case = runs_everywhere, .available = no_wasm, .reason = "wasm backend unavailable on this host" },
+        .{ .backend = .dev, .case = runs_everywhere, .available = every_backend, .reason = null },
+        .{ .backend = .dev, .case = runs_everywhere, .available = no_dev, .reason = "dev backend unavailable on this host" },
+        .{ .backend = .dev, .case = skips_both, .available = every_backend, .reason = "case skips the dev backend" },
+        .{ .backend = .interpreter, .case = runs_everywhere, .available = no_wasm, .reason = null },
+        .{ .backend = .interpreter, .case = skips_both, .available = every_backend, .reason = "case skips the interpreter backend" },
+    };
+    for (rows) |row| try std.testing.expectEqualDeep(row.reason, skipReason(row.backend, row.case, row.available));
 }

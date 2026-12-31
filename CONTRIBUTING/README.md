@@ -94,6 +94,18 @@ rustup target add wasm32-unknown-unknown
 Without it, the glue cases fail with `error[E0463]: can't find crate for std`
 (`the wasm32-unknown-unknown target may not be installed`).
 
+On Linux, `run-check-glue-abi` and `run-test-cli-glue-arm32` also compile
+generated Rust glue for 32-bit Arm, so add that target too:
+
+```sh
+rustup target add armv7-unknown-linux-musleabihf
+```
+
+On Linux, MiniCI also builds arm32 programs and tests and runs them under
+`qemu-arm-static`, so install it (`qemu-user-static` on Debian and Ubuntu). The
+largest of those compiles needs about 21 GB of memory. `--minici-fast` skips
+these jobs.
+
 After each run, MiniCI writes a report directory:
 
 - `zig-out/minici/index.html` is a static dashboard you can open directly in a

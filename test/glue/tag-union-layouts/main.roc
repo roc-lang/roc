@@ -14,6 +14,8 @@ platform "glue-tag-union-layouts"
 		"roc_scalar": Shapes.scalar!,
 		"roc_nested_payload": Shapes.nestedPayload!,
 		"roc_mixed_empty_payload": Shapes.mixedEmptyPayload!,
+		"roc_wide": Shapes.wide!,
+		"roc_wide_wrapper": Shapes.wideWrapper!,
 	}
 	targets: {}
 

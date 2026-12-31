@@ -1,5 +1,6 @@
 //! Target-agnostic lowering of a hosted-call signature into register/memory placements,
-//! computed from the per-target C-ABI classifiers (`aarch64.zig`, `x86_64.zig`, `wasm.zig`).
+//! computed from the per-target C-ABI classifiers (`aarch64.zig`, `arm32.zig`, `x86_64.zig`,
+//! `wasm.zig`).
 //!
 //! A `LoweredCall` says, for the return value and each argument, whether it travels in
 //! registers (which bytes go in which register file, and which pieces form one LLVM
@@ -19,6 +20,7 @@ const collections = @import("collections");
 const layout = @import("../layout.zig");
 const store_mod = @import("../store.zig");
 const aarch64 = @import("aarch64.zig");
+const arm32 = @import("arm32.zig");
 const x86_64 = @import("x86_64.zig");
 const wasm = @import("wasm.zig");
 
@@ -70,6 +72,14 @@ pub const RegisterCarrier = union(enum) {
     /// is the ELF AArch64 `alignstack` parameter attribute required by HFAs
     /// and transparent vector aggregates.
     array: ?u8,
+    /// An AAPCS32 composite passed in core registers: one LLVM array of
+    /// integers this many bytes wide (4 or 8), as clang passes a composite of
+    /// up to 64 bytes (a larger one it passes `byval`, which the ARM backend
+    /// places the same way). An 8-byte-aligned composite is `[N x i64]`,
+    /// which starts it at an even core register (C.3) and an 8-aligned stack
+    /// slot (C.7); any other is `[N x i32]`. The pieces stay word-sized (the
+    /// last may be shorter), which is what physical-call consumers place.
+    words: u8,
 };
 
 /// Logical register pieces for one value plus their indivisible LLVM form.
@@ -100,7 +110,8 @@ pub const LoweredCall = struct {
 /// One register piece after the target ABI has assigned a concrete argument
 /// register number. Register numbers are indices in the target's integer or
 /// SIMD argument-register file; on Win64 both files use the shared argument
-/// position as the index.
+/// position as the index. On AAPCS32 a float or vector piece's index is the
+/// number of its first S register (s0-s15), so an f64 in d1 has index 2.
 pub const AssignedRegPiece = struct {
     piece: RegPiece,
     register_index: u8,
@@ -124,13 +135,27 @@ pub const PointerLocation = union(enum) {
 };
 
 /// Physical argument placement after register exhaustion, all-or-nothing
-/// aggregate allocation, stack alignment, and Win64 shared argument positions
-/// have been applied.
+/// aggregate allocation (or AAPCS32's C.5 split), stack alignment, and Win64
+/// shared argument positions have been applied.
 pub const PhysicalArg = union(enum) {
     none,
     registers: []const AssignedRegPiece,
     stack_value: StackValue,
     indirect: PointerLocation,
+    /// A composite whose first words go in the last core registers and whose
+    /// remaining bytes start the stack argument area (AAPCS32 rule C.5; no
+    /// other target splits a value).
+    split: Split,
+};
+
+/// A value split between core registers and the stack; see `PhysicalArg.split`.
+pub const Split = struct {
+    /// The register pieces, covering the value's first bytes.
+    registers: []const AssignedRegPiece,
+    /// The rest of the value: `stack.size` bytes, starting at byte
+    /// `value_offset` of the value, placed at `stack.offset`.
+    stack: StackValue,
+    value_offset: u32,
 };
 
 /// Fully assigned physical argument locations and outgoing stack size for a call.
@@ -152,6 +177,8 @@ pub const Target = enum {
     aarch64_windows,
     x86_64_sysv,
     x86_64_windows,
+    /// AAPCS32, VFP (hard-float) variant.
+    arm32,
     wasm32,
     /// WebAssembly 1.0 C ABI, with vector arguments scalarized by lane.
     wasm32v1,
@@ -210,7 +237,7 @@ pub fn aarch64Target(os: std.Target.Os.Tag) Target {
 fn isAarch64(target: Target) bool {
     return switch (target) {
         .aarch64, .aarch64_macho, .aarch64_windows => true,
-        .x86_64_sysv, .x86_64_windows, .wasm32, .wasm32v1, .wasm64 => false,
+        .x86_64_sysv, .x86_64_windows, .arm32, .wasm32, .wasm32v1, .wasm64 => false,
     };
 }
 
@@ -282,6 +309,10 @@ pub const aarch64_gp_registers: u8 = 8;
 pub const simd_argument_registers: u8 = 8;
 /// Windows x64 argument positions, shared between general and SSE registers.
 pub const win64_argument_registers: u8 = 4;
+/// AAPCS32 core argument registers, r0-r3.
+pub const arm32_core_registers: u8 = 4;
+/// AAPCS32 VFP argument registers, counted as single-precision s0-s15.
+pub const arm32_vfp_s_registers: u8 = 16;
 /// The most parameters a wasm function type can declare and still load: the
 /// limit the WebAssembly JS API sets for every engine it hosts. Wasm itself has
 /// no argument registers, so this is the budget `markRegisterOverflow` spends.
@@ -329,6 +360,7 @@ pub fn markRegisterOverflow(target: Target, lowered: LoweredCall, trailing_point
                             .integer => true,
                             .array => |alignment| alignment == 16,
                             .piecewise, .structure => false,
+                            .words => unreachable, // only arm32 classifies a composite as words
                         };
                         if (even_start and counts.gp > 1 and (target == .aarch64 or target == .aarch64_windows)) {
                             first_gp = std.mem.alignForward(u32, gp_used, 2);
@@ -350,6 +382,25 @@ pub fn markRegisterOverflow(target: Target, lowered: LoweredCall, trailing_point
                 const count = wasmPlacementParamCount(placement);
                 if (count == 0) continue;
                 if (used + count <= wasm_max_function_params) used += count else overflows.* = true;
+            }
+        },
+        .arm32 => {
+            // The trailing pointers must fit beside an indirect result's
+            // pointer: a procedure with a dynamic result has no such pointer.
+            std.debug.assert(@as(u32, @intFromBool(lowered.ret == .indirect)) + @intFromBool(lowered.leading_ops) + trailing_pointers <= arm32_core_registers);
+            var registers_left: Arm32ArgumentRegisters = .init(lowered, trailing_pointers);
+            for (lowered.args, overflow) |placement, *overflows| {
+                const registers = switch (placement) {
+                    .none => continue,
+                    .indirect => unreachable, // arm32.classifyType gives memory only to results; AAPCS32 passes every argument by value
+                    .registers => |registers| registers,
+                };
+                // A composite whose last words AAPCS32 would put on the stack
+                // (C.5) needs stack too, so an argument fits whole or not at all.
+                overflows.* = switch (registers.pieces[0].class) {
+                    .float, .vector => registers_left.takeVfp(registers.pieces),
+                    .integer => registers_left.takeCore(@intCast(registers.pieces.len), arm32DoublewordAligned(registers)),
+                } == null;
             }
         },
     }
@@ -456,7 +507,11 @@ pub fn assignPhysicalArgs(
     arg_idxs: []const Idx,
 ) std.mem.Allocator.Error!PhysicalCall {
     std.debug.assert(lowered.args.len == arg_idxs.len);
-    std.debug.assert(target != .wasm32 and target != .wasm32v1 and target != .wasm64);
+    switch (target) {
+        .arm32 => return assignPhysicalArgsArm32(arena, store, lowered, arg_idxs),
+        .x86_64_sysv, .x86_64_windows, .aarch64, .aarch64_macho, .aarch64_windows => {},
+        .wasm32, .wasm32v1, .wasm64 => unreachable, // wasm backends assign their own arguments from LoweredCall
+    }
 
     const args = try arena.alloc(PhysicalArg, lowered.args.len);
     var gp_used: u32 = 0;
@@ -470,7 +525,7 @@ pub fn assignPhysicalArgs(
             win_position = 1;
         },
         .aarch64, .aarch64_macho, .aarch64_windows => {}, // AAPCS64 uses the dedicated x8 indirect-result register.
-        .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+        .arm32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the switch at the top returned for these targets
     };
     if (lowered.leading_ops) switch (target) {
         .x86_64_windows => {
@@ -478,7 +533,7 @@ pub fn assignPhysicalArgs(
             win_position += 1;
         },
         .x86_64_sysv, .aarch64, .aarch64_macho, .aarch64_windows => gp_used += 1,
-        .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+        .arm32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the switch at the top returned for these targets
     };
 
     for (lowered.args, arg_idxs, args) |placement, arg_idx, *assigned| {
@@ -513,7 +568,7 @@ pub fn assignPhysicalArgs(
                     win_position += 1;
                     gp_used = win_position;
                 },
-                .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+                .arm32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the switch at the top returned for these targets
             },
             .registers => |registers| switch (target) {
                 .x86_64_windows => {
@@ -589,7 +644,162 @@ pub fn assignPhysicalArgs(
                         }
                     }
                 },
-                .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+                .arm32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the switch at the top returned for these targets
+            },
+        }
+    }
+
+    return .{
+        .args = args,
+        .stack_size = std.mem.alignForward(u32, stack_size, 8),
+    };
+}
+
+/// The AAPCS32 VFP argument registers still free while a call's arguments are
+/// assigned in order (IHI0042, section 6.5). An argument these cannot hold
+/// leaves them as they were: what it closes depends on whether it then goes on
+/// the stack, which only the caller knows.
+const Arm32ArgumentRegisters = struct {
+    /// The next core register, r0 to r3.
+    next_core: u32,
+    /// The first core register arguments may not take.
+    core_limit: u32,
+    /// Bit i set: s(i) is taken.
+    vfp_used: u32 = 0,
+
+    /// The registers left once an indirect result's pointer has taken r0,
+    /// `*RocOps` the next core register, and `reserved_core` more are set
+    /// aside.
+    fn init(lowered: LoweredCall, reserved_core: u32) Arm32ArgumentRegisters {
+        return .{
+            .next_core = @as(u32, @intFromBool(lowered.ret == .indirect)) + @intFromBool(lowered.leading_ops),
+            .core_limit = arm32_core_registers -| reserved_core,
+        };
+    }
+
+    /// Where a core-register argument starts: at an even register when it is
+    /// doubleword aligned (C.3).
+    fn coreStart(self: Arm32ArgumentRegisters, doubleword: bool) u32 {
+        return if (doubleword) std.mem.alignForward(u32, self.next_core, 2) else self.next_core;
+    }
+
+    /// Take `words` consecutive core registers (C.4) and return the first.
+    fn takeCore(self: *Arm32ArgumentRegisters, words: u32, doubleword: bool) ?u32 {
+        const first = self.coreStart(doubleword);
+        if (first + words > self.core_limit) return null;
+        self.next_core = first + words;
+        return first;
+    }
+
+    /// Take the lowest free run of VFP registers that holds `pieces`, floats
+    /// or vectors of one size, and return its first S register (C.1). The run
+    /// may fill a gap an earlier argument's alignment left.
+    fn takeVfp(self: *Arm32ArgumentRegisters, pieces: []const RegPiece) ?u32 {
+        const slots: u32 = pieces[0].size / 4;
+        const total = slots * @as(u32, @intCast(pieces.len));
+        const run = (@as(u32, 1) << @intCast(total)) - 1;
+        var first: u32 = 0;
+        while (first + total <= arm32_vfp_s_registers) : (first += slots) {
+            if (self.vfp_used & (run << @intCast(first)) != 0) continue;
+            self.vfp_used |= run << @intCast(first);
+            return first;
+        }
+        return null;
+    }
+};
+
+/// Whether AAPCS32 aligns a core-register argument to eight bytes, by the
+/// carrier `arm32RegistersPlacement` gave it.
+fn arm32DoublewordAligned(registers: RegisterPlacement) bool {
+    return switch (registers.carrier) {
+        .integer => true, // a 64-bit integer
+        .words => |width| width == 8,
+        .piecewise => false, // one word
+        .array, .structure => unreachable, // arm32 gives core-register arguments no such carrier
+    };
+}
+
+/// AAPCS32 VFP argument assignment (IHI0042, section 6.5):
+/// - core registers r0-r3, where a doubleword-aligned value starts at an even
+///   register (C.3) and a composite may be split between the last core
+///   registers and the stack while nothing is on the stack yet (C.5);
+/// - VFP registers s0-s15 for floats, float aggregates and vectors, with
+///   back-filling, where a value that cannot be allocated closes them (C.2);
+/// - four-byte stack slots, eight-aligned for a doubleword-aligned value.
+fn assignPhysicalArgsArm32(
+    arena: std.mem.Allocator,
+    store: *const Store,
+    lowered: LoweredCall,
+    arg_idxs: []const Idx,
+) std.mem.Allocator.Error!PhysicalCall {
+    const args = try arena.alloc(PhysicalArg, lowered.args.len);
+    var registers_left: Arm32ArgumentRegisters = .init(lowered, 0);
+    var stack_size: u32 = 0;
+
+    for (lowered.args, arg_idxs, args) |placement, arg_idx, *assigned| {
+        const size_align = store.layoutSizeAlign(store.getLayout(arg_idx));
+        const doubleword = size_align.alignment.toByteUnits() >= 8;
+        const value_alignment: u8 = if (doubleword) 8 else 4;
+        const pieces = switch (placement) {
+            .none => {
+                assigned.* = .none;
+                continue;
+            },
+            .indirect => unreachable, // arm32.classifyType gives memory only to results; AAPCS32 passes every argument by value
+            .registers => |registers| registers,
+        }.pieces;
+
+        switch (pieces[0].class) {
+            .float, .vector => {
+                // A VFP candidate: every piece is one float or vector of one size.
+                const slots: u32 = pieces[0].size / 4;
+                if (registers_left.takeVfp(pieces)) |first| {
+                    const regs = try arena.alloc(AssignedRegPiece, pieces.len);
+                    for (pieces, regs, 0..) |piece, *reg, i| {
+                        reg.* = .{ .piece = piece, .register_index = @intCast(first + slots * @as(u32, @intCast(i))) };
+                    }
+                    assigned.* = .{ .registers = regs };
+                } else {
+                    // C.2: a candidate that cannot be allocated closes the
+                    // VFP registers and goes on the stack.
+                    registers_left.vfp_used = (@as(u32, 1) << arm32_vfp_s_registers) - 1;
+                    assigned.* = .{ .stack_value = assignStackValue(&stack_size, size_align.size, value_alignment, 4) };
+                }
+            },
+            .integer => {
+                const words: u32 = @intCast(pieces.len);
+                if (registers_left.takeCore(words, doubleword)) |first| {
+                    const regs = try arena.alloc(AssignedRegPiece, pieces.len);
+                    for (pieces, regs, 0..) |piece, *reg, i| reg.* = .{ .piece = piece, .register_index = @intCast(first + i) };
+                    assigned.* = .{ .registers = regs };
+                    continue;
+                }
+                // C.5: while the stack is empty, the first words fill the
+                // last core registers and the rest starts the stack
+                // argument area. A 64-bit integer never gets here with a
+                // register left: C.3 starts it at r0, r2 or r4, and at r0
+                // or r2 it fits.
+                const first = registers_left.coreStart(doubleword);
+                if (first < arm32_core_registers and stack_size == 0) {
+                    const in_registers = arm32_core_registers - first;
+                    const regs = try arena.alloc(AssignedRegPiece, in_registers);
+                    for (pieces[0..in_registers], regs, 0..) |piece, *reg, i| reg.* = .{ .piece = piece, .register_index = @intCast(first + i) };
+                    const value_offset: u32 = in_registers * 4;
+                    const rest: u32 = size_align.size - value_offset;
+                    stack_size = std.mem.alignForward(u32, rest, 4);
+                    registers_left.next_core = arm32_core_registers;
+                    assigned.* = .{ .split = .{
+                        .registers = regs,
+                        .stack = .{ .offset = 0, .size = rest, .alignment = 4 },
+                        .value_offset = value_offset,
+                    } };
+                    continue;
+                }
+                // C.6-C.8: the value goes on the stack and the core registers close.
+                registers_left.next_core = arm32_core_registers;
+                var overflow = assignStackValue(&stack_size, size_align.size, value_alignment, 4);
+                if (pieces.len == 1) overflow.extend = pieces[0].extend;
+                assigned.* = .{ .stack_value = overflow };
             },
         }
     }
@@ -637,6 +847,7 @@ fn placementFor(
         .aarch64, .aarch64_macho, .aarch64_windows => placementAarch64(arena, store, target, idx, ctx, extend),
         .x86_64_sysv => placementSysV(arena, store, idx, ctx, extend),
         .x86_64_windows => placementWin64(arena, store, idx, ctx, extend),
+        .arm32 => placementArm32(arena, store, idx, ctx, extend),
         .wasm32, .wasm64 => placementWasm(arena, store, idx, ctx, true),
         .wasm32v1 => placementWasm(arena, store, idx, ctx, false),
     };
@@ -709,6 +920,55 @@ fn integerPieces(
         };
     }
     return .{ .registers = .{ .pieces = pieces, .carrier = carrier } };
+}
+
+fn placementArm32(
+    arena: std.mem.Allocator,
+    store: *const Store,
+    idx: Idx,
+    ctx: Context,
+    extend: RegExtension,
+) std.mem.Allocator.Error!Placement {
+    const size_align = store.layoutSizeAlign(store.getLayout(idx));
+    const size = size_align.size;
+    switch (try arm32.classifyType(arena, store, idx, if (ctx == .arg) .arg else .ret)) {
+        .memory => return .indirect,
+        .words => |words| {
+            const pieces = try arena.alloc(RegPiece, words.count);
+            for (pieces, 0..) |*piece, i| {
+                const offset: u32 = @intCast(i * 4);
+                piece.* = .{
+                    .class = .integer,
+                    .offset = offset,
+                    .size = @intCast(@min(4, size - offset)),
+                    .extend = if (words.count == 1) extend else .none,
+                };
+            }
+            // A 64-bit integer is one atomic carrier (C.3). A composite of
+            // more than one word is an array of words that C.5 may split,
+            // 8 bytes wide when the composite needs 8-byte alignment.
+            const carrier: RegisterCarrier = if (words.count == 1)
+                .piecewise
+            else if (words.fundamental)
+                .integer
+            else
+                .{ .words = if (size_align.alignment.toByteUnits() >= 8) 8 else 4 };
+            return .{ .registers = .{ .pieces = pieces, .carrier = carrier } };
+        },
+        .float_array => |float_array| {
+            const elem_bytes: u8 = @intCast(float_array.elem_bits / 8);
+            const pieces = try arena.alloc(RegPiece, float_array.count);
+            for (pieces, 0..) |*piece, i| {
+                piece.* = .{ .class = .float, .offset = @as(u32, @intCast(i)) * elem_bytes, .size = elem_bytes };
+            }
+            return .{ .registers = .{ .pieces = pieces, .carrier = if (float_array.count == 1) .piecewise else .structure } };
+        },
+        .vector => |kind| {
+            const pieces = try arena.alloc(RegPiece, 1);
+            pieces[0] = .{ .class = .vector, .offset = 0, .size = 16, .vector_kind = kind };
+            return .{ .registers = .{ .pieces = pieces } };
+        },
+    }
 }
 
 fn placementAarch64(
@@ -1381,6 +1641,222 @@ test "physical Apple arm64 stack arguments use compact natural alignment" {
     try testing.expectEqual(@as(u32, 24), elf.stack_size);
 }
 
+test "physical arm32: a 64-bit integer takes an even pair and closes the core registers (C.3)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .u8, .u64, .u32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 0), physical.args[0].registers[0].register_index);
+    try testing.expectEqual(RegExtension.zero, physical.args[0].registers[0].piece.extend);
+    // r1 is skipped: the pair is r2:r3.
+    try testing.expectEqual(@as(u8, 2), physical.args[1].registers[0].register_index);
+    try testing.expectEqual(@as(u8, 3), physical.args[1].registers[1].register_index);
+    try testing.expectEqual(@as(u32, 0), physical.args[2].stack_value.offset);
+    try testing.expectEqual(@as(u32, 8), physical.stack_size);
+}
+
+test "physical arm32: a 64-bit integer that does not fit goes whole to the stack, 8-aligned (C.3)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .u32, .u32, .u32, .i64, .u32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 2), physical.args[2].registers[0].register_index);
+    // Only r3 is left, and a fundamental integer is never split.
+    try testing.expectEqual(StackValue{ .offset = 0, .size = 8, .alignment = 8 }, physical.args[3].stack_value);
+    // r3 stays unused: the core registers closed.
+    try testing.expectEqual(@as(u32, 8), physical.args[4].stack_value.offset);
+    try testing.expectEqual(@as(u32, 16), physical.stack_size);
+}
+
+test "physical arm32: a composite splits between r2-r3 and the stack (C.5)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .u32, .u32, .str, .u32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    const split = physical.args[2].split;
+    try testing.expectEqual(@as(usize, 2), split.registers.len);
+    try testing.expectEqual(@as(u8, 2), split.registers[0].register_index);
+    try testing.expectEqual(@as(u8, 3), split.registers[1].register_index);
+    try testing.expectEqual(@as(u32, 8), split.value_offset);
+    try testing.expectEqual(StackValue{ .offset = 0, .size = 4, .alignment = 4 }, split.stack);
+    // The next argument follows the split's stack bytes.
+    try testing.expectEqual(@as(u32, 4), physical.args[3].stack_value.offset);
+}
+
+test "physical arm32: a 2 KiB composite fills r0-r3 and the rest goes on the stack (C.5)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const u64s: [16]Idx = @splat(.u64);
+    const row = try testStruct(&store, &u64s);
+    const rows: [16]Idx = @splat(row);
+    const table = try testStruct(&store, &rows);
+    const args = [_]Idx{ table, .u32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    const split = physical.args[0].split;
+    try testing.expectEqual(@as(usize, 4), split.registers.len);
+    try testing.expectEqual(@as(u32, 16), split.value_offset);
+    try testing.expectEqual(StackValue{ .offset = 0, .size = 2032, .alignment = 4 }, split.stack);
+    try testing.expectEqual(@as(u32, 2032), physical.args[1].stack_value.offset);
+    try testing.expectEqual(@as(u32, 2040), physical.stack_size);
+}
+
+test "arm32 words carriers are 8 bytes wide for an 8-aligned composite, else 4" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The C forms, from clang for arm-linux-musleabihf:
+    //   struct { int32_t a; int64_t b; }  -> [2 x i64]
+    //   struct { double a; float b; }     -> [2 x i64]
+    //   struct { int32_t a, b, c; }       -> [3 x i32]
+    const i32_i64 = try testStruct(&store, &.{ .i32, .i64 });
+    const f64_f32 = try testStruct(&store, &.{ .f64, .f32 });
+    const triple = try testStruct(&store, &.{ .i32, .i32, .i32 });
+    const args = [_]Idx{ i32_i64, f64_f32, triple };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[0].registers.carrier);
+    try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[1].registers.carrier);
+    try testing.expectEqual(RegisterCarrier{ .words = 4 }, lowered.args[2].registers.carrier);
+}
+
+test "physical arm32: Dec starts at an even register and splits (C.3 then C.5)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .u32, .dec };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    try testing.expectEqual(@as(usize, 4), lowered.args[1].registers.pieces.len);
+    try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[1].registers.carrier);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    const split = physical.args[1].split;
+    try testing.expectEqual(@as(u8, 2), split.registers[0].register_index);
+    try testing.expectEqual(@as(u8, 3), split.registers[1].register_index);
+    try testing.expectEqual(@as(u32, 8), split.value_offset);
+    try testing.expectEqual(@as(u32, 8), split.stack.size);
+    try testing.expectEqual(@as(u32, 8), physical.stack_size);
+}
+
+test "physical arm32: no split once an argument is on the stack (C.5)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const four_f64 = try testStruct(&store, &.{ .f64, .f64, .f64, .f64 });
+    // The third HFA finds d0-d7 taken and goes to the stack first.
+    const args = [_]Idx{ four_f64, four_f64, four_f64, .u32, .u32, .str, .u32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(StackValue{ .offset = 0, .size = 32, .alignment = 8 }, physical.args[2].stack_value);
+    try testing.expectEqual(@as(u8, 1), physical.args[4].registers[0].register_index);
+    // r2-r3 are free, but the stack is not empty: the whole RocStr goes there
+    // and the core registers close.
+    try testing.expectEqual(StackValue{ .offset = 32, .size = 12, .alignment = 4 }, physical.args[5].stack_value);
+    try testing.expectEqual(@as(u32, 44), physical.args[6].stack_value.offset);
+    try testing.expectEqual(@as(u32, 48), physical.stack_size);
+}
+
+test "physical arm32: VFP arguments back-fill and an HFA that does not fit closes them (C.2)" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const four_f64 = try testStruct(&store, &.{ .f64, .f64, .f64, .f64 });
+    const args = [_]Idx{ .f32, .f64, .f32, four_f64, four_f64, .f32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .f64, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 0), physical.args[0].registers[0].register_index); // s0
+    try testing.expectEqual(@as(u8, 2), physical.args[1].registers[0].register_index); // d1 = s2-s3
+    try testing.expectEqual(@as(u8, 1), physical.args[2].registers[0].register_index); // s1, back-filled
+    try testing.expectEqual(@as(u8, 4), physical.args[3].registers[0].register_index); // d2-d5
+    try testing.expectEqual(@as(u8, 10), physical.args[3].registers[3].register_index);
+    // d6-d7 cannot hold four doubles: to the stack, and s0-s15 close, so
+    // the f32 goes to the stack although s12-s15 are free.
+    try testing.expect(physical.args[4] == .stack_value);
+    try testing.expectEqual(@as(u32, 32), physical.args[5].stack_value.offset);
+}
+
+test "physical arm32: an f32 back-fills the register after three doubles" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const three_f64 = try testStruct(&store, &.{ .f64, .f64, .f64 });
+    const args = [_]Idx{ .f32, three_f64, .f32, .f32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .f64, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 0), physical.args[0].registers[0].register_index); // s0
+    // s1 is free, but a double needs an even S register: d1-d3 = s2-s7.
+    try testing.expectEqual(@as(u8, 2), physical.args[1].registers[0].register_index);
+    try testing.expectEqual(@as(u8, 6), physical.args[1].registers[2].register_index);
+    try testing.expectEqual(@as(u8, 1), physical.args[2].registers[0].register_index); // s1, back-filled
+    try testing.expectEqual(@as(u8, 8), physical.args[3].registers[0].register_index); // s8, after d3
+}
+
+test "physical arm32: a vector takes an aligned Q register, and an f32 back-fills below it" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .f32, .u8x16, .f32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .f32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 0), physical.args[0].registers[0].register_index); // s0
+    // s1-s3 are free, but a vector needs a Q register: q1 = s4-s7.
+    try testing.expectEqual(@as(u8, 4), physical.args[1].registers[0].register_index);
+    try testing.expectEqual(@as(u8, 1), physical.args[2].registers[0].register_index); // s1, back-filled
+}
+
+test "physical arm32: a narrow integer on the stack keeps its extension" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .u8, .u8, .u8, .u8, .u8 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 3), physical.args[3].registers[0].register_index);
+    try testing.expectEqual(StackValue{ .offset = 0, .size = 1, .alignment = 4, .extend = .zero }, physical.args[4].stack_value);
+}
+
+test "physical arm32: an indirect result takes r0, then RocOps" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{.i32};
+    const lowered = try lower(arena, &store, .arm32, &args, .str, true);
+    try testing.expectEqual(Placement.indirect, lowered.ret);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 2), physical.args[0].registers[0].register_index);
+}
+
 test "markRegisterOverflow spends wasm's parameter limit in order" {
     var args: [wasm_max_function_params + 2]Placement = undefined;
     @memset(&args, .indirect);
@@ -1426,4 +1902,104 @@ test "markRegisterOverflow leaves trailing pointers their registers" {
     try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, true, true, true }, overflow[0..7]);
     markRegisterOverflow(.aarch64_macho, .{ .leading_ops = false, .ret = .indirect, .args = &aarch64_args }, 2, overflow[0..7]);
     try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false, true, true }, overflow[0..7]);
+}
+
+test "markRegisterOverflow spends arm32's core and VFP registers by the AAPCS32 rules" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    const f32x2 = try testStruct(&store, &.{ .f32, .f32 });
+
+    const Case = struct {
+        args: []const Idx,
+        ret: Idx = .i32,
+        trailing: u32 = 0,
+        overflow: []const bool,
+    };
+    const cases = [_]Case{
+        // Four words, then none; an argument passed in memory frees nothing.
+        .{ .args = &.{ .i32, .u8, .i32, .i32, .i32 }, .overflow = &.{ false, false, false, false, true } },
+        // C.3: a 64-bit integer starts at an even register, and the skipped
+        // register is not filled later.
+        .{ .args = &.{ .i32, .i64, .i32 }, .overflow = &.{ false, false, true } },
+        // An argument that does not fit takes nothing, so a later one may fit.
+        .{ .args = &.{ .i32, .i32, .i32, .i64, .i32 }, .overflow = &.{ false, false, false, true, false } },
+        // A Str is three words and a U128 four, starting at an even register.
+        // C.5 would split the second Str between r3 and the stack.
+        .{ .args = &.{ .str, .str, .i32 }, .overflow = &.{ false, true, false } },
+        .{ .args = &.{ .u128, .i32 }, .overflow = &.{ false, true } },
+        .{ .args = &.{ .i32, .u128, .i32 }, .overflow = &.{ false, true, false } },
+        // An indirect result's pointer takes r0.
+        .{ .args = &.{ .i32, .i32, .i32, .i32 }, .ret = .str, .overflow = &.{ false, false, false, true } },
+        .{ .args = &.{ .i64, .i32 }, .ret = .str, .overflow = &.{ false, true } },
+        // Trailing pointers keep the last core registers, and only those.
+        .{ .args = &.{ .i32, .i32, .i32, .f64 }, .trailing = 2, .overflow = &.{ false, false, true, false } },
+        .{ .args = &.{ .i64, .i64 }, .trailing = 1, .overflow = &.{ false, true } },
+        .{ .args = &.{ .i32, .f32 }, .trailing = 4, .overflow = &.{ true, false } },
+        .{ .args = &.{ .i32, .f32 }, .ret = .str, .trailing = 3, .overflow = &.{ true, false } },
+        // Eight doubles fill d0 to d7. Core registers are separate.
+        .{
+            .args = &.{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f32, .i32 },
+            .overflow = &.{ false, false, false, false, false, false, false, false, true, false },
+        },
+        // C.1: a float back-fills the S register a double's alignment skipped.
+        .{
+            .args = &.{ .f32, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f32, .f32 },
+            .overflow = &.{ false, false, false, false, false, false, false, false, false, true },
+        },
+        // A pair of floats needs two adjacent S registers, so one free at
+        // each end of the file does not hold it, but holds a float each.
+        .{
+            .args = &.{ .f32, .f64, .f64, .f64, .f64, .f64, .f64, .f32, f32x2, .f32, .f32, .f32 },
+            .overflow = &.{ false, false, false, false, false, false, false, false, false, true, true, true },
+        },
+        // A vector is a Q register: four adjacent S registers.
+        .{
+            .args = &.{ .f32, .u8x16, .u8x16, .u8x16, .u8x16, .f32 },
+            .overflow = &.{ false, false, false, false, true, false },
+        },
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cases) |case| {
+        const lowered = try lower(arena, &store, .arm32, case.args, case.ret, false);
+        const overflow = try arena.alloc(bool, case.args.len);
+        markRegisterOverflow(.arm32, lowered, case.trailing, overflow);
+        try testing.expectEqualSlices(bool, case.overflow, overflow);
+    }
+}
+
+test "arm32 arguments that markRegisterOverflow leaves in registers are assigned no stack" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const kinds = [_]Idx{ .u8, .i64, .str, .u128, .f32, .f64, .u8x16 };
+    // Every list of up to four kinds, after enough floats that the VFP
+    // registers can run out too.
+    const prefix = [_]Idx{ .f32, .f64, .f64, .f64, .f64, .f64 };
+    var list: [prefix.len + 4]Idx = undefined;
+    @memcpy(list[0..prefix.len], &prefix);
+    for (0..std.math.pow(usize, kinds.len, 4)) |number| {
+        var digits = number;
+        for (list[prefix.len..]) |*arg| {
+            arg.* = kinds[digits % kinds.len];
+            digits /= kinds.len;
+        }
+        for ([_]Idx{ .i32, .str }) |ret| {
+            defer _ = arena_state.reset(.retain_capacity);
+            const lowered = try lower(arena, &store, .arm32, &list, ret, false);
+            var overflow: [list.len]bool = undefined;
+            markRegisterOverflow(.arm32, lowered, 0, &overflow);
+
+            var kept: std.ArrayList(Idx) = .empty;
+            for (list, overflow) |arg, overflows| if (!overflows) try kept.append(arena, arg);
+            const kept_lowered = try lower(arena, &store, .arm32, kept.items, ret, false);
+            const physical = try assignPhysicalArgs(arena, &store, .arm32, kept_lowered, kept.items);
+            try testing.expectEqual(@as(u32, 0), physical.stack_size);
+        }
+    }
 }

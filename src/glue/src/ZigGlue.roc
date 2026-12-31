@@ -11,6 +11,7 @@ import pf.AbiTagLayout
 import pf.AbiWidth
 import pf.ArgShape
 import pf.GlueInput
+import pf.FunctionSignature
 import pf.HostedFunctionInfo
 import pf.TypeNamePlan
 import pf.RecordRepr
@@ -248,10 +249,13 @@ runtime_value_names_zig = [
 	"required_space",
 	"result",
 	"retainListAllocation",
+	"rocAlignOf",
 	"rocErasedCallableAllocate",
 	"rocErasedCallableCapturePtr",
 	"rocErasedCallablePayloadPtr",
 	"rocErasedCallablePayloadSize",
+	"rocHostRoot",
+	"rocHostedOutsideZig",
 	"rocReleasePolicy",
 	"roc_erased_callable_capture_alignment",
 	"roc_erased_callable_capture_offset",
@@ -269,6 +273,7 @@ runtime_value_names_zig = [
 	"total",
 	"total_size",
 	"value",
+	"zig_misplaces_arm32_args",
 ]
 
 ## Words Zig keeps for itself, which cannot name a declaration: its keywords,
@@ -752,6 +757,22 @@ type_id_to_zig = |type_table, duplicate_names, preferred_names, type_id| {
 	type_repr_to_zig(type_table, duplicate_names, preferred_names, type_id, type_table.get(type_id))
 }
 
+## Roc lays out I128 and U128 16-aligned on every target. Zig aligns them to 8
+## on 32-bit Arm, so their fields state the alignment. A single-variant union
+## renders as its payload (`resolve_tag_union_type`), so it is looked through.
+zig_field_align : TypeTable, U64 -> Str
+zig_field_align = |type_table, type_id|
+	match type_table.get(type_id) {
+		RocI128 => " align(16)"
+		RocU128 => " align(16)"
+		RocTagUnion(tu) =>
+			match type_table.single_variant_payload(type_id, tu) {
+				SinglePayload(payload_id) => zig_field_align(type_table, payload_id)
+				_ => ""
+			}
+		_ => ""
+	}
+
 ## Render one `extern struct` field declaration for a record field. Unnamed
 ## nominal-record padding fields become fixed-size byte arrays (`[size]u8`);
 ## named fields use their resolved Zig type.
@@ -761,7 +782,7 @@ zig_record_field_decl = |type_table, duplicate_names, preferred_names, field, wi
 	zig_type = if field.is_padding {
 		"[${U64.to_str(AbiFieldLayout.size(field, width))}]u8"
 	} else {
-		type_id_to_zig(type_table, duplicate_names, preferred_names, field.type_id)
+		"${type_id_to_zig(type_table, duplicate_names, preferred_names, field.type_id)}${zig_field_align(type_table, field.type_id)}"
 	}
 	"    ${field_name}: ${zig_type},\n"
 }
@@ -990,8 +1011,8 @@ generate_roc_list_generic =
 	\\        const Self = @This();
 	\\        const ptr_width = @sizeOf(usize);
 	\\        const required_space: usize = if (elements_refcounted) (2 * ptr_width) else ptr_width;
-	\\        const header_bytes = @max(required_space, @alignOf(T));
-	\\        const alloc_align = @max(ptr_width, @alignOf(T));
+	\\        const header_bytes = @max(required_space, rocAlignOf(T));
+	\\        const alloc_align = @max(ptr_width, rocAlignOf(T));
 	\\
 	\\        /// Return the list elements as a `[]const T` slice.
 	\\        pub fn items(self: Self) []const T {
@@ -1286,7 +1307,7 @@ generate_zig_release_support =
 	\\        }
 	\\
 	\\        pub fn release(value: ValueType, roc_host: *RocHost) void {
-	\\            decrefBoxWith(@ptrCast(value), @alignOf(PayloadType), true, &releasePayload, roc_host);
+	\\            decrefBoxWith(@ptrCast(value), rocAlignOf(PayloadType), true, &releasePayload, roc_host);
 	\\        }
 	\\    };
 	\\}
@@ -1294,7 +1315,7 @@ generate_zig_release_support =
 	\\pub fn RocBoxSpineRelease(comptime ValueType: type, comptime PayloadType: type) type {
 	\\    return struct {
 	\\        pub fn release(value: ValueType, roc_host: *RocHost) void {
-	\\            decrefBoxWith(@ptrCast(value), @alignOf(PayloadType), false, null, roc_host);
+	\\            decrefBoxWith(@ptrCast(value), rocAlignOf(PayloadType), false, null, roc_host);
 	\\        }
 	\\    };
 	\\}
@@ -1606,13 +1627,14 @@ generate_single_tag_union = |type_table, duplicate_names, preferred_names, type_
 				# No-payload variant: use [0]u8 (Zig extern unions can't have void)
 				$union_fields = Str.concat($union_fields, "        ${field_ident}: [0]u8,\n")
 			} else if List.len(union_tag.payload) == 1 {
-				zig_type = match List.first(union_tag.payload) {
-					Ok(pid) => type_id_to_zig(type_table, duplicate_names, preferred_names, pid)
+				payload_id = match List.first(union_tag.payload) {
+					Ok(pid) => pid
 					Err(_) => {
 						crash "glue invariant violated: single-payload tag had no payload"
 					}
 				}
-				$union_fields = Str.concat($union_fields, "        ${field_ident}: ${zig_type},\n")
+				zig_type = type_id_to_zig(type_table, duplicate_names, preferred_names, payload_id)
+				$union_fields = Str.concat($union_fields, "        ${field_ident}: ${zig_type}${zig_field_align(type_table, payload_id)},\n")
 				$union_accessors = Str.concat($union_accessors, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        return self.payload.${field_ident};\n    }\n")
 				$bytes_accessors = Str.concat($bytes_accessors, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        const ptr: *const ${zig_type} = @ptrCast(@alignCast(&self.payload));\n        return ptr.*;\n    }\n")
 			} else {
@@ -1850,9 +1872,9 @@ decref_stmt_for_repr = |type_table, duplicate_names, preferred_names, type_id, t
 					if inner_zig == "*anyopaque" {
 						"    decrefBox(@ptrCast(${expr}), roc_host);\n"
 					} else if is_type_refcounted(type_table, inner_id) {
-						"    decrefBoxWith(@ptrCast(${expr}), @alignOf(${inner_zig}), true, &${box_payload_decref_name(inner_id)}, roc_host);\n"
+						"    decrefBoxWith(@ptrCast(${expr}), rocAlignOf(${inner_zig}), true, &${box_payload_decref_name(inner_id)}, roc_host);\n"
 					} else {
-						"    decrefBoxWith(@ptrCast(${expr}), @alignOf(${inner_zig}), false, null, roc_host);\n"
+						"    decrefBoxWith(@ptrCast(${expr}), rocAlignOf(${inner_zig}), false, null, roc_host);\n"
 					}
 				}
 			}
@@ -2511,6 +2533,7 @@ generate_zig_file = |hosted_functions, type_table, provides_list, duplicate_name
 		.concat("\n")
 		.concat(generate_runtime_symbol_externs)
 		.concat("\n")
+		.concat(generate_zig_arm32_prelude(hosted_functions, type_table, provides_list))
 		.concat(generate_hosted_symbol_externs(hosted_functions, type_table, duplicate_names, preferred_names))
 		.concat("\n")
 		.concat(generate_host_helpers)
@@ -2533,9 +2556,10 @@ generate_host_abi_types : Str
 generate_host_abi_types =
 	\\/// Runtime representation of Roc's fixed-point `Dec` value.
 	\\///
-	\\/// `num` stores the decimal value scaled by 10^18.
+	\\/// `num` stores the decimal value scaled by 10^18. Roc lays out Dec 16-aligned
+	\\/// on every target, and Zig aligns `i128` to 8 on 32-bit Arm.
 	\\pub const RocDec = extern struct {
-	\\    num: i128,
+	\\    num: i128 align(16),
 	\\};
 	\\
 	\\comptime {
@@ -2551,11 +2575,33 @@ generate_host_abi_types =
 	\\pub const RocI32x4 = @Vector(4, i32);
 	\\pub const RocU64x2 = @Vector(2, u64);
 	\\pub const RocI64x2 = @Vector(2, i64);
+	\\// Roc lays out every vector 16-aligned. Zig aligns a vector type to 8 on
+	\\// 32-bit Arm and cannot raise it; there the check is that the type is
+	\\// 8-aligned, which Roc's 16-aligned memory meets, and `rocAlignOf` gives
+	\\// Roc's alignment wherever the glue computes one. Zig rejects vectors in
+	\\// extern aggregates, so no field offset depends on a vector's alignment.
 	\\comptime {
 	\\    for (.{ RocU8x16, RocI8x16, RocU16x8, RocI16x8, RocU32x4, RocI32x4, RocU64x2, RocI64x2 }) |T| {
 	\\        if (@sizeOf(T) != 16) @compileError("Roc SIMD size mismatch");
-	\\        if (@alignOf(T) != 16) @compileError("Roc SIMD alignment mismatch");
+	\\        if (builtin.cpu.arch == .arm) {
+	\\            if (@alignOf(T) != 8) @compileError("Roc SIMD alignment mismatch");
+	\\        } else {
+	\\            if (@alignOf(T) != 16) @compileError("Roc SIMD alignment mismatch");
+	\\        }
 	\\    }
+	\\}
+	\\
+	\\/// Roc's alignment for a value of type `T`, for allocation headers and
+	\\/// deallocation. It differs from `@alignOf(T)` only on 32-bit Arm, where Zig
+	\\/// aligns `i128`, `u128` and vectors to 8 and Roc aligns them to 16. Structs
+	\\/// this file declares state their 16-aligned fields, so `@alignOf` is right
+	\\/// for them.
+	\\pub fn rocAlignOf(comptime T: type) comptime_int {
+	\\    return switch (@typeInfo(T)) {
+	\\        .int => if (@bitSizeOf(T) == 128) 16 else @alignOf(T),
+	\\        .vector => 16,
+	\\        else => @alignOf(T),
+	\\    };
 	\\}
 	\\
 	\\/// Runtime representation of an opaque `Box(T)` value.
@@ -2992,7 +3038,7 @@ generate_args_struct = |func, type_table, duplicate_names, preferred_names| {
 				zig_type = type_id_to_zig(type_table, duplicate_names, preferred_names, arg_type_id)
 				$positional_fields = Str.concat(
 					$positional_fields,
-					"    arg${U64.to_str($idx)}: ${zig_type},\n",
+					"    arg${U64.to_str($idx)}: ${zig_type}${zig_field_align(type_table, arg_type_id)},\n",
 				)
 				$idx = $idx + 1
 			}
@@ -3087,10 +3133,16 @@ generate_hosted_symbol_externs = |hosted_functions, type_table, duplicate_names,
 		params = direct_hosted_param_list(type_table, duplicate_names, preferred_names, func)
 		ret_zig = type_id_to_zig(type_table, duplicate_names, preferred_names, func.ret_type_id)
 		ownership = hosted_ownership_doc_zig(type_table, duplicate_names, preferred_names, func)
+		arm32_check = zig_arm32_hosted_check(type_table, func)
+		arm32_doc = if arm32_check == "" {
+			""
+		} else {
+			"/// Zig 0.17 cannot implement this function on 32-bit Arm: see the check below.\n"
+		}
 
 		$result = Str.concat(
 			$result,
-			"/// Hosted symbol for ${func.name}\n/// Roc signature: ${func.type_str}\n${ownership}pub extern fn ${func.ffi_symbol}(${params}) callconv(.c) ${ret_zig};\n\n",
+			"/// Hosted symbol for ${func.name}\n/// Roc signature: ${func.type_str}\n${ownership}${arm32_doc}pub extern fn ${func.ffi_symbol}(${params}) callconv(.c) ${ret_zig};\n\n${arm32_check}",
 		)
 	}
 
@@ -3146,6 +3198,568 @@ hosted_ownership_doc_zig = |type_table, duplicate_names, preferred_names, func| 
 
 	Str.concat(arg_doc, ret_doc)
 }
+
+# =============================================================================
+# Zig's 32-bit Arm Arguments
+# =============================================================================
+#
+# Zig 0.17 passes some arguments off the C ABI on 32-bit Arm. AAPCS32, which
+# Roc follows, starts an argument at the next free core register or stack
+# slot, or at the next even register or 8-aligned slot when it is 8-aligned or
+# more, and rounds its size up to 4 bytes. Zig differs for:
+# - a struct of at most 64 bytes, aligned to at most 4, with a member wider
+#   than 4 bytes, unless it is a float aggregate: Zig passes it as 8-aligned
+#   and a multiple of 8 bytes long
+#   (https://codeberg.org/ziglang/zig/issues/37018);
+# - a struct of more than 64 bytes, aligned to 16: Zig starts it at r0 or at a
+#   16-aligned stack slot;
+# - a bare `i128` or `u128`: Zig places its four words one by one, so with an
+#   earlier argument on the stack it still fills r0-r3, where AAPCS32 puts the
+#   whole value on the stack.
+#
+# Whether that moves an argument depends on the whole signature, so the glue
+# places every argument both ways and flags a function only when some argument
+# lands in a different place.
+
+## How AAPCS32 (VFP variant) passes one argument on 32-bit Arm:
+## - `Core`: `words` four-byte words in core registers and the stack, starting
+##   at an even register or an 8-aligned slot when `doubleword`. `zig` is how
+##   Zig 0.17 passes it.
+## - `Vfp`: `count` members of `slots` S registers each, or `size` bytes on
+##   the stack once the VFP registers run out. Zig passes it alike.
+Arm32Arg : [
+	Core({ words : U64, doubleword : Bool, zig : ZigCoreArg }),
+	Vfp({ slots : U64, count : U64, size : U64, doubleword : Bool }),
+]
+
+## How Zig 0.17 passes a `Core` argument: as AAPCS32 does, as if it were
+## 8-aligned and a multiple of 8 bytes long, starting at a multiple of 16
+## bytes, or word by word.
+ZigCoreArg : [AsAapcs, RoundedTo8, AlignedTo16, WordByWord]
+
+## Where an argument goes: the first core register it fills (all of it in
+## registers, or split with the stack), the first S register, or the stack
+## offset.
+Arm32Place : [InCore(U64), Split(U64), InVfp(U64), OnStack(U64)]
+
+## The registers and stack bytes the arguments so far have used.
+Arm32Used : { next_core : U64, vfp : List(Bool), stack : U64 }
+
+## A float or vector member of a value, as AAPCS32 VFP counts them.
+Arm32Member : [F32, F64, Vector]
+
+## How Roc passes a value of this type on 32-bit Arm, as `classifyType` in
+## src/layout/abi/arm32.zig decides it. `args_wrapper` is true when the
+## generated Zig declares the argument as the hosted function's `Args` struct.
+arm32_arg : TypeTable, U64, Bool -> Arm32Arg
+arm32_arg = |type_table, type_id, args_wrapper| {
+	layout = type_table.layout(type_id)
+	doubleword = layout.alignment32 >= 8
+	core = Core({
+		words: (layout.size32 + 3) // 4,
+		doubleword,
+		zig: zig_arm32_core_arg(type_table, type_id, args_wrapper),
+	})
+
+	match arm32_members(type_table, type_id) {
+		Ok(members) => {
+			count = List.len(members)
+			if members == [Vector] {
+				Vfp({ slots: 4, count, size: layout.size32, doubleword })
+			} else if count >= 1 and count <= 4 and List.all(members, |member| member == F32) {
+				Vfp({ slots: 1, count, size: layout.size32, doubleword })
+			} else if count >= 1 and count <= 4 and List.all(members, |member| member == F64) {
+				Vfp({ slots: 2, count, size: layout.size32, doubleword })
+			} else {
+				core
+			}
+		}
+		Err(NotVfp) => core
+	}
+}
+
+## How Zig 0.17 passes a value of this type that goes in core registers.
+zig_arm32_core_arg : TypeTable, U64, Bool -> ZigCoreArg
+zig_arm32_core_arg = |type_table, type_id, args_wrapper| {
+	layout = type_table.layout(type_id)
+	if zig_arm32_bare_int128(type_table, type_id) {
+		WordByWord
+	} else if layout.size32 > 64 {
+		if layout.alignment32 >= 16 {
+			AlignedTo16
+		} else {
+			AsAapcs
+		}
+	} else if layout.alignment32 <= 4 and zig_arm32_wide_member(type_table, type_id, args_wrapper) {
+		RoundedTo8
+	} else {
+		AsAapcs
+	}
+}
+
+## Whether the generated Zig declares this argument as a plain `i128` or
+## `u128`, which it also does for a single-variant union around one.
+zig_arm32_bare_int128 : TypeTable, U64 -> Bool
+zig_arm32_bare_int128 = |type_table, type_id|
+	match type_table.get(type_id) {
+		RocI128 => Bool.True
+		RocU128 => Bool.True
+		RocTagUnion(tu) =>
+			match type_table.single_variant_payload(type_id, tu) {
+				SinglePayload(payload_id) => zig_arm32_bare_int128(type_table, payload_id)
+				_ => Bool.False
+			}
+		_ => Bool.False
+	}
+
+## The float and vector members of a value, looking through records and
+## single-variant unions, as `countFloats` and `countVectors` in
+## src/layout/abi/arm32.zig count them. `Err(NotVfp)` when it holds any other
+## member, or padding that reserves bytes.
+arm32_members : TypeTable, U64 -> Try(List(Arm32Member), [NotVfp])
+arm32_members = |type_table, type_id|
+	match type_table.get(type_id) {
+		RocF32 => Ok([F32])
+		RocF64 => Ok([F64])
+		RocU8x16 => Ok([Vector])
+		RocI8x16 => Ok([Vector])
+		RocU16x8 => Ok([Vector])
+		RocI16x8 => Ok([Vector])
+		RocU32x4 => Ok([Vector])
+		RocI32x4 => Ok([Vector])
+		RocU64x2 => Ok([Vector])
+		RocI64x2 => Ok([Vector])
+		RocUnit => Ok([])
+		RocRecord(_) => arm32_field_members(type_table, type_table.layout(type_id).record_fields())
+		RocTagUnion(tu) =>
+			match type_table.single_variant_payload(type_id, tu) {
+				SinglePayload(payload_id) => arm32_members(type_table, payload_id)
+				SinglePayloadStruct(tag_layout) => arm32_field_members(type_table, tag_layout.payload_fields)
+				SingleNoPayload => Ok([])
+				NotSingleVariant => Err(NotVfp)
+			}
+		_ => Err(NotVfp)
+	}
+
+arm32_field_members : TypeTable, List(AbiFieldLayout) -> Try(List(Arm32Member), [NotVfp])
+arm32_field_members = |type_table, fields| {
+	var $members = []
+	for field in fields {
+		if field.size32 > 0 {
+			if field.is_padding {
+				return Err(NotVfp)
+			}
+			$members = List.concat($members, arm32_members(type_table, field.type_id)?)
+		}
+	}
+	Ok($members)
+}
+
+## Whether the struct the generated Zig declares for this argument has a
+## member wider than 4 bytes on 32-bit targets. Follows how
+## `type_repr_to_zig`, `generate_args_struct` and `generate_single_tag_union`
+## declare it; a value they declare as a scalar, pointer or enum has none.
+zig_arm32_wide_member : TypeTable, U64, Bool -> Bool
+zig_arm32_wide_member = |type_table, type_id, args_wrapper|
+	if args_wrapper {
+		match ArgShape.from_table(type_table).record_lookup(type_id) {
+			ArgRecordFound(record) => zig_arm32_wide_field(record.fields)
+			ArgNotRecord => {
+				crash "glue invariant violated: an Args struct's argument is not a record"
+			}
+		}
+	} else {
+		match type_table.get(type_id) {
+			RocRecord(rec) => rec.name != "" and zig_arm32_wide_field(type_table.layout(type_id).record_fields())
+			RocTagUnion(tu) =>
+				match type_table.single_variant_payload(type_id, tu) {
+					SinglePayload(payload_id) => zig_arm32_wide_member(type_table, payload_id, Bool.False)
+					SinglePayloadStruct(tag_layout) => zig_arm32_wide_field(tag_layout.payload_fields)
+					SingleNoPayload => Bool.False
+					NotSingleVariant => {
+						layout = type_table.layout(type_id)
+						# On 32-bit targets: `extern struct { payload: [N]u8, tag }`
+						# when a variant has a payload, else an enum.
+						tu.name != "" and layout.tag_union_has_payload() and (abi_discriminant_offset(layout, Pointer32) > 4 or abi_discriminant_size(layout) > 4)
+					}
+				}
+			# `RocDec` holds one `i128`.
+			RocDec => Bool.True
+			_ => Bool.False
+		}
+	}
+
+zig_arm32_wide_field : List(AbiFieldLayout) -> Bool
+zig_arm32_wide_field = |fields| List.any(fields, |field| field.size32 > 4)
+
+## Whether Roc returns a value of this type through a pointer in r0 on 32-bit
+## Arm: a composite wider than 4 bytes that is not a float aggregate or a
+## vector.
+arm32_result_indirect : TypeTable, U64 -> Bool
+arm32_result_indirect = |type_table, type_id|
+	if type_table.is_zero_sized(type_id) {
+		Bool.False
+	} else {
+		match arm32_arg(type_table, type_id, Bool.False) {
+			Vfp(_) => Bool.False
+			Core(_) => type_table.layout(type_id).size32 > 4 and !arm32_fundamental(type_table, type_id)
+		}
+	}
+
+## Whether a value is a C integer or pointer on 32-bit Arm, as
+## `fundamentalKind` in src/layout/abi/arm32.zig decides it. Floats and
+## vectors are left out: they never reach the caller.
+arm32_fundamental : TypeTable, U64 -> Bool
+arm32_fundamental = |type_table, type_id|
+	match type_table.get(type_id) {
+		RocBool => Bool.True
+		RocU8 => Bool.True
+		RocU16 => Bool.True
+		RocU32 => Bool.True
+		RocU64 => Bool.True
+		RocI8 => Bool.True
+		RocI16 => Bool.True
+		RocI32 => Bool.True
+		RocI64 => Bool.True
+		RocBox(_) => Bool.True
+		RocErasedCallable(_) => Bool.True
+		RocUnknown(_) => Bool.True
+		RocTagUnion(tu) =>
+			match type_table.single_variant_payload(type_id, tu) {
+				SinglePayload(payload_id) => arm32_fundamental(type_table, payload_id)
+				NotSingleVariant => !type_table.layout(type_id).tag_union_has_payload()
+				SinglePayloadStruct(_) => Bool.False
+				SingleNoPayload => Bool.False
+			}
+		_ => Bool.False
+	}
+
+## Place one argument after the ones that used `used`: as AAPCS32 does
+## (`assignPhysicalArgsArm32` in src/layout/abi/call.zig), or as Zig 0.17
+## does when `as_zig` is true.
+arm32_place : Arm32Used, Arm32Arg, Bool -> { place : Arm32Place, used : Arm32Used }
+arm32_place = |used, arg, as_zig|
+	match arg {
+		Core({ words, doubleword, zig }) => {
+			passed_as = if as_zig {
+				zig
+			} else {
+				AsAapcs
+			}
+			match passed_as {
+				AsAapcs => arm32_place_core(used, words, arm32_core_boundary(doubleword), Bool.False)
+				RoundedTo8 => arm32_place_core(used, arm32_round_up(words, 2), 2, Bool.False)
+				AlignedTo16 => arm32_place_core(used, words, 4, Bool.False)
+				WordByWord => arm32_place_core(used, words, arm32_core_boundary(doubleword), Bool.True)
+			}
+		}
+		Vfp({ slots, count, size, doubleword }) => arm32_place_vfp(used, { slots, count, size, doubleword })
+	}
+
+## Place `words` words in core registers and the stack, starting at a multiple
+## of `boundary` words. While arguments are on the stack, AAPCS32 does not
+## split another between registers and the stack; `word_by_word` splits anyway.
+arm32_place_core : Arm32Used, U64, U64, Bool -> { place : Arm32Place, used : Arm32Used }
+arm32_place_core = |used, words, boundary, word_by_word| {
+	first = arm32_round_up(used.next_core, boundary)
+	if first + words <= 4 {
+		{ place: InCore(first), used: { next_core: first + words, vfp: used.vfp, stack: used.stack } }
+	} else if first < 4 and (used.stack == 0 or word_by_word) {
+		on_stack = (words - (4 - first)) * 4
+		{ place: Split(first), used: { next_core: 4, vfp: used.vfp, stack: used.stack + on_stack } }
+	} else {
+		offset = arm32_round_up(used.stack, boundary * 4)
+		{ place: OnStack(offset), used: { next_core: 4, vfp: used.vfp, stack: offset + words * 4 } }
+	}
+}
+
+## Place floats or a vector in the first free VFP registers that hold them all.
+arm32_place_vfp : Arm32Used, { slots : U64, count : U64, size : U64, doubleword : Bool } -> { place : Arm32Place, used : Arm32Used }
+arm32_place_vfp = |used, { slots, count, size, doubleword }| {
+	total = slots * count
+	var $vfp = used.vfp
+	var $first = 0
+	while $first + total <= 16 {
+		if List.all(List.sublist($vfp, { start: $first, len: total }), |taken| !taken) {
+			var $slot = $first
+			while $slot < $first + total {
+				$vfp = match List.set($vfp, $slot, Bool.True) {
+					Ok(taken) => taken
+					Err(OutOfBounds) => {
+						crash "glue invariant violated: S register ${U64.to_str($slot)} is past s15"
+					}
+				}
+				$slot = $slot + 1
+			}
+			return { place: InVfp($first), used: { next_core: used.next_core, vfp: $vfp, stack: used.stack } }
+		}
+		$first = $first + slots
+	}
+
+	# C.2: a value that does not fit closes the VFP registers.
+	offset = arm32_round_up(used.stack, arm32_core_boundary(doubleword) * 4)
+	{ place: OnStack(offset), used: { next_core: used.next_core, vfp: List.repeat(Bool.True, 16), stack: offset + arm32_round_up(size, 4) } }
+}
+
+## The multiple of words an argument starts at. AAPCS32 caps an argument's
+## alignment at 8 bytes.
+arm32_core_boundary : Bool -> U64
+arm32_core_boundary = |doubleword|
+	if doubleword {
+		2
+	} else {
+		1
+	}
+
+arm32_round_up : U64, U64 -> U64
+arm32_round_up = |value, multiple| (value + multiple - 1) // multiple * multiple
+
+## What Zig 0.17 gets wrong in one signature on 32-bit Arm, by argument index:
+## the arguments it places differently from AAPCS32, and the arguments it
+## passes its own way that cause that.
+ZigArm32Misplaced : { misplaced : List(U64), causes : List({ index : U64, zig : ZigCoreArg }) }
+
+## Place the arguments both ways and compare. `result_indirect` is true when
+## r0 holds the result pointer.
+zig_arm32_misplaced_args : List(Arm32Arg), Bool -> ZigArm32Misplaced
+zig_arm32_misplaced_args = |args, result_indirect| {
+	at_entry = {
+		next_core: if result_indirect {
+			1
+		} else {
+			0
+		},
+		vfp: List.repeat(Bool.False, 16),
+		stack: 0,
+	}
+	var $roc_used = at_entry
+	var $zig_used = at_entry
+	var $misplaced = []
+	var $causes = []
+	# Arguments that so far only leave different registers or stack slots
+	# free. They are causes once a later argument lands elsewhere.
+	var $possible_causes = []
+	var $index = 0
+
+	for arg in args {
+		roc = arm32_place($roc_used, arg, Bool.False)
+		zig = arm32_place($zig_used, arg, Bool.True)
+		if zig.place != roc.place {
+			$misplaced = $misplaced.append($index)
+			$causes = List.concat($causes, $possible_causes)
+			$possible_causes = []
+		}
+
+		# What Zig's own way changes, from where Zig already is.
+		match arg {
+			Core({ words: _, doubleword: _, zig: passed_as }) => {
+				as_aapcs = arm32_place($zig_used, arg, Bool.False)
+				cause = { index: $index, zig: passed_as }
+				if zig.place != as_aapcs.place and zig.place != roc.place {
+					$causes = $causes.append(cause)
+				} else if zig != as_aapcs {
+					$possible_causes = $possible_causes.append(cause)
+				}
+			}
+			Vfp(_) => {}
+		}
+
+		$roc_used = roc.used
+		$zig_used = zig.used
+		$index = $index + 1
+	}
+
+	{ misplaced: $misplaced, causes: $causes }
+}
+
+## What Zig 0.17 gets wrong in a hosted function on 32-bit Arm.
+zig_arm32_hosted_misplaced : TypeTable, HostedFunctionInfo -> ZigArm32Misplaced
+zig_arm32_hosted_misplaced = |type_table, func| {
+	arg_shape = ArgShape.from_table(type_table)
+	args_wrapper = arg_shape.single_arg_is_anonymous_record(func.arg_type_ids)
+	args = arg_shape.abi_visible_type_ids(func.arg_type_ids).map(|type_id| arm32_arg(type_table, type_id, args_wrapper))
+	zig_arm32_misplaced_args(args, arm32_result_indirect(type_table, func.ret_type_id))
+}
+
+## What Zig 0.17 gets wrong in a provided function on 32-bit Arm.
+zig_arm32_provided_misplaced : TypeTable, FunctionSignature -> ZigArm32Misplaced
+zig_arm32_provided_misplaced = |type_table, func| {
+	args = ArgShape.from_table(type_table).abi_visible_type_ids(func.args).map(|type_id| arm32_arg(type_table, type_id, Bool.False))
+	zig_arm32_misplaced_args(args, arm32_result_indirect(type_table, func.ret))
+}
+
+## `arg0`, `arg0 and arg1`, `arg0, arg1 and arg2`.
+arg_names_zig : List(U64) -> Str
+arg_names_zig = |indices| {
+	names = indices.map(|index| "arg${U64.to_str(index)}")
+	count = List.len(names)
+	if count <= 1 {
+		Str.join_with(names, "")
+	} else {
+		"${Str.join_with(List.sublist(names, { start: 0, len: count - 1 }), ", ")} and ${Str.join_with(List.sublist(names, { start: count - 1, len: 1 }), "")}"
+	}
+}
+
+## A Zig string literal for a 32-bit Arm argument compile error. `remedy` is
+## given the arguments to pass in a `Box` instead.
+zig_arm32_error_message : Str, Str, ZigArm32Misplaced, (Str -> Str) -> Str
+zig_arm32_error_message = |headline, effect, { misplaced, causes }, remedy| {
+	causes_text = Str.join_with(causes.map(|cause| "${zig_arm32_cause(cause)}\\n"), "")
+	boxed = arg_names_zig(causes.map(|cause| cause.index))
+	"\"${headline}\\n${effect} ${arg_names_zig(misplaced)} in the wrong registers or stack slots, so the values would be garbage.\\n${causes_text}${remedy(boxed)}\""
+}
+
+## Why Zig 0.17 passes one argument its own way.
+zig_arm32_cause : { index : U64, zig : ZigCoreArg } -> Str
+zig_arm32_cause = |{ index, zig }| {
+	name = "arg${U64.to_str(index)}"
+	match zig {
+		RoundedTo8 => "${name} is a struct aligned to at most 4 bytes with a member wider than 4 bytes. Zig passes such a struct as if it were 8-byte aligned and a multiple of 8 bytes long, which the Arm C ABI does not (https://codeberg.org/ziglang/zig/issues/37018)."
+		AlignedTo16 => "${name} is a struct longer than 64 bytes with a 16-byte aligned member (a Dec, I128 or U128). Zig starts such a struct at a multiple of 16 bytes, where the Arm C ABI needs only a multiple of 8."
+		WordByWord => "${name} is an I128 or U128. Zig puts part of it in registers after an earlier argument went to the stack, where the Arm C ABI puts all of it on the stack."
+		AsAapcs => {
+			crash "glue invariant violated: an argument Zig passes as the C ABI does moved another"
+		}
+	}
+}
+
+## The compile-time check for one hosted function, or "" when Zig places all
+## of its arguments as AAPCS32 does.
+zig_arm32_hosted_check : TypeTable, HostedFunctionInfo -> Str
+zig_arm32_hosted_check = |type_table, func| {
+	misplaced = zig_arm32_hosted_misplaced(type_table, func)
+	if List.is_empty(misplaced.misplaced) {
+		""
+	} else {
+		message = zig_arm32_error_message(
+			"${func.ffi_symbol} (${func.name}): Zig 0.17 cannot implement this hosted function on 32-bit Arm.",
+			"It would look for",
+			misplaced,
+			|boxed| "Write this function in C, and add \\\"${func.ffi_symbol}\\\" to `pub const roc_hosted_outside_zig = .{ ... };` in the host's root source file. Or pass ${boxed} in a Box in its Roc signature.",
+		)
+		"comptime {\n    if (zig_misplaces_arm32_args and !builtin.is_test and !rocHostedOutsideZig(\"${func.ffi_symbol}\")) @compileError(${message});\n}\n\n"
+	}
+}
+
+## Declarations the 32-bit Arm checks use, or "" when no symbol needs one.
+generate_zig_arm32_prelude : List(HostedFunctionInfo), TypeTable, List(ProvidesEntry) -> Str
+generate_zig_arm32_prelude = |hosted_functions, type_table, provides_list| {
+	hosted_affected = List.any(hosted_functions, |func| !List.is_empty(zig_arm32_hosted_misplaced(type_table, func).misplaced))
+	provided_affected = List.any(
+		provides_list,
+		|entry|
+			match entry.exported {
+				ProvidedProcedure(func) => !List.is_empty(zig_arm32_provided_misplaced(type_table, func).misplaced)
+				ProvidedData(_) => Bool.False
+			},
+	)
+	shared_decls =
+		\\// Zig 0.17 passes some arguments off the C ABI on 32-bit Arm. There, a
+		\\// symbol below that it would get wrong is a compile error that says why
+		\\// and what to do.
+		\\
+		\\/// True on 32-bit Arm, where Zig 0.17 passes some structs and 128-bit
+		\\/// integers in other registers or stack slots than the C ABI.
+		\\const zig_misplaces_arm32_args = builtin.cpu.arch.isArm() or builtin.cpu.arch.isThumb();
+		\\
+	hosted_decls =
+		\\
+		\\const rocHostRoot = @import("root");
+		\\
+		\\/// Whether the host's root source file lists the symbol `value` in
+		\\/// `roc_hosted_outside_zig`, the hosted functions it implements in
+		\\/// another language, such as C.
+		\\///
+		\\/// In a test build the root is the test runner, so the list cannot be
+		\\/// read, and the checks below leave test builds alone. The host's own
+		\\/// build still makes them.
+		\\fn rocHostedOutsideZig(comptime value: []const u8) bool {
+		\\    if (!@hasDecl(rocHostRoot, "roc_hosted_outside_zig")) return false;
+		\\    inline for (rocHostRoot.roc_hosted_outside_zig) |item| {
+		\\        if (std.mem.eql(u8, item, value)) return true;
+		\\    }
+		\\    return false;
+		\\}
+		\\
+	if hosted_affected {
+		"${shared_decls}${hosted_decls}\n"
+	} else if provided_affected {
+		"${shared_decls}\n"
+	} else {
+		""
+	}
+}
+
+## A struct of three words, as `Str` and `List` are.
+arm32_test_flat3 : Arm32Arg
+arm32_test_flat3 = Core({ words: 3, doubleword: Bool.False, zig: AsAapcs })
+
+## A struct of three words holding a `Str`: `{ name : Str }`.
+arm32_test_nested3 : Arm32Arg
+arm32_test_nested3 = Core({ words: 3, doubleword: Bool.False, zig: RoundedTo8 })
+
+arm32_test_u32 : Arm32Arg
+arm32_test_u32 = Core({ words: 1, doubleword: Bool.False, zig: AsAapcs })
+
+## A struct of 80 bytes holding a `Dec`.
+arm32_test_large : Arm32Arg
+arm32_test_large = Core({ words: 20, doubleword: Bool.True, zig: AlignedTo16 })
+
+arm32_test_i128 : Arm32Arg
+arm32_test_i128 = Core({ words: 4, doubleword: Bool.True, zig: WordByWord })
+
+arm32_test_f64 : Arm32Arg
+arm32_test_f64 = Vfp({ slots: 2, count: 1, size: 8, doubleword: Bool.True })
+
+## The arguments Zig misplaces after a result pointer in r0.
+arm32_test_after_result : List(Arm32Arg) -> List(U64)
+arm32_test_after_result = |args| zig_arm32_misplaced_args(args, Bool.True).misplaced
+
+## The arguments Zig misplaces when the first one is at r0.
+arm32_test_from_r0 : List(Arm32Arg) -> List(U64)
+arm32_test_from_r0 = |args| zig_arm32_misplaced_args(args, Bool.False).misplaced
+
+## The fx platform's `Host.get_greeting!`: `{ name : Str }` after the result pointer.
+expect arm32_test_after_result([arm32_test_nested3]) == [0]
+
+## The same struct at r0, with nothing after it, lands alike.
+expect arm32_test_from_r0([arm32_test_nested3]) == []
+
+## At r0 it takes r0-r3 in Zig, not r0-r2, so a `U32` after it moves to the
+## stack. The struct is the cause.
+expect zig_arm32_misplaced_args([arm32_test_nested3, arm32_test_u32], Bool.False) == { misplaced: [1], causes: [{ index: 0, zig: RoundedTo8 }] }
+
+## The second struct starts at r3 or on the stack at offset 0 because of the
+## first, and nothing follows it, so only the first is a cause.
+expect zig_arm32_misplaced_args([arm32_test_nested3, arm32_test_nested3], Bool.False) == { misplaced: [1], causes: [{ index: 0, zig: RoundedTo8 }] }
+
+## A flat three-word struct after the result pointer lands alike.
+expect arm32_test_after_result([arm32_test_flat3]) == []
+
+## On the stack at offset 0 it lands alike; at offset 4 Zig skips to 8.
+expect arm32_test_from_r0([arm32_test_u32, arm32_test_u32, arm32_test_u32, arm32_test_u32, arm32_test_nested3]) == []
+expect arm32_test_from_r0([arm32_test_u32, arm32_test_u32, arm32_test_u32, arm32_test_u32, arm32_test_u32, arm32_test_nested3]) == [5]
+
+## An `F64` takes d0 either way; only the core arguments count.
+expect arm32_test_after_result([arm32_test_f64, arm32_test_nested3]) == [1]
+
+## A large 16-aligned struct at r0 lands alike. After the result pointer or a
+## `U32` it starts at r2, and Zig moves all of it to the stack.
+expect arm32_test_from_r0([arm32_test_large]) == []
+expect arm32_test_after_result([arm32_test_large]) == [0]
+expect arm32_test_from_r0([arm32_test_u32, arm32_test_large]) == [1]
+
+## On the stack it starts at a multiple of 8, and in Zig of 16.
+expect arm32_test_from_r0(List.concat(List.repeat(arm32_test_u32, 4), [arm32_test_large])) == []
+expect arm32_test_from_r0(List.concat(List.repeat(arm32_test_u32, 6), [arm32_test_large])) == [6]
+
+## An `I128` is split between r2-r3 and the stack alike while the stack is
+## empty. With the ninth `F64` on the stack, only Zig still uses r2-r3.
+expect arm32_test_from_r0([arm32_test_u32, arm32_test_i128]) == []
+expect arm32_test_from_r0(List.concat(List.repeat(arm32_test_f64, 9), [arm32_test_u32, arm32_test_i128])) == [10]
+
+## All of it fits in r0-r3, so it lands alike.
+expect arm32_test_from_r0(List.concat(List.repeat(arm32_test_f64, 9), [arm32_test_i128])) == []
 
 # =============================================================================
 # Host Helper Utilities
@@ -3325,7 +3939,19 @@ generate_provided_decl = |entry, type_table, duplicate_names, preferred_names| {
 		ProvidedProcedure(func) => {
 			params = direct_param_list(type_table, duplicate_names, preferred_names, func.args)
 			ret_zig = type_id_to_zig(type_table, duplicate_names, preferred_names, func.ret)
-			"/// Entrypoint: ${entry.name}\npub extern fn ${entry.ffi_symbol}(${params}) callconv(.c) ${ret_zig};\n\n"
+			misplaced = zig_arm32_provided_misplaced(type_table, func)
+			if List.is_empty(misplaced.misplaced) {
+				"/// Entrypoint: ${entry.name}\npub extern fn ${entry.ffi_symbol}(${params}) callconv(.c) ${ret_zig};\n\n"
+			} else {
+				# Declared lazily, so only a host that calls it from Zig gets the error.
+				message = zig_arm32_error_message(
+					"${entry.ffi_symbol} (${entry.name}): Zig 0.17 cannot call this Roc function on 32-bit Arm.",
+					"It would pass",
+					misplaced,
+					|boxed| "Call this function from C instead, or pass ${boxed} in a Box in its Roc signature.",
+				)
+				"/// Entrypoint: ${entry.name}\n/// Zig 0.17 cannot call this function on 32-bit Arm: referring to it there\n/// is a compile error.\npub const ${entry.ffi_symbol} = if (zig_misplaces_arm32_args) @compileError(${message}) else struct {\n    extern fn ${entry.ffi_symbol}(${params}) callconv(.c) ${ret_zig};\n}.${entry.ffi_symbol};\n\n"
+			}
 		}
 		ProvidedData(type_id) => {
 			value_zig = type_id_to_zig(type_table, duplicate_names, preferred_names, type_id)
