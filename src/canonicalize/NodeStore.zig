@@ -518,6 +518,8 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "internal_builtin_type", .tag = .diag_internal_builtin_type, .payload = "diag_internal_builtin_type", .names = &.{ "parent_name", "nested_name", "kind" } },
     .{ .cir = "nested_value_not_found", .tag = .diag_nested_value_not_found, .payload = "diag_two_idents", .names = &.{ "parent_name", "nested_name" } },
     .{ .cir = "record_builder_map2_not_found", .tag = .diag_record_builder_map2_not_found, .payload = "diag_single_ident", .names = &.{"type_name"} },
+    .{ .cir = "derived_traversal_ambiguous", .tag = .diag_derived_traversal_ambiguous, .payload = "diag_two_idents", .names = &.{ "type_name", "method_name" } },
+    .{ .cir = "derived_traversal_unsupported", .tag = .diag_derived_traversal_unsupported, .payload = "diag_two_idents", .names = &.{ "type_name", "method_name" } },
     .{ .cir = "too_many_exports", .tag = .diag_too_many_exports, .payload = "diag_single_value", .names = &.{"count"} },
     .{ .cir = "nominal_type_redeclared", .tag = .diag_nominal_type_redeclared, .payload = "diag_ident_with_region", .names = &.{ "name", "original_region" } },
     .{ .cir = "type_shadowed_warning", .tag = .diag_type_shadowed_warning, .payload = "diag_ident_with_region", .names = &.{ "name", "original_region" } },
@@ -1136,6 +1138,8 @@ const DiagnosticNodeTag = enum {
     diag_internal_builtin_type,
     diag_nested_value_not_found,
     diag_record_builder_map2_not_found,
+    diag_derived_traversal_ambiguous,
+    diag_derived_traversal_unsupported,
     diag_too_many_exports,
     diag_undeclared_type_var,
     diag_malformed_type_annotation,
@@ -1687,7 +1691,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 106;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 108;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 60;
 /// Count of the statement nodes in the ModuleEnv
@@ -6086,6 +6090,8 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .internal_builtin_type,
         .nested_value_not_found,
         .record_builder_map2_not_found,
+        .derived_traversal_ambiguous,
+        .derived_traversal_unsupported,
         .too_many_exports,
         .undeclared_type,
         .undeclared_type_var,
@@ -6277,6 +6283,8 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_internal_builtin_type,
         .diag_nested_value_not_found,
         .diag_record_builder_map2_not_found,
+        .diag_derived_traversal_ambiguous,
+        .diag_derived_traversal_unsupported,
         .diag_too_many_exports,
         .diag_undeclared_type_var,
         .diag_malformed_type_annotation,

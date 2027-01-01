@@ -503,7 +503,6 @@ const Extractor = struct {
         var memo = ConvertMemo.empty;
         defer memo.deinit(self.gpa);
         var needs = std.ArrayListUnmanaged(PackageApi.Need).empty;
-        var payloads = std.ArrayListUnmanaged(PackageApi.TypeText).empty;
 
         // The variables a caller chooses are numbered by position. One that is
         // no variable, or is an earlier one, is fixed by the derivation.
@@ -544,17 +543,6 @@ const Extractor = struct {
             const role = switch (need.kind()) {
                 .method, .format => "",
                 .dict_key => "Dict key ",
-                .payload => {
-                    try payloads.append(alloc, subject);
-                    continue;
-                },
-                .payload_row => {
-                    try payloads.append(alloc, .{
-                        .canonical = try std.fmt.allocPrint(alloc, "(row {s})", .{subject.canonical}),
-                        .rendered = try std.fmt.allocPrint(alloc, "..{s}", .{subject.rendered}),
-                    });
-                    continue;
-                },
             };
             const method = module_env.getIdentText(need.method());
             const name = try std.fmt.allocPrint(alloc, "{s}{s}.{s}", .{ role, subject.rendered, method });
@@ -568,11 +556,6 @@ const Extractor = struct {
 
         // The order and repetition of the needs follow the backing's own
         // order, which no caller can see, so neither is kept.
-        if (payloads.items.len > 0) {
-            std.debug.assert(needs.items.len == 0);
-            std.mem.sort(PackageApi.TypeText, payloads.items, {}, PackageApi.TypeText.lessThan);
-            return .{ .payloads = payloads.items };
-        }
         std.mem.sort(PackageApi.Need, needs.items, {}, PackageApi.Need.lessThan);
         var kept: usize = 0;
         for (needs.items) |need| {

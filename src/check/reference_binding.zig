@@ -249,6 +249,8 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
                 .diag_internal_builtin_type,
                 .diag_nested_value_not_found,
                 .diag_record_builder_map2_not_found,
+                .diag_derived_traversal_ambiguous,
+                .diag_derived_traversal_unsupported,
                 .diag_too_many_exports,
                 .diag_nominal_type_redeclared,
                 .diag_type_shadowed_warning,
