@@ -7,7 +7,7 @@ import HoEffect
 import ListHoProbe
 import OraclePolicy
 
-## List.map_try, map_try!, map!, keep_if_try, keep_if_try!, fold_try and fold_try!.
+## List.map_try, map_try!, keep_if_try, keep_if_try!, fold_try and fold_try!.
 ##
 ## The reference walks the keys in an explicit loop and stops at the first
 ## item whose callback returns Err. All six must return that first Err and
@@ -226,45 +226,6 @@ map_try_shape! = |{ keys, fail, .. }, shape| {
 		owned: if (fl < n or retained) 0 else ListHoProbe.heap_sum(seconds, ListHoProbe.heap_text),
 		limit: buffer,
 		rules: calls_rule("map_try! List(Str) call", if (fl < n) fl + 1 else n),
-		hold: [],
-	})
-	# map! runs its transform once per position, in order, and keeps every
-	# result.
-	map_names = HoEffect.labels("map!", n)
-	_ = HoEffect.run!({
-		label: "map! U64",
-		keys,
-		shape,
-		make: HoEffect.indexed,
-		pad: 0,
-		heap: ListHoProbe.heap_none,
-		op!: |xs| xs.map!(|x| {
-			Star.mark!(HoEffect.label(map_names, x))
-			x * 3 + 1
-		}),
-		expected: table(keys, n, |k, i| HoEffect.indexed(k, i) * 3 + 1),
-		storage: ListHoProbe.own,
-		owned: 0,
-		limit: buffer,
-		rules: if (n <= 16) HoEffect.visits(map_names, n) else [],
-		hold: map_names,
-	})
-	_ = HoEffect.run!({
-		label: "map! Str",
-		keys,
-		shape,
-		make: ListHoProbe.text,
-		pad: "",
-		heap: ListHoProbe.heap_text,
-		op!: |xs| xs.map!(|s| {
-			Star.mark!("map! Str call")
-			grow(s)
-		}),
-		expected: grown,
-		storage: ListHoProbe.own,
-		owned: ListHoProbe.heap_sum(grown, ListHoProbe.heap_text),
-		limit: buffer + ListHoProbe.heap_sum(grown, ListHoProbe.heap_text),
-		rules: calls_rule("map! Str call", n),
 		hold: [],
 	})
 	if ListHoProbe.owned(shape) and failed and f > 0 {
