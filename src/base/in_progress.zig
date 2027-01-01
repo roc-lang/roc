@@ -517,10 +517,13 @@ test "the report lists work longest-running first, with its location, source and
     var entries = [_]Entry{
         .{ .depth = 2, .frames = undefined },
         .{ .depth = 1, .frames = undefined },
+        .{ .depth = 2, .frames = undefined },
     };
     entries[0].frames[0] = Frame.init(.{ .kind = .type_check, .path = "/work/app/Foo.roc" }, 0);
     entries[0].frames[1] = Frame.init(.{ .kind = .compile_time_root, .name = "table", .path = "/work/app/Foo.roc", .line = 41, .column = 1, .source = "table = build 0" }, 2 * std.time.ns_per_s);
     entries[1].frames[0] = Frame.init(.{ .kind = .test_root, .path = "/work/app/Bar.roc", .line = 12, .column = 1, .source = "expect\n    slow 3 == 4\n" }, 70 * std.time.ns_per_s);
+    entries[2].frames[0] = Frame.init(.{ .kind = .module_unit, .name = "Baz", .path = "/work/app/Baz.roc" }, 75 * std.time.ns_per_s + 50 * std.time.ns_per_ms);
+    entries[2].frames[1] = Frame.init(.{ .kind = .module_unit, .name = "Qux" }, 78 * std.time.ns_per_s + 50 * std.time.ns_per_ms);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try writeReport(&out.writer, "Still running:", &entries, 80 * std.time.ns_per_s + 250 * std.time.ns_per_ms, "/work");
@@ -534,6 +537,9 @@ test "the report lists work longest-running first, with its location, source and
         \\  10.2s  expect at app/Bar.roc:12:1
         \\         | expect
         \\         |     slow 3 == 4
+        \\
+        \\   2.2s  compiling module Qux
+        \\         while compiling app/Baz.roc (5.2s)
         \\
     , out.written());
 }

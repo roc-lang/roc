@@ -716,6 +716,10 @@ const CustomCase = enum {
     issue_14415_signal_ends_app_speed,
     issue_14415_signal_ends_watch_child,
     issue_14415_signal_ends_effectful_test,
+    interrupt_report_hung_constant,
+    interrupt_report_hung_test,
+    interrupt_report_idle_watch,
+    interrupt_report_running_app,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -1140,6 +1144,10 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_14415_signal_ends_app_speed,
         .issue_14415_signal_ends_watch_child,
         .issue_14415_signal_ends_effectful_test,
+        .interrupt_report_hung_constant,
+        .interrupt_report_hung_test,
+        .interrupt_report_idle_watch,
+        .interrupt_report_running_app,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
         .hot_reload_model_boundary,
@@ -4292,6 +4300,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running check ends when roc check --watch is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_watch_child } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running effectful test ends when roc test is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_effectful_test } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check interrupted in a hung compile-time evaluation reports it and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_hung_constant } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test interrupted in a hung expect reports it and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_hung_test } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test --watch interrupted while waiting for a change reports nothing and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_idle_watch } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc interrupted while the app it built runs reports nothing and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_running_app } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -9058,6 +9070,10 @@ fn runCustomCase(
         .issue_14415_signal_ends_app_speed => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=speed" }),
         .issue_14415_signal_ends_watch_child => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .watch_check),
         .issue_14415_signal_ends_effectful_test => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .effectful_test),
+        .interrupt_report_hung_constant => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .hung_constant),
+        .interrupt_report_hung_test => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .hung_test),
+        .interrupt_report_idle_watch => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .idle_watch),
+        .interrupt_report_running_app => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .running_app),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -10358,6 +10374,260 @@ fn customIssue14415SignalEndsChild(
         if (child_survived) return customFailure(allocator, timer, "the process started by roc kept running after roc was ended by SIG{t}", .{signal});
     }
     return null;
+}
+
+const InterruptReportCommand = enum {
+    /// `roc check` of a module whose compile-time evaluation never finishes
+    hung_constant,
+    /// `roc test` of an expect that never finishes
+    hung_test,
+    /// `roc test --watch`, with its tests passed, waiting for a change
+    idle_watch,
+    /// `roc main.roc`, running an app that never finishes
+    running_app,
+};
+
+/// `total` is evaluated at compile time, on line 11, and never finishes.
+const interrupt_report_constant_source = issue_14415_endless_check_source;
+
+/// The expect on line 6 never finishes.
+const interrupt_report_test_source =
+    \\Hang := {}
+    \\
+    \\spin : U64 -> U64
+    \\spin = |n| if n == 0 0 else spin(n + 1)
+    \\
+    \\expect {
+    \\    spin(1) == 0
+    \\}
+    \\
+;
+
+/// Its one expect passes.
+const interrupt_report_idle_source =
+    \\Fine := {}
+    \\
+    \\expect 1 + 1 == 2
+    \\
+;
+
+const interrupt_report_heading = "while running this, longest-running first:";
+
+/// When `roc` is interrupted while it builds or runs tests, it prints what is
+/// still running, longest-running first, and then still ends by the signal.
+/// It prints nothing when nothing is running, or once the app it built runs.
+fn customInterruptReport(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    command: InterruptReportCommand,
+) ?TestResult {
+    if (comptime builtin.os.tag == .windows) unreachable; // the cases are skipped on Windows
+
+    const work_dir = env.dirs.work_dir;
+    const file_name = switch (command) {
+        .hung_constant, .running_app => "main.roc",
+        .hung_test => "Hang.roc",
+        .idle_watch => "Fine.roc",
+    };
+    const source_path = std.fs.path.join(allocator, &.{ work_dir, file_name }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate source path: {}", .{err});
+    defer allocator.free(source_path);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = switch (command) {
+        .hung_constant => interrupt_report_constant_source,
+        .hung_test => interrupt_report_test_source,
+        .idle_watch => interrupt_report_idle_source,
+        .running_app => issue_14415_app_source,
+    } }) catch |err| return customInfraFailure(allocator, timer, "failed to write source: {}", .{err});
+
+    const argv: []const []const u8 = switch (command) {
+        .hung_constant => &.{ roc_binary_path, "check", "--no-cache", file_name },
+        .hung_test => &.{ roc_binary_path, "test", "--no-cache", file_name },
+        .idle_watch => &.{ roc_binary_path, "test", "--watch", "--no-cache", file_name },
+        .running_app => &.{ roc_binary_path, "--no-cache", file_name },
+    };
+    // What the report must name, in the order it names them.
+    const culprit: []const []const u8 = switch (command) {
+        .hung_constant => &.{ "compile-time evaluation of `total` at main.roc:11:1", "| total = add_up(3)" },
+        .hung_test => &.{ "expect at Hang.roc:6:1", "| expect {", "|     spin(1) == 0", "| }" },
+        .idle_watch, .running_app => &.{},
+    };
+
+    const signals = [_]posix.SIG{ .INT, .TERM };
+    for (signals) |signal| {
+        // A hung test announces nothing, so the signal waits a while for it
+        // to start, and longer on each attempt that came too early.
+        var wait_ms: u64 = 1_000;
+        var attempt: u32 = 0;
+        while (true) : ({
+            attempt += 1;
+            wait_ms *= 2;
+        }) {
+            const outcome = switch (interruptReportRun(io, allocator, env, timer, timeout_ms, argv, command, signal, wait_ms, attempt)) {
+                .ran => |ran| ran,
+                .failed => |failure| return failure,
+            };
+            defer allocator.free(outcome.stdout);
+            defer allocator.free(outcome.stderr);
+
+            if (outcome.ended_by != @intFromEnum(signal)) {
+                return customFailure(allocator, timer, "roc sent SIG{t} ended with status {d} instead of by the signal; stderr:\n{s}", .{ signal, outcome.status, outcome.stderr });
+            }
+
+            const heading = std.fmt.allocPrint(allocator, "roc received SIG{t} {s}", .{ signal, interrupt_report_heading }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate heading: {}", .{err});
+            defer allocator.free(heading);
+
+            if (culprit.len == 0) {
+                if (std.mem.find(u8, outcome.stderr, interrupt_report_heading) != null or std.mem.find(u8, outcome.stdout, interrupt_report_heading) != null) {
+                    return customFailure(allocator, timer, "roc reported work in progress when sent SIG{t} with nothing of its own running; stderr:\n{s}", .{ signal, outcome.stderr });
+                }
+                break;
+            }
+
+            const named = named: {
+                var rest = std.mem.find(u8, outcome.stderr, heading) orelse break :named false;
+                for (culprit) |text| {
+                    const at = std.mem.findPos(u8, outcome.stderr, rest, text) orelse break :named false;
+                    rest = at + text.len;
+                }
+                break :named true;
+            };
+            if (named) break;
+            if (command == .hung_test and attempt < 4) continue;
+            return customFailure(allocator, timer, "roc sent SIG{t} did not report {s}; stderr:\n{s}", .{ signal, culprit[0], outcome.stderr });
+        }
+    }
+    return null;
+}
+
+const InterruptReportOutcome = struct {
+    stdout: []u8,
+    stderr: []u8,
+    status: u32,
+    /// The number of the signal that ended `roc`, or 0 if none did.
+    ended_by: u32,
+};
+
+const InterruptReportRun = union(enum) {
+    ran: InterruptReportOutcome,
+    failed: TestResult,
+};
+
+/// Starts `roc`, sends it `signal` once it is running the work of `command`,
+/// and collects what it printed and how it ended.
+fn interruptReportRun(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    argv: []const []const u8,
+    command: InterruptReportCommand,
+    signal: posix.SIG,
+    wait_ms: u64,
+    attempt: u32,
+) InterruptReportRun {
+    const work_dir = env.dirs.work_dir;
+    const stdout_path = std.fmt.allocPrint(allocator, "{s}/stdout-{t}-{d}", .{ work_dir, signal, attempt }) catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to allocate stdout path: {}", .{err}) };
+    defer allocator.free(stdout_path);
+    const stderr_path = std.fmt.allocPrint(allocator, "{s}/stderr-{t}-{d}", .{ work_dir, signal, attempt }) catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to allocate stderr path: {}", .{err}) };
+    defer allocator.free(stderr_path);
+    const stdout_file = std.Io.Dir.cwd().createFile(io, stdout_path, .{}) catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to create stdout file: {}", .{err}) };
+    defer stdout_file.close(io);
+    const stderr_file = std.Io.Dir.cwd().createFile(io, stderr_path, .{}) catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to create stderr file: {}", .{err}) };
+    defer stderr_file.close(io);
+
+    // An ignored signal stays ignored across exec, so `roc` must start with
+    // the default action even when this runner ignores the signal.
+    var inherited_action: posix.Sigaction = undefined;
+    posix.sigaction(signal, &.{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, &inherited_action);
+    const spawned = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = work_dir },
+        .environ_map = &env.env_map,
+        .stdin = .ignore,
+        .stdout = .{ .file = stdout_file },
+        .stderr = .{ .file = stderr_file },
+        .pgid = 0,
+    });
+    posix.sigaction(signal, &inherited_action, null);
+    const child = spawned catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "roc spawn error: {}", .{err}) };
+
+    const roc_pid = child.id.?;
+    var status: ?u32 = null;
+    defer {
+        posix.kill(-roc_pid, .KILL) catch {};
+        if (status == null) _ = harness.waitpid(roc_pid, 0);
+    }
+
+    // What shows that `roc` is running the work of `command`.
+    const started: ?struct { path: []const u8, text: []const u8 } = switch (command) {
+        .hung_constant => .{ .path = stderr_path, .text = "Evaluating `total" },
+        .hung_test => null,
+        .idle_watch => .{ .path = stdout_path, .text = "passed" },
+        .running_app => .{ .path = stdout_path, .text = "started" },
+    };
+    var waited_ms: u64 = 0;
+    while (true) : (waited_ms += 20) {
+        if (started) |s| {
+            const printed = std.Io.Dir.cwd().readFileAlloc(io, s.path, allocator, .limited(1024 * 1024)) catch |err|
+                return .{ .failed = customInfraFailure(allocator, timer, "failed to read output: {}", .{err}) };
+            defer allocator.free(printed);
+            if (std.mem.find(u8, printed, s.text) != null) break;
+        } else if (waited_ms >= wait_ms) break;
+
+        const reaped = harness.waitpid(roc_pid, std.c.W.NOHANG);
+        if (reaped.pid == roc_pid) status = reaped.status;
+        if (status != null or childCommandTimeoutMs(timer, timeout_ms) == null) {
+            const stderr = std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(1024 * 1024)) catch "";
+            return .{ .failed = customFailure(allocator, timer, "roc {s} before it was sent SIG{t}; stderr:\n{s}", .{ if (status != null) "ended" else "timed out", signal, stderr }) };
+        }
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+    }
+
+    posix.kill(roc_pid, signal) catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to signal roc: {}", .{err}) };
+
+    const grace_ms = 10_000;
+    waited_ms = 0;
+    while (status == null) : (waited_ms += 20) {
+        const reaped = harness.waitpid(roc_pid, std.c.W.NOHANG);
+        if (reaped.pid == roc_pid) {
+            status = reaped.status;
+            break;
+        }
+        if (waited_ms >= grace_ms)
+            return .{ .failed = customFailure(allocator, timer, "roc was still running {d}ms after SIG{t}", .{ grace_ms, signal }) };
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+    }
+
+    const stdout = std.Io.Dir.cwd().readFileAlloc(io, stdout_path, allocator, .limited(1024 * 1024)) catch |err|
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to read stdout: {}", .{err}) };
+    const stderr = std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(1024 * 1024)) catch |err| {
+        allocator.free(stdout);
+        return .{ .failed = customInfraFailure(allocator, timer, "failed to read stderr: {}", .{err}) };
+    };
+    const raw = status.?;
+    const term_signal = raw & 0x7f;
+    const signaled = term_signal != 0 and term_signal != 0x7f;
+    return .{ .ran = .{
+        .stdout = stdout,
+        .stderr = stderr,
+        .status = raw,
+        .ended_by = if (signaled) term_signal else 0,
+    } };
 }
 
 const NativeMuslTarget = struct {

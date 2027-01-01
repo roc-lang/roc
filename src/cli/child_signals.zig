@@ -127,7 +127,7 @@ pub const Child = struct {
             // A child that ended while Roc reports and ends was most likely
             // ended by the same signal: the thread waiting for it goes no
             // further, so the report shows what the thread was doing.
-            if (state.report != null) parkWhileEnding(mask);
+            if (comptime !is_windows) if (state.report != null) parkWhileEnding(mask);
             self.id = null;
         }
         return process.wait(io);
@@ -864,6 +864,25 @@ test "a signal inherited as ignored is ignored while a child runs, whatever repl
     _ = try app.wait(&process, std.testing.io);
     app.release();
     try std.testing.expect(dispositionOf(.HUP) == posix.SIG.DFL);
+}
+
+test "reporting claims the ending signals while it is open, whether or not a child runs" {
+    if (comptime is_windows) return error.SkipZigTest;
+
+    const reporting = beginReporting();
+    try std.testing.expect(reporting.open);
+    try std.testing.expect(dispositionOf(.TERM) != posix.SIG.DFL);
+    try std.testing.expect(dispositionOf(.INT) != posix.SIG.DFL);
+
+    var compiler: Child = .{ .kind = .compiler };
+    var process = try spawnForTest(&compiler, &.{"true"});
+    _ = try compiler.wait(&process, std.testing.io);
+    compiler.release();
+    try std.testing.expect(dispositionOf(.TERM) != posix.SIG.DFL);
+
+    reporting.end();
+    try std.testing.expectEqual(posix.SIG.DFL, dispositionOf(.TERM));
+    try std.testing.expectEqual(posix.SIG.DFL, dispositionOf(.INT));
 }
 
 test "terminating a child ends it" {

@@ -18047,10 +18047,10 @@ fn appendHotReloadReplaceDepArgs(
 /// completed runs wrote. Made on first use, and open for the rest of the
 /// process. Null on Windows, whose children get no such descriptor, and when
 /// none can be made.
-fn watchReportFd() ?std.posix.fd_t {
+fn watchReportFd() ?c_int {
     if (comptime is_windows) return null;
     const State = struct {
-        var fd: ?std.posix.fd_t = null;
+        var fd: ?c_int = null;
         var tried = false;
     };
     if (!State.tried) {
