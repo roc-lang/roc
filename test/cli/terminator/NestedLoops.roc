@@ -52,9 +52,52 @@ NestedLoops :: [].{
 		}
 		$out
 	}
+	## The flag was just declared `True`, so the nested loop runs, and every
+	## pass through it moves `$i`.
+	runs_by_flag : List(U64) -> U64
+	runs_by_flag = |items| {
+		var $i = 0.U64
+		var $runs = 0.U64
+		while $i < List.len(items) {
+			first = List.get(items, $i) ?? 0
+			var $same = True
+			while $same {
+				$i = $i + 1
+				if (List.get(items, $i) ?? first + 1) != first {
+					$same = False
+				} else {
+				}
+			}
+			$runs = $runs.plus_wrap(1)
+		}
+		$runs
+	}
+
+	## The same with a number for a flag and a second variable in the test.
+	runs_by_number : List(U64) -> U64
+	runs_by_number = |items| {
+		var $i = 0.U64
+		var $runs = 0.U64
+		while $i < List.len(items) {
+			first = List.get(items, $i) ?? 0
+			var $same = 1.U64
+			var $stopped = False
+			while $same == 1 and !$stopped {
+				$i = $i + 1
+				if (List.get(items, $i) ?? first + 1) != first {
+					$same = 0
+				} else {
+				}
+			}
+			$runs = $runs.plus_wrap(1)
+		}
+		$runs
+	}
 }
 
 expect NestedLoops.runs([1, 1, 2, 2, 2, 3]) == 3
 expect NestedLoops.runs([]) == 0
 expect NestedLoops.first_big([1, 2, 9, 4], 5) == 9
 expect NestedLoops.pairs(2) == [2, 2]
+expect NestedLoops.runs_by_flag([1, 1, 2, 2, 2, 3]) == 3
+expect NestedLoops.runs_by_number([1, 1, 2, 2, 2, 3]) == 3

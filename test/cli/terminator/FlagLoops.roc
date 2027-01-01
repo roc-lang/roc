@@ -91,6 +91,41 @@ FlagLoops :: [].{
 		}
 		$first
 	}
+	## A number compared with a literal works like a `Bool`: every write in
+	## the loop is a literal that fails the test.
+	first_zero : List(U64) -> U64
+	first_zero = |items| {
+		var $walking = 1.U64
+		var $i = 0.U64
+		while $walking == 1 {
+			if (List.get(items, $i) ?? 0) == 0 {
+				$walking = 0
+			} else {
+			}
+			if $walking == 1 {
+				$i = $i + 1
+			} else {
+			}
+		}
+		$i
+	}
+
+	until_state : List(U64) -> U64
+	until_state = |items| {
+		var $state = 0.U8
+		var $i = 0.U64
+		while $state != 2 {
+			if (List.get(items, $i) ?? 0) == 0 {
+				$state = 2
+			} else {
+			}
+			if $state != 2 {
+				$i = $i + 1
+			} else {
+			}
+		}
+		$i
+	}
 }
 
 expect FlagLoops.first_at_least([1, 5, 9, 2], 4) == 5
@@ -100,3 +135,5 @@ expect FlagLoops.halve_until(40, 1) == 3
 expect FlagLoops.first_or_zero([8, 9]) == 8
 expect FlagLoops.count_below([1, 2, 9, 1], 5) == 2
 expect FlagLoops.until_done([3, 3, 0, 3]) == 2
+expect FlagLoops.first_zero([3, 3, 0, 3]) == 2
+expect FlagLoops.until_state([3, 0]) == 1

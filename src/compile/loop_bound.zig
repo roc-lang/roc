@@ -4,16 +4,23 @@
 //! grows, or an integer variable that only rises or only falls through checked
 //! arithmetic: a list has a maximum length and an integer has a largest and a
 //! smallest value, and passing either crashes.
-//! A path also counts as leaving the loop when it sets a `Bool` variable the
-//! condition tests to the value that fails the test, provided the loop never
-//! sets that variable any other way: the condition is then false the next
-//! time it is evaluated. Code that runs only when such a variable already
-//! fails the condition has left the loop too.
+//! A path also counts as leaving the loop when it sets a variable the
+//! condition tests against a literal to a literal that fails the test,
+//! provided the loop never sets that variable any other way: the condition is
+//! then false the next time it is evaluated. Code that runs only when such a
+//! variable already fails the condition has left the loop too.
 //! Several such variables can bound one loop between them: when no write in
 //! the loop can move any of them back, a path only has to change one of them.
 //! A nested `while True` loop counts as a step of the loop around it when
 //! every path to one of its `break`s changes the outer measure first: nothing
-//! after the nested loop runs any other way.
+//! after the nested loop runs any other way. A nested loop with a condition
+//! counts when the literals its variables were just declared with make the
+//! condition hold on entry and every pass through its body changes the outer
+//! measure.
+//! An integer variable that only ever moves one way by a wrapping step of
+//! exactly one takes every value of its type in turn, so it bounds the loop
+//! when each step is directly followed by a test that leaves the loop once
+//! the variable equals a value the loop cannot change.
 //! No counter or check is added by the compiler. Only the checked builtin
 //! operations on the exact binder establish progress, never a name or a value
 //! of the same type.
@@ -43,6 +50,10 @@ pub const Operations = struct {
     /// Checked addition and subtraction of each builtin integer type.
     plus: [int_count]Def,
     minus: [int_count]Def,
+    plus_wrap: [int_count]Def,
+    minus_wrap: [int_count]Def,
+    is_eq: [int_count]Def,
+    bool_is_eq: Def,
     /// Whether the integer type at the same index has no negative values.
     pub const int_unsigned = [int_count]bool{ true, false, true, false, true, false, true, false, true, false };
     pub const int_count = 10;
@@ -56,11 +67,46 @@ pub const Verdict = enum { bounded, unguarded, fuel_write, fuel_progress, list_w
 /// An integer measure also fixes a direction: a variable that rises on one
 /// path and falls on another can move forever.
 /// `exits` measures nothing: the loop is bounded only if every path leaves it.
-const Measure = enum { exits, fuel, list, int_up, int_down };
+/// A wrapping measure moves by exactly one and needs an exit test after
+/// every step.
+const Measure = enum { exits, fuel, list, int_up, int_down, wrap_up, wrap_down };
 
-/// A `Bool` variable that a conjunct of the loop condition requires to equal
-/// `required`.
-const Flag = struct { binder: Binder, required: bool };
+/// A `Bool` or a whole number, written out.
+const Literal = union(enum) {
+    bool: bool,
+    int: struct { negative: bool, digits: []const u8 },
+
+    fn eql(a: Literal, b: Literal) bool {
+        return switch (a) {
+            .bool => |value| b == .bool and b.bool == value,
+            .int => |value| b == .int and std.mem.eql(u8, value.digits, b.int.digits) and (value.negative == b.int.negative or value.digits.len == 0),
+        };
+    }
+};
+
+/// A comparison of a variable with a literal, true when the two being equal
+/// is `equal`.
+const Test = struct {
+    binder: Binder,
+    literal: Literal,
+    equal: bool,
+
+    fn passedBy(self: Test, value: Literal) bool {
+        return self.literal.eql(value) == self.equal;
+    }
+
+    /// Whether this test passes wherever `known` does, if that is certain.
+    fn passesWhere(self: Test, known: Test) ?bool {
+        if (known.equal) return self.passedBy(known.literal);
+        return if (self.literal.eql(known.literal)) !self.equal else null;
+    }
+
+    fn negated(self: Test) Test {
+        // A `Bool` that is not one value is the other.
+        if (self.literal == .bool) return .{ .binder = self.binder, .literal = .{ .bool = !self.literal.bool }, .equal = self.equal };
+        return .{ .binder = self.binder, .literal = self.literal, .equal = !self.equal };
+    }
+};
 
 const Outcome = enum { bounded, unsafe_write, no_progress };
 
@@ -122,8 +168,12 @@ pub const Analysis = struct {
     guards: std.ArrayList(Expr) = .empty,
     binders: std.ArrayList(Binder) = .empty,
     candidates: std.ArrayList(Binder) = .empty,
-    // The condition's flags that the loop only ever sets to the failing value.
-    flags: std.ArrayList(Flag) = .empty,
+    // The condition's tests of variables that the loop only ever sets to a
+    // failing literal.
+    flags: std.ArrayList(Test) = .empty,
+    // Whether every path through a node leaves the loop, by exiting or by
+    // failing one of `flags`. Indexed like `summaries`.
+    leaves: []bool,
     // An operation of the measure was applied to the binder.
     recognized: bool = false,
     // The reassignments that strictly changed the measure of the last pass.
@@ -140,6 +190,7 @@ pub const Analysis = struct {
             .ops = ops,
             .children = try Groups.fromKeyColumn(arena, index.parent_of.len, index.parent_of, 0),
             .summaries = try arena.alloc(Summary, index.parent_of.len),
+            .leaves = try arena.alloc(bool, index.parent_of.len),
         };
     }
 
@@ -173,6 +224,10 @@ pub const Analysis = struct {
             .e_binop => |binop| blk: {
                 second = binop.rhs;
                 break :blk binop.lhs;
+            },
+            .e_method_eq => |compared| blk: {
+                second = compared.rhs;
+                break :blk compared.lhs;
             },
             else => return null,
         };
@@ -211,8 +266,8 @@ pub const Analysis = struct {
         self.steps.clearRetainingCapacity();
         var steps: std.ArrayList(u32) = .empty;
         while (self.guards.pop()) |guard| {
-            if (self.variable(guard)) |binder| {
-                try self.flags.append(self.arena, .{ .binder = binder, .required = true });
+            if (self.literalTest(guard)) |flag| {
+                try self.flags.append(self.arena, flag);
                 continue;
             }
             if (store.exprKind(guard) == .e_if) {
@@ -225,10 +280,6 @@ pub const Analysis = struct {
             }
             const negation = self.builtinCall(guard) orelse continue;
             if (negation.def != self.ops.not) continue;
-            if (self.variable(negation.first)) |binder| {
-                try self.flags.append(self.arena, .{ .binder = binder, .required = false });
-                continue;
-            }
             const empty = self.builtinCall(negation.first) orelse continue;
             if (empty.def != self.ops.is_empty) continue;
             const binder = self.variable(empty.first) orelse continue;
@@ -242,6 +293,7 @@ pub const Analysis = struct {
 
         try self.keepExitFlags();
         if (try self.verifyBinder(parts, null, .exits) == .bounded) return .bounded;
+        for (self.order.items) |raw| self.leaves[raw] = self.summaries[raw].progress and !self.summaries[raw].early_continue;
 
         // A growing list or a rising or falling integer needs no guard: any
         // variable declared outside the loop and written inside it is a
@@ -259,7 +311,7 @@ pub const Analysis = struct {
         }
         var failure: ?Verdict = null;
         for (self.candidates.items) |binder| {
-            for ([_]Measure{ .list, .int_up, .int_down }) |measure| {
+            for ([_]Measure{ .list, .int_up, .int_down, .wrap_up, .wrap_down }) |measure| {
                 const outcome = try self.verifyBinder(parts, binder, measure);
                 if (outcome == .bounded) return .bounded;
                 if (outcome == .no_progress) try steps.appendSlice(self.arena, self.strict.items);
@@ -287,7 +339,7 @@ pub const Analysis = struct {
         return if (store.patternKind(binder) == .var_assign) binder else null;
     }
 
-    /// Drops every flag the loop sets to anything but the literal that fails
+    /// Drops every flag the loop sets to anything but a literal that fails
     /// its test. A flag that can be set back would let the loop go on.
     fn keepExitFlags(self: *Analysis) Allocator.Error!void {
         const bodies = self.artifact.bodies();
@@ -300,29 +352,69 @@ pub const Analysis = struct {
             };
             self.binders.clearRetainingCapacity();
             try bodies.appendReassignedBinders(self.arena, update.pattern, &self.binders);
+            const value = self.literalOf(update.expr);
             var i = self.flags.items.len;
             while (i != 0) {
                 i -= 1;
                 const flag = self.flags.items[i];
                 if (std.mem.findScalar(Binder, self.binders.items, flag.binder) == null) continue;
-                if (update.pattern != flag.binder or !self.isBoolLiteral(update.expr, !flag.required)) _ = self.flags.swapRemove(i);
+                if (update.pattern != flag.binder or value == null or flag.passedBy(value.?)) _ = self.flags.swapRemove(i);
             }
         }
     }
 
-    /// The tag `True` or `False`, written out. Only called for a value
-    /// assigned to a `Bool` variable.
-    fn isBoolLiteral(self: *const Analysis, expr: Expr, value: bool) bool {
+    /// A `Bool` tag or a whole number, written out.
+    fn literalOf(self: *const Analysis, expr: Expr) ?Literal {
         const bodies = self.artifact.bodies();
-        const idents = &self.artifact.moduleEnvConst().idents;
+        const env = self.artifact.moduleEnvConst();
+        if (env.numeralLiteralForNode(@fromBackingInt(@backingInt(expr)))) |numeral| {
+            if (numeral.isFractional()) return null;
+            const digits = env.numeralDigitsBefore(numeral);
+            const start = std.mem.findNone(u8, digits, &.{0}) orelse digits.len;
+            return .{ .int = .{ .negative = numeral.isNegative(), .digits = digits[start..] } };
+        }
         var data = bodies.exprData(expr);
         if (data == .nominal) data = bodies.exprData(data.nominal.backing_expr);
         const name = switch (data) {
-            .tag => |tag| if (tag.args.len == 0) tag.name else return false,
+            .tag => |tag| if (tag.args.len == 0) tag.name else return null,
             .zero_argument_tag => |tag| tag.name,
-            else => return false,
+            else => return null,
         };
-        return name.eql(if (value) idents.true_tag else idents.false_tag);
+        if (name.eql(env.idents.true_tag)) return .{ .bool = true };
+        if (name.eql(env.idents.false_tag)) return .{ .bool = false };
+        return null;
+    }
+
+    const FlagPasses = struct { body: ?bool = null, otherwise: ?bool = null };
+
+    const Equality = struct { lhs: Expr, rhs: Expr, equal: bool };
+
+    /// `==` or `!=` between two `Bool`s or two integers of a builtin type.
+    fn equality(self: *const Analysis, expr: Expr) ?Equality {
+        const store = &self.artifact.moduleEnvConst().store;
+        const compared = switch (store.getExpr(expr)) {
+            .e_method_eq => |compared| compared,
+            else => return null,
+        };
+        const call = self.builtinCall(expr) orelse return null;
+        if (call.def != self.ops.bool_is_eq and std.mem.findScalar(Def, &self.ops.is_eq, call.def) == null) return null;
+        return .{ .lhs = compared.lhs, .rhs = compared.rhs, .equal = !compared.negated };
+    }
+
+    /// A `Bool` variable, its negation, or a variable compared with a
+    /// literal on its right.
+    fn literalTest(self: *const Analysis, expr: Expr) ?Test {
+        if (self.variable(expr)) |binder| return .{ .binder = binder, .literal = .{ .bool = true }, .equal = true };
+        if (self.equality(expr)) |compared| {
+            const binder = self.variable(compared.lhs) orelse return null;
+            const value = self.literalOf(compared.rhs) orelse return null;
+            const tested: Test = .{ .binder = binder, .literal = value, .equal = true };
+            return if (compared.equal) tested else tested.negated();
+        }
+        const negation = self.builtinCall(expr) orelse return null;
+        if (negation.def != self.ops.not) return null;
+        const binder = self.variable(negation.first) orelse return null;
+        return .{ .binder = binder, .literal = .{ .bool = false }, .equal = true };
     }
 
     fn exitsByFlag(self: *const Analysis, pattern: Binder) bool {
@@ -332,22 +424,121 @@ pub const Analysis = struct {
         return false;
     }
 
-    /// For a condition that is exactly an exit flag or its negation, whether
-    /// the flag still passes the loop condition where the condition holds.
-    fn flagTest(self: *const Analysis, cond: Expr) ?bool {
-        var negated = false;
-        var tested = cond;
-        if (self.variable(cond) == null) {
-            const negation = self.builtinCall(cond) orelse return null;
-            if (negation.def != self.ops.not) return null;
-            negated = true;
-            tested = negation.first;
-        }
-        const binder = self.variable(tested) orelse return null;
+    /// For a condition that is exactly a test of an exit flag, whether the
+    /// flag still passes the loop condition where the condition holds and
+    /// where it does not.
+    fn flagTest(self: *const Analysis, cond: Expr) FlagPasses {
+        const known = self.literalTest(cond) orelse return .{};
         for (self.flags.items) |flag| {
-            if (flag.binder == binder) return flag.required != negated;
+            if (flag.binder == known.binder) return .{ .body = flag.passesWhere(known), .otherwise = flag.passesWhere(known.negated()) };
         }
-        return null;
+        return .{};
+    }
+
+    /// Whether the condition of a nested loop holds the first time it is
+    /// evaluated: every conjunct tests a variable that one of the `var`
+    /// statements directly before the loop declares with a passing literal.
+    fn entered(self: *Analysis, loop: u32, cond: Expr) Allocator.Error!bool {
+        const store = &self.artifact.moduleEnvConst().store;
+        const bodies = self.artifact.bodies();
+        const index = bodies.index();
+        const parent = index.parent_of[loop];
+        if (index.nodeKind(parent) != .expr) return false;
+        const statements = switch (bodies.exprData(@fromBackingInt(parent))) {
+            .block => |block| block.statements,
+            else => return false,
+        };
+        var at: usize = 0;
+        while (@backingInt(statements[at]) != loop) at += 1;
+        const start = self.guards.items.len;
+        defer self.guards.shrinkRetainingCapacity(start);
+        try self.guards.append(self.arena, cond);
+        while (self.guards.items.len > start) {
+            const guard = self.guards.pop().?;
+            if (store.exprKind(guard) == .e_if) {
+                const if_ = store.exprView(guard).e_if.decode();
+                if (if_.origin != .short_circuit_and) return false;
+                const branch = store.getIfBranch(store.sliceIfBranches(if_.branches)[0]);
+                try self.guards.appendSlice(self.arena, &.{ branch.cond, branch.body });
+                continue;
+            }
+            const tested = self.literalTest(guard) orelse return false;
+            var before = at;
+            const passes = while (before != 0) {
+                before -= 1;
+                const declaration = switch (bodies.statementData(statements[before])) {
+                    .var_ => |declaration| declaration,
+                    else => break false,
+                };
+                const value = self.literalOf(declaration.expr) orelse break false;
+                if (declaration.pattern == tested.binder) break tested.passedBy(value);
+            } else false;
+            if (!passes) return false;
+        }
+        return true;
+    }
+
+    /// Whether a wrapping step of `binder` is directly followed by an `if`
+    /// that leaves the loop once the variable equals a value the loop cannot
+    /// change. A step inside a nested loop has no such test: leaving that
+    /// loop does not leave this one.
+    fn testedAfter(self: *const Analysis, step: u32, binder: Binder, body: Expr) bool {
+        const bodies = self.artifact.bodies();
+        const index = bodies.index();
+        var node = step;
+        while (node != @backingInt(body)) {
+            node = index.parent_of[node];
+            switch (index.nodeKind(node)) {
+                .statement => switch (bodies.statementData(@fromBackingInt(node))) {
+                    .while_, .infinite_loop, .breakable_loop, .for_ => return false,
+                    else => {},
+                },
+                .expr => switch (bodies.exprData(@fromBackingInt(node))) {
+                    .lambda, .closure, .hosted_lambda, .for_ => return false,
+                    else => {},
+                },
+                else => {},
+            }
+        }
+        const parent = index.parent_of[step];
+        if (index.nodeKind(parent) != .expr) return false;
+        const block = switch (bodies.exprData(@fromBackingInt(parent))) {
+            .block => |block| block,
+            else => return false,
+        };
+        var at: usize = 0;
+        while (@backingInt(block.statements[at]) != step) at += 1;
+        const next = if (at + 1 == block.statements.len) block.final_expr else switch (bodies.statementData(block.statements[at + 1])) {
+            .expr => |expr| expr,
+            else => return false,
+        };
+        const if_ = switch (bodies.exprData(next)) {
+            .if_ => |if_| if_,
+            else => return false,
+        };
+        if (if_.branches.len != 1) return false;
+        const branch = bodies.ifBranch(if_.branches[0]);
+        return self.leaves[@backingInt(branch.body)] and self.equalsFixed(branch.cond, binder);
+    }
+
+    /// Whether a condition holds whenever the variable equals some value the
+    /// loop cannot change: one of its `or` operands is that comparison.
+    fn equalsFixed(self: *const Analysis, cond: Expr, binder: Binder) bool {
+        const store = &self.artifact.moduleEnvConst().store;
+        if (store.exprKind(cond) == .e_if) {
+            const if_ = store.exprView(cond).e_if.decode();
+            if (if_.origin != .short_circuit_or) return false;
+            const branch = store.getIfBranch(store.sliceIfBranches(if_.branches)[0]);
+            return self.equalsFixed(branch.cond, binder) or self.equalsFixed(if_.final_else, binder);
+        }
+        const compared = self.equality(cond) orelse return false;
+        if (!compared.equal or self.variable(compared.lhs) != binder) return false;
+        if (self.literalOf(compared.rhs) != null) return true;
+        // A name bound outside the loop keeps its value; one bound inside
+        // may differ on every pass.
+        if (store.exprKind(compared.rhs) != .e_lookup_local) return false;
+        const fixed = store.exprView(compared.rhs).e_lookup_local.get(.pattern_idx);
+        return store.patternKind(fixed) == .assign and std.mem.findScalar(u32, self.order.items, @backingInt(fixed)) == null;
     }
 
     /// Whether a `var` statement within the loop declares the binder. A
@@ -400,7 +591,9 @@ pub const Analysis = struct {
                             } else switch (value.level) {
                                 .unknown => unsafe = true,
                                 .original, .weak => {},
-                                .strict, .exits => {
+                                .strict, .exits => if ((measure == .wrap_up or measure == .wrap_down) and !self.testedAfter(raw, binder.?, parts.body)) {
+                                    unsafe = true;
+                                } else {
                                     result.progress = true;
                                     try self.strict.append(self.arena, raw);
                                 },
@@ -440,9 +633,18 @@ pub const Analysis = struct {
                         result.early_continue = false;
                         result.early_break = false;
                     },
-                    // A loop with a condition can run zero times. Expects
-                    // may be omitted.
-                    .while_, .for_, .expect, .promoted_proc => {
+                    // Every pass through the body of a loop that runs at
+                    // least once has to change the measure, since the
+                    // condition can end the loop after any of them.
+                    .while_ => |nested| {
+                        const pass = self.summary(nested.body);
+                        result.progress = pass.progress and !pass.early_break and !pass.early_continue and try self.entered(raw, nested.cond);
+                        result.early_continue = false;
+                        result.early_break = false;
+                    },
+                    // A `for` loop can run zero times. Expects may be
+                    // omitted.
+                    .for_, .expect, .promoted_proc => {
                         result.progress = false;
                         result.early_continue = false;
                         result.early_break = false;
@@ -501,14 +703,14 @@ pub const Analysis = struct {
                             // The side of a test of an exit flag that runs
                             // when the flag already fails the loop condition
                             // leaves the loop: nothing sets the flag back.
-                            const body_passes: ?bool = if (if_.branches.len == 1) self.flagTest(bodies.ifBranch(if_.branches[0]).cond) else null;
-                            if (body_passes == true) paths.progress = true;
+                            const passes: FlagPasses = if (if_.branches.len == 1) self.flagTest(bodies.ifBranch(if_.branches[0]).cond) else .{};
+                            if (passes.otherwise == false) paths.progress = true;
                             var n = if_.branches.len;
                             while (n != 0) {
                                 n -= 1;
                                 const branch = bodies.ifBranch(if_.branches[n]);
                                 var path = self.summary(branch.body);
-                                if (body_passes == false) path.progress = true;
+                                if (passes.body == false) path.progress = true;
                                 paths.alternative(path);
                                 paths.progress = paths.progress or self.summary(branch.cond).progress;
                             }
@@ -576,6 +778,12 @@ pub const Analysis = struct {
                 if (self.isPositiveLiteral(amount)) return .{ .level = .strict };
                 // An unsigned amount cannot move the value backwards, and may be zero.
                 if (Operations.int_unsigned[int]) return .{ .level = if (source == .strict) .strict else .weak };
+            },
+            .wrap_up, .wrap_down => {
+                const steps = if (measure == .wrap_up) &self.ops.plus_wrap else &self.ops.minus_wrap;
+                if (std.mem.findScalar(Def, steps, call.def) == null) return .{};
+                const amount = self.literalOf(call.second orelse return .{}) orelse return .{};
+                if (amount.eql(.{ .int = .{ .negative = false, .digits = &.{1} } })) return .{ .level = .strict };
             },
         }
         return .{};

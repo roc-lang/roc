@@ -69,4 +69,42 @@ BadFlag :: [].{
 		}
 		$seen
 	}
+
+	## Two is not the value the condition waits for, so the loop goes on.
+	other_value : U64 -> U64
+	other_value = |n| {
+		var $state = 0.U64
+		while $state != 1 {
+			$state = 2
+		}
+		n
+	}
+
+	## The compared value is not a literal.
+	against_name : U64 -> U64
+	against_name = |n| {
+		var $state = 0.U64
+		while $state != n {
+			$state = 1
+		}
+		n
+	}
+
+	## Knowing the flag is not two says nothing about whether it is one.
+	idles_on_other_test : U64 -> U64
+	idles_on_other_test = |n| {
+		var $going = 1.U64
+		var $seen = 0.U64
+		while $going == 1 {
+			if n > 3 {
+				$going = 0
+			} else {
+			}
+			if $going != 2 {
+			} else {
+				$seen = $seen + 1
+			}
+		}
+		$seen
+	}
 }

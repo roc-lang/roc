@@ -226,8 +226,9 @@ could one that's ever set to something else, like `$i = 0`.
 
 Adding an amount that isn't a literal, like `$i = $i + step`, is allowed for unsigned
 integers but doesn't count as progress, because `step` could be zero. The wrapping
-operations, like `plus_wrap`, are never allowed here: they don't crash at the
-limit, so nothing stops them from going around again.
+operations, like `plus_wrap`, aren't allowed here: they don't crash at the
+limit, so nothing stops them from going around again. They can bound a loop
+another way, which [has its own rules](#bounding-a-while-loop-with-a-wrapping-counter).
 
 ### Leaving a `while` Loop Through Its Condition
 
@@ -258,6 +259,26 @@ sets it to a computed value like `$searching = is_match($i)`, doesn't qualify.
 A variable tested with `or` doesn't qualify either, because the other test can
 keep the loop going.
 
+It also applies to a variable the condition compares with a literal, using `==`
+or `!=` with the variable on the left and a `Bool` or whole-number literal on
+the right:
+
+```roc
+var $state = 0
+var $i = 0
+while $state != 2 {
+    if is_match($i) {
+        $state = 2
+    } else {
+        $i = $i + 1
+    }
+}
+```
+
+Every assignment to the variable inside the loop has to be a literal that makes
+the test fail. For `$state != 2` that is only `2`. For `$state == 1` it is any
+other number.
+
 Code that only runs once the variable has been set this way has left the loop
 too. Here the second `if` skips the rest of the round after `$walking` is
 cleared, and that skipped side needs no step of its own:
@@ -275,7 +296,11 @@ while $walking {
 }
 ```
 
-This applies to an `if` whose whole condition is the variable, or its negation.
+This applies to an `if` whose whole condition is a test of the variable, in one
+of the forms the loop's condition can use. The test doesn't have to be the
+same one as the loop's. It only has to settle the loop's: `if $state == 2`
+settles `while $state != 2` on both sides, but `if $state != 3` leaves it open
+on the side where `$state` isn't `3`.
 
 A loop where every path through the body leaves it needs nothing else.
 
@@ -338,11 +363,71 @@ loop is one of its `break`s, and `$i` has gone up before either of them, so
 `$i` has gone up by the time `$runs = $runs + 1` runs.
 
 Every `break` of the nested loop has to come after the step. If one path
-breaks first, the nested loop doesn't count. A nested loop with any other
-condition doesn't count either, and neither does a nested `for`, because
-those can finish without running their bodies at all.
+breaks first, the nested loop doesn't count.
+
+A nested loop with a condition can finish without running its body at all, so
+it only counts when its condition is certain to hold the first time:
+
+```roc
+var $same = True
+while $same {
+    $i = $i + 1
+    if (List.get(items, $i) ?? first + 1) != first {
+        $same = False
+    } else {
+    }
+}
+```
+
+Here `$same` was declared `True` on the line before the loop, so the body runs
+at least once. This applies when every test in the nested loop's condition
+compares a variable with a literal, in the forms described in
+[Leaving a `while` Loop Through Its Condition](#leaving-a-while-loop-through-its-condition),
+and each of those variables is declared with a literal that passes, in the
+`var` statements directly before the loop. Every trip through the nested
+loop's body then has to make the step, before the end of the body and before
+any `break` or `continue`, since the condition can end the loop after any one
+of them.
+
+A nested `for` never counts.
 
 The nested loop still has to be bounded on its own, like every other loop.
+
+### Bounding a `while` Loop With a Wrapping Counter
+
+A counter that wraps can't bound a loop by running out, but it can by
+arriving somewhere:
+
+```roc
+var $depth = max_depth
+while True {
+    node = next_node(node)
+    $depth = $depth.minus_wrap(1)
+    if is_leaf(node) or $depth == 0 {
+        break
+    }
+}
+```
+
+Stepping by exactly one takes a variable through every value of its type
+before it repeats, so `$depth` has to equal `0` at some point, and the test
+right after the step ends the loop when it does. If `max_depth` is `0` the
+first step wraps, and the loop runs until `$depth` has come all the way back
+around.
+
+With `--experimental-terminator`, this is allowed when:
+
+- Every assignment to the variable in the loop is `plus_wrap(1)`, or every one
+  is `minus_wrap(1)`.
+- The statement right after each step is an `if` that tests the variable with
+  `==`, alone or joined to other tests with `or`.
+- The value it's compared with is a literal or a name defined outside the
+  loop, so it can't change from one trip to the next.
+- Every path through that `if`'s body leaves the loop, with `break`, `return`,
+  `crash`, or by
+  [setting a variable its condition tests](#leaving-a-while-loop-through-its-condition).
+
+A step inside a nested loop or a function doesn't count.
 
 ## `break` Statement
 

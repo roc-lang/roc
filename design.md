@@ -37317,19 +37317,24 @@ measure, and so does a write in the other direction: each direction is
 checked as its own measure, and a variable that rises on one path and falls
 on another satisfies neither.
 
-A path also leaves the loop by failing the loop's own condition. When a
-conjunct of the condition is exactly a `Bool` variable or its negation, an
-assignment of the literal that fails that conjunct counts as an exit for every
-measure, like `break`, provided every write of that variable anywhere in the
-loop is such an assignment. The condition is then false the next time it is
-evaluated, whatever runs in between. An assignment of anything else, including
-the passing literal or a computed value, disqualifies the variable, and a
-variable tested only under `or` is never one of these.
+A path also leaves the loop by failing the loop's own condition. A conjunct
+of the condition can test a variable against a literal: a `Bool` variable or
+its negation, or a variable on the left of `==` or `!=` with a `Bool` or
+whole-number literal on the right, where the comparison resolves to the
+builtin equality of `Bool` or of an integer type. An assignment of a literal
+that fails that conjunct counts as an exit for every measure, like `break`,
+provided every write of that variable anywhere in the loop is such an
+assignment. The condition is then false the next time it is evaluated,
+whatever runs in between. An assignment of anything else, including a passing
+literal or a computed value, disqualifies the variable, and a variable tested
+only under `or` is never one of these.
 
 Code that runs only when such a variable already fails its conjunct has left
 the loop as well, since nothing sets the variable back: in an `if` with one
-condition that is exactly the variable or its negation, the side taken when
-the conjunct fails counts as an exit.
+condition that is itself such a test of the variable, a side counts as an exit
+when what the test establishes there makes the conjunct fail. Knowing the
+variable equals a literal always decides the conjunct; knowing it differs from
+one decides it only when the conjunct compares against that same literal.
 
 A loop needs no measure at all when every path through its body leaves it.
 
@@ -37345,10 +37350,35 @@ A nested `while True` loop is one step of the loop around it when every path
 to a `break` of the nested loop strictly changes the outer measure, or exits,
 first. Control reaches the statement after such a loop only through one of
 those breaks, and a nested loop that canonicalization classified as having no
-break is never followed by anything. A nested loop with any other condition
-earns nothing, since it may run zero times; neither does a `for`. Writes
-inside nested loops are held to the same rules as writes anywhere else in the
-outer loop, so the measure cannot move back between the step and the break.
+break is never followed by anything. Writes inside nested loops are held to
+the same rules as writes anywhere else in the outer loop, so the measure
+cannot move back between the step and the break.
+
+A nested loop with a condition is one step of the loop around it when its
+condition certainly holds the first time it is evaluated and every pass
+through its body strictly changes the outer measure, or exits, before
+reaching the end of the body, a `break` or a `continue`. The condition
+certainly holds when each of its conjuncts is a test of a variable against a
+literal, as above, and the run of `var` statements with literal values
+directly before the loop declares that variable with a literal that passes.
+Any other nested condition earns nothing, since the loop may run zero times;
+neither does a `for`.
+
+An integer variable can also bound a loop through wrapping arithmetic. A
+variable whose every write in the loop is `plus_wrap` of the literal one, or
+whose every write is `minus_wrap` of the literal one, takes every value of
+its type within as many steps as the type has values. Such a step counts as
+strict progress when the statement directly after it, or the final expression
+of its block if it is the last statement, is an `if` with one condition whose
+`or` operands include a builtin `==` of the variable with a value the loop
+cannot change, and every path through that `if`'s body leaves the loop by
+exiting or by failing one of the condition's literal tests. A value the loop
+cannot change is a literal or a name bound outside the loop. A step inside a
+nested loop, a lambda or a `for` never qualifies, because leaving those does
+not leave this loop, and any step without such a test rejects the variable as
+this measure. The two directions are separate measures, like the checked
+ones, and these measures can share a loop with others: each step is tested,
+so the variable is stepped fewer times than its type has values.
 
 All of these rules also apply to `while True` loops, which canonicalization
 classifies separately.

@@ -382,6 +382,10 @@ pub fn checkProgram(coord: *coordinator.Coordinator) Allocator.Error!bool {
             .append_nonempty_range_within = builtinDef(env, indices.list_type, "append_nonempty_range_within"),
             .plus = intDefs(env, indices, "plus"),
             .minus = intDefs(env, indices, "minus"),
+            .plus_wrap = intDefs(env, indices, "plus_wrap"),
+            .minus_wrap = intDefs(env, indices, "minus_wrap"),
+            .is_eq = intDefs(env, indices, "is_eq"),
+            .bool_is_eq = builtinDef(env, indices.bool_type, "is_eq"),
         },
         .inspect = builtinDef(env, indices.str_type, "inspect"),
         .blocked = .{
