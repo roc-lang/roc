@@ -1516,7 +1516,7 @@ expression is compile-time-known and effect-free, the enclosing expression may
 be selected as the root and the evaluator follows the same branch choices as
 the source program.
 
-Non-local control-transfer expressions such as `return` and `break` are not
+Non-local control-transfer expressions such as `return`, `break`, and `continue` are not
 standalone value roots and cannot cover child candidates by themselves. Their
 payloads may still contribute to an enclosing eligible root or be selected as
 ordinary child expressions when they are reached through checked control data.
@@ -5034,9 +5034,10 @@ kinds of `expect` agree. Directly inside an `expect` body (that is, not inside a
 lambda nested within it):
 
 - `return` is a compile error in both top-level and inline `expect`s.
-- `break` with no loop written inside the `expect` body is a compile error in
-  both top-level and inline `expect`s. A `break` inside a loop written within
-  the `expect` body is allowed, because it cannot leave the `expect`.
+- `break` or `continue` with no loop written inside the `expect` body is a
+  compile error in both top-level and inline `expect`s. Either one inside a loop
+  written within the `expect` body is allowed, because it cannot leave the
+  `expect`.
 - `?` (both `expr?` and `expr ? handler`) is a compile error in inline
   `expect`s. In top-level `expect`s it emits `e_expect_err`, which fails the
   test; there is no enclosing function, and a failing test is the intended
@@ -5051,7 +5052,7 @@ including inside loops written within it. A `for` or `match` pattern never binds
 a var anywhere (canonicalization reports `var_in_binder_pattern`), so it cannot
 reassign one either.
 
-Inside a lambda nested within an `expect`, `return`, `break`, and `?` have their
+Inside a lambda nested within an `expect`, `return`, `break`, `continue`, and `?` have their
 ordinary meaning, since leaving the lambda does not leave the `expect`.
 (Reassigning a var declared outside the lambda is already rejected by the
 function-boundary rule for vars.)
@@ -10280,7 +10281,7 @@ their parent's position. There are three positions in a runtime body:
   conditional branches, loop bodies, and expect bodies. Roots selected here are
   guarded roots (see below).
 - Suppressed: statements and block finals after an unconditionally diverging
-  statement (`return`, `crash`, `break`, an infinite loop, or an all-crash
+  statement (`return`, `crash`, `break`, `continue`, an infinite loop, or an all-crash
   conditional). This code never runs, so it selects no roots; it may still prove
   top-level-equivalent for enclosing expressions or warnings.
 
@@ -14030,10 +14031,14 @@ Range(num) :: {
 }
 ```
 
-Adapters, custom sources (`Iter.custom` for pure unfolds, `Stream.custom` for
-sources whose advance and end-of-input discovery are effectful), and consumers
-remain ordinary Roc functions. There is
-no public chain type, iterator trait, extra public step tag, or source-visible
+Adapters, sources, and consumers remain ordinary Roc functions. `Iter.custom`
+and `Stream.custom` accept a length hint; `Iter.bounded` and `Stream.bounded`
+instead cap calls to the advance function along a chain of steps. The source
+owns the remaining budget independently of the caller's state, and stops at
+zero without another call. A positive budget is not a known length: the
+advance function can end the sequence early.
+
+There is no public chain type, iterator trait, extra public step tag, or source-visible
 compiler representation, and no stage after checking treats an iterator
 differently from any other nominal record holding a function: an `Iter` or
 `Stream` value is its public record, and lambda-set specialization alone

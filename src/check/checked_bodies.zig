@@ -249,6 +249,7 @@ pub const ExprData = union(enum) {
     ellipsis,
     anno_only,
     break_,
+    continue_,
     return_: struct {
         expr: ExprId,
         lambda: ExprId,
@@ -337,6 +338,7 @@ pub const StatementData = union(enum) {
     infinite_loop: ConditionLoop,
     breakable_loop: ConditionLoop,
     break_,
+    continue_,
     return_: struct { expr: ExprId, lambda: ExprId },
     /// The declaration of a method whose right-hand side checking rejected:
     /// it evaluates nothing.
@@ -829,6 +831,7 @@ pub const CheckedBodies = struct {
             .e_ellipsis => .ellipsis,
             .e_anno_only, .e_derived_method => .anno_only,
             .e_break => .break_,
+            .e_continue => .continue_,
             .e_return => .return_,
             .e_for => .for_,
             .e_hosted_lambda => .hosted_lambda,
@@ -844,7 +847,7 @@ pub const CheckedBodies = struct {
             .e_lookup_associated_local, .e_lookup_associated => invariant("an unresolved associated lookup reached a checked body"),
             .e_method_call, .e_type_method_call => invariant("an ordinary method call reached a checked body"),
             .e_deferred_import_ref => invariant("a deferred import reference reached a checked body"),
-            .e_num, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_break, .e_return, .e_for, .e_hosted_lambda, .e_run_low_level => @compileError("." ++ @tagName(cir_kind) ++ " has a checked shape"),
+            .e_num, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_lookup_local, .e_lookup_external, .e_lookup_associated_resolved, .e_lookup_required, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_break, .e_continue, .e_return, .e_for, .e_hosted_lambda, .e_run_low_level => @compileError("." ++ @tagName(cir_kind) ++ " has a checked shape"),
         }
     }
 
@@ -928,6 +931,7 @@ pub const CheckedBodies = struct {
             .e_ellipsis => {},
             .e_anno_only, .e_derived_method => {},
             .e_break => {},
+            .e_continue => {},
             .e_return => .{
                 .expr = view.get(.expr),
                 .lambda = view.get(.lambda),
@@ -1132,6 +1136,7 @@ pub const CheckedBodies = struct {
             .s_infinite_loop => |loop| .{ .infinite_loop = .{ .cond = loop.cond, .body = loop.body } },
             .s_breakable_loop => |loop| .{ .breakable_loop = .{ .cond = loop.cond, .body = loop.body } },
             .s_break => .break_,
+            .s_continue => .continue_,
             .s_return => |ret| .{ .return_ = .{ .expr = ret.expr, .lambda = ret.lambda } },
             .s_import => .import_,
             .s_alias_decl => .alias_decl,

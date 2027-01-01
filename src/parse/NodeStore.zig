@@ -57,6 +57,7 @@ const StatementNodeTag = enum {
     dbg,
     @"return",
     @"break",
+    @"continue",
     type_decl,
     type_decl_nominal,
     type_decl_opaque,
@@ -124,6 +125,7 @@ const ExprNodeTag = enum {
     for_expr,
     for_bang_expr,
     break_expr,
+    continue_expr,
     return_expr,
     malformed,
     record_builder,
@@ -759,6 +761,7 @@ const statement_shapes = .{
     .expect = .{ .expect, .{ .body = .lhs, .kind = .rhs } },
     .@"return" = .{ .@"return", .{ .expr = .lhs } },
     .@"break" = .{ .@"break", .{} },
+    .@"continue" = .{ .@"continue", .{} },
     .malformed = .{ .malformed, .{ .reason = .lhs } },
 };
 
@@ -774,7 +777,7 @@ pub fn addStatement(store: *NodeStore, statement: AST.Statement) std.mem.Allocat
         .region = AST.TokenizedRegion.empty(),
     };
     switch (statement) {
-        inline .decl, .@"var", .expr, .crash, .dbg, .expect, .@"break", .@"return" => |v, variant| node = try store.slotNode(@field(statement_shapes, @tagName(variant)), v),
+        inline .decl, .@"var", .expr, .crash, .dbg, .expect, .@"break", .@"continue", .@"return" => |v, variant| node = try store.slotNode(@field(statement_shapes, @tagName(variant)), v),
         .@"for" => |f| {
             node.tag = switch (f.kind) {
                 .iter => .@"for",
@@ -1008,6 +1011,7 @@ const expr_shapes = .{
     .nominal_apply = .{ .nominal_apply, .{ .mapper = .lhs, .args = .rhs_extra_span } },
     .ellipsis = .{ .ellipsis, .{} },
     .@"break" = .{ .break_expr, .{} },
+    .@"continue" = .{ .continue_expr, .{} },
     .@"return" = .{ .return_expr, .{ .expr = .lhs } },
     .block = .{ .block, .{ .statements = .span, .scope = .main_token } },
     .malformed = .{ .malformed, .{ .reason = .lhs } },
@@ -1022,7 +1026,7 @@ pub fn addExpr(store: *NodeStore, expr: AST.Expr) std.mem.Allocator.Error!AST.Ex
         .region = AST.TokenizedRegion.empty(),
     };
     switch (expr) {
-        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .tuple, .lambda, .apply, .record_updater, .method_call, .var_update_call, .tuple_access, .incomplete_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block => |v, variant| node = try store.slotNode(@field(expr_shapes, @tagName(variant)), v),
+        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .tuple, .lambda, .apply, .record_updater, .method_call, .var_update_call, .tuple_access, .incomplete_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block => |v, variant| node = try store.slotNode(@field(expr_shapes, @tagName(variant)), v),
         .tag => |e| {
             node.tag = .tag;
             node.region = e.region;
@@ -1600,7 +1604,7 @@ pub fn getStatement(store: *const NodeStore, statement_idx: AST.Statement.Idx) A
     const tag = narrowNodeTag(StatementNodeTag, node.tag) orelse
         base.invariant("Expected a valid statement tag, got {s}", .{@tagName(node.tag)});
     switch (tag) {
-        inline .decl, .@"var", .expr, .expect, .crash, .dbg, .@"return", .@"break", .malformed => |t| return store.slotValue(AST.Statement, statement_shapes, t, node),
+        inline .decl, .@"var", .expr, .expect, .crash, .dbg, .@"return", .@"break", .@"continue", .malformed => |t| return store.slotValue(AST.Statement, statement_shapes, t, node),
         .import => {
             const rhs = @as(AST.ImportRhs, @bitCast(node.data.rhs));
 
@@ -1831,7 +1835,7 @@ pub fn getExpr(store: *const NodeStore, expr_idx: AST.Expr.Idx) AST.Expr {
     const tag = narrowNodeTag(ExprNodeTag, node.tag) orelse
         base.invariant("Expected a valid expr tag, got {s}", .{@tagName(node.tag)});
     switch (tag) {
-        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .lambda, .apply, .record_update, .method_call, .var_update_call, .tuple_access, .incomplete_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .break_expr, .return_expr, .block, .malformed => |t| return store.slotValue(AST.Expr, expr_shapes, t, node),
+        inline .int, .frac, .typed_int, .typed_frac, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .lambda, .apply, .record_update, .method_call, .var_update_call, .tuple_access, .incomplete_access, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .match, .dbg, .crash, .nominal_record, .nominal_apply, .ellipsis, .break_expr, .continue_expr, .return_expr, .block, .malformed => |t| return store.slotValue(AST.Expr, expr_shapes, t, node),
         .single_quote => {
             return .{ .single_quote = .{
                 .token = node.main_token,
@@ -2618,6 +2622,7 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
             .for_expr,
             .for_bang_expr,
             .break_expr,
+            .continue_expr,
             .malformed,
             .record_builder,
             .nominal_record,
@@ -2642,6 +2647,7 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
                     .crash,
                     .dbg,
                     .@"break",
+                    .@"continue",
                     .type_decl,
                     .type_decl_nominal,
                     .type_decl_opaque,
@@ -2669,6 +2675,7 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
                     .@"for",
                     .@"while",
                     .@"break",
+                    .@"continue",
                     .import,
                     .file_import,
                     .type_decl,
@@ -2730,6 +2737,7 @@ pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const Tokenized
             .nominal_apply,
             .ellipsis,
             .@"break",
+            .@"continue",
             .for_expr,
             .malformed,
             => unreachable, // the tag switch above continued for every expression other than block, if_then_else, tuple, match, and return

@@ -1559,6 +1559,7 @@ fn countMatchExprRoots(test_env: *const TestEnv) usize {
             .e_for,
             .e_return,
             .e_break,
+            .e_continue,
             .e_run_low_level,
             => {},
             .e_deferred_import_ref => std.debug.panic("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),

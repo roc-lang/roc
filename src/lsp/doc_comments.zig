@@ -69,6 +69,7 @@ pub fn docOffsetForStatement(store: *const NodeStore, stmt: CIR.Statement, stmt_
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_alias_decl,

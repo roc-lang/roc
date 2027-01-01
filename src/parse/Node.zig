@@ -101,6 +101,7 @@ pub const Tag = enum {
     /// * lhs - ignored
     /// * rhs - ignored
     @"break",
+    @"continue",
     /// An early return statement
     /// * lhs - node index for expr
     /// * rhs - ignored
@@ -531,6 +532,7 @@ pub const Tag = enum {
     /// * lhs - ignored
     /// * rhs - ignored
     break_expr,
+    continue_expr,
     /// A return expression.
     /// * lhs - node index for expr
     /// * rhs - ignored

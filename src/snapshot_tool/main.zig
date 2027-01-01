@@ -4293,6 +4293,7 @@ fn resolveSnapshotReplInputKind(allocator: Allocator, line: []const u8) Allocato
             .@"while",
             .@"return",
             .@"break",
+            .@"continue",
             .malformed,
             => {},
         }
@@ -4316,6 +4317,7 @@ fn resolveSnapshotReplInputKind(allocator: Allocator, line: []const u8) Allocato
         .@"while",
         .@"return",
         .@"break",
+        .@"continue",
         => .statement_expression,
     };
 }
@@ -4369,6 +4371,7 @@ fn snapshotReplDefinitionIdentity(allocator: Allocator, line: []const u8) Alloca
         .@"while",
         .@"return",
         .@"break",
+        .@"continue",
         .malformed,
         => null,
     };
@@ -4704,6 +4707,7 @@ fn renderSnapshotReplTypeProblems(
                 .@"while",
                 .@"return",
                 .@"break",
+                .@"continue",
                 .import,
                 .file_import,
                 .type_decl,

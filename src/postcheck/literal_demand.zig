@@ -679,6 +679,7 @@ const Builder = struct {
                 .ellipsis,
                 .anno_only,
                 .break_,
+                .continue_,
                 .return_,
                 .for_,
                 .hosted_lambda,

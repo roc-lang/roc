@@ -2516,6 +2516,7 @@ fn appendPlatformDep(
         .nominal_apply,
         .ellipsis,
         .@"break",
+        .@"continue",
         .@"return",
         .block,
         .for_expr,

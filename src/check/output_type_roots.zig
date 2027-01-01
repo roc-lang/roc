@@ -42,6 +42,7 @@ pub fn typeDispatchOwnerVar(module: anytype, stmt_idx: CIR.Statement.Idx) Var {
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_nominal_decl,

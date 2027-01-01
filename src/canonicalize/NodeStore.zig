@@ -356,6 +356,7 @@ const copied_statement_shapes = [_]CopiedShape{
     .{ .cir = "s_infinite_loop", .tag = .statement_infinite_loop, .payload = "statement_while" },
     .{ .cir = "s_breakable_loop", .tag = .statement_breakable_loop, .payload = "statement_while" },
     .{ .cir = "s_break", .tag = .statement_break, .payload = null },
+    .{ .cir = "s_continue", .tag = .statement_continue, .payload = null },
     .{ .cir = "s_return", .tag = .statement_return, .payload = "statement_return" },
     .{ .cir = "s_alias_decl", .tag = .statement_alias_decl, .payload = "statement_alias_decl" },
     .{ .cir = "s_nominal_decl", .tag = .statement_nominal_decl, .payload = "statement_nominal_decl" },
@@ -390,6 +391,7 @@ const copied_expr_shapes = [_]CopiedShape{
     .{ .cir = "e_derived_method", .tag = .expr_derived_method, .payload = "expr_derived_method" },
     .{ .cir = "e_return", .tag = .expr_return, .payload = "expr_return" },
     .{ .cir = "e_break", .tag = .expr_break, .payload = null },
+    .{ .cir = "e_continue", .tag = .expr_continue, .payload = null },
     .{ .cir = "e_expect", .tag = .expr_expect, .payload = "expr_expect" },
     .{ .cir = "e_for", .tag = .expr_for, .payload = "expr_for" },
     .{ .cir = "e_empty_record", .tag = .expr_empty_record, .payload = null },
@@ -456,6 +458,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "continue_outside_loop", .tag = .diag_continue_outside_loop, .payload = null, .names = &.{} },
     .{ .cir = "effectful_expect_not_top_level", .tag = .diag_effectful_expect_not_top_level, .payload = null, .names = &.{} },
     .{ .cir = "infinite_loop_never_exits", .tag = .diag_infinite_loop_never_exits, .payload = null, .names = &.{} },
     .{ .cir = "trailing_try_suffix", .tag = .diag_trailing_try_suffix, .payload = null, .names = &.{} },
@@ -562,6 +565,7 @@ const StatementNodeTag = enum {
     statement_infinite_loop,
     statement_breakable_loop,
     statement_break,
+    statement_continue,
     statement_return,
     statement_import,
     statement_alias_decl,
@@ -618,6 +622,7 @@ const ExprNodeTag = enum {
     expr_derived_method,
     expr_return,
     expr_break,
+    expr_continue,
     expr_hosted_lambda,
     expr_run_low_level,
     expr_expect,
@@ -1166,6 +1171,7 @@ const DiagnosticNodeTag = enum {
     diag_type_var_starting_with_dollar,
     diag_underscore_in_type_declaration,
     diag_break_outside_loop,
+    diag_continue_outside_loop,
     diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
@@ -1679,11 +1685,11 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 104;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 105;
 /// Count of the expression nodes in the ModuleEnv
-pub const MODULEENV_EXPR_NODE_COUNT = 59;
+pub const MODULEENV_EXPR_NODE_COUNT = 60;
 /// Count of the statement nodes in the ModuleEnv
-pub const MODULEENV_STATEMENT_NODE_COUNT = 21;
+pub const MODULEENV_STATEMENT_NODE_COUNT = 22;
 /// Count of the type annotation nodes in the ModuleEnv
 pub const MODULEENV_TYPE_ANNO_NODE_COUNT = 12;
 /// Count of the pattern nodes in the ModuleEnv
@@ -2203,6 +2209,7 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
         .statement_infinite_loop,
         .statement_breakable_loop,
         .statement_break,
+        .statement_continue,
         .statement_return,
         .statement_alias_decl,
         .statement_nominal_decl,
@@ -2314,6 +2321,7 @@ fn childrenMakeLiteralOnly(store: *const NodeStore, expr: CIR.Expr) bool {
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -2654,6 +2662,7 @@ inline fn exprVariant(store: *const NodeStore, node_idx: Node.Idx, comptime tag:
         .expr_derived_method,
         .expr_return,
         .expr_break,
+        .expr_continue,
         .expr_expect,
         .expr_for,
         .expr_structural_eq,
@@ -4018,6 +4027,7 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_alias_decl,
         .s_nominal_decl,
@@ -4368,6 +4378,7 @@ pub fn addExpr(store: *NodeStore, expr: CIR.Expr, region: base.Region) Allocator
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         => |e, cir_tag| node = copiedNode(&copied_expr_shapes, cir_tag, e),
     }
@@ -6102,6 +6113,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .underscore_in_type_declaration,
         .type_var_starting_with_dollar,
         .break_outside_loop,
+        .continue_outside_loop,
         .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .trailing_try_suffix,
@@ -6297,6 +6309,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_type_var_starting_with_dollar,
         .diag_underscore_in_type_declaration,
         .diag_break_outside_loop,
+        .diag_continue_outside_loop,
         .diag_effectful_expect_not_top_level,
         .diag_infinite_loop_never_exits,
         .diag_trailing_try_suffix,

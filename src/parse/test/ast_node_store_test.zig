@@ -1009,6 +1009,9 @@ test "NodeStore round trip - Expr" {
         .@"break" = .{ .region = rand_region(random) },
     });
     try expressions.append(gpa, AST.Expr{
+        .@"continue" = .{ .region = rand_region(random) },
+    });
+    try expressions.append(gpa, AST.Expr{
         .@"return" = .{
             .expr = rand_idx(random, AST.Expr.Idx),
             .region = rand_region(random),

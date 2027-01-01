@@ -1059,6 +1059,7 @@ fn typeDeclName(module_env: *const ModuleEnv, statement_idx: can.CIR.Statement.I
         .s_for,
         .s_while,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_infinite_loop,

@@ -2164,6 +2164,7 @@ fn debugAssertLocalFunctionDeclRecorded(
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -4523,6 +4524,15 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
         Diagnostic{ .break_outside_loop = .{ .region = region } };
 }
 
+/// The diagnostic for a `continue` with no loop to resume. Directly inside an
+/// `expect`, loops enclosing the `expect` are unreachable (see `enterExpect`).
+fn continueWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
+    return if (self.expect_context != .none)
+        Diagnostic{ .control_flow_in_expect = .{ .region = region, .kind = .continue_keyword } }
+    else
+        Diagnostic{ .continue_outside_loop = .{ .region = region } };
+}
+
 /// What canonicalizing a marked source expression of a diagrammed `expect`
 /// adds to it. Every marked expression is a candidate for a captured value.
 const ExpectCapturePosition = struct {
@@ -4655,7 +4665,7 @@ fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
     switch (ast_callee) {
         .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
         .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => {
             const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
             return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
         },
@@ -4713,7 +4723,7 @@ fn enterExpectCapturePosition(
                     }
                     break :value null;
                 },
-                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .var_update_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .var_update_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .for_expr, .malformed => {},
             }
         }
         break :value try self.planExpectValueCapture(capture, expr, source_region);
@@ -4801,7 +4811,7 @@ fn planExpectValueCapture(
                     for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
                     return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
                 },
-                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
             }
         },
         .bin_op => |bin_op| {
@@ -4866,6 +4876,7 @@ fn planExpectValueCapture(
         .nominal_apply,
         .ellipsis,
         .@"break",
+        .@"continue",
         .@"return",
         .block,
         .for_expr,
@@ -5533,6 +5544,7 @@ fn canonicalizeAssociatedItems(
             .@"while" => |while_stmt| try self.reportInvalidAssociatedStatement("while", while_stmt.region),
             .@"return" => |return_stmt| try self.reportInvalidAssociatedStatement("return", return_stmt.region),
             .@"break" => |break_stmt| try self.reportInvalidAssociatedStatement("break", break_stmt.region),
+            .@"continue" => |continue_stmt| try self.reportInvalidAssociatedStatement("continue", continue_stmt.region),
             .expect => |expect_stmt| {
                 // A module-visible associated `expect` is a top-level one.
                 if (owner_is_module_visible and self.env.module_role == .dependency) continue;
@@ -5876,6 +5888,15 @@ pub fn canonicalizeFile(
                     .region = region,
                 } });
             },
+            .@"continue" => |continue_stmt| {
+                // Not valid at top-level
+                const string_idx = try self.env.insertString("continue");
+                const region = self.parse_ir.tokenizedRegionToRegion(continue_stmt.region);
+                try self.env.pushDiagnostic(Diagnostic{ .invalid_top_level_statement = .{
+                    .stmt = string_idx,
+                    .region = region,
+                } });
+            },
             .type_decl => |type_decl| {
                 try self.canonicalizeTopLevelTypeDecl(stmt_id, type_decl);
             },
@@ -5983,7 +6004,7 @@ pub fn canonicalizeFile(
                                 }
                             }
                         },
-                        .@"var", .expr, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .import, .file_import, .type_decl, .type_anno => {
+                        .@"var", .expr, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .@"continue", .import, .file_import, .type_decl, .type_anno => {
                             // If the next non-malformed stmt is not a decl,
                             // create a Def with an e_anno_only body
                             const parser_decl_idx = self.parse_ir.decl_index.declForStatement(@backingInt(stmt_id));
@@ -10653,6 +10674,7 @@ fn warnTrailingTrySuffix(self: *Self, root: Expr.Idx) std.mem.Allocator.Error!vo
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -11449,6 +11471,9 @@ const DefiniteInitAnalyzer = struct {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
                 return .{ .done = false };
             },
+            // A `continue` returns to the loop's condition, which the state
+            // before the loop already covers.
+            .e_continue => return .{ .done = false },
             .e_str => seqJob(null, self.can.env.store.exprView(expr_idx).e_str.get(.span), null),
             .e_list => seqJob(null, self.can.env.store.exprView(expr_idx).e_list.get(.elems), null),
             .e_tuple => seqJob(null, self.can.env.store.exprView(expr_idx).e_tuple.get(.elems), null),
@@ -11578,6 +11603,9 @@ const DefiniteInitAnalyzer = struct {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
                 return .{ .done = false };
             },
+            // A `continue` returns to the loop's condition, which the state
+            // before the loop already covers.
+            .s_continue => return .{ .done = false },
             .s_crash,
             .s_runtime_error,
             => return .{ .done = false },
@@ -11854,7 +11882,7 @@ fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCall
                 .try_ = .suffix,
                 .region = self.parse_ir.tokenizedRegionToRegion(question.region),
             },
-            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => null,
         },
         .bin_op => |bin_op| if (self.parse_ir.tokens.tokens.items(.tag)[bin_op.operator] != .OpQuestion)
             null
@@ -11864,9 +11892,9 @@ fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCall
                 .try_ = .{ .handler = bin_op },
                 .region = self.parse_ir.tokenizedRegionToRegion(bin_op.region),
             },
-            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => null,
         },
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => null,
     };
 }
 
@@ -11917,7 +11945,7 @@ fn resolveVarUpdateTarget(self: *Self, target: AST.Expr.Idx) std.mem.Allocator.E
             };
         },
         .field_access => return .{ .not_var = Diagnostic{ .var_update_call_target_field = .{ .region = region } } },
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } },
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } },
     }
 }
 
@@ -12813,6 +12841,7 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                             return facts;
                         }
                     },
+                    .e_continue => {},
                     .e_crash => {
                         facts.has_exit = true;
                     },
@@ -12908,6 +12937,7 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                             return facts;
                         }
                     },
+                    .s_continue => {},
                     .s_import,
                     .s_alias_decl,
                     .s_nominal_decl,
@@ -13331,6 +13361,14 @@ fn runExprKernel(
                     else
                         try self.env.addExpr(Expr{ .e_break = .{} }, region);
                     try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = break_expr, .free_vars = DataSpan.empty(), .diverges = self.loop_depth != 0 });
+                },
+                .@"continue" => |b| {
+                    const region = self.parse_ir.tokenizedRegionToRegion(b.region);
+                    const continue_expr = if (self.loop_depth == 0)
+                        try self.env.pushMalformed(Expr.Idx, self.continueWithoutLoopDiagnostic(region))
+                    else
+                        try self.env.addExpr(Expr{ .e_continue = .{} }, region);
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = continue_expr, .free_vars = DataSpan.empty(), .diverges = self.loop_depth != 0 });
                 },
                 .list => |e| {
                     const region = self.parse_ir.tokenizedRegionToRegion(e.region);
@@ -14243,7 +14281,7 @@ fn runExprKernel(
             const ast_stmt = self.parse_ir.store.getStatement(ast_stmt_idx);
             if (ast_stmt == .@"return") try self.warnRedundantReturn(@backingInt(ast_stmt_idx), ast_stmt.@"return".region);
             switch (ast_stmt) {
-                .decl, .expr, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break" => self.noteBlockCode(work, ast_stmt.to_tokenized_region()),
+                .decl, .expr, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .@"continue" => self.noteBlockCode(work, ast_stmt.to_tokenized_region()),
                 // Declaring a var without a value runs no code.
                 .@"var" => |v| if (v.body != null) self.noteBlockCode(work, v.region),
                 // A type annotation runs code only together with the definition
@@ -14259,7 +14297,7 @@ fn runExprKernel(
             const ends_with_value = switch (ast_stmt) {
                 .expr => |expr_stmt| self.varUpdateCallSyntax(expr_stmt.expr) == null,
                 .dbg, .@"return", .crash => true,
-                .decl, .@"var", .expect, .@"for", .@"while", .@"break", .import, .file_import, .type_decl, .type_anno, .malformed => false,
+                .decl, .@"var", .expect, .@"for", .@"while", .@"break", .@"continue", .import, .file_import, .type_decl, .type_anno, .malformed => false,
             };
             if (ends_block_expr and ends_with_value) {
                 switch (ast_stmt) {
@@ -14297,7 +14335,7 @@ fn runExprKernel(
                         });
                         try stacks.push(.parse, frame_allocator, .{ .idx = crash_stmt.expr, .target = .scratch });
                     },
-                    .decl, .@"var", .expect, .@"for", .@"while", .@"break", .import, .file_import, .type_decl, .type_anno, .malformed => unreachable, // the enclosing `if` admits only expr, dbg, return, and crash
+                    .decl, .@"var", .expect, .@"for", .@"while", .@"break", .@"continue", .import, .file_import, .type_decl, .type_anno, .malformed => unreachable, // the enclosing `if` admits only expr, dbg, return, and crash
                 }
                 continue :expr_kernel_loop .dispatch;
             }
@@ -14505,6 +14543,7 @@ fn runExprKernel(
                             .@"while",
                             .@"return",
                             .@"break",
+                            .@"continue",
                             .import,
                             .file_import,
                             .type_decl,
@@ -14578,6 +14617,21 @@ fn runExprKernel(
 
                     const stmt_idx = try self.env.addStatement(Statement{
                         .s_break = .{},
+                    }, region);
+                    try self.addOwnBlockStatement(work, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = true });
+                    try stacks.push(.block_next, frame_allocator, .{ .block = work, .next = next });
+                },
+                .@"continue" => |continue_stmt| {
+                    const region = self.parse_ir.tokenizedRegionToRegion(continue_stmt.region);
+                    if (self.loop_depth == 0) {
+                        const stmt_idx = try self.env.pushMalformed(Statement.Idx, self.continueWithoutLoopDiagnostic(region));
+                        try self.addOwnBlockStatement(work, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                        try stacks.push(.block_next, frame_allocator, .{ .block = work, .next = next });
+                        continue :expr_kernel_loop .dispatch;
+                    }
+
+                    const stmt_idx = try self.env.addStatement(Statement{
+                        .s_continue = .{},
                     }, region);
                     try self.addOwnBlockStatement(work, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = true });
                     try stacks.push(.block_next, frame_allocator, .{ .block = work, .next = next });
@@ -17149,6 +17203,7 @@ fn nominalTargetKind(statement: Statement) NominalTargetKind {
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_where_alias_decl,
@@ -22284,6 +22339,7 @@ fn addBlockStatement(
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_alias_decl,
@@ -22831,6 +22887,7 @@ pub fn introduceType(
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_import,
         .s_type_anno,

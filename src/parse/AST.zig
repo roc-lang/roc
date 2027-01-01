@@ -431,7 +431,8 @@ fn addTokenNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Er
         token_tag == .KwVar or
         token_tag == .KwWhere or
         token_tag == .KwWhile or
-        token_tag == .KwBreak)
+        token_tag == .KwBreak or
+        token_tag == .KwContinue)
     {
         try report.document.addLineBreaks(2);
         try report.document.addInlineCode(try report.addOwnedString(token_text));
@@ -1150,6 +1151,9 @@ pub const Statement = union(enum) {
     @"break": struct {
         region: TokenizedRegion,
     },
+    @"continue": struct {
+        region: TokenizedRegion,
+    },
     import: struct {
         target: ImportTarget,
         alias_tok: ?Token.Idx,
@@ -1213,7 +1217,7 @@ pub const Statement = union(enum) {
     /// Extract the region from any Statement variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .decl, .@"var", .expr, .import, .type_decl, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .type_anno, .malformed, .file_import => |v| v.region,
+            inline .decl, .@"var", .expr, .import, .type_decl, .crash, .dbg, .expect, .@"for", .@"while", .@"return", .@"break", .@"continue", .type_anno, .malformed, .file_import => |v| v.region,
         };
     }
 };
@@ -2184,6 +2188,9 @@ pub const Expr = union(enum) {
     @"break": struct {
         region: TokenizedRegion,
     },
+    @"continue": struct {
+        region: TokenizedRegion,
+    },
     @"return": struct {
         expr: Expr.Idx,
         region: TokenizedRegion,
@@ -2221,7 +2228,7 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
@@ -2648,6 +2655,10 @@ fn pushStatementToSExprWork(
         },
         .@"break" => |a| {
             const begin = try ast.beginSexprNodeAt(env, tree, "s-break", a.region);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .@"continue" => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "s-continue", a.region);
             try tree.endNodeWithoutChildren(begin);
         },
         .type_anno => |a| {
@@ -3152,6 +3163,10 @@ fn pushExprToSExprWork(
         },
         .@"break" => |b| {
             const begin = try ast.beginSexprNodeAt(env, tree, "e-break", b.region);
+            try tree.endNodeWithoutChildren(begin);
+        },
+        .@"continue" => |b| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-continue", b.region);
             try tree.endNodeWithoutChildren(begin);
         },
         .@"return" => |ret| {

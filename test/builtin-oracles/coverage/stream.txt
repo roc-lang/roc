@@ -1,3 +1,4 @@
+Stream.bounded streamCustomCollect
 Stream.collect! elemsStreamPipeline,streamCustomCollect
 Stream.custom elemsStreamPipeline,streamCustomCollect,streamCustomBadHint,streamCustomLeaks
 Stream.drop_first elemsStreamPipeline

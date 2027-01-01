@@ -1240,6 +1240,31 @@ const cases = [_]Case{
         ,
     },
     .{
+        .name = "list nonempty range appends, unique and shared inputs, empty and out-of-bounds ranges",
+        .source =
+        \\{
+        \\    shared = List.concat(
+        \\        ["a list element long enough to allocate", "another list element long enough"],
+        \\        ["a third list element long enough to allocate"],
+        \\    )
+        \\    holder = [shared, shared]
+        \\    unique = List.concat(
+        \\        ["a list element long enough to allocate", "another list element long enough"],
+        \\        ["a fourth list element long enough to allocate"],
+        \\    )
+        \\    unique_range = unique.append_nonempty_range_within(0, 2).ok_or([])
+        \\    shared_range = shared.append_nonempty_range_within(1, 2).ok_or([])
+        \\    empty_range = shared.append_nonempty_range_within(0, 0).ok_or([])
+        \\    past_end = shared.append_nonempty_range_within(3, 1).ok_or([])
+        \\    List.len(unique_range)
+        \\        + List.len(shared_range)
+        \\        + List.len(empty_range)
+        \\        + List.len(past_end)
+        \\        + List.len(holder)
+        \\}
+        ,
+    },
+    .{
         // Arguments that ask for no change are not a third path: each of
         // these still claims `result_unique`, so on a shared input it has to
         // return a copy rather than the input itself.

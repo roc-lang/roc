@@ -4334,6 +4334,22 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        .continue_outside_loop => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Continue Outside Loop", "", .runtime_error, .source);
+            try report.headline.addReflowingText("The ");
+            try report.headline.addAnnotated("continue", .inline_code);
+            try report.headline.addReflowingText(" statement can only be used inside loops like ");
+            try report.headline.addAnnotated("while", .inline_code);
+            try report.headline.addReflowingText(" or ");
+            try report.headline.addAnnotated("for", .inline_code);
+            try report.headline.addReflowingText(" to skip to the next iteration.");
+
+            try self.addSourceRegionTo(&report.document, region_info, .error_highlight, filename);
+
+            break :blk report;
+        },
         .effectful_expect_not_top_level => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
@@ -4529,6 +4545,15 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try r.headline.addReflowingText("The ");
                     try r.headline.addAnnotated("break", .inline_code);
                     try r.headline.addReflowingText(" statement cannot exit a loop from inside an ");
+                    try r.headline.addAnnotated("expect", .inline_code);
+                    try r.headline.addReflowingText(".");
+                    break :r r;
+                },
+                .continue_keyword => r: {
+                    var r = try Report.init(allocator, "Continue In Expect", "", .runtime_error, .source);
+                    try r.headline.addReflowingText("The ");
+                    try r.headline.addAnnotated("continue", .inline_code);
+                    try r.headline.addReflowingText(" statement cannot resume a loop from inside an ");
                     try r.headline.addAnnotated("expect", .inline_code);
                     try r.headline.addReflowingText(".");
                     break :r r;
@@ -6330,6 +6355,7 @@ pub fn pushTypesToSExprTree(self: *Self, maybe_expr_idx: ?CIR.Expr.Idx, tree: *S
                     .s_infinite_loop,
                     .s_breakable_loop,
                     .s_break,
+                    .s_continue,
                     .s_return,
                     .s_import,
                     .s_type_anno,

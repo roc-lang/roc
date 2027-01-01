@@ -27,7 +27,9 @@
   /* Total vertical space occupied by #module-search-form (input + form padding + margin-bottom).
      Used both as scroll-padding-top on desktop (sticky form) and padding-top on mobile (fixed form). */
   --module-search-form-height: calc(var(--module-search-height) + 32px);
+  --module-context-height: 44px;
   --sidebar-bg-color: hsl(from var(--violet-bg) h calc(s * 1.05) calc(l * 0.95));
+  --sidebar-active-bg: #f8f5ff;
 
   /* Semantic size tokens */
   --entry-anchor-offset: 28px; /* space reserved left of entry headings for the permalink anchor */
@@ -40,6 +42,10 @@
 
   /* Search input border—distinct from --violet-bg so it's visible on a white background */
   --search-border-color: hsl(262 50% 72%);
+  --search-surface-bg: var(--body-bg-color);
+  --search-filter-bg: var(--violet-bg);
+  --search-backdrop: rgb(28 24 48 / 0.24);
+  --search-shadow: 0 18px 40px -8px rgb(28 20 60 / 0.28), 0 6px 16px -4px rgb(28 20 60 / 0.14);
 
   /* Type scale: 1.33x multiplier for clear hierarchy */
   --font-xs: 0.75rem;
@@ -427,6 +433,78 @@ main > * {
     grid-row: 1;
 }
 
+/* On desktop the sticky sidebar already shows the current module and parent
+   type, so the sticky context row below search is only shown on small screens
+   where the sidebar is collapsed. */
+#module-context-bar {
+    display: none;
+}
+
+body.docs-index #module-context-bar {
+    display: none;
+}
+
+.module-context-inner {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0;
+    box-sizing: border-box;
+    padding: 4px 18px 10px;
+    background-color: var(--body-bg-color);
+    font-family: var(--font-mono);
+    font-size: var(--font-base);
+    line-height: 24px;
+    white-space: nowrap;
+    overflow: visible;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 100ms ease;
+}
+
+/* Soft fade beneath the sticky context row instead of a hairline rule, so
+   scrolled entries dissolve cleanly underneath it. */
+.module-context-inner::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 12px;
+    background: linear-gradient(to bottom, var(--body-bg-color), transparent);
+    pointer-events: none;
+}
+
+#module-context-bar.is-visible .module-context-inner {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+}
+
+#module-context-bar.is-prose .module-context-inner {
+    font-family: var(--font-sans);
+}
+
+.module-context-inner a,
+.module-context-inner a:visited {
+    color: var(--violet);
+    font-weight: var(--weight-bold);
+    text-decoration: none;
+}
+
+.module-context-inner a:hover,
+.module-context-inner a:focus-visible {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 4px;
+}
+
+.module-context-sep {
+    color: var(--faded-color);
+    margin: 0 1px;
+    user-select: none;
+}
+
 .main-content {
     grid-row: 3;
     min-width: 0;
@@ -596,13 +674,20 @@ padding: 0px 16px;
 #sidebar-nav .module-links {
     position: absolute;
     inset: 0;
+    margin: 0;
     overflow-y: auto;
     overflow-x: hidden;
     scrollbar-color: var(--violet) var(--sidebar-bg-color);
     scrollbar-gutter: stable;
-    padding: 16px 8px;
+    /* Keep top padding at 0 so sticky active module headers pin flush against
+       the top edge of the sidebar with no gap for scrolled items to peek through. */
+    padding: 0 8px 16px;
     transition: all .2s linear;
     list-style: none;
+}
+
+#sidebar-nav .module-links > :first-child {
+    margin-top: 16px;
 }
 
 p {
@@ -676,11 +761,12 @@ footer p {
   display: flex;
   align-items: center;
   line-height: 24px;
-  width: 100%;
+  width: calc(100% - 20px);
   overflow: hidden;
   text-overflow: ellipsis;
   margin-left: 20px;
   padding-left: 16px;
+  padding-right: 12px;
   /* Transparent by default so the indent is consistent; only values/methods
      (`.sidebar-value`) get a visible bar—nested types, type-module entries,
      and language-reference links do not. */
@@ -739,6 +825,10 @@ footer p {
   font-family: var(--font-sans);
 }
 
+.sidebar-module-link.prose-label {
+  font-weight: var(--weight-semibold);
+}
+
 .sidebar-type {
     margin-left: 0;
 }
@@ -749,9 +839,7 @@ footer p {
     cursor: pointer;
     text-decoration: none;
     color: inherit;
-    display: inline-block;
     padding-left: 16px;
-    width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -763,15 +851,34 @@ footer p {
 }
 
 .sidebar-type > .sidebar-sub-entries {
-    max-height: 0;
-    overflow: hidden;
-    margin-left: 0;
-    transition: max-height 200ms ease-out;
+    display: none;
+    margin-left: 16px;
 }
 
 .sidebar-type.expanded > .sidebar-sub-entries {
-    max-height: 10000px;
-    transition: max-height 200ms ease-in;
+    display: block;
+}
+
+.sidebar-type.expanded > .sidebar-type-name {
+    position: sticky;
+    top: 40px;
+    z-index: 1;
+    color: var(--violet);
+    font-weight: var(--weight-semibold);
+    background-color: var(--sidebar-bg-color);
+}
+
+.sidebar-type.expanded .sidebar-type.expanded > .sidebar-type-name {
+    top: 80px;
+}
+
+.sidebar-sub-entries a.sidebar-type-name.active,
+.sidebar-sub-entries a.sidebar-value.active,
+.langref-articles a.active {
+    color: var(--violet);
+    font-weight: var(--weight-bold);
+    border-left-color: var(--violet);
+    background-color: var(--sidebar-active-bg);
 }
 
 .module-name {
@@ -925,6 +1032,30 @@ a.sidebar-module-link {
     padding-left: 0;
 }
 
+/* Keep the current module clearly highlighted and pinned at the top of the
+   sidebar scrollport while browsing its members. */
+.sidebar-entry > .sidebar-module-link.active,
+.sidebar-sub-entries .sidebar-entry > .sidebar-module-link.active {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin-left: 0;
+    width: 100%;
+    padding: 0 12px 0 48px;
+    color: var(--violet);
+    font-weight: var(--weight-bold);
+    background-color: var(--sidebar-active-bg);
+    box-shadow: inset 4px 0 0 var(--violet);
+}
+
+.sidebar-entry:has(> .sidebar-module-link.active) > details > .sidebar-module-summary {
+    z-index: 3;
+}
+
+.sidebar-entry:has(> .sidebar-module-link.active) > details > .sidebar-module-summary > .entry-toggle {
+    color: var(--violet);
+}
+
 .sidebar-entry details[open] > .sidebar-module-summary > .entry-toggle {
     rotate: 90deg;
 }
@@ -1023,6 +1154,31 @@ pre>code {
   margin-bottom: 8px;
 }
 
+/* Desktop search popover: dim the page content behind the open results and
+   merge the search input with the dropdown into one elevated surface. */
+@media (min-width: 769px) {
+  main:has(#search-type-ahead:not(.hidden))::after {
+    content: "";
+    grid-column: main-start / main-end;
+    grid-row: 1 / -1;
+    margin: 0 -16px -16px;
+    background: var(--search-backdrop);
+    z-index: 10;
+  }
+
+  main:has(#search-type-ahead:not(.hidden)) #module-search-form {
+    z-index: 20;
+    background-color: transparent;
+  }
+
+  #module-search-form:has(#search-type-ahead:not(.hidden)) #module-search {
+    background-color: var(--search-surface-bg);
+    border-color: var(--violet);
+    outline: none;
+    box-shadow: var(--search-shadow);
+  }
+}
+
 
 .menu-toggle {
     display: none;
@@ -1096,17 +1252,20 @@ pre>code {
   gap: 0px;
   flex-direction: column;
   position: absolute;
-  top: 100%;
+  /* Sit flush against the bottom border of #module-search (inside the form's 12px vertical padding). */
+  top: calc(100% - 12px);
   left: 50%;
   transform: translateX(-50%);
   width: 100%;
   box-sizing: border-box;
   z-index: 100;
-  background-color: var(--body-bg-color);
+  background-color: var(--search-surface-bg);
   border: 2px solid var(--violet);
+  border-top: 1px solid var(--violet-border-subtle);
+  box-shadow: var(--search-shadow);
   list-style-type: none;
   margin: 0;
-  padding: 0;
+  padding: 0 0 6px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
   overflow-anchor: none;
@@ -1165,6 +1324,7 @@ pre>code {
   position: relative;
 }
 
+#search-type-ahead a:hover,
 #search-type-ahead a:focus {
   outline: none;
   background: var(--violet-bg);
@@ -1194,7 +1354,12 @@ pre>code {
       --logo-solid: #8f8f8f;
       --faded-color: #bbbbbb;
       --sidebar-bg-color: hsl(from var(--violet-bg) h calc(s * 1.1) calc(l * 0.75));
+      --sidebar-active-bg: hsl(262 30% 19%);
       --search-border-color: hsl(262 35% 40%);
+      --search-surface-bg: hsl(262 24% 13%);
+      --search-filter-bg: hsl(262 28% 17%);
+      --search-backdrop: rgb(6 4 12 / 0.62);
+      --search-shadow: 0 20px 48px -4px rgb(0 0 0 / 0.75), 0 4px 16px rgb(0 0 0 / 0.5);
   }
 
   html {
@@ -1220,7 +1385,30 @@ pre>code {
     }
 
     html {
-        scroll-padding-top: var(--module-search-form-height);
+        scroll-padding-top: calc(var(--module-search-form-height) + var(--module-context-height));
+    }
+
+    .entry[id],
+    .entry-group[id],
+    .langref-article :is(h1, h2, h3, h4, h5, h6)[id] {
+        scroll-margin-top: calc(var(--module-search-form-height) + var(--module-context-height));
+    }
+
+    #module-context-bar {
+        display: block;
+        position: sticky;
+        top: var(--module-search-form-height);
+        height: 0;
+        overflow: visible;
+        z-index: 1;
+        margin-left: -18px;
+        margin-right: -18px;
+        align-self: stretch;
+        pointer-events: none;
+    }
+
+    body.docs-index #module-context-bar {
+        display: none;
     }
 
     #sidebar-nav {
@@ -1685,12 +1873,12 @@ main > .main-content[aria-busy="true"] {
   display: flex;
   flex-wrap: wrap;
   gap: 0;
-  padding: 5px 0;
-  margin-bottom: 8px;
-  box-shadow: 0 7px 10px -4px rgb(0 0 0 / 45%);
+  padding: 5px 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--violet-border-subtle);
   position: sticky;
   top: 0;
-  background: var(--body-bg-color);
+  background: var(--search-filter-bg);
   z-index: 2;
 }
 
@@ -1898,6 +2086,8 @@ html:has(.mobile-search-dialog[open]) {
   min-height: 0;
   max-height: none;
   border: 0;
+  background-color: var(--body-bg-color);
+  box-shadow: none;
 }
 
 .search-suggestion {

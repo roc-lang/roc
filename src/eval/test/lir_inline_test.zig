@@ -10369,6 +10369,7 @@ test "literal conversion ownership includes nested codec evidence" {
                 .ellipsis,
                 .anno_only,
                 .break_,
+                .continue_,
                 .return_,
                 .for_,
                 .hosted_lambda,

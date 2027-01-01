@@ -113,7 +113,7 @@ Getting each item runs an effect, so a `for!` loop can only be used in an
 
 `for!` calls the `stream` method on the value it loops over, so it works on any `Stream`, and also
 on any `Iter` (through `Iter.stream`). Everything else about it is the same as a `for` loop:
-the pattern between `for!` and `in` must be exhaustive, and `break` and `return` work the same way.
+the pattern between `for!` and `in` must be exhaustive, and `break`, `continue` and `return` work the same way.
 
 A plain `for` loop can't go through a `Stream`, because a `for` loop only gets its items
 from pure iterators. (A plain `for` loop can still call effectful functions in its body, though.)
@@ -161,6 +161,40 @@ for i in [1, 2, 3] {
     }
 }
 ```
+
+## `continue` Statement
+
+`continue` skips the rest of the current iteration and moves on to the next one:
+
+```roc
+var $sum = 0
+for i in [1, 2, 3, 4, 5] {
+    if i == 4 {
+        continue
+    }
+    $sum = $sum + i
+}
+# $sum is 11 (1 + 2 + 3 + 5, skipping 4)
+```
+
+In a `for` loop, the next iteration starts with the next item. In a `while` loop, it starts by
+checking the condition again:
+
+```roc
+var $n = 0
+var $odds = 0
+while $n < 10 {
+    $n = $n + 1
+    if $n % 2 == 0 {
+        continue
+    }
+    $odds = $odds + 1
+}
+# $odds is 5
+```
+
+Like `break`, `continue` only affects the innermost loop, and using it outside a loop gives a
+compile error.
 
 Loops are typically used for [variable reassignment](statements#reassignment) or for calling [effectful functions](functions#effectful-functions).
 
