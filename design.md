@@ -41259,8 +41259,9 @@ terminates Roc by the signal. The work that hangs is usually compiled Roc
 code, a compile-time root or a pure `expect`, running natively or in the LIR
 interpreter on a thread of the compiler's own process, which nothing can ask
 to stop. So nothing unwinds and nothing waits for the workers: the handler
-records the signal and writes a byte to a pipe, and a thread that the first
-scope starts reads it, copies the in-progress registry, writes the report and
+records the signal and writes a byte to a pipe whose write end never blocks
+(a full pipe already holds a wake), and a thread that the first scope starts
+reads it, copies the in-progress registry, writes the report and
 ends Roc. From then on, further ending signals change nothing, no child is
 started, and a thread whose child exits (most likely by the same signal,
 typed on the terminal) waits instead of going on, so the report shows the
@@ -41310,17 +41311,27 @@ stuck, or is finishing and freeing what it was working on. A unit of work calls
 `begin` with an `Activity` (its kind, a name, the source file, a 1-based line
 and column, and source text to quote) and ends it with the returned guard,
 in LIFO order. Each thread with work in progress owns one slot, claimed at its
-first `begin` and released at its last `end`, which holds a stack of up to four
-frames. A frame holds inline copies of the activity's strings (cut to fit,
+first `begin` and released at its last `end`, which holds a stack of up to
+`max_depth` (twelve) frames. Nesting deeper is a compiler invariant violation
+rather than a dropped frame, since the frame a deeper `begin` would lose is the
+innermost one, the one the report exists to name. The bound follows from how
+work nests: no recorded unit of work begins another inside itself except by
+waiting in a post-check session and running one of that session's tasks, a
+thread nests at most `max_lane_depth` (four) sessions, itself an invariant, and
+one task records at most two frames (a module unit and the stage it is in), so
+a thread holds at most nine: a coordinator task's frame and two for each
+session. A frame holds inline copies of the activity's strings (cut to fit,
 never splitting a UTF-8 sequence) and a start time on the monotonic clock,
 and no pointers, so a reader never follows one into memory that may have been
 freed. A slot's sequence counter is odd while its owner writes; the owner
-stores every word of a frame with release ordering, and a reader copies the
-words with acquire loads and keeps the copy only when it read the same even
-counter before and after. Slots live in chunks that are never freed, so any
-number of threads can record, and a reader can walk them at any time.
-Recording is a small copy per unit of work, cheap enough to be always on;
-builds without threads, and freestanding ones, record nothing.
+stores a frame's fixed header and the words of the string bytes present with
+release ordering, and a reader copies the header and exactly those words with
+acquire loads, clamping lengths a torn copy may hold to their capacities, and
+keeps the copy only when it read the same even counter before and after. Slots
+live in chunks that are never freed, so any number of threads can record, and
+a reader can walk them at any time. Recording costs a clock read and a store
+per word recorded, cheap enough to be always on; builds without threads, and
+freestanding ones, record nothing.
 
 Work is recorded at the granularity that finds a hang, one root at a time:
 

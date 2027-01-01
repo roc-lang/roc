@@ -23,6 +23,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ice_context = @import("ice_context.zig");
+const invariant = @import("invariant.zig").invariant;
+const death_test = @import("death_test.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -65,10 +67,19 @@ pub const Activity = struct {
     source: []const u8 = "",
 };
 
-/// How many frames a slot holds. Real nesting stays within this (a module's
-/// type check evaluating a compile-time root is two); a deeper `begin` is not
-/// recorded, and its `end` pops nothing.
-pub const max_depth = 4;
+/// How many frames a slot holds; nesting deeper is a compiler invariant
+/// violation, since the frame a deeper `begin` would drop is the innermost
+/// one, the one the report exists to name.
+///
+/// No recorded unit of work begins another inside itself except by waiting
+/// in a post-check session and running one of that session's tasks, and a
+/// thread nests at most four sessions (`max_lane_depth` in
+/// `src/compile/coordinator.zig`, itself an invariant). One task records at
+/// most two frames (a module unit and the stage it is in), so a thread holds
+/// at most a coordinator task's frame plus two a session: nine. Recording
+/// stores only the bytes present, so the unused depth costs nothing but
+/// untouched memory.
+pub const max_depth = 12;
 
 /// How many bytes of `Activity.name` a frame keeps.
 pub const name_capacity = 96;
@@ -118,29 +129,85 @@ pub const Frame = extern struct {
         return self.truncated & 4 != 0;
     }
 
+    /// The frame `begin` records for `activity`. Only the bytes its lengths
+    /// cover are defined.
     fn init(activity: Activity, started_ns: u64) Frame {
         var frame: Frame = undefined;
-        // Every byte is copied to the slot, so none may be left undefined.
-        @memset(std.mem.asBytes(&frame), 0);
-        frame.started_ns = started_ns;
-        frame.kind = @backingInt(activity.kind);
-        frame.line = activity.line;
-        frame.column = activity.column;
-        const name_len = fit(activity.name, name_capacity);
-        const path_len = fit(activity.path, path_capacity);
-        const source_len = fit(activity.source, source_capacity);
-        frame.name_len = @intCast(name_len);
-        frame.path_len = @intCast(path_len);
-        frame.source_len = @intCast(source_len);
-        @memcpy(frame.name_bytes[0..name_len], activity.name[0..name_len]);
-        @memcpy(frame.path_bytes[0..path_len], activity.path[0..path_len]);
-        @memcpy(frame.source_bytes[0..source_len], activity.source[0..source_len]);
-        frame.truncated = @as(u8, @intFromBool(name_len < activity.name.len)) |
-            @as(u8, @intFromBool(path_len < activity.path.len)) << 1 |
-            @as(u8, @intFromBool(source_len < activity.source.len)) << 2;
+        const header = Header.init(activity, started_ns);
+        @memcpy(std.mem.asBytes(&frame)[0..header_bytes], std.mem.asBytes(&header.words));
+        @memcpy(frame.name_bytes[0..frame.name_len], activity.name[0..frame.name_len]);
+        @memcpy(frame.path_bytes[0..frame.path_len], activity.path[0..frame.path_len]);
+        @memcpy(frame.source_bytes[0..frame.source_len], activity.source[0..frame.source_len]);
         return frame;
     }
 };
+
+/// The fixed fields a frame starts with, as the words `begin` stores.
+const header_bytes = @offsetOf(Frame, "name_bytes");
+const header_words = header_bytes / @sizeOf(u64);
+
+const Header = struct {
+    words: [header_words]u64,
+    name_len: usize,
+    path_len: usize,
+    source_len: usize,
+
+    fn init(activity: Activity, started_ns: u64) Header {
+        const name_len = fit(activity.name, name_capacity);
+        const path_len = fit(activity.path, path_capacity);
+        const source_len = fit(activity.source, source_capacity);
+        var frame: Frame = undefined;
+        frame.started_ns = started_ns;
+        frame.kind = @backingInt(activity.kind);
+        frame.name_len = @intCast(name_len);
+        frame.path_len = @intCast(path_len);
+        frame.source_len = @intCast(source_len);
+        frame.truncated = @as(u8, @intFromBool(name_len < activity.name.len)) |
+            @as(u8, @intFromBool(path_len < activity.path.len)) << 1 |
+            @as(u8, @intFromBool(source_len < activity.source.len)) << 2;
+        frame._reserved = 0;
+        frame.line = activity.line;
+        frame.column = activity.column;
+        var header: Header = .{ .words = undefined, .name_len = name_len, .path_len = path_len, .source_len = source_len };
+        @memcpy(std.mem.asBytes(&header.words), std.mem.asBytes(&frame)[0..header_bytes]);
+        return header;
+    }
+};
+
+/// Where each string of a frame starts, in words.
+const name_word = @offsetOf(Frame, "name_bytes") / @sizeOf(u64);
+const path_word = @offsetOf(Frame, "path_bytes") / @sizeOf(u64);
+const source_word = @offsetOf(Frame, "source_bytes") / @sizeOf(u64);
+
+comptime {
+    for (.{ "name_bytes", "path_bytes", "source_bytes" }) |field| std.debug.assert(@offsetOf(Frame, field) % @sizeOf(u64) == 0);
+    std.debug.assert(name_capacity % @sizeOf(u64) == 0 and path_capacity % @sizeOf(u64) == 0 and source_capacity % @sizeOf(u64) == 0);
+}
+
+fn wordsFor(len: usize) usize {
+    return std.math.divCeil(usize, len, @sizeOf(u64)) catch unreachable; // the divisor is not zero
+}
+
+/// Store `text` into `target`, one release store a word, with the last word
+/// padded with zeros.
+fn storeText(target: []u64, text: []const u8) void {
+    const whole = text.len / @sizeOf(u64);
+    for (target[0..whole], 0..) |*word, i| {
+        @atomicStore(u64, word, std.mem.readInt(u64, text[i * @sizeOf(u64) ..][0..@sizeOf(u64)], builtin.cpu.arch.endian()), .release);
+    }
+    const rest = text[whole * @sizeOf(u64) ..];
+    if (rest.len == 0) return;
+    var last: [@sizeOf(u64)]u8 = @splat(0);
+    @memcpy(last[0..rest.len], rest);
+    @atomicStore(u64, &target[whole], std.mem.readInt(u64, &last, builtin.cpu.arch.endian()), .release);
+}
+
+/// Copy the first `len` bytes' words of `source` into `target`.
+fn loadText(target: []u8, source: []const u64, len: usize) void {
+    const words: []align(@alignOf(u64)) u8 = @alignCast(target);
+    const target_words = std.mem.bytesAsSlice(u64, words);
+    for (target_words[0..wordsFor(len)], source[0..wordsFor(len)]) |*word, *from| word.* = @atomicLoad(u64, from, .acquire);
+}
 
 /// The longest prefix of `text` that fits in `capacity` bytes without
 /// splitting a UTF-8 sequence.
@@ -192,12 +259,10 @@ pub const Guard = struct {
         std.debug.assert(depth == self.index + 1);
         depth = self.index;
         const slot = current orelse return;
-        if (self.index < max_depth) {
-            const seq = slot.seq.load(.monotonic);
-            slot.seq.store(seq +% 1, .monotonic);
-            @atomicStore(u32, &slot.depth, @intCast(self.index), .release);
-            slot.seq.store(seq +% 2, .release);
-        }
+        const seq = slot.seq.load(.monotonic);
+        slot.seq.store(seq +% 1, .monotonic);
+        @atomicStore(u32, &slot.depth, @intCast(self.index), .release);
+        slot.seq.store(seq +% 2, .release);
         if (self.index == 0) {
             current = null;
             slot.claimed.store(false, .release);
@@ -212,16 +277,21 @@ pub fn begin(activity: Activity) Guard {
     const index = depth;
     depth = index + 1;
     if (index == 0) current = claim();
-    if (index >= max_depth) return .{ .index = index };
+    if (index >= max_depth) invariant("work in progress nested deeper than in_progress.max_depth", .{});
     const slot = current orelse return .{ .index = index };
 
-    const frame = Frame.init(activity, nowNs());
-    const words: *const [frame_words]u64 = @ptrCast(&frame);
+    // Only the header and the bytes of the strings present are stored, so
+    // the cost follows what is recorded.
+    const header = Header.init(activity, nowNs());
+    const target = &slot.frames[index];
     const seq = slot.seq.load(.monotonic);
     slot.seq.store(seq +% 1, .monotonic);
     // Each store is a release, so a reader that copies one of these words
     // also sees the odd `seq` stored before it.
-    for (words, &slot.frames[index]) |word, *target| @atomicStore(u64, target, word, .release);
+    for (header.words, target[0..header_words]) |word, *word_target| @atomicStore(u64, word_target, word, .release);
+    storeText(target[name_word..path_word], activity.name[0..header.name_len]);
+    storeText(target[path_word..source_word], activity.path[0..header.path_len]);
+    storeText(target[source_word..], activity.source[0..header.source_len]);
     @atomicStore(u32, &slot.depth, @intCast(index + 1), .release);
     slot.seq.store(seq +% 2, .release);
     return .{ .index = index };
@@ -289,7 +359,15 @@ fn read(slot: *const Slot) ?Entry {
         var entry: Entry = .{ .depth = @min(slot_depth, max_depth), .frames = undefined };
         for (entry.frames[0..entry.depth], slot.frames[0..entry.depth]) |*frame, *words| {
             const target: *[frame_words]u64 = @ptrCast(frame);
-            for (target, words) |*word, *source| word.* = @atomicLoad(u64, source, .acquire);
+            for (target[0..header_words], words[0..header_words]) |*word, *source| word.* = @atomicLoad(u64, source, .acquire);
+            // A copy taken while the owner wrote can hold any lengths; it is
+            // thrown away below, but must not be read past its capacities.
+            frame.name_len = @min(frame.name_len, name_capacity);
+            frame.path_len = @min(frame.path_len, path_capacity);
+            frame.source_len = @min(frame.source_len, source_capacity);
+            loadText(&frame.name_bytes, words[name_word..path_word], frame.name_len);
+            loadText(&frame.path_bytes, words[path_word..source_word], frame.path_len);
+            loadText(&frame.source_bytes, words[source_word..], frame.source_len);
         }
         // The copies above are acquire loads, so this load cannot happen
         // before them.
@@ -395,7 +473,7 @@ fn formatElapsed(buf: []u8, ns: u64) []const u8 {
     const seconds = ns / std.time.ns_per_s;
     if (seconds < 60) return std.fmt.bufPrint(buf, "{d}.{d}s", .{ tenths / 10, tenths % 10 }) catch unreachable; // a u64 of seconds below 60 fits
     if (seconds < 60 * 60) return std.fmt.bufPrint(buf, "{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 }) catch unreachable; // below an hour fits
-    return std.fmt.bufPrint(buf, "{d}h {d:0>2}m", .{ seconds / 3600, seconds / 60 % 60 }) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "{d}h {d:0>2}m", .{ seconds / 3600, seconds / 60 % 60 }) catch unreachable; // a u64 of nanoseconds is at most about 5.1 million hours, which fits
 }
 
 test "a frame's strings are copied and cut to fit" {
@@ -436,9 +514,9 @@ test "begin and end record nested work, and end releases the slot" {
     try std.testing.expect(read(slot) == null);
 }
 
-test "frames deeper than a slot holds are not recorded" {
+test "a slot holds max_depth frames, innermost included" {
     if (comptime !enabled) return error.SkipZigTest;
-    var guards: [max_depth + 2]Guard = undefined;
+    var guards: [max_depth]Guard = undefined;
     for (&guards, 0..) |*guard, i| guard.* = begin(.{ .kind = .parse, .line = @intCast(i + 1) });
     const entry = read(current.?).?;
     try std.testing.expectEqual(max_depth, entry.depth);
@@ -449,6 +527,15 @@ test "frames deeper than a slot holds are not recorded" {
         guards[i].end();
     }
     try std.testing.expect(current == null);
+}
+
+fn beginPastMaxDepth() error{}!void {
+    for (0..max_depth + 1) |_| _ = begin(.{ .kind = .parse });
+}
+
+test "a frame deeper than a slot holds is a compiler invariant violation" {
+    if (comptime !enabled) return error.SkipZigTest;
+    try death_test.expectPanic("work in progress nested deeper than in_progress.max_depth", beginPastMaxDepth, .{});
 }
 
 test "another thread reads a slot while its owner is mid-task, and while it churns" {
@@ -550,4 +637,5 @@ test "elapsed times" {
     try std.testing.expectEqualStrings("59.9s", formatElapsed(&buf, 59_999 * std.time.ns_per_ms));
     try std.testing.expectEqualStrings("12m 05s", formatElapsed(&buf, (12 * 60 + 5) * std.time.ns_per_s));
     try std.testing.expectEqualStrings("2h 03m", formatElapsed(&buf, (2 * 3600 + 3 * 60 + 9) * std.time.ns_per_s));
+    try std.testing.expectEqualStrings("5124095h 34m", formatElapsed(&buf, std.math.maxInt(u64)));
 }

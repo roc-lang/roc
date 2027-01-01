@@ -324,6 +324,14 @@ fn startReporter() bool {
     var fds: [2]posix.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return false;
     for (fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    // The handler writes while it holds the lock, so a write must never wait.
+    const write_flags = std.c.fcntl(fds[1], std.c.F.GETFL);
+    const nonblock: u32 = @bitCast(std.c.O{ .NONBLOCK = true });
+    if (write_flags == -1 or std.c.fcntl(fds[1], std.c.F.SETFL, write_flags | @as(c_int, @bitCast(nonblock))) == -1) {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return false;
+    }
     wake_pipe = fds;
     const thread = std.Thread.spawn(.{}, reporterMain, .{fds[0]}) catch {
         _ = std.c.close(fds[0]);
@@ -338,7 +346,8 @@ fn startReporter() bool {
 /// Ask the reporting thread to report `signal`. Called by a handler.
 fn wakeReporter(signal: posix.SIG) void {
     const byte: u8 = @intCast(@backingInt(signal));
-    // A full pipe already holds a wake the thread has yet to take.
+    // The write end does not block: a full pipe already holds a wake the
+    // thread has yet to take, so a write that finds it full can be dropped.
     _ = std.c.write(wake_pipe[1], @ptrCast(&byte), 1);
 }
 
