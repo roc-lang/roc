@@ -40,6 +40,9 @@ pub const Kind = enum(u8) {
     type_check,
     /// A post-check stage; `Activity.name` is the stage.
     post_check,
+    /// Restoring or building one module's unit (design.md "Per-Module
+    /// Output"); `Activity.name` is the module.
+    module_unit,
     /// A checked compile-time root; `Activity.name` is the value's name, when
     /// it has one.
     compile_time_root,
@@ -358,6 +361,7 @@ fn writeDescription(w: *std.Io.Writer, frame: *const Frame, cwd: ?[]const u8) st
         .canonicalize => try w.writeAll("canonicalizing"),
         .type_check => try w.writeAll("type checking"),
         .post_check => try w.print("post-check stage {s}", .{frame.name()}),
+        .module_unit => if (frame.path().len == 0) try w.print("compiling module {s}", .{frame.name()}) else try w.writeAll("compiling"),
         .compile_time_root => if (frame.name().len != 0)
             try w.print("compile-time evaluation of `{s}{s}`", .{ frame.name(), if (frame.nameTruncated()) "…" else "" })
         else

@@ -552,6 +552,8 @@ pub fn restoreOrBuild(unit: Unit) BuildError!Built {
 fn restoreOrBuildUnit(unit: Unit) BuildError!Built {
     const gpa = unit.gpa;
     const module_name = unit.artifact.canonical_names.moduleNameText(unit.artifact.module_identity.module_name);
+    const work = base.in_progress.begin(.{ .kind = .module_unit, .name = module_name, .path = unit.artifact.moduleEnvConst().source_path });
+    defer work.end();
     var restore_scope = lir.CheckedPipeline.PipelineStageScope.begin(unit.config.timing, .boxy_unit_restore);
     defer restore_scope.end();
     const entry_key = entryKey(unit);

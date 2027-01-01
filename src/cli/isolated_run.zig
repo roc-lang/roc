@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
 const ipc = @import("ipc");
 const child_signals = @import("child_signals.zig");
 
@@ -175,15 +176,18 @@ pub const Session = struct {
 
     /// Run each of `ordinals` in a process of its own and store what it
     /// observed at the same index of `outcomes`. Runs as many at once as the
-    /// session has slots.
-    pub fn run(self: *Session, ordinals: []const u32, outcomes: []Outcome, stdio: Stdio) Allocator.Error!void {
+    /// session has slots. While a process runs, the thread that owns its slot
+    /// records the activity at the same index (`base.in_progress`), so the
+    /// report of an interrupted run names the root the process is running.
+    pub fn run(self: *Session, ordinals: []const u32, activities: []const base.in_progress.Activity, outcomes: []Outcome, stdio: Stdio) Allocator.Error!void {
         std.debug.assert(ordinals.len == outcomes.len);
+        std.debug.assert(ordinals.len == activities.len);
         // Each index is written by the one worker that claimed it and read
         // only after every worker has finished.
         const stored = try self.gpa.alloc(bool, ordinals.len);
         defer self.gpa.free(stored);
         @memset(stored, false);
-        var queue: Queue = .{ .session = self, .ordinals = ordinals, .outcomes = outcomes, .stored = stored, .stdio = stdio };
+        var queue: Queue = .{ .session = self, .ordinals = ordinals, .activities = activities, .outcomes = outcomes, .stored = stored, .stdio = stdio };
         const worker_count = @min(self.exe_paths.len, ordinals.len);
         if (worker_count == 1) {
             queue.work(0);
@@ -383,6 +387,7 @@ pub const Session = struct {
 const Queue = struct {
     session: *Session,
     ordinals: []const u32,
+    activities: []const base.in_progress.Activity,
     outcomes: []Outcome,
     stored: []bool,
     stdio: Stdio,
@@ -393,6 +398,8 @@ const Queue = struct {
         while (!self.out_of_memory.load(.acquire)) {
             const index = self.next.fetchAdd(1, .acq_rel);
             if (index >= self.ordinals.len) return;
+            const running = base.in_progress.begin(self.activities[index]);
+            defer running.end();
             self.outcomes[index] = self.session.runOne(slot, self.ordinals[index], self.stdio) catch {
                 self.out_of_memory.store(true, .release);
                 return;

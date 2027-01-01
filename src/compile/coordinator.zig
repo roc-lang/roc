@@ -5144,16 +5144,22 @@ pub const Coordinator = struct {
             .parse => |t| {
                 const ice = base.ice_context.enter(.{ .phase = .parse, .module_name = t.module_name, .module_path = self.crashReportPath(t.path) });
                 defer ice.leave();
+                const work = base.in_progress.begin(.{ .kind = .parse, .path = self.crashReportPath(t.path) });
+                defer work.end();
                 return self.executeParse(t, allocators);
             },
             .canonicalize => |t| {
                 const ice = base.ice_context.enter(.{ .phase = .canonicalize, .module_name = t.module_name, .module_path = self.crashReportPath(t.path) });
                 defer ice.leave();
+                const work = base.in_progress.begin(.{ .kind = .canonicalize, .path = self.crashReportPath(t.path) });
+                defer work.end();
                 return self.executeCanonicalize(t, allocators);
             },
             .type_check => |t| {
                 const ice = base.ice_context.enter(.{ .phase = .type_check, .module_name = t.module_name, .module_path = self.crashReportPath(t.path) });
                 defer ice.leave();
+                const work = base.in_progress.begin(.{ .kind = .type_check, .path = self.crashReportPath(t.path) });
+                defer work.end();
                 return self.executeTypeCheck(t, allocators);
             },
             .post_check => coordinatorInvariant("post-check tasks run through the post-check executor, never executeTaskInline", .{}),
@@ -5913,6 +5919,7 @@ pub const Coordinator = struct {
         // package-qualified name comes from the module being installed.
         cached_env.qualified_module_name = mod.qualified_name;
         cached_env.staged_source_map = current_env.staged_source_map;
+        cached_env.source_path = current_env.source_path;
 
         const artifact_serialized: *const check.CheckedArtifact.CheckedModuleArtifact.Serialized = @ptrCast(@alignCast(artifact_buffer.ptr));
         if (base.checks_cache_contents) {
@@ -6805,6 +6812,7 @@ pub const Coordinator = struct {
             // Like the display name, how a staged entry's lines map back to
             // the user's file is workspace information, never part of an entry.
             env.staged_source_map = self.stagedSourceMap(mod.path);
+            env.source_path = self.crashReportPath(mod.path);
 
             if (can.BuiltinLowLevel.isBuiltinModule(env)) {
                 try can.BuiltinLowLevel.apply(env);

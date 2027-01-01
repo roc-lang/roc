@@ -15081,7 +15081,30 @@ const CliTestRootRun = struct {
     fn report(self: CliTestRootRun) CliTestRootReport {
         return .{ .root = self.root, .env = self.env, .region = self.region };
     }
+
+    fn activity(self: CliTestRootRun) base.in_progress.Activity {
+        return testRootActivity(.test_root, self.env, self.path, self.region);
+    }
 };
+
+/// What the report of an interrupted `roc test` says while the test at
+/// `region` of `env`, whose source file is `path`, runs: its position, and
+/// its source text, so the test is easy to find.
+fn testRootActivity(kind: base.in_progress.Kind, env: *const ModuleEnv, path: []const u8, region: base.Region) base.in_progress.Activity {
+    const info = env.calcRegionInfo(region);
+    // A staged default app's tests are the user's code, so name the user's line.
+    const line_idx = if (env.staged_source_map) |map|
+        map.userLineIdx(info.start_line_idx, region.start.offset) orelse info.start_line_idx
+    else
+        info.start_line_idx;
+    return .{
+        .kind = kind,
+        .path = path,
+        .line = line_idx + 1,
+        .column = info.start_col_idx + 1,
+        .source = env.getSourceAll()[region.start.offset..region.end.offset],
+    };
+}
 
 /// What a test root's outcome is reported against.
 const CliTestRootReport = struct {
@@ -15456,11 +15479,16 @@ fn runInterpreterTestRoots(
         base.dev_diagnostics.countTestWork(.test_root_execution, 1);
         root_eval: {
             host_env.resetObservation();
-            const eval_result = interpreter.eval(.{
-                .proc_id = run.root_proc,
-                .arg_layouts = run.arg_layouts,
-                .ret_layout = run.ret_layout,
-            }) catch |err| {
+            const evaluated = evaluated: {
+                const work = base.in_progress.begin(run.activity());
+                defer work.end();
+                break :evaluated interpreter.eval(.{
+                    .proc_id = run.root_proc,
+                    .arg_layouts = run.arg_layouts,
+                    .ret_layout = run.ret_layout,
+                });
+            };
+            const eval_result = evaluated catch |err| {
                 var transcript: []const CliTestTranscriptEvent = try host_env.takeTranscript();
                 errdefer deinitCliTestTranscriptEvents(ctx.gpa, transcript);
                 // The expect reached code checking rejected; that problem is
@@ -15846,6 +15874,7 @@ fn runCompiledTestRoots(
             .proc = run.root_proc,
             .arg_layouts = run.arg_layouts,
             .ret_layout = run.ret_layout,
+            .activity = run.activity(),
         };
     }
 
@@ -16003,6 +16032,7 @@ fn runCompiledLoweredTestModulesOnce(
                 .proc = run.root_proc,
                 .arg_layouts = run.arg_layouts,
                 .ret_layout = run.ret_layout,
+                .activity = run.activity(),
             };
             if (live_output != null) {
                 try live_runs.append(ctx.gpa, run);
@@ -17097,9 +17127,10 @@ fn runUnitImageTestPlan(
             if (reused != .none) continue;
             const entry = program.wrappers.get(.{ .module = module, .root_index = root_index }) orelse
                 base.invariant("roc test invariant violated: no loaded test unit exports the wrapper of root {d} of module {s}", .{ root_index, planned.module.semantic.env.qualifiedModuleName() });
-            roots[cursor] = .{ .entry = entry };
+            const region = testRootRegion(planned.module.semantic.env, root.source);
+            roots[cursor] = .{ .entry = entry, .activity = testRootActivity(.test_root, planned.module.semantic.env, planned.module.path, region) };
             cursor += 1;
-            try reports.append(ctx.gpa, .{ .root = root, .env = planned.module.semantic.env, .region = testRootRegion(planned.module.semantic.env, root.source) });
+            try reports.append(ctx.gpa, .{ .root = root, .env = planned.module.semantic.env, .region = region });
         }
         try partitions.append(ctx.gpa, .{ .roots = roots });
         try partition_modules.append(ctx.gpa, planned_index);
@@ -19171,8 +19202,14 @@ fn runCliIsolatedTests(
     for (ordinals, 0..) |*ordinal, index| ordinal.* = @intCast(index);
     const outcomes = try ctx.gpa.alloc(isolated_run.Outcome, roots.len);
     defer ctx.gpa.free(outcomes);
+    const activities = try ctx.gpa.alloc(base.in_progress.Activity, roots.len);
+    defer ctx.gpa.free(activities);
+    for (activities, roots) |*activity, root| {
+        const env = root.module.semantic.env;
+        activity.* = testRootActivity(.effectful_test_root, env, root.module.path, testRootRegion(env, root.root.source));
+    }
     // A REPL input is interactive: its process shares the terminal.
-    try session.run(ordinals, outcomes, if (args.repl) |repl| if (repl.interactive) .interactive else .inherited else .captured);
+    try session.run(ordinals, activities, outcomes, if (args.repl) |repl| if (repl.interactive) .interactive else .inherited else .captured);
     defer for (outcomes) |*outcome| outcome.deinit(ctx.gpa);
 
     // The roots are in module order, so each module's results are a run.

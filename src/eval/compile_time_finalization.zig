@@ -5226,6 +5226,8 @@ fn evalInterpreterProgramRoots(
         }
         const root_id = root_ids[i];
         const compile_time_root = module.compile_time_roots.root(root_id);
+        const work = base.in_progress.begin(rootActivity(module, compile_time_root));
+        defer work.end();
         host.clearDebugMessages();
         var succeeded = false;
         var failed_message: ?[]const u8 = null;
@@ -5704,7 +5706,12 @@ fn evalInterpreterLiteralRoot(
     const interpreter = &program.interpreter;
     const producer: lir.LIR.ComptimeProducer = .{ .literal = plan.id };
     const failure: ?LiteralRootFailure = evaluated: {
-        const result = interpreter.eval(.{ .proc_id = plan.proc, .ret_layout = plan.ret_layout }) catch |err| {
+        const evaluated = evaluated_result: {
+            const work = base.in_progress.begin(literalRootActivity(owners, plan));
+            defer work.end();
+            break :evaluated_result interpreter.eval(.{ .proc_id = plan.proc, .ret_layout = plan.ret_layout });
+        };
+        const result = evaluated catch |err| {
             const message = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.RuntimeError, error.DivisionByZero => interpreter.getRuntimeErrorMessage() orelse "compile-time evaluation failed",
@@ -5764,11 +5771,16 @@ fn evalDevLiteralRoot(
 
     host.resetForRun();
     var root_call: DevRootCall = .{ .host = &host, .executable = &native.executable, .entry_offset = entry_offset, .ret = ret_buf.ptr };
-    var crash_boundary = host.enterCrashBoundary();
-    const entered = builtins.in_process_host.enter(host.ops(), null);
-    const ran = crash_boundary.run(DevRootCall, &root_call, DevRootCall.call);
-    builtins.in_process_host.leave(entered);
-    crash_boundary.deinit();
+    const ran = ran: {
+        const work = base.in_progress.begin(literalRootActivity(owners, plan));
+        defer work.end();
+        var crash_boundary = host.enterCrashBoundary();
+        const entered = builtins.in_process_host.enter(host.ops(), null);
+        const ran = crash_boundary.run(DevRootCall, &root_call, DevRootCall.call);
+        builtins.in_process_host.leave(entered);
+        crash_boundary.deinit();
+        break :ran ran;
+    };
     _ = try ran;
 
     const producer: lir.LIR.ComptimeProducer = .{ .literal = plan.id };
@@ -7487,6 +7499,8 @@ fn devRootWorker(_: Allocator, context: *DevRunContext, item_id: usize) void {
     job.progress.store(@backingInt(DevRootProgressState.running), .release);
     if (context.progress_reporter) |progress| progress.rootStarted();
 
+    const work = base.in_progress.begin(rootActivity(job.module, job.compile_time_root));
+    defer work.end();
     var root_call: DevRootCall = .{ .host = &job.host, .executable = &context.program.executable, .entry_offset = job.entry_offset, .ret = job.ret_buf.ptr };
     var crash_boundary = job.host.enterCrashBoundary();
     const entered = builtins.in_process_host.enter(job.host.ops(), null);
@@ -7554,6 +7568,47 @@ const DevRootLocation = struct {
     line: u32,
     column: u32,
 };
+
+/// What the report of an interrupted compilation says about evaluating `root`
+/// (`base.in_progress`): its name when it binds one, its file and position,
+/// and its line.
+fn rootActivity(module: *const checked.CheckedModuleArtifact, root: checked.CompileTimeRoot) base.in_progress.Activity {
+    const env = module.moduleEnvConst();
+    const location = devRootLocation(module, root);
+    const name: []const u8 = if (root.pattern.get()) |pattern| switch (env.store.getPattern(pattern)) {
+        .assign => |assign| env.getIdent(assign.ident),
+        else => "",
+    } else "";
+    return .{
+        .kind = .compile_time_root,
+        .name = name,
+        .path = env.source_path,
+        .line = location.line,
+        .column = location.column,
+        .source = location.line_text,
+    };
+}
+
+/// What the report of an interrupted compilation says about evaluating the
+/// literal root `plan`: the literal's file, position and line, when its
+/// module is one this finalization completes.
+fn literalRootActivity(owners: *const ModuleOwners, plan: LirProgram.LiteralRootPlan) base.in_progress.Activity {
+    const owner = owners.get(plan.site.owner) orelse return .{ .kind = .literal_root };
+    const env = owner.module.moduleEnvConst();
+    const region = literalSourceRegion(owner.module, plan.site.node);
+    const info = env.calcRegionInfo(region);
+    const user_line_idx = if (env.staged_source_map) |map|
+        map.userLineIdx(info.start_line_idx, region.start.offset) orelse info.start_line_idx
+    else
+        info.start_line_idx;
+    return .{
+        .kind = .literal_root,
+        .path = env.source_path,
+        .line = user_line_idx + 1,
+        .column = info.start_col_idx + 1,
+        .source = base.RegionInfo.getLineText(env.getSourceAll(), env.getLineStartsAll(), info.start_line_idx, info.start_line_idx),
+    };
+}
 
 fn devRootLocation(module: *const checked.CheckedModuleArtifact, root: checked.CompileTimeRoot) DevRootLocation {
     const env = module.moduleEnvConst();
