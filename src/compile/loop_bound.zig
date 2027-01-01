@@ -7,7 +7,10 @@
 //! A path also counts as leaving the loop when it sets a `Bool` variable the
 //! condition tests to the value that fails the test, provided the loop never
 //! sets that variable any other way: the condition is then false the next
-//! time it is evaluated.
+//! time it is evaluated. Code that runs only when such a variable already
+//! fails the condition has left the loop too.
+//! Several such variables can bound one loop between them: when no write in
+//! the loop can move any of them back, a path only has to change one of them.
 //! A nested `while True` loop counts as a step of the loop around it when
 //! every path to one of its `break`s changes the outer measure first: nothing
 //! after the nested loop runs any other way.
@@ -123,6 +126,11 @@ pub const Analysis = struct {
     flags: std.ArrayList(Flag) = .empty,
     // An operation of the measure was applied to the binder.
     recognized: bool = false,
+    // The reassignments that strictly changed the measure of the last pass.
+    strict: std.ArrayList(u32) = .empty,
+    // Reassignments that strictly change some measure no write in the loop
+    // can move back.
+    steps: std.ArrayList(u32) = .empty,
 
     pub fn init(arena: Allocator, artifact: *const Artifact, ops: Operations) Allocator.Error!Analysis {
         const index = artifact.bodies().index();
@@ -200,6 +208,8 @@ pub const Analysis = struct {
         try self.guards.append(self.arena, parts.cond);
         var verdict: Verdict = .unguarded;
         self.flags.clearRetainingCapacity();
+        self.steps.clearRetainingCapacity();
+        var steps: std.ArrayList(u32) = .empty;
         while (self.guards.pop()) |guard| {
             if (self.variable(guard)) |binder| {
                 try self.flags.append(self.arena, .{ .binder = binder, .required = true });
@@ -227,6 +237,7 @@ pub const Analysis = struct {
                 .unsafe_write => .fuel_write,
                 .no_progress => .fuel_progress,
             };
+            if (verdict == .fuel_progress) try steps.appendSlice(self.arena, self.strict.items);
         }
 
         try self.keepExitFlags();
@@ -251,6 +262,7 @@ pub const Analysis = struct {
             for ([_]Measure{ .list, .int_up, .int_down }) |measure| {
                 const outcome = try self.verifyBinder(parts, binder, measure);
                 if (outcome == .bounded) return .bounded;
+                if (outcome == .no_progress) try steps.appendSlice(self.arena, self.strict.items);
                 if (self.recognized and failure == null) failure = switch (outcome) {
                     .bounded => unreachable, // Returned above.
                     .unsafe_write => if (measure == .list) .list_write else .int_write,
@@ -258,6 +270,11 @@ pub const Analysis = struct {
                 };
             }
         }
+        // Measures that never move back can share the work: each is used up
+        // after finitely many strict changes, so a loop whose every path
+        // strictly changes one of them is bounded by all of them together.
+        self.steps = steps;
+        if (steps.items.len != 0 and try self.verifyBinder(parts, null, .exits) == .bounded) return .bounded;
         if (verdict != .unguarded) return verdict;
         return failure orelse .unguarded;
     }
@@ -315,6 +332,24 @@ pub const Analysis = struct {
         return false;
     }
 
+    /// For a condition that is exactly an exit flag or its negation, whether
+    /// the flag still passes the loop condition where the condition holds.
+    fn flagTest(self: *const Analysis, cond: Expr) ?bool {
+        var negated = false;
+        var tested = cond;
+        if (self.variable(cond) == null) {
+            const negation = self.builtinCall(cond) orelse return null;
+            if (negation.def != self.ops.not) return null;
+            negated = true;
+            tested = negation.first;
+        }
+        const binder = self.variable(tested) orelse return null;
+        for (self.flags.items) |flag| {
+            if (flag.binder == binder) return flag.required != negated;
+        }
+        return null;
+    }
+
     /// Whether a `var` statement within the loop declares the binder. A
     /// reassignment shares its pattern node with the declaration, so the
     /// pattern's parent does not locate the declaration.
@@ -335,6 +370,7 @@ pub const Analysis = struct {
         const bodies = self.artifact.bodies();
         const index = bodies.index();
         self.recognized = false;
+        self.strict.clearRetainingCapacity();
         var unsafe = false;
         var remaining = self.order.items.len;
         while (remaining != 0) {
@@ -352,6 +388,7 @@ pub const Analysis = struct {
                     .reassign => |update| {
                         // The condition is false the next time it is evaluated.
                         if (self.exitsByFlag(update.pattern)) result.progress = true;
+                        if (std.mem.findScalar(u32, self.steps.items, raw) != null) result.progress = true;
                         self.binders.clearRetainingCapacity();
                         try bodies.appendReassignedBinders(self.arena, update.pattern, &self.binders);
                         if (binder != null and std.mem.findScalar(Binder, self.binders.items, binder.?) != null) {
@@ -363,7 +400,10 @@ pub const Analysis = struct {
                             } else switch (value.level) {
                                 .unknown => unsafe = true,
                                 .original, .weak => {},
-                                .strict, .exits => result.progress = true,
+                                .strict, .exits => {
+                                    result.progress = true;
+                                    try self.strict.append(self.arena, raw);
+                                },
                             }
                             result.writes = true;
                         }
@@ -458,11 +498,18 @@ pub const Analysis = struct {
                         },
                         .if_ => |if_| {
                             var paths = self.summary(if_.final_else);
+                            // The side of a test of an exit flag that runs
+                            // when the flag already fails the loop condition
+                            // leaves the loop: nothing sets the flag back.
+                            const body_passes: ?bool = if (if_.branches.len == 1) self.flagTest(bodies.ifBranch(if_.branches[0]).cond) else null;
+                            if (body_passes == true) paths.progress = true;
                             var n = if_.branches.len;
                             while (n != 0) {
                                 n -= 1;
                                 const branch = bodies.ifBranch(if_.branches[n]);
-                                paths.alternative(self.summary(branch.body));
+                                var path = self.summary(branch.body);
+                                if (body_passes == false) path.progress = true;
+                                paths.alternative(path);
                                 paths.progress = paths.progress or self.summary(branch.cond).progress;
                             }
                             result.value = paths.value;

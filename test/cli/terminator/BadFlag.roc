@@ -51,4 +51,22 @@ BadFlag :: [].{
 		}
 		n
 	}
+
+	## The idle side is the one where the flag still passes.
+	idles_while_set : U64 -> U64
+	idles_while_set = |n| {
+		var $going = True
+		var $seen = 0.U64
+		while $going {
+			if n > 3 {
+				$going = False
+			} else {
+			}
+			if $going {
+			} else {
+				$seen = $seen + 1
+			}
+		}
+		$seen
+	}
 }

@@ -258,7 +258,56 @@ sets it to a computed value like `$searching = is_match($i)`, doesn't qualify.
 A variable tested with `or` doesn't qualify either, because the other test can
 keep the loop going.
 
+Code that only runs once the variable has been set this way has left the loop
+too. Here the second `if` skips the rest of the round after `$walking` is
+cleared, and that skipped side needs no step of its own:
+
+```roc
+while $walking {
+    if is_match($i) {
+        $walking = False
+    } else {
+    }
+    if $walking {
+        $i = $i + 1
+    } else {
+    }
+}
+```
+
+This applies to an `if` whose whole condition is the variable, or its negation.
+
 A loop where every path through the body leaves it needs nothing else.
+
+### Bounding a `while` Loop With More Than One Variable
+
+Different paths through a loop can make progress on different variables:
+
+```roc
+var $at = 0
+var $found = []
+while $at < List.len(lengths) {
+    length = List.get(lengths, $at) ?? 0
+    if length == 0 {
+        $at = $at + 1
+    } else {
+        $found = List.append($found, length)
+        $at = $at + length
+    }
+}
+```
+
+With `--experimental-terminator`, this loop is accepted even though neither
+variable makes progress on every path. One path moves `$at` by a literal. The
+other appends to `$found`, and its `$at + length` might add zero. That is
+enough, because neither variable can ever move back: `$at` only goes up and
+`$found` only grows. Each of them can only change so many times, so a loop
+that changes at least one of them on every path has to end.
+
+A variable only counts here if every assignment to it in the loop follows the
+rules for its kind: checked `+` only or checked `-` only for a counter, and
+appends only for a list. One assignment that resets it or wraps it, anywhere in
+the loop, takes it out.
 
 ### Bounding a `while` Loop With a Nested Loop
 

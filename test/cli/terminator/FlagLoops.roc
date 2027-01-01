@@ -43,6 +43,45 @@ FlagLoops :: [].{
 		$steps
 	}
 
+	## The second half of each round runs only while the flag is still set.
+	## Once it is cleared, the round that cleared it is the last one.
+	count_below : List(U64), U64 -> U64
+	count_below = |items, limit| {
+		var $walking = True
+		var $i = 0.U64
+		var $count = 0.U64
+		while $walking {
+			item = List.get(items, $i) ?? limit
+			if item >= limit {
+				$walking = False
+			} else {
+			}
+			if $walking {
+				$count = $count + 1
+				$i = $i + 1
+			} else {
+			}
+		}
+		$count
+	}
+
+	until_done : List(U64) -> U64
+	until_done = |items| {
+		var $done = False
+		var $i = 0.U64
+		while !$done {
+			if List.get(items, $i) ?? 0 == 0 {
+				$done = True
+			} else {
+			}
+			if $done {
+			} else {
+				$i = $i + 1
+			}
+		}
+		$i
+	}
+
 	first_or_zero : List(U64) -> U64
 	first_or_zero = |items| {
 		var $first = 0.U64
@@ -59,3 +98,5 @@ expect FlagLoops.first_at_least([1, 2], 4) == 4
 expect FlagLoops.once(7) == 7
 expect FlagLoops.halve_until(40, 1) == 3
 expect FlagLoops.first_or_zero([8, 9]) == 8
+expect FlagLoops.count_below([1, 2, 9, 1], 5) == 2
+expect FlagLoops.until_done([3, 3, 0, 3]) == 2

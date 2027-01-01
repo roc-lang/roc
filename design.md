@@ -37326,7 +37326,20 @@ evaluated, whatever runs in between. An assignment of anything else, including
 the passing literal or a computed value, disqualifies the variable, and a
 variable tested only under `or` is never one of these.
 
+Code that runs only when such a variable already fails its conjunct has left
+the loop as well, since nothing sets the variable back: in an `if` with one
+condition that is exactly the variable or its negation, the side taken when
+the conjunct fails counts as an exit.
+
 A loop needs no measure at all when every path through its body leaves it.
+
+Several measures can bound one loop between them. A candidate whose every
+write in the loop is accepted by its measure, so that it never moves back, is
+used up after finitely many strict changes whatever the other variables do.
+When no single candidate changes strictly on every path, the loop is accepted
+if every path strictly changes at least one such candidate. A `Fuel` variable
+takes part only when the condition guards it. A candidate with any write its
+measure rejects contributes nothing.
 
 A nested `while True` loop is one step of the loop around it when every path
 to a `break` of the nested loop strictly changes the outer measure, or exits,
