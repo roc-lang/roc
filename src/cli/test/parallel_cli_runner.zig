@@ -10472,7 +10472,7 @@ fn customInterruptReport(
             defer allocator.free(outcome.stdout);
             defer allocator.free(outcome.stderr);
 
-            if (outcome.ended_by != @intFromEnum(signal)) {
+            if (outcome.ended_by != @backingInt(signal)) {
                 return customFailure(allocator, timer, "roc sent SIG{t} ended with status {d} instead of by the signal; stderr:\n{s}", .{ signal, outcome.status, outcome.stderr });
             }
 

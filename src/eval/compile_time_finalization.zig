@@ -7577,7 +7577,26 @@ fn rootActivity(module: *const checked.CheckedModuleArtifact, root: checked.Comp
     const location = devRootLocation(module, root);
     const name: []const u8 = if (root.pattern.get()) |pattern| switch (env.store.getPattern(pattern)) {
         .assign => |assign| env.getIdent(assign.ident),
-        else => "",
+        .var_assign => |assign| env.getIdent(assign.ident),
+        .as => |as| env.getIdent(as.ident),
+        .applied_tag,
+        .nominal,
+        .nominal_external,
+        .deferred_import_ref,
+        .record_destructure,
+        .list,
+        .tuple,
+        .num_literal,
+        .small_dec_literal,
+        .dec_literal,
+        .frac_f32_literal,
+        .frac_f64_literal,
+        .num_from_numeral_literal,
+        .str_literal,
+        .str_interpolation,
+        .underscore,
+        .runtime_error,
+        => "",
     } else "";
     return .{
         .kind = .compile_time_root,

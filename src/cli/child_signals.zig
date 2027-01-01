@@ -65,10 +65,11 @@ const handled_signals = if (is_windows) [_]posix.SIG{} else [_]posix.SIG{ .INT, 
 
 /// The signal that asks for the report and nothing else (Ctrl+T on the
 /// terminals of macOS and the BSDs), where the system has one.
-const info_signal: ?posix.SIG = switch (builtin.os.tag) {
-    .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .netbsd, .openbsd, .dragonfly => .INFO,
-    else => null,
-};
+const info_signal: ?posix.SIG = if (builtin.os.tag.isDarwin() or
+    builtin.os.tag == .freebsd or
+    builtin.os.tag == .netbsd or
+    builtin.os.tag == .openbsd or
+    builtin.os.tag == .dragonfly) .INFO else null;
 
 /// A child process, registered from the start of its spawn until `release`.
 /// The registry points to it, so it must not move in between.
@@ -484,12 +485,14 @@ const windows_report = struct {
     }
 
     fn handle(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
-        const heading = switch (ctrl_type) {
-            ctrl_c_event => "roc was interrupted by Ctrl+C while running this, longest-running first:",
-            ctrl_break_event => "roc was interrupted by Ctrl+Break while running this, longest-running first:",
-            ctrl_close_event => "roc's console was closed while it was running this, longest-running first:",
-            else => return .FALSE,
-        };
+        const heading = if (ctrl_type == ctrl_c_event)
+            "roc was interrupted by Ctrl+C while running this, longest-running first:"
+        else if (ctrl_type == ctrl_break_event)
+            "roc was interrupted by Ctrl+Break while running this, longest-running first:"
+        else if (ctrl_type == ctrl_close_event)
+            "roc's console was closed while it was running this, longest-running first:"
+        else
+            return .FALSE;
         {
             const mask = lock();
             defer unlock(mask);

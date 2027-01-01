@@ -28,10 +28,7 @@ const Allocator = std.mem.Allocator;
 
 /// Whether this build records work. A target with no threads has no other
 /// thread to report from, and a freestanding one no clock or signals.
-pub const enabled = !builtin.single_threaded and switch (builtin.os.tag) {
-    .freestanding, .wasi => false,
-    else => true,
-};
+pub const enabled = !builtin.single_threaded and builtin.os.tag != .freestanding and builtin.os.tag != .wasi;
 
 /// What a frame's work is. The report phrases each kind its own way.
 pub const Kind = enum(u8) {
@@ -73,8 +70,11 @@ pub const Activity = struct {
 /// recorded, and its `end` pops nothing.
 pub const max_depth = 4;
 
+/// How many bytes of `Activity.name` a frame keeps.
 pub const name_capacity = 96;
+/// How many bytes of `Activity.path` a frame keeps.
 pub const path_capacity = 512;
+/// How many bytes of `Activity.source` a frame keeps.
 pub const source_capacity = 1024;
 
 /// One recorded unit of work: plain bytes, so a reader can copy it word by
@@ -95,7 +95,7 @@ pub const Frame = extern struct {
     source_bytes: [source_capacity]u8,
 
     pub fn getKind(self: *const Frame) Kind {
-        return @enumFromInt(self.kind);
+        return @fromBackingInt(@intCast(self.kind));
     }
 
     pub fn name(self: *const Frame) []const u8 {
@@ -123,7 +123,7 @@ pub const Frame = extern struct {
         // Every byte is copied to the slot, so none may be left undefined.
         @memset(std.mem.asBytes(&frame), 0);
         frame.started_ns = started_ns;
-        frame.kind = @intFromEnum(activity.kind);
+        frame.kind = @backingInt(activity.kind);
         frame.line = activity.line;
         frame.column = activity.column;
         const name_len = fit(activity.name, name_capacity);
