@@ -614,21 +614,20 @@ test "the report lists work longest-running first, with its location, source and
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try writeReport(&out.writer, "Still running:", &entries, 80 * std.time.ns_per_s + 250 * std.time.ns_per_ms, "/work");
-    try std.testing.expectEqualStrings(
-        \\Still running:
-        \\
-        \\ 1m 18s  compile-time evaluation of `table` at app/Foo.roc:41:1
-        \\         | table = build 0
-        \\         while type checking app/Foo.roc (1m 20s)
-        \\
-        \\  10.2s  expect at app/Bar.roc:12:1
-        \\         | expect
-        \\         |     slow 3 == 4
-        \\
-        \\   2.2s  compiling module Qux
-        \\         while compiling app/Baz.roc (5.2s)
-        \\
-    , out.written());
+    // Relative paths are shown with the host's separator.
+    const app = "app" ++ std.fs.path.sep_str;
+    try std.testing.expectEqualStrings("Still running:\n" ++
+        "\n" ++
+        " 1m 18s  compile-time evaluation of `table` at " ++ app ++ "Foo.roc:41:1\n" ++
+        "         | table = build 0\n" ++
+        "         while type checking " ++ app ++ "Foo.roc (1m 20s)\n" ++
+        "\n" ++
+        "  10.2s  expect at " ++ app ++ "Bar.roc:12:1\n" ++
+        "         | expect\n" ++
+        "         |     slow 3 == 4\n" ++
+        "\n" ++
+        "   2.2s  compiling module Qux\n" ++
+        "         while compiling " ++ app ++ "Baz.roc (5.2s)\n", out.written());
 }
 
 test "elapsed times" {
