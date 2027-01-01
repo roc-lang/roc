@@ -247,7 +247,7 @@ outside = |n| {
 									(if-branch
 										(e-method-eq (negated "false")
 											(lhs
-												(e-dispatch-call (method "rem_by") (constraint-fn-var 326)
+												(e-dispatch-call (method "rem_by") (constraint-fn-var 322)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "item"))))
@@ -262,7 +262,7 @@ outside = |n| {
 									(e-empty_record))))
 						(s-reassign
 							(p-var-assign (ident "$sum"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 332)
+							(e-dispatch-call (method "plus") (constraint-fn-var 328)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$sum"))))
@@ -290,7 +290,7 @@ outside = |n| {
 					(p-var-assign (ident "$kept"))
 					(e-num (value "0")))
 				(s-while
-					(e-dispatch-call (method "is_lt") (constraint-fn-var 338)
+					(e-dispatch-call (method "is_lt") (constraint-fn-var 334)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$i"))))
@@ -300,7 +300,7 @@ outside = |n| {
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$i"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 332)
+							(e-dispatch-call (method "plus") (constraint-fn-var 328)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$i"))))
@@ -310,7 +310,7 @@ outside = |n| {
 							(e-match
 								(match
 									(cond
-										(e-dispatch-call (method "rem_by") (constraint-fn-var 326)
+										(e-dispatch-call (method "rem_by") (constraint-fn-var 322)
 											(receiver
 												(e-lookup-local
 													(p-var-assign (ident "$i"))))
@@ -331,7 +331,7 @@ outside = |n| {
 												(e-empty_record)))))))
 						(s-reassign
 							(p-var-assign (ident "$kept"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 342)
+							(e-dispatch-call (method "plus") (constraint-fn-var 338)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$kept"))))
