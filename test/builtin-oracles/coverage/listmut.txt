@@ -1,5 +1,6 @@
 List.append listMutGrow
 List.append_if_ok listMutGrow
+List.append_nonempty_range_within listMutWithin
 List.append_range_within listMutWithin
 List.append_sublist listAliasing
 List.capacity listMutGrow,listMutRemove

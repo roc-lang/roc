@@ -39868,9 +39868,10 @@ const BodyContext = struct {
     /// discarded, then the loop's continue edge.
     fn loopBodyStep(self: *BodyContext, body: ExprSite, result_cell: DraftTypeCell, rest_expr: ?DraftExprId, carries: []const LoopCarry) Allocator.Error!LowerStep {
         if (self.loop_contexts.items.len == 0) Common.invariant("loop body lowered outside its loop context");
-        self.loop_contexts.items[self.loop_contexts.items.len - 1].rest_local = if (rest_expr) |rest| switch (self.exprData(rest)) {
-            .local => |local| local,
-            else => Common.invariant("for loop's next iterator state was not a local"),
+        self.loop_contexts.items[self.loop_contexts.items.len - 1].rest_local = if (rest_expr) |rest| local: {
+            const data = self.exprData(rest);
+            if (data != .local) Common.invariant("for loop's next iterator state was not a local");
+            break :local data.local;
         } else null;
         return requestLowerTask(self, .{ .block = try self.boxDiscardingBlockTask(body, result_cell, .{ .loop_continue = .{
             .rest_expr = rest_expr,
