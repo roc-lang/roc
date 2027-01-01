@@ -165,7 +165,6 @@ pub const default_roc_file = "main.roc";
 
 /// Arguments for the default `roc` command
 pub const RunArgs = struct {
-    experimental_terminator: bool = false,
     path: []const u8 = default_roc_file, // the path of the roc file to be executed
     opt: OptLevel = default_dev_opt, // the optimization level (dev, interpreter, size, speed)
     specialization_strategy: ?SpecializationStrategy = null, // explicit --specialize override, if provided
@@ -192,7 +191,6 @@ pub const InstallArgs = struct {
 
 /// Arguments for `roc check`
 pub const CheckArgs = struct {
-    experimental_terminator: bool = false,
     path: []const u8 = default_roc_file, // the path of the roc file to be checked
     main: ?[]const u8 = null, // the path to a roc file with an app header to be used to resolved dependencies
     time: bool = false, // whether to print timing information
@@ -219,7 +217,6 @@ pub const RunOutput = struct {
 
 /// Arguments for `roc build`
 pub const BuildArgs = struct {
-    experimental_terminator: bool = false,
     path: []const u8 = default_roc_file, // the path to the roc file to be built
     opt: OptLevel = default_build_opt, // the optimization level (dev, interpreter, size, speed)
     specialization_strategy: ?SpecializationStrategy = null, // explicit --specialize override, if provided
@@ -279,7 +276,6 @@ const pure_choices = [_]Choice{
 
 /// Arguments for `roc test`
 pub const TestArgs = struct {
-    experimental_terminator: bool = false,
     path: []const u8 = default_roc_file, // the path to the file to be tested
     pure: PureSelection = .included, // whether pure expects, effectful expects, or both run
     opt: OptLevel = default_dev_opt, // the optimization level (dev, interpreter, size, speed)
@@ -869,12 +865,6 @@ const rejected_replace_dep_flag: Flag = .{ .name = "--replace-dep", .form = .rej
 /// come before the command's name.
 const global_flags = [_]Flag{.{ .name = "--no-color", .form = .global, .field = "no_color" }};
 
-const terminator_flag: Flag = .{
-    .name = "--experimental-terminator",
-    .field = "experimental_terminator",
-    .help = "Reject potentially nonterminating Roc code, including in dependencies",
-};
-
 const specialize_flag: Flag = .{
     .name = "--specialize",
     .form = .attached,
@@ -915,7 +905,6 @@ const run_flags = [_]Flag{
     .{ .name = "--version", .short = "-v", .form = .version },
     .{ .name = "--opt", .form = .attached, .field = "opt", .marks = "explicit_opt", .value_name = "<opt>", .help = "Execution mode:" },
     specialize_flag,
-    terminator_flag,
     target_flag,
     .{ .name = "--no-cache", .field = "no_cache", .help = "Disable compilation and executable caches (useful for compiler and platform developers)" },
     .{ .name = "--no-color", .form = .documented, .help = "Do not use ANSI escape codes in CLI output" },
@@ -986,7 +975,6 @@ const commands = [_]Command{
             .{ .name = "--output", .form = .attached, .field = "output", .value_name = "<output>", .help = "The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)" },
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Build mode:" },
             specialize_flag,
-            terminator_flag,
             target_flag,
             .{ .name = "--debug", .field = "debug", .help = "Include debug information in the output binary" },
             .{ .name = "--fuzz", .field = "fuzz", .help = "Add libFuzzer no-link coverage instrumentation; final linkage must provide the runtime" },
@@ -1057,7 +1045,6 @@ const commands = [_]Command{
         .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
-            terminator_flag,
             .{ .name = "--pure", .form = .attached, .field = "pure", .value_name = "<only|included|excluded>", .help = "Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)" },
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--verbose", .field = "verbose", .help = "Enable verbose output showing individual test results" },
@@ -1141,7 +1128,6 @@ const commands = [_]Command{
         .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--opt", .form = .attached, .field = "opt" },
             .{ .name = "--specialize", .form = .attached, .field = "specialization_strategy" },
-            terminator_flag,
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--time", .field = "time", .help = "Print timing information for each compilation phase. Will not print anything if everything is cached." },
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation phase took (shown automatically when checking is slow)" },
@@ -3308,7 +3294,6 @@ test "golden help: roc --help" {
         \\Options:
         \\      --opt=<opt>                    Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --experimental-terminator      Reject potentially nonterminating Roc code, including in dependencies
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)
         \\                                       x64glibc, x64linux, arm64linux, arm64glibc, arm32linux  - Linux (dynamic, faster)
@@ -3352,7 +3337,6 @@ test "golden help: roc run --help" {
         \\Options:
         \\      --opt=<opt>                Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>      Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --experimental-terminator  Reject potentially nonterminating Roc code, including in dependencies
         \\      --target=<target>          Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                   x64musl, arm64musl, arm32musl                           - Linux (static, portable)
         \\                                   x64glibc, x64linux, arm64linux, arm64glibc, arm32linux  - Linux (dynamic, faster)
@@ -3419,7 +3403,6 @@ test "golden help: roc build --help" {
         \\      --output=<output>              The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)
         \\      --opt=<opt>                    Build mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: speed]
         \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --experimental-terminator      Reject potentially nonterminating Roc code, including in dependencies
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)
         \\                                       x64glibc, x64linux, arm64linux, arm64glibc, arm32linux  - Linux (dynamic, faster)
@@ -3500,7 +3483,6 @@ test "golden help: roc test --help" {
         \\Options:
         \\      --opt=<opt>                      Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>            Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
-        \\      --experimental-terminator        Reject potentially nonterminating Roc code, including in dependencies
         \\      --pure=<only|included|excluded>  Which expects run: both `expect` and `expect!` (included, the default), only `expect` (only), or only `expect!` (excluded)
         \\      --main=<main>                    The .roc file of the main app/package module to resolve dependencies from
         \\      --verbose                        Enable verbose output showing individual test results
@@ -3601,14 +3583,13 @@ test "golden help: roc check --help" {
         \\  [ROC_FILE]  The .roc file to check [default: main.roc]
         \\
         \\Options:
-        \\      --experimental-terminator  Reject potentially nonterminating Roc code, including in dependencies
-        \\      --main=<main>              The .roc file of the main app/package module to resolve dependencies from
-        \\      --time                     Print timing information for each compilation phase. Will not print anything if everything is cached.
-        \\      --timings                  Show how long each compilation phase took (shown automatically when checking is slow)
-        \\      --no-cache                 Disable caching
-        \\      --verbose                  Enable verbose output including cache statistics
-        \\      --watch                    Re-run when source inputs change
-        \\  -j, --jobs=<N>                 Max worker threads for parallel compilation (default: auto-detect CPU count)
+        \\      --main=<main>  The .roc file of the main app/package module to resolve dependencies from
+        \\      --time         Print timing information for each compilation phase. Will not print anything if everything is cached.
+        \\      --timings      Show how long each compilation phase took (shown automatically when checking is slow)
+        \\      --no-cache     Disable caching
+        \\      --verbose      Enable verbose output including cache statistics
+        \\      --watch        Re-run when source inputs change
+        \\  -j, --jobs=<N>     Max worker threads for parallel compilation (default: auto-detect CPU count)
         \\      --replace-dep OLD NEW    Load NEW wherever a dependency declares exactly OLD, for this invocation only.
         \\                               Each is a complete package URL or a path to a root .roc file; repeatable.
         \\                               Run `roc deps` to see the declared sources
@@ -3616,7 +3597,7 @@ test "golden help: roc check --help" {
         \\      --max-transitive-mb=<N>  Combined size limit in MB for each direct dependency's transitive packages
         \\                               (defaults: packages 100, platforms 512; 0 for unlimited)
         \\                               Also caps each platform bundle during extraction
-        \\  -h, --help                     Print help
+        \\  -h, --help         Print help
         \\
     );
 }

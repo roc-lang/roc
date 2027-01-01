@@ -3312,36 +3312,6 @@ Builtin :: [].{
 		}
 	}
 
-	## A finite budget for a `while` loop. The unit is a type parameter, not a
-	## second value stored alongside the remaining count.
-	Fuel(_unit) :: { left : U64 }.{
-
-		## Start with `n` units of fuel.
-		from_u64 : U64 -> Fuel(U64)
-		from_u64 = |n| Fuel.{ left: n }
-
-		## How many units are left.
-		remaining : Fuel(U64) -> U64
-		remaining = |fuel| fuel.left
-
-		## Whether the budget is exhausted.
-		is_empty : Fuel(U64) -> Bool
-		is_empty = |fuel| fuel.left == 0
-
-		## Spend one unit. Empty fuel stays empty.
-		decrement : Fuel(U64) -> Fuel(U64)
-		decrement = |fuel| Fuel.{ left: fuel.left.minus_saturated(1) }
-
-		## Spend up to `n` units. Spending zero leaves the budget unchanged.
-		consume : Fuel(U64), U64 -> Fuel(U64)
-		consume = |fuel, n| Fuel.{ left: fuel.left.minus_saturated(n) }
-
-		## Like [Fuel.consume], but spend one unit even if `n` is zero.
-		## This guarantees progress whenever the budget isn't empty.
-		consume_at_least_one : Fuel(U64), U64 -> Fuel(U64)
-		consume_at_least_one = |fuel, n| Fuel.{ left: fuel.left.minus_saturated(n.max(1)) }
-	}
-
 	Iter(item) :: {
 		# The sequence being iterated, or e.g. a range, is captured in the step thunk.
 		# Every builtin `Iter` and `Stream` value is a record literal whose step

@@ -230,8 +230,6 @@ pub const BuildEnv = struct {
     /// The strategy whose compile-time evaluator completes every module's
     /// compile-time roots (`Coordinator.specialization_strategy`).
     specialization_strategy: base.SpecializationStrategy,
-    experimental_terminator: bool = false,
-    termination_failed: bool = false,
     debug_observer: ?eval.CompileTimeFinalization.DebugObserver = null,
     /// Instrumentation only (`Coordinator.compile_time_program_observer`).
     compile_time_program_observer: ?eval.CompileTimeFinalization.CompileTimeProgramObserver = null,
@@ -1046,8 +1044,6 @@ pub const BuildEnv = struct {
             self.specialization_strategy,
         );
         coord.source_pin_version = self.source_pin_version;
-        // No module may start evaluating until the whole program has passed.
-        coord.evaluate_during_checking = !self.experimental_terminator;
         if (self.staged_entry_user_path) |user_path| {
             if (self.discovered_root_abs) |staged_path| coord.staged_entry = .{
                 .staged_path = staged_path,
@@ -1067,9 +1063,7 @@ pub const BuildEnv = struct {
         coord.compile_time_program_observer = self.compile_time_program_observer;
         coord.platform_checked_observer = self.platform_checked_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
-        // A policy rejection can end the build before finalization joins
-        // the object workers. Only start them once the program is admitted.
-        if (!self.experimental_terminator) coord.boxy_object_lowering = self.boxy_object_lowering;
+        coord.boxy_object_lowering = self.boxy_object_lowering;
         if (self.detailed_monotype_diagnostics) {
             coord.ctfe_timing.lowering.enableDetail();
             coord.detailed_publication_timing = true;
@@ -1514,15 +1508,6 @@ pub const BuildEnv = struct {
             self.emitAccumulatedReportsForError();
             return err;
         };
-        if (self.experimental_terminator) {
-            self.termination_failed = try @import("termination.zig").checkProgram(coord);
-            if (self.termination_failed) {
-                try self.emitCoordinatorReports();
-                try self.emitDeterministic();
-                return;
-            }
-            coord.boxy_object_lowering = self.boxy_object_lowering;
-        }
         if (self.defer_post_check) return;
         try self.finishCheckedProgram();
     }
@@ -1565,7 +1550,6 @@ pub const BuildEnv = struct {
     }
 
     pub fn finishCheckedProgram(self: *BuildEnv) CompileDiscoveredError!void {
-        if (self.termination_failed) return;
         const coord = self.coordinator orelse
             base.invariant("build env invariant violated: checked program finished before coordinator initialization", .{});
         const test_modules = try self.collectProgramTestModules(self.gpa, coord);
