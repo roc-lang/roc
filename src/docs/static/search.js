@@ -635,7 +635,7 @@ const setupDocsSoftNavigation = () => {
   };
 
   const getSidebarScrollBox = () =>
-    document.querySelector("#sidebar-nav .module-links-container");
+    document.querySelector("#sidebar-nav .module-links");
 
   const getMainScrollTop = () => cachedMainScrollTop;
 
@@ -678,6 +678,7 @@ const setupDocsSoftNavigation = () => {
   const updateMainScrollState = () => {
     cachedMainScrollTop = document.querySelector(mainSelector)?.scrollTop ?? 0;
     scheduleScrollStateSave();
+    scheduleScrollSpyUpdate();
   };
 
   const updateSidebarScrollState = () => {
@@ -991,40 +992,378 @@ const setupDocsSoftNavigation = () => {
     return stats;
   };
 
-  const syncSidebarForUrl = (targetUrl) => {
+  let scrollSpyItems = [];
+  let scrollSpyById = new Map();
+  let scrollSpyActiveLink = null;
+  let scrollSpyPinnedId = null;
+  let scrollSpyRafPending = false;
+  let lastContextKey = "";
+  const mobileLayout = window.matchMedia("(max-width: 768px)");
+
+  const ensureContextBar = (parent = document.querySelector(mainSelector)) => {
+    let bar = document.getElementById("module-context-bar");
+    if (!bar) {
+      bar = document.createElement("nav");
+      bar.id = "module-context-bar";
+      bar.setAttribute("aria-label", "Current module");
+      const inner = document.createElement("div");
+      inner.className = "module-context-inner";
+      bar.appendChild(inner);
+    }
+
+    const content = parent?.querySelector(`:scope > ${contentSelector}`);
+    if (parent && bar.parentElement !== parent) {
+      if (content) {
+        parent.insertBefore(bar, content);
+      } else {
+        parent.appendChild(bar);
+      }
+    }
+
+    return bar;
+  };
+
+  const updateContextBar = (activeLink) => {
+    const bar = ensureContextBar();
+    if (!mobileLayout.matches) {
+      bar?.classList.remove("is-visible");
+      return;
+    }
+    const inner = bar?.firstElementChild;
+    const heading = document.querySelector(
+      `${mainSelector} > ${contentSelector} > h1.module-name`,
+    );
+    if (!bar || !inner || !heading) {
+      bar?.classList.remove("is-visible");
+      return;
+    }
+
+    const searchForm = document.getElementById("module-search-form");
+    const searchBottom = searchForm?.getBoundingClientRect().bottom ?? 0;
+    const visible = heading.getBoundingClientRect().bottom <= searchBottom + 4;
+    bar.classList.toggle("is-visible", visible);
+    bar.classList.toggle("is-prose", heading.classList.contains("langref-title"));
+    if (!visible) return;
+
+    const currentUrl = new URL(window.location.href);
+    const segments = [
+      {
+        label: heading.textContent.trim(),
+        href: `${currentUrl.pathname}${currentUrl.search}`,
+      },
+    ];
+
+    if (activeLink) {
+      const activeModuleEntry = document
+        .querySelector(
+          "#sidebar-nav .sidebar-module-link.active[data-module-name]:not([data-module-name^='__'])",
+        )
+        ?.closest(".sidebar-entry");
+      if (activeModuleEntry && activeModuleEntry.contains(activeLink)) {
+        const typeSegments = [];
+        let typeItem = activeLink.closest(".sidebar-type");
+        while (typeItem && activeModuleEntry.contains(typeItem)) {
+          const typeLink = typeItem.querySelector(":scope > .sidebar-type-name[href]");
+          if (typeLink) {
+            const href = typeLink.getAttribute("href");
+            const isOwnTypeHeading = typeLink === activeLink;
+            let include = !isOwnTypeHeading;
+            if (isOwnTypeHeading) {
+              const id = decodeHashId(new URL(href, window.location.href).hash);
+              const typeEl = id ? document.getElementById(id) : null;
+              const typeHeading = typeEl?.querySelector(
+                ":scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6",
+              );
+              include =
+                !typeHeading ||
+                typeHeading.getBoundingClientRect().bottom <= searchBottom + 40;
+            }
+            if (include) {
+              typeSegments.push({
+                label: typeLink.textContent.trim(),
+                href,
+              });
+            }
+          }
+          typeItem = typeItem.parentElement?.closest(".sidebar-type") ?? null;
+        }
+        typeSegments.reverse();
+        segments.push(...typeSegments);
+      }
+    }
+
+    const key = segments.map((s) => `${s.label}@${s.href}`).join("|");
+    if (key === lastContextKey) return;
+    lastContextKey = key;
+
+    inner.textContent = "";
+    segments.forEach((segment, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.className = "module-context-sep";
+        sep.setAttribute("aria-hidden", "true");
+        sep.textContent = ".";
+        inner.appendChild(sep);
+      }
+      const link = document.createElement("a");
+      link.href = segment.href;
+      link.textContent = segment.label;
+      inner.appendChild(link);
+    });
+  };
+
+  const decodeHashId = (hash) => {
+    if (!hash) return "";
+    const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  };
+
+  const ensureSidebarLinkVisible = (link) => {
+    const scrollBox = getSidebarScrollBox();
+    if (!link || !scrollBox || scrollBox.scrollHeight <= scrollBox.clientHeight) return;
+
+    const containerRect = scrollBox.getBoundingClientRect();
+    const linkRect = link.getBoundingClientRect();
+    if (linkRect.height === 0) return;
+
+    let stickyOffset = 0;
+    const stickyHeader = scrollBox.querySelector(".sidebar-module-link.active");
+    if (stickyHeader && stickyHeader !== link) {
+      stickyOffset += stickyHeader.getBoundingClientRect().height;
+    }
+    scrollBox
+      .querySelectorAll(".sidebar-type.expanded > .sidebar-type-name")
+      .forEach((typeLink) => {
+        if (typeLink !== link && typeLink.closest(".sidebar-type")?.contains(link)) {
+          stickyOffset += typeLink.getBoundingClientRect().height;
+        }
+      });
+    const topPad = stickyOffset + 12;
+    const bottomPad = 16;
+
+    if (linkRect.top < containerRect.top + topPad) {
+      scrollBox.scrollTop -= containerRect.top + topPad - linkRect.top;
+    } else if (linkRect.bottom > containerRect.bottom - bottomPad) {
+      scrollBox.scrollTop += linkRect.bottom - (containerRect.bottom - bottomPad);
+    }
+    cachedSidebarScrollTop = scrollBox.scrollTop;
+  };
+
+  const syncExpandedSidebarTypes = (moduleEntry, activeLink) => {
+    if (!moduleEntry) return;
+    const keepExpanded = new Set();
+    if (activeLink) {
+      let typeItem = activeLink.closest(".sidebar-type");
+      while (typeItem && moduleEntry.contains(typeItem)) {
+        keepExpanded.add(typeItem);
+        typeItem = typeItem.parentElement?.closest(".sidebar-type") ?? null;
+      }
+    }
+    moduleEntry.querySelectorAll(".sidebar-type").forEach((typeItem) => {
+      typeItem.classList.toggle("expanded", keepExpanded.has(typeItem));
+    });
+  };
+
+  const setActiveSidebarItemLink = (link, { scrollIntoView = true } = {}) => {
+    const currentSidebar = document.getElementById("sidebar-nav");
+    if (!currentSidebar) return;
+    if (link === scrollSpyActiveLink) return;
+
+    if (scrollSpyActiveLink) {
+      scrollSpyActiveLink.classList.remove("active");
+    }
+    scrollSpyActiveLink = link ?? null;
+
+    const activeModuleLink = currentSidebar.querySelector(
+      ".sidebar-module-link.active[data-module-name]:not([data-module-name^='__'])",
+    );
+    const activeModuleEntry = activeModuleLink?.closest(".sidebar-entry") ?? null;
+
+    if (scrollSpyActiveLink) {
+      scrollSpyActiveLink.classList.add("active");
+    }
+    syncExpandedSidebarTypes(activeModuleEntry, scrollSpyActiveLink);
+
+    if (scrollIntoView) {
+      ensureSidebarLinkVisible(scrollSpyActiveLink ?? activeModuleLink);
+    }
+  };
+
+  const rebuildScrollSpy = () => {
+    scrollSpyItems = [];
+    scrollSpyById = new Map();
+
     const currentSidebar = document.getElementById("sidebar-nav");
     if (!currentSidebar) return;
 
+    const activeModuleLink = currentSidebar.querySelector(
+      ".sidebar-module-link.active[data-module-name]:not([data-module-name^='__'])",
+    );
+    const activeModuleEntry = activeModuleLink?.closest(".sidebar-entry");
+    if (!activeModuleEntry) return;
+
+    const linksById = new Map();
+    activeModuleEntry
+      .querySelectorAll(".sidebar-type-name[href], .sidebar-value[href]")
+      .forEach((link) => {
+        const url = docsUrl(link.getAttribute("href"), window.location.href);
+        if (!url || !url.hash) return;
+        const id = decodeHashId(url.hash);
+        if (id && !linksById.has(id)) {
+          linksById.set(id, link);
+        }
+      });
+
+    if (linksById.size === 0) return;
+
+    const content = document.querySelector(`${mainSelector} > ${contentSelector}`);
+    if (!content) return;
+
+    content.querySelectorAll(".entry[id], .entry-group[id]").forEach((el) => {
+      const link = linksById.get(el.id);
+      if (!link) return;
+      const item = { id: el.id, el, link };
+      scrollSpyItems.push(item);
+      scrollSpyById.set(el.id, item);
+    });
+  };
+
+  const updateScrollSpy = () => {
+    if (scrollSpyItems.length === 0) {
+      updateContextBar(null);
+      return;
+    }
+
+    const main = document.querySelector(mainSelector);
+    const mainScrollable =
+      main && main.scrollHeight > main.clientHeight + 2;
+    const atBottom = mainScrollable
+      ? main.scrollTop + main.clientHeight >= main.scrollHeight - 2
+      : document.documentElement.scrollHeight > window.innerHeight + 2 &&
+        window.scrollY + window.innerHeight >=
+          document.documentElement.scrollHeight - 2;
+
+    if (atBottom && scrollSpyPinnedId) {
+      const pinned = scrollSpyById.get(scrollSpyPinnedId);
+      if (pinned) {
+        const rect = pinned.el.getBoundingClientRect();
+        if (rect.top < window.innerHeight && rect.bottom > 0) {
+          setActiveSidebarItemLink(pinned.link);
+          updateContextBar(pinned.link);
+          return;
+        }
+      }
+    }
+
+    if (!atBottom) {
+      scrollSpyPinnedId = null;
+    }
+
+    const searchForm = document.getElementById("module-search-form");
+    const threshold =
+      (searchForm?.getBoundingClientRect().bottom ?? 0) +
+      (mobileLayout.matches ? 68 : 24);
+
+    // Entries appear in top-to-bottom document order, so binary search finds
+    // the last entry whose top has reached the reading threshold in O(log n).
+    let lo = 0;
+    let hi = scrollSpyItems.length - 1;
+    let current = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (scrollSpyItems[mid].el.getBoundingClientRect().top <= threshold) {
+        current = scrollSpyItems[mid];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    setActiveSidebarItemLink(current?.link ?? null);
+    updateContextBar(current?.link ?? null);
+  };
+
+  function scheduleScrollSpyUpdate() {
+    if (scrollSpyRafPending) return;
+    scrollSpyRafPending = true;
+    requestAnimationFrame(() => {
+      scrollSpyRafPending = false;
+      updateScrollSpy();
+    });
+  }
+
+  const syncSidebarForUrl = (targetUrl, { scrollIntoView = true } = {}) => {
+    const currentSidebar = document.getElementById("sidebar-nav");
+    if (!currentSidebar) return;
+
+    const targetPath = canonicalDocsPath(targetUrl.pathname);
+    let activeModuleLink = null;
+    let activeTargetLink = null;
+
     currentSidebar
-      .querySelectorAll(".sidebar-module-link[data-module-name]")
+      .querySelectorAll(".sidebar-module-link[href]")
       .forEach((link) => {
         const moduleName = link.getAttribute("data-module-name");
-        if (moduleName?.startsWith("__")) return;
-
         const linkUrl = docsUrl(link.getAttribute("href"), window.location.href);
         if (!linkUrl) return;
 
         const isActive =
-          linkUrl.pathname === targetUrl.pathname &&
+          canonicalDocsPath(linkUrl.pathname) === targetPath &&
           linkUrl.search === targetUrl.search;
 
         link.classList.toggle("active", isActive);
+        if (isActive) activeModuleLink = link;
 
-        const details = link.parentElement?.querySelector(":scope > details");
-        if (details) details.open = isActive;
+        if (!moduleName?.startsWith("__")) {
+          const details = link.parentElement?.querySelector(":scope > details");
+          if (details) details.open = isActive;
+        }
       });
 
-    currentSidebar.querySelectorAll(".sidebar-value[href]").forEach((link) => {
+    currentSidebar.querySelectorAll(".langref-articles a[href]").forEach((link) => {
       const url = docsUrl(link.getAttribute("href"), window.location.href);
       if (!url) return;
 
-      link.classList.toggle(
-        "active",
-        url.pathname === targetUrl.pathname &&
-          url.search === targetUrl.search &&
-          url.hash === targetUrl.hash,
-      );
+      const isActive =
+        canonicalDocsPath(url.pathname) === targetPath &&
+        url.search === targetUrl.search;
+      link.classList.toggle("active", isActive);
+      if (isActive) activeTargetLink = link;
     });
+
+    currentSidebar
+      .querySelectorAll(".sidebar-type-name[href], .sidebar-value[href]")
+      .forEach((link) => {
+        const url = docsUrl(link.getAttribute("href"), window.location.href);
+        if (!url) return;
+
+        const isActive =
+          targetUrl.hash !== "" &&
+          canonicalDocsPath(url.pathname) === targetPath &&
+          url.search === targetUrl.search &&
+          url.hash === targetUrl.hash;
+        link.classList.toggle("active", isActive);
+        if (isActive) activeTargetLink = link;
+      });
+
+    scrollSpyActiveLink = activeTargetLink?.matches(".sidebar-type-name, .sidebar-value")
+      ? activeTargetLink
+      : null;
+
+    const activeModuleEntry =
+      activeModuleLink?.getAttribute("data-module-name") &&
+      !activeModuleLink.getAttribute("data-module-name").startsWith("__")
+        ? activeModuleLink.closest(".sidebar-entry")
+        : null;
+    syncExpandedSidebarTypes(activeModuleEntry, scrollSpyActiveLink);
+
+    if (scrollIntoView) {
+      ensureSidebarLinkVisible(activeTargetLink ?? activeModuleLink);
+    }
   };
 
   const hashTarget = (hash) => {
@@ -1100,6 +1439,7 @@ const setupDocsSoftNavigation = () => {
     nextMain.appendChild(nextContent);
 
     if (includePersistentUi) {
+      ensureContextBar(nextMain);
       ensureLoader(nextMain);
     }
 
@@ -1111,6 +1451,8 @@ const setupDocsSoftNavigation = () => {
     oldMain.replaceWith(nextMain);
     bindMainScrollBox();
     activeDocumentKey = fragmentKey(url);
+    lastContextKey = "";
+    ensureContextBar(nextMain)?.classList.remove("is-visible");
     document.body.classList.toggle("docs-index", isDocsIndexPath(url.pathname));
     syncSidebarForUrl(url);
     hideSearchResults();
@@ -1199,6 +1541,7 @@ const setupDocsSoftNavigation = () => {
         if (currentSearchAfterStream) {
           nextMain.insertBefore(currentSearchAfterStream, nextContent);
         }
+        ensureContextBar(nextMain);
         ensureLoader(nextMain);
         logTiming("swap restored shell", phaseStart);
 
@@ -1213,8 +1556,30 @@ const setupDocsSoftNavigation = () => {
       scrollToDestination(url, options.scrollY);
       logTiming("main scroll", phaseStart);
 
+      rebuildScrollSpy();
+      const targetHashId = decodeHashId(url.hash);
+      scrollSpyPinnedId =
+        targetHashId && scrollSpyById.has(targetHashId) ? targetHashId : null;
+
       phaseStart = performance.now();
-      setSidebarScrollTop(sidebarScrollTop);
+      if (typeof options.sidebarScrollTop === "number") {
+        setSidebarScrollTop(sidebarScrollTop);
+      }
+      if (scrollSpyPinnedId) {
+        const pinnedLink = scrollSpyById.get(scrollSpyPinnedId).link;
+        setActiveSidebarItemLink(pinnedLink, {
+          scrollIntoView: typeof options.sidebarScrollTop !== "number",
+        });
+        updateContextBar(pinnedLink);
+      } else {
+        updateScrollSpy();
+        if (typeof options.sidebarScrollTop !== "number") {
+          const activeLink = document.querySelector(
+            "#sidebar-nav .sidebar-value.active, #sidebar-nav .sidebar-type-name.active, #sidebar-nav .langref-articles a.active, #sidebar-nav .sidebar-module-link.active",
+          );
+          ensureSidebarLinkVisible(activeLink);
+        }
+      }
       logTiming("sidebar scroll", phaseStart);
       logTiming("total", totalStart);
     } catch (error) {
@@ -1231,9 +1596,37 @@ const setupDocsSoftNavigation = () => {
   };
 
   normalizeDocsLinks(document, window.location.href);
+  ensureContextBar();
+  syncSidebarForUrl(new URL(window.location.href));
+  rebuildScrollSpy();
+  {
+    const initialHashId = decodeHashId(window.location.hash);
+    if (initialHashId && scrollSpyById.has(initialHashId)) {
+      scrollSpyPinnedId = initialHashId;
+      const initialLink = scrollSpyById.get(initialHashId).link;
+      setActiveSidebarItemLink(initialLink);
+      updateContextBar(initialLink);
+    } else {
+      updateScrollSpy();
+    }
+  }
   cachedSidebarScrollTop = getSidebarScrollBox()?.scrollTop ?? 0;
   mainScrollBox?.addEventListener("scroll", updateMainScrollState, {
     passive: true,
+  });
+  window.addEventListener("scroll", scheduleScrollSpyUpdate, { passive: true });
+  window.addEventListener("resize", scheduleScrollSpyUpdate, { passive: true });
+  mobileLayout.addEventListener("change", scheduleScrollSpyUpdate);
+  window.addEventListener("hashchange", () => {
+    const hashId = decodeHashId(window.location.hash);
+    scrollSpyPinnedId = hashId && scrollSpyById.has(hashId) ? hashId : null;
+    if (scrollSpyPinnedId) {
+      const link = scrollSpyById.get(scrollSpyPinnedId).link;
+      setActiveSidebarItemLink(link);
+      updateContextBar(link);
+    } else {
+      scheduleScrollSpyUpdate();
+    }
   });
   saveCurrentHistoryState();
 
@@ -1257,7 +1650,31 @@ const setupDocsSoftNavigation = () => {
     const url = eligibleLinkUrl(link);
     if (!url) return;
     if (sameDocumentFragmentLink(link, url)) {
+      const hashId = decodeHashId(url.hash);
+      if (hashId && scrollSpyById.has(hashId)) {
+        scrollSpyPinnedId = hashId;
+        setActiveSidebarItemLink(scrollSpyById.get(hashId).link, {
+          scrollIntoView: !link.closest("#sidebar-nav"),
+        });
+        scheduleScrollSpyUpdate();
+      }
       saveCurrentHistoryState();
+      return;
+    }
+    if (fragmentKey(url) === activeDocumentKey && url.hash === "") {
+      event.preventDefault();
+      saveCurrentHistoryState();
+      history.pushState(
+        { scrollY: 0, sidebarScrollTop: getSidebarScrollTop() },
+        "",
+        url.href,
+      );
+      scrollSpyPinnedId = null;
+      setMainScrollTop(0);
+      window.scrollTo(0, 0);
+      syncSidebarForUrl(url, { scrollIntoView: !link.closest("#sidebar-nav") });
+      updateScrollSpy();
+      closeSidebar();
       return;
     }
 
