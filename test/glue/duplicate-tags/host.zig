@@ -83,8 +83,10 @@ fn roc_expect_failed(_: [*]const u8, _: usize) callconv(.c) void {
     fail("roc_expect_failed", .{});
 }
 
-fn roc_crashed(_: [*]const u8, _: usize) callconv(.c) void {
-    fail("roc_crashed", .{});
+fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
+    std.process.exit(1);
 }
 
 fn okResult(comptime T: type) T {

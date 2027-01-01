@@ -128,40 +128,15 @@ void roc_crashed(const uint8_t *bytes, size_t len) {
     record_failure("roc_crashed");
 }
 
-ProbeLayoutProbe roc_probe_roundtrip(ProbeLayoutProbe arg0) {
-    return arg0;
-}
-
-RocU8x16 roc_probe_roundtrip_u8x16(RocU8x16 arg0) { return arg0; }
-RocI8x16 roc_probe_roundtrip_i8x16(RocI8x16 arg0) { return arg0; }
-RocU16x8 roc_probe_roundtrip_u16x8(RocU16x8 arg0) { return arg0; }
-RocI16x8 roc_probe_roundtrip_i16x8(RocI16x8 arg0) { return arg0; }
-RocU32x4 roc_probe_roundtrip_u32x4(RocU32x4 arg0) { return arg0; }
-RocI32x4 roc_probe_roundtrip_i32x4(RocI32x4 arg0) { return arg0; }
-RocU64x2 roc_probe_roundtrip_u64x2(RocU64x2 arg0) { return arg0; }
-RocI64x2 roc_probe_roundtrip_i64x2(RocI64x2 arg0) { return arg0; }
 ProbeVectorRecord roc_probe_roundtrip_vector_record(ProbeVectorRecord arg0) { return arg0; }
 ProbeVectorQuad roc_probe_roundtrip_vector_quad(ProbeVectorQuad arg0) { return arg0; }
 ProbeVectorHva roc_probe_roundtrip_vector_hva(ProbeVectorHva arg0) { return arg0; }
 ProbeVectorWrapper roc_probe_roundtrip_vector_wrapper(ProbeVectorWrapper arg0) { return arg0; }
-ProbeZeroSizedWrapper roc_probe_roundtrip_zero_sized_wrapper(ProbeZeroSizedWrapper arg0) {
-    arg0.only += 1.0;
-    return arg0;
-}
 ProbeVectorTag roc_probe_roundtrip_vector_tag(ProbeVectorTag arg0) { return arg0; }
 
 AnonStructFbe9eaebfd8c38fd roc_probe_roundtrip_vector_tuple(ProbeRoundtripVectorTupleArgs arg0) {
     AnonStructFbe9eaebfd8c38fd result = { ._1 = arg0._1, ._2 = arg0._2, ._0 = arg0._0 };
     return result;
-}
-
-RocU8x16 roc_probe_exhaust_registers(
-    int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, int64_t arg5,
-    double arg6, double arg7, double arg8, double arg9, double arg10, double arg11, double arg12, double arg13,
-    RocU8x16 arg14) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5;
-    (void)arg6; (void)arg7; (void)arg8; (void)arg9; (void)arg10; (void)arg11; (void)arg12; (void)arg13;
-    return arg14;
 }
 
 ProbeNestedVectorHva roc_probe_spill_vector_hva(
@@ -171,61 +146,11 @@ ProbeNestedVectorHva roc_probe_spill_vector_hva(
     return arg7;
 }
 
-ProbeNestedFloatHfa roc_probe_spill_float_hfa(
-    double arg0, double arg1, double arg2, double arg3, double arg4, double arg5, double arg6,
-    ProbeNestedFloatHfa arg7) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6;
-    return arg7;
-}
-
-ProbeIntegerPair roc_probe_spill_integer_pair(
-    int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, int64_t arg5, int64_t arg6,
-    ProbeIntegerPair arg7) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6;
-    return arg7;
-}
-
-__int128 roc_probe_align_i128(int64_t arg0, __int128 arg1) { (void)arg0; return arg1; }
-__int128 roc_probe_spill_i128(int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, __int128 arg5) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4;
-    return arg5;
-}
-RocDec roc_probe_spill_dec(int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, RocDec arg5) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4;
-    return arg5;
-}
-uint64_t roc_probe_compact_stack(
-    int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3,
-    int64_t arg4, int64_t arg5, int64_t arg6, int64_t arg7,
-    uint8_t tiny, uint16_t short_value, uint32_t word) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3;
-    (void)arg4; (void)arg5; (void)arg6; (void)arg7;
-    return (uint64_t)tiny + (uint64_t)short_value + (uint64_t)word;
-}
-
 static void check_provided_abi(void) {
     const uint8_t expected[16] = {
         0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
         0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
     };
-
-#define CHECK_PROVIDED_VECTOR(TYPE, FN, LABEL) do { \
-    TYPE input; \
-    memory_copy(&input, expected, sizeof(input)); \
-    TYPE output = FN(input); \
-    if (!memory_equal(&output, expected, sizeof(output))) record_failure("provided " LABEL " mismatch"); \
-} while (0)
-
-    CHECK_PROVIDED_VECTOR(RocU8x16, roc_provide_u8x16, "U8x16");
-    CHECK_PROVIDED_VECTOR(RocI8x16, roc_provide_i8x16, "I8x16");
-    CHECK_PROVIDED_VECTOR(RocU16x8, roc_provide_u16x8, "U16x8");
-    CHECK_PROVIDED_VECTOR(RocI16x8, roc_provide_i16x8, "I16x8");
-    CHECK_PROVIDED_VECTOR(RocU32x4, roc_provide_u32x4, "U32x4");
-    CHECK_PROVIDED_VECTOR(RocI32x4, roc_provide_i32x4, "I32x4");
-    CHECK_PROVIDED_VECTOR(RocU64x2, roc_provide_u64x2, "U64x2");
-    CHECK_PROVIDED_VECTOR(RocI64x2, roc_provide_i64x2, "I64x2");
-
-#undef CHECK_PROVIDED_VECTOR
 
     RocU8x16 bytes;
     RocI16x8 words;
@@ -241,9 +166,6 @@ static void check_provided_abi(void) {
     ProbeVectorWrapper wrapper = { .only = bytes };
     ProbeVectorWrapper wrapper_back = roc_provide_vector_wrapper(wrapper);
     if (!memory_equal(&wrapper_back, &wrapper, sizeof(wrapper))) record_failure("provided vector wrapper mismatch");
-
-    ProbeZeroSizedWrapper zero_sized = { .only = 6.5 };
-    if (roc_provide_zero_sized_wrapper(zero_sized).only != 7.5) record_failure("provided zero-sized wrapper mismatch");
 
     ProbeVectorRecord record = { .bytes = bytes, .words = dwords, .before = 0x1020304050607080ULL, .after = 0xa0b0c0d0U };
     ProbeVectorRecord record_back = roc_provide_vector_record(record);
@@ -284,11 +206,10 @@ static void check_provided_abi(void) {
         record_failure("provided Roc-constructed vector tag mismatch");
     }
 
-    RocU8x16 exhausted = roc_provide_exhaust_registers(
-        1, 2, 3, 4, 5, 6,
-        0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5,
-        bytes);
-    if (!memory_equal(&exhausted, &bytes, sizeof(bytes))) record_failure("provided exhausted-register vector mismatch");
+    ProbeNestedVectorHva nested_hva = { .wrapped = { .value = bytes }, .raw = { .value = bytes } };
+    ProbeNestedVectorHva nested_hva_back = roc_provide_spill_vector_hva(
+        bytes, bytes, bytes, bytes, bytes, bytes, bytes, nested_hva);
+    if (!memory_equal(&nested_hva_back, &nested_hva, sizeof(nested_hva))) record_failure("provided spilled HVA mismatch");
 }
 
 WASM_EXPORT("wasm_main")

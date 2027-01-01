@@ -147,8 +147,8 @@ pub extern "C" fn roc_expect_failed(_bytes: *const u8, _len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn roc_crashed(_bytes: *const u8, _len: usize) {
-    fail("roc_crashed");
+pub extern "C" fn roc_crashed(bytes: *const u8, len: usize) {
+    write_stderr(unsafe { core::slice::from_raw_parts(bytes, len) });
     exit_failure();
 }
 

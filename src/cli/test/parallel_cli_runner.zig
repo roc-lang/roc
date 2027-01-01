@@ -620,6 +620,8 @@ const GlueRuntimePlatform = struct {
     platform_file: []const u8,
     app_file: []const u8,
     module_files: []const []const u8,
+    /// Run the native contracts on macOS and Windows as well as on Linux.
+    every_native_host: bool = false,
 };
 
 const glue_runtime_platforms = [_]GlueRuntimePlatform{
@@ -644,12 +646,43 @@ const glue_runtime_platforms = [_]GlueRuntimePlatform{
         .app_file = "contract.roc",
         .module_files = &.{ "A.roc", "B.roc", "Catalog.roc", "CatalogHost.roc" },
     },
+    // Vectors inside aggregates, which ZigGlue cannot declare with Zig 0.17.
     .{
         .name = "layout-probe",
         .dir_path = "test/glue/layout-probe",
         .platform_file = "main.roc",
         .app_file = "contract.roc",
         .module_files = &.{"Probe.roc"},
+        .every_native_host = true,
+    },
+    // Vectors passed and returned by themselves, which ZigGlue can declare.
+    .{
+        .name = "vector-argument-probe",
+        .dir_path = "test/glue/vector-argument-probe",
+        .platform_file = "main.roc",
+        .app_file = "contract.roc",
+        .module_files = &.{"Probe.roc"},
+        .every_native_host = true,
+    },
+    // Every other aggregate and argument list whose C ABI placement is easy to
+    // get wrong. It has no vectors, so ZigGlue can declare all of it.
+    .{
+        .name = "scalar-layout-probe",
+        .dir_path = "test/glue/scalar-layout-probe",
+        .platform_file = "main.roc",
+        .app_file = "contract.roc",
+        .module_files = &.{"Probe.roc"},
+        .every_native_host = true,
+    },
+    // The one signature that Zig 0.17 misplaces on some targets, kept apart so
+    // that skipping it there skips nothing else.
+    .{
+        .name = "dec-alignment-probe",
+        .dir_path = "test/glue/dec-alignment-probe",
+        .platform_file = "main.roc",
+        .app_file = "contract.roc",
+        .module_files = &.{"Probe.roc"},
+        .every_native_host = true,
     },
     .{
         .name = "duplicate-tags",
@@ -1578,9 +1611,9 @@ fn appendGlueRuntimeCases(
 ) CliRunnerError!void {
     for (glue_runtime_platforms) |platform| {
         // The broad glue contract corpus has checked-in musl inputs. The ABI
-        // probe additionally owns native macOS and Windows targets so those
-        // systems execute the exact cross-language vector boundary matrix.
-        if (builtin.os.tag == .linux or std.mem.eql(u8, platform.name, "layout-probe")) {
+        // probes additionally own native macOS and Windows targets so those
+        // systems execute the exact cross-language boundary matrix.
+        if (builtin.os.tag == .linux or platform.every_native_host) {
             inline for (.{ GlueLanguage.zig, GlueLanguage.rust, GlueLanguage.c }) |language| {
                 const target: GlueRuntimeTarget = .native;
                 const name = try std.fmt.allocPrint(
@@ -24482,22 +24515,23 @@ fn runGlueRuntimeCase(
         };
     }
 
-    // Zig 0.17 mislowers a natural C ABI aggregate signature exercised by
-    // layout-probe on arm64musl: after five integer arguments occupy x0-x4,
-    // Zig passes the 16-byte-aligned Dec aggregate in x5/x6 instead of
-    // rounding up to the even pair x6/x7 as AAPCS64 requires. CGlue and
-    // RustGlue continue to exercise this signature on arm64musl.
-    // TODO #10392: Remove this skip after Roc uses a Zig version that lowers this signature correctly.
+    // Zig 0.17 breaks AAPCS64 rule C.10 for a 16-byte-aligned aggregate: after
+    // five integer arguments occupy x0-x4, it places a Dec in x5/x6 instead of
+    // rounding up to the even pair x6/x7. Apple's variant of the ABI does not
+    // round up, so arm64mac is unaffected. CGlue and RustGlue exercise the
+    // signature on every target.
+    // The fix is "llvm: aapcs64 maintain alignment of parameter for
+    // double_integer" (https://codeberg.org/ziglang/zig/pulls/37672), which is
+    // in Zig 0.18 and in no 0.17 release.
+    // TODO #10392: Remove this skip when Roc moves to Zig 0.18.
     if (native_target) |target| {
-        if (runtime.language == .zig and std.mem.eql(u8, runtime.platform.name, "layout-probe")) {
-            if (zigCompilerMislowersLayoutProbeAbi(target.roc_target)) {
-                return .{
-                    .status = .skip,
-                    .phase = .setup,
-                    .duration_ns = timer.read(),
-                    .message = "Zig compiler mislowers an aggregate argument in this target's natural C ABI",
-                };
-            }
+        if (zigCompilerMisplacesAlignedAggregate(runtime.language, runtime.platform.name, target.roc_target)) {
+            return .{
+                .status = .skip,
+                .phase = .setup,
+                .duration_ns = timer.read(),
+                .message = "Zig 0.17 passes a 16-byte-aligned aggregate in the wrong registers on this target",
+            };
         }
     }
 
@@ -24650,8 +24684,9 @@ fn zigGlueUnsupportedVectorAggregates(language: GlueLanguage, platform_name: []c
     return language == .zig and std.mem.eql(u8, platform_name, "layout-probe");
 }
 
-fn zigCompilerMislowersLayoutProbeAbi(roc_target_name: []const u8) bool {
-    return std.mem.eql(u8, roc_target_name, "arm64musl");
+fn zigCompilerMisplacesAlignedAggregate(language: GlueLanguage, platform_name: []const u8, roc_target_name: []const u8) bool {
+    if (language != .zig or !std.mem.eql(u8, platform_name, "dec-alignment-probe")) return false;
+    return std.mem.eql(u8, roc_target_name, "arm64musl") or std.mem.eql(u8, roc_target_name, "arm64win");
 }
 
 fn runGlueRuntimeCommand(
@@ -24863,13 +24898,21 @@ fn compileGlueRuntimeZigHost(
         return customInfraFailure(allocator, timer, "failed to allocate glue host allocator argument: {}", .{err});
     const io_module_arg = std.fmt.allocPrint(allocator, "-Mshim_io={s}/src/shim_io.zig", .{project_root_path}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue host IO argument: {}", .{err});
-    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+    // A Windows platform declares msvc_runtime.lib, which supplies compiler-rt
+    // and has no stack-protector support. COFF rejects a second strong
+    // definition of the same symbol, so the host object must not bundle its own
+    // compiler-rt there, and it must not reference `__security_cookie`.
+    const runtime_flags: []const []const u8 = if (target.kind == .windows)
+        &.{ "-fno-compiler-rt", "-fno-stack-protector" }
+    else
+        &.{"-fcompiler-rt"};
+    const build_args = std.mem.concat(allocator, []const u8, &.{ &.{
         "zig",
         "build-obj",
         "-target",
         target.zig_target,
         "-fPIC",
-        "-fcompiler-rt",
+    }, runtime_flags, &.{
         "-lc",
         "--dep",
         "shim_symbols",
@@ -24882,7 +24925,9 @@ fn compileGlueRuntimeZigHost(
         allocator_module_arg,
         io_module_arg,
         emit_flag,
-    }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+    } }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate glue host build arguments: {}", .{err});
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, build_args, project_root_path, .{ .args = &.{} })) |failure| return failure;
 
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "zig",
@@ -28583,17 +28628,22 @@ test "Zig vector aggregate exclusion is limited to the Zig layout-probe host" {
 
     try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.c, "layout-probe"));
     try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.rust, "layout-probe"));
-    try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "fx"));
+    try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "vector-argument-probe"));
+    try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "scalar-layout-probe"));
+    try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "dec-alignment-probe"));
 }
 
-test "Zig layout-probe ABI skip is limited to affected native targets" {
-    try std.testing.expect(zigCompilerMislowersLayoutProbeAbi("arm64musl"));
+test "Zig aligned-aggregate skip is limited to the Dec probe on affected native targets" {
+    for ([_][]const u8{ "arm64musl", "arm64win" }) |affected| {
+        try std.testing.expect(zigCompilerMisplacesAlignedAggregate(.zig, "dec-alignment-probe", affected));
 
-    try std.testing.expect(!zigCompilerMislowersLayoutProbeAbi("x64mac"));
-    try std.testing.expect(!zigCompilerMislowersLayoutProbeAbi("x64musl"));
-    try std.testing.expect(!zigCompilerMislowersLayoutProbeAbi("arm64mac"));
-    try std.testing.expect(!zigCompilerMislowersLayoutProbeAbi("x64win"));
-    try std.testing.expect(!zigCompilerMislowersLayoutProbeAbi("arm64win"));
+        try std.testing.expect(!zigCompilerMisplacesAlignedAggregate(.c, "dec-alignment-probe", affected));
+        try std.testing.expect(!zigCompilerMisplacesAlignedAggregate(.rust, "dec-alignment-probe", affected));
+        try std.testing.expect(!zigCompilerMisplacesAlignedAggregate(.zig, "scalar-layout-probe", affected));
+    }
+    for ([_][]const u8{ "x64musl", "x64mac", "arm64mac", "x64win" }) |unaffected| {
+        try std.testing.expect(!zigCompilerMisplacesAlignedAggregate(.zig, "dec-alignment-probe", unaffected));
+    }
 }
 
 test "cross target builds one build-only case per matching platform spec" {

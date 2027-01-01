@@ -114,10 +114,10 @@ const ULONG = c_ulong;
 const ALT_STACK_SIZE = 64 * 1024;
 
 threadlocal var thread_stack_bounds: ?StackBounds = null;
-// sigaltstack accepts byte-aligned storage. The escape path aligns the actual
-// landing address; do not promise over-alignment for Darwin's TLS allocation,
-// which would let optimization erase that required stack-pointer alignment.
-threadlocal var thread_alt_stack_storage: [ALT_STACK_SIZE]u8 = undefined;
+const ALT_STACK_ALIGNMENT = 16;
+// Darwin's TLS allocation does not honor over-alignment, so this declares none
+// and reserves room for `threadAltStack` to align the stack inside it.
+threadlocal var thread_alt_stack_storage: [ALT_STACK_SIZE + ALT_STACK_ALIGNMENT - 1]u8 = undefined;
 threadlocal var current_thread_installed = false;
 
 // zig 0.16 moved the blocking Thread.Mutex behind std.Io; for this
@@ -291,6 +291,16 @@ fn escapeTrampoline() callconv(.c) noreturn {
     recovery.escape(recovery.context);
 }
 
+/// This thread's alternate signal stack, with both ends aligned to
+/// `ALT_STACK_ALIGNMENT`. The x86_64 Darwin kernel places the signal frame at a
+/// fixed distance below the stack's top without aligning it, so the
+/// `ucontext_t` the handler reads is only as aligned as that top.
+fn threadAltStack() []u8 {
+    const start = @intFromPtr(&thread_alt_stack_storage);
+    const offset = std.mem.alignForward(usize, start, ALT_STACK_ALIGNMENT) - start;
+    return thread_alt_stack_storage[offset..][0..ALT_STACK_SIZE];
+}
+
 /// On darwin, a longjmp straight out of a signal handler leaves this thread's
 /// signal mask and alternate-stack state stuck, so escape by rewriting the
 /// interrupted thread state instead: the handler returns normally, sigreturn
@@ -303,17 +313,18 @@ fn redirectDarwinContextToEscape(context: ?*anyopaque, recovery: *const StackOve
     const raw_context = context orelse return false;
     const uc: *DarwinUcontext = @ptrCast(@alignCast(raw_context));
     pending_escape_recovery = recovery;
-    const landing_top = @intFromPtr(&thread_alt_stack_storage) + ALT_STACK_SIZE;
+    const alt_stack = threadAltStack();
+    const landing_top = @intFromPtr(alt_stack.ptr) + alt_stack.len;
     if (comptime builtin.cpu.arch == .aarch64) {
         uc.mcontext.pc = @intFromPtr(&escapeTrampoline);
-        uc.mcontext.sp = landing_top & ~@as(usize, 0xf);
+        uc.mcontext.sp = landing_top;
         uc.mcontext.lr = 0;
         return true;
     } else if (comptime builtin.cpu.arch == .x86_64) {
         uc.mcontext.rip = @intFromPtr(&escapeTrampoline);
         // Land as if a call had just pushed a return address, the stack
         // alignment every x86_64 function prologue assumes.
-        uc.mcontext.rsp = (landing_top & ~@as(usize, 0xf)) - 8;
+        uc.mcontext.rsp = landing_top - 8;
         return true;
     } else {
         return false;
@@ -516,12 +527,13 @@ pub fn installForCurrentThread(callbacks: Callbacks) bool {
         // materialized before a signal handler ever reads or writes it.
         pending_escape_recovery = null;
 
-        var alt_stack = posix.stack_t{
-            .sp = &thread_alt_stack_storage,
+        const alt_stack = threadAltStack();
+        var signal_stack = posix.stack_t{
+            .sp = alt_stack.ptr,
             .flags = 0,
             .size = ALT_STACK_SIZE,
         };
-        posix.sigaltstack(&alt_stack, null) catch return false;
+        posix.sigaltstack(&signal_stack, null) catch return false;
 
         current_thread_installed = true;
     }
@@ -827,6 +839,47 @@ test "installForCurrentThread reasserts handlers another library replaced" {
     var fpe: posix.Sigaction = undefined;
     posix.sigaction(posix.SIG.FPE, null, &fpe);
     try std.testing.expectEqual(@intFromPtr(&handleFpeSignal), @intFromPtr(fpe.handler.sigaction));
+}
+
+test "installForCurrentThread gives every thread an aligned signal stack" {
+    if (comptime !supports_posix_signals) return error.SkipZigTest;
+
+    const callbacks = Callbacks{
+        .stack_overflow = struct {
+            fn callback() noreturn {
+                std.process.exit(134);
+            }
+        }.callback,
+        .access_violation = struct {
+            fn callback(_: usize, _: AccessViolationContext) noreturn {
+                std.process.exit(139);
+            }
+        }.callback,
+        .arithmetic_error = struct {
+            fn callback() noreturn {
+                std.process.exit(136);
+            }
+        }.callback,
+    };
+
+    const Worker = struct {
+        fn run(handler_callbacks: Callbacks, top: *?usize) void {
+            if (!installForCurrentThread(handler_callbacks)) return;
+            var signal_stack: posix.stack_t = undefined;
+            posix.sigaltstack(null, &signal_stack) catch return;
+            top.* = @intFromPtr(signal_stack.sp) + @as(usize, @intCast(signal_stack.size));
+        }
+    };
+
+    var tops: [4]?usize = @splat(null);
+    for (&tops) |*top| {
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{ callbacks, top });
+        thread.join();
+    }
+    for (tops) |top| {
+        const address = top orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.isAligned(address, ALT_STACK_ALIGNMENT));
+    }
 }
 
 test "installForCurrentThread records current stack bounds" {

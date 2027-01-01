@@ -113,27 +113,6 @@ pub extern "C" fn roc_crashed(_bytes: *const u8, _len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn roc_probe_roundtrip(arg0: abi::ProbeLayoutProbe) -> abi::ProbeLayoutProbe {
-    arg0
-}
-
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_u8x16(arg0: abi::RocU8x16) -> abi::RocU8x16 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_i8x16(arg0: abi::RocI8x16) -> abi::RocI8x16 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_u16x8(arg0: abi::RocU16x8) -> abi::RocU16x8 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_i16x8(arg0: abi::RocI16x8) -> abi::RocI16x8 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_u32x4(arg0: abi::RocU32x4) -> abi::RocU32x4 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_i32x4(arg0: abi::RocI32x4) -> abi::RocI32x4 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_u64x2(arg0: abi::RocU64x2) -> abi::RocU64x2 { arg0 }
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_i64x2(arg0: abi::RocI64x2) -> abi::RocI64x2 { arg0 }
-#[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_vector_record(arg0: abi::ProbeVectorRecord) -> abi::ProbeVectorRecord { arg0 }
 #[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_vector_quad(arg0: abi::ProbeVectorQuad) -> abi::ProbeVectorQuad { arg0 }
@@ -142,10 +121,6 @@ pub extern "C" fn roc_probe_roundtrip_vector_hva(arg0: abi::ProbeVectorHva) -> a
 #[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_vector_wrapper(arg0: abi::ProbeVectorWrapper) -> abi::ProbeVectorWrapper { arg0 }
 
-#[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_zero_sized_wrapper(arg0: abi::ProbeZeroSizedWrapper) -> abi::ProbeZeroSizedWrapper {
-    abi::ProbeZeroSizedWrapper { only: arg0.only + 1.0 }
-}
 #[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_vector_tag(arg0: abi::ProbeVectorTag) -> abi::ProbeVectorTag { arg0 }
 #[no_mangle]
@@ -156,52 +131,11 @@ pub extern "C" fn roc_probe_roundtrip_vector_tuple(
 }
 
 #[no_mangle]
-pub extern "C" fn roc_probe_exhaust_registers(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, _arg5: i64,
-    _arg6: f64, _arg7: f64, _arg8: f64, _arg9: f64, _arg10: f64, _arg11: f64, _arg12: f64, _arg13: f64,
-    arg14: abi::RocU8x16,
-) -> abi::RocU8x16 {
-    arg14
-}
-
-#[no_mangle]
 pub extern "C" fn roc_probe_spill_vector_hva(
     _arg0: abi::RocU8x16, _arg1: abi::RocU8x16, _arg2: abi::RocU8x16, _arg3: abi::RocU8x16,
     _arg4: abi::RocU8x16, _arg5: abi::RocU8x16, _arg6: abi::RocU8x16,
     arg7: abi::ProbeNestedVectorHva,
 ) -> abi::ProbeNestedVectorHva { arg7 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_float_hfa(
-    _arg0: f64, _arg1: f64, _arg2: f64, _arg3: f64, _arg4: f64, _arg5: f64, _arg6: f64,
-    arg7: abi::ProbeNestedFloatHfa,
-) -> abi::ProbeNestedFloatHfa { arg7 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_integer_pair(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, _arg5: i64, _arg6: i64,
-    arg7: abi::ProbeIntegerPair,
-) -> abi::ProbeIntegerPair { arg7 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_align_i128(_arg0: i64, arg1: i128) -> i128 { arg1 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_i128(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, arg5: i128,
-) -> i128 { arg5 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_dec(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, arg5: abi::RocDec,
-) -> abi::RocDec { arg5 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_compact_stack(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64,
-    _arg4: i64, _arg5: i64, _arg6: i64, _arg7: i64,
-    tiny: u8, short: u16, word: u32,
-) -> u64 { u64::from(tiny) + u64::from(short) + u64::from(word) }
 
 fn vector_from_bits<T: Copy>(bits: u128) -> T {
     assert!(core::mem::size_of::<T>() == core::mem::size_of::<u128>());
@@ -216,32 +150,15 @@ fn vector_bits<T: Copy>(value: T) -> u128 {
 fn check_provided_abi() {
     let bits = 0x0ffeedfccbbaa9988776655443322110_u128;
     let u8x16 = vector_from_bits::<abi::RocU8x16>(bits);
-    let i8x16 = vector_from_bits::<abi::RocI8x16>(bits);
-    let u16x8 = vector_from_bits::<abi::RocU16x8>(bits);
     let i16x8 = vector_from_bits::<abi::RocI16x8>(bits);
     let u32x4 = vector_from_bits::<abi::RocU32x4>(bits);
     let i32x4 = vector_from_bits::<abi::RocI32x4>(bits);
-    let u64x2 = vector_from_bits::<abi::RocU64x2>(bits);
     let i64x2 = vector_from_bits::<abi::RocI64x2>(bits);
 
     unsafe {
-        if vector_bits(abi::roc_provide_u8x16(u8x16)) != bits { fail("provided U8x16 mismatch"); }
-        if vector_bits(abi::roc_provide_i8x16(i8x16)) != bits { fail("provided I8x16 mismatch"); }
-        if vector_bits(abi::roc_provide_u16x8(u16x8)) != bits { fail("provided U16x8 mismatch"); }
-        if vector_bits(abi::roc_provide_i16x8(i16x8)) != bits { fail("provided I16x8 mismatch"); }
-        if vector_bits(abi::roc_provide_u32x4(u32x4)) != bits { fail("provided U32x4 mismatch"); }
-        if vector_bits(abi::roc_provide_i32x4(i32x4)) != bits { fail("provided I32x4 mismatch"); }
-        if vector_bits(abi::roc_provide_u64x2(u64x2)) != bits { fail("provided U64x2 mismatch"); }
-        if vector_bits(abi::roc_provide_i64x2(i64x2)) != bits { fail("provided I64x2 mismatch"); }
-
         let wrapper = abi::ProbeVectorWrapper { only: u8x16 };
         if vector_bits(abi::roc_provide_vector_wrapper(wrapper).only) != bits {
             fail("provided vector wrapper mismatch");
-        }
-
-        let zero_sized = abi::ProbeZeroSizedWrapper { only: 6.5 };
-        if abi::roc_provide_zero_sized_wrapper(zero_sized).only != 7.5 {
-            fail("provided zero-sized wrapper mismatch");
         }
 
         let record = abi::ProbeVectorRecord {
@@ -305,10 +222,11 @@ fn check_provided_abi() {
             }
         }
 
-        let exhausted = abi::roc_provide_exhaust_registers(
-            1, 2, 3, 4, 5, 6, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, u8x16,
-        );
-        if vector_bits(exhausted) != bits { fail("provided exhausted-register vector mismatch"); }
+        let nested_hva = abi::ProbeNestedVectorHva { wrapped: u8x16, raw: u8x16 };
+        let nested_hva_back = abi::roc_provide_spill_vector_hva(u8x16, u8x16, u8x16, u8x16, u8x16, u8x16, u8x16, nested_hva);
+        if vector_bits(nested_hva_back.wrapped) != bits || vector_bits(nested_hva_back.raw) != bits {
+            fail("provided spilled HVA mismatch");
+        }
     }
 }
 
