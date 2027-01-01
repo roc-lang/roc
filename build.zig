@@ -6636,6 +6636,13 @@ fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module
     });
 }
 
+fn wasmCompilerRtObject(b: *std.Build, name: []const u8, options: CompilerRtOptions) *Step.Compile {
+    const obj = b.addObject(.{ .name = name, .root_module = compilerRtModule(b, options) });
+    obj.bundle_compiler_rt = false;
+    configureBackend(obj, options.target);
+    return obj;
+}
+
 /// A default platform's runtime object for `target`, with or without the
 /// process entry point.
 fn addDefaultPlatformObject(
@@ -7799,18 +7806,21 @@ fn addMainExe(
         const cross_builtins_obj = addBuiltinsObject(b, roc_modules, b.fmt("roc_builtins_{s}", .{cross_target.name}), "src/builtins/static_lib.zig", cross_resolved_target, optimize, false, false);
 
         const cross_wasm32_compiler_rt_obj: ?*Step.Compile = if (cross_is_wasm) blk: {
-            const compiler_rt_obj = b.addObject(.{
-                .name = b.fmt("compiler_rt_{s}", .{cross_target.name}),
-                .root_module = compilerRtModule(b, .{
-                    .target = cross_resolved_target,
-                    .optimize = optimize,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = program_object_omit_frame_pointer,
-                }),
-            });
-            compiler_rt_obj.bundle_compiler_rt = false;
-            configureBackend(compiler_rt_obj, cross_resolved_target);
-            break :blk compiler_rt_obj;
+            const options = CompilerRtOptions{
+                .target = cross_resolved_target,
+                .optimize = optimize,
+                .strip = program_object_strip,
+                .omit_frame_pointer = program_object_omit_frame_pointer,
+            };
+            // MVP lacks bulk memory. Zig's small compiler-rt supplies compact
+            // memory loops instead of unrolled copies for size builds only.
+            if (dev_target == .wasm32v1) {
+                var small_options = options;
+                small_options.optimize = .small;
+                const small = wasmCompilerRtObject(b, "compiler_rt_wasm32v1_size", small_options);
+                _ = embedded_assets.addCopyFile(small.getEmittedBin(), "targets/wasm32v1/roc_compiler_rt_size.o");
+            }
+            break :blk wasmCompilerRtObject(b, b.fmt("compiler_rt_{s}", .{cross_target.name}), options);
         } else null;
 
         const cross_builtins_bin = if (cross_wasm32_compiler_rt_obj) |compiler_rt_obj| blk: {

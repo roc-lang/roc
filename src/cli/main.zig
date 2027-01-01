@@ -839,16 +839,28 @@ const EmbeddedTargetObjects = struct {
 /// participates in symbol resolution; it is never linked as a public archive
 /// member.
 const WasmCompilerRtObject = struct {
-    fn forTarget(target: RocTarget) []const u8 {
+    fn useSmall(target: RocTarget, opt: cli_args.OptLevel) bool {
+        return target == .wasm32v1 and opt == .size;
+    }
+
+    fn forTarget(target: RocTarget, opt: cli_args.OptLevel) []const u8 {
         if (builtin.is_test) return &[_]u8{};
         if (comptime host_only_targets) {
             unreachable; // host-only compiler rejects wasm targets before reading embedded wasm compiler-rt
         }
         std.debug.assert(target == .wasm32 or target == .wasm32v1);
+        if (useSmall(target, opt)) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt_size.o");
         if (target == .wasm32v1) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt.o");
         return @import("embedded_assets").file("targets/wasm32/roc_compiler_rt.o");
     }
 };
+
+test "wasm only selects compact compiler-rt for size builds without bulk memory" {
+    try std.testing.expect(WasmCompilerRtObject.useSmall(.wasm32v1, .size));
+    try std.testing.expect(!WasmCompilerRtObject.useSmall(.wasm32v1, .speed));
+    try std.testing.expect(!WasmCompilerRtObject.useSmall(.wasm32v1, .dev));
+    try std.testing.expect(!WasmCompilerRtObject.useSmall(.wasm32, .size));
+}
 
 // Workaround for Zig standard library compilation issue on macOS ARM64.
 //
@@ -9161,6 +9173,7 @@ fn writeDefaultPlatformCompilerRtObject(ctx: *CliCtx, artifact_dir: []const u8, 
 fn writeSealedWasmObject(
     ctx: *CliCtx,
     target: RocTarget,
+    opt: cli_args.OptLevel,
     artifact_dir: []const u8,
     output_filename: []const u8,
     module: *backend.wasm.WasmModule,
@@ -9176,7 +9189,7 @@ fn writeSealedWasmObject(
     backend.writeFileWindowsAvSafe(ctx.io.std_io, unsealed_path, unsealed_bytes) catch return error.WasmOutputWriteFailed;
 
     const compiler_rt_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_compiler_rt_support.o" });
-    backend.writeFileWindowsAvSafe(ctx.io.std_io, compiler_rt_path, WasmCompilerRtObject.forTarget(target)) catch return error.WasmOutputWriteFailed;
+    backend.writeFileWindowsAvSafe(ctx.io.std_io, compiler_rt_path, WasmCompilerRtObject.forTarget(target, opt)) catch return error.WasmOutputWriteFailed;
 
     var compiler_inputs = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 2);
     try compiler_inputs.append(unsealed_path);
@@ -9637,6 +9650,7 @@ fn writeDevWasmObject(
     return writeSealedWasmObject(
         ctx,
         target,
+        .dev,
         artifact_dir,
         "roc_app_wasm32.o",
         &codegen.module,
@@ -10551,6 +10565,7 @@ fn writeCombinedLlvmWasmObject(
     return writeSealedWasmObject(
         ctx,
         target,
+        opt,
         artifact_dir,
         obj_filename,
         &wasm_module,
@@ -12079,7 +12094,7 @@ const WasmFastLink = struct {
         var variants: [2][]const wasm_host_image.SupportObject = undefined;
         for (&variants, [_]bool{ false, true }) |*variant, stack_checks| {
             const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
-            objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target) };
+            objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target, .dev) };
             objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
             objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
             variant.* = objects;

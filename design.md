@@ -39759,8 +39759,14 @@ shrink level 2, validate the resulting module, and remove debug, producer, and
 target-feature custom sections from non-debug output. Removing the
 target-feature custom section does not alter the wasm code section; Binaryen
 validates the module after the metadata is removed. The removed custom section
-is not part of the runtime ABI. Debug builds retain debugging and
-target-feature metadata.
+is not part of the runtime ABI. Non-debug size builds enable StackIR
+generation and optimization in the binary writer so values can stay on
+the operand stack across instructions instead of spilling to locals.
+Debug builds retain debugging and target-feature metadata.
+
+`wasm32v1` has no bulk memory. For `--opt=size` it links a separate
+size-built compiler-rt so its memory routines are compact loops, independent
+of how the compiler was built. Speed and dev builds keep their own object.
 
 Validation and metadata stripping are independent of optimization pass
 selection. Both speed and size builds validate the final module, preserve

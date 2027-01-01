@@ -54,6 +54,7 @@ const RocBinaryenOptimizeConfig = extern struct {
     strip_debug: u8,
     strip_producers: u8,
     strip_target_features: u8,
+    optimize_stack_ir: u8,
     webassembly_1_0: u8,
     validate: u8,
 };
@@ -1376,6 +1377,7 @@ fn binaryenConfig(config: LinkConfig) RocBinaryenOptimizeConfig {
         .size => .{ .optimize = 2, .shrink = 2 },
         .speed => .{ .optimize = 3, .shrink = 0 },
     };
+    const final_size = config.wasm_optimize == .size and !config.wasm_debug_info;
     return .{
         .optimize_level = levels.optimize,
         .shrink_level = levels.shrink,
@@ -1385,7 +1387,8 @@ fn binaryenConfig(config: LinkConfig) RocBinaryenOptimizeConfig {
         .debug_info = @intFromBool(config.wasm_debug_info),
         .strip_debug = @intFromBool(!config.wasm_debug_info),
         .strip_producers = 1,
-        .strip_target_features = @intFromBool(config.wasm_optimize == .size and !config.wasm_debug_info),
+        .strip_target_features = @intFromBool(final_size),
+        .optimize_stack_ir = @intFromBool(final_size),
         .webassembly_1_0 = @intFromBool(config.wasm_cpu_level == .v1),
         .validate = 1,
     };
@@ -1484,15 +1487,18 @@ fn hasArgPair(args: []const []const u8, flag: []const u8, value: []const u8) boo
     return false;
 }
 
-test "size wasm strips final target feature metadata" {
+test "only non-debug size wasm optimizes StackIR and strips target features" {
     const size = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .size });
     try std.testing.expectEqual(@as(u8, 1), size.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 1), size.optimize_stack_ir);
 
     const size_debug = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .size, .wasm_debug_info = true });
     try std.testing.expectEqual(@as(u8, 0), size_debug.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 0), size_debug.optimize_stack_ir);
 
     const speed = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .speed });
     try std.testing.expectEqual(@as(u8, 0), speed.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 0), speed.optimize_stack_ir);
     try std.testing.expectEqual(@as(u8, 0), speed.webassembly_1_0);
 
     const v1 = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .speed, .wasm_cpu_level = .v1 });
