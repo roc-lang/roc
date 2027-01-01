@@ -41261,7 +41261,8 @@ interpreter on a thread of the compiler's own process, which nothing can ask
 to stop. So nothing unwinds and nothing waits for the workers: the handler
 records the signal and writes a byte to a pipe whose write end never blocks
 (a full pipe already holds a wake), and a thread that the first scope starts
-reads it, copies the in-progress registry, writes the report and
+(and the process's exit ends first, so the C library's and LLVM's exit
+handlers run single-threaded and take no real locks) reads it, copies the in-progress registry, writes the report and
 ends Roc. From then on, further ending signals change nothing, no child is
 started, and a thread whose child exits (most likely by the same signal,
 typed on the terminal) waits instead of going on, so the report shows the

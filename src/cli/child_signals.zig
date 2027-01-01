@@ -310,9 +310,17 @@ var report_fd = std.atomic.Value(if (is_windows) c_int else posix.fd_t).init(if 
 /// The pipe the handler wakes the reporting thread through, one byte per
 /// signal to report.
 var wake_pipe: [2]if (is_windows) c_int else posix.fd_t = .{ -1, -1 };
-/// Set once the reporting thread runs, which is for the rest of the process.
+/// Set while the reporting thread runs: from the first scope's beginning until
+/// the process exits (`stopReporterAtExit`).
 var reporter_started = std.atomic.Value(bool).init(false);
 var reporter_mutex: std.atomic.Mutex = .unlocked;
+var reporter_thread: ?std.Thread = null;
+var stop_at_exit_registered = false;
+
+extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
+
+/// The byte that tells the reporting thread to return. No signal is 0.
+const stop_reporter_byte: u8 = 0;
 
 /// Start the reporting thread the first time a scope begins. Returns whether
 /// it runs; without one (no pipe or thread could be made) no scope opens.
@@ -332,15 +340,52 @@ fn startReporter() bool {
         _ = std.c.close(fds[1]);
         return false;
     }
+    // The process's exit ends the thread first, so what exit runs afterwards
+    // (the C library's and LLVM's exit handlers) runs with one thread, as it
+    // does without a report: with a second thread alive, every lock those
+    // take is a real one.
+    if (!stop_at_exit_registered) {
+        if (atexit(&stopReporterAtExit) != 0) {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+            return false;
+        }
+        stop_at_exit_registered = true;
+    }
     wake_pipe = fds;
-    const thread = std.Thread.spawn(.{}, reporterMain, .{fds[0]}) catch {
+    reporter_thread = std.Thread.spawn(.{}, reporterMain, .{fds[0]}) catch {
         _ = std.c.close(fds[0]);
         _ = std.c.close(fds[1]);
         return false;
     };
-    thread.detach();
     reporter_started.store(true, .release);
     return true;
+}
+
+/// End the reporting thread as the process exits. A report being printed
+/// ends the process by its signal instead, so this waits for that.
+fn stopReporterAtExit() callconv(.c) void {
+    while (!reporter_mutex.tryLock()) std.Thread.yield() catch {};
+    defer reporter_mutex.unlock();
+    const thread = reporter_thread orelse return;
+    {
+        const mask = lock();
+        if (state.report != null) parkWhileEnding(mask);
+        defer unlock(mask);
+        // A signal from here on ends Roc without a report.
+        state.scopes = 0;
+        unclaimInfoSignal();
+        if (!wantsSignals()) unclaimSignals();
+    }
+    reporter_started.store(false, .release);
+    // The handlers write no more wakes now, and the few a pipe can hold
+    // unread leave room for this one.
+    _ = std.c.write(wake_pipe[1], @ptrCast(&stop_reporter_byte), 1);
+    thread.join();
+    reporter_thread = null;
+    _ = std.c.close(wake_pipe[0]);
+    _ = std.c.close(wake_pipe[1]);
+    wake_pipe = .{ -1, -1 };
 }
 
 /// Ask the reporting thread to report `signal`. Called by a handler.
@@ -367,6 +412,7 @@ fn reporterMain(wake_fd: posix.fd_t) void {
             if (posix.errno(read) == .INTR) continue;
             return;
         }
+        if (byte == stop_reporter_byte) return;
         const signal: posix.SIG = @fromBackingInt(@as(@typeInfo(posix.SIG).@"enum".tag_type, byte));
         const ending = signal != info_signal;
         var heading_buf: [96]u8 = undefined;
