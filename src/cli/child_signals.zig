@@ -16,6 +16,12 @@
 //! reads it. A thread that takes the lock blocks the handled signals first, so
 //! the handler never waits for the thread it interrupted.
 //!
+//! A `--watch` compiler child is ended by its watching `roc` with a signal of
+//! the watcher's choosing, which need not be the one the watcher received, so
+//! the watcher first writes the signal it received to a pipe the child reads
+//! (`ReasonPipe`, `setReasonSource`): the child's report names that signal,
+//! and a child ended for a restart, with no signal received, reports nothing.
+//!
 //! Windows has none of these signals, so there the registry only serves to end
 //! the children that Roc itself wants ended, and the report is printed from a
 //! console control handler.
@@ -71,6 +77,44 @@ const info_signal: ?posix.SIG = if (builtin.os.tag.isDarwin() or
     builtin.os.tag == .openbsd or
     builtin.os.tag == .dragonfly) .INFO else null;
 
+/// The pipe that tells a `--watch` compiler child why its watching `roc` ends
+/// it (`setReasonSource`). Each spawn gets a pipe of its own.
+pub const ReasonPipe = struct {
+    /// The end the child inherits, and passes to `setReasonSource`.
+    read: Fd = -1,
+    /// The end the watching `roc` writes to, which no other process inherits
+    /// and which never blocks: a handler writes to it.
+    write: Fd = -1,
+
+    const Fd = if (is_windows) c_int else posix.fd_t;
+
+    /// No pipe, for a child that reports nothing.
+    pub const none: ReasonPipe = .{};
+
+    pub fn open() std.Io.Threaded.PipeError!ReasonPipe {
+        if (comptime is_windows) unreachable; // Windows has no signals to name
+        const fds = try std.Io.Threaded.pipe2(.{});
+        const pipe: ReasonPipe = .{ .read = fds[0], .write = fds[1] };
+        const write_flags = std.c.fcntl(pipe.write, std.c.F.GETFL);
+        const nonblock: u32 = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (std.c.fcntl(pipe.write, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == -1 or
+            write_flags == -1 or
+            std.c.fcntl(pipe.write, std.c.F.SETFL, write_flags | @as(c_int, @bitCast(nonblock))) == -1)
+        {
+            pipe.close();
+            return error.Unexpected;
+        }
+        return pipe;
+    }
+
+    /// Close both ends, for a pipe no child was spawned with.
+    pub fn close(self: ReasonPipe) void {
+        if (comptime is_windows) return;
+        if (self.read != -1) _ = std.c.close(self.read);
+        if (self.write != -1) _ = std.c.close(self.write);
+    }
+};
+
 /// A child process, registered from the start of its spawn until `release`.
 /// The registry points to it, so it must not move in between.
 pub const Child = struct {
@@ -78,6 +122,10 @@ pub const Child = struct {
     /// Null until the process has started, and again once it has exited.
     id: ?std.process.Child.Id = null,
     next: ?*Child = null,
+    /// The pipe that tells a `--watch` compiler child why it is ended, if it
+    /// has one: the read end until the spawn finishes, and the write end until
+    /// `release`.
+    reason: ReasonPipe = .none,
 
     /// Register the child just before spawning its process. Exactly one of
     /// `started` and `spawnFailed` must follow the spawn: signals that arrive in
@@ -99,6 +147,7 @@ pub const Child = struct {
 
     /// The spawn succeeded.
     pub fn started(self: *Child, id: std.process.Child.Id) void {
+        self.closeReadEnd();
         const mask = lock();
         defer unlock(mask);
         self.id = id;
@@ -114,6 +163,8 @@ pub const Child = struct {
         finishSpawn();
         self.unlink();
         if (!wantsSignals()) unclaimSignals();
+        self.reason.close();
+        self.reason = .none;
     }
 
     /// Wait for the process to exit, then collect its status. The process is
@@ -135,7 +186,8 @@ pub const Child = struct {
     }
 
     /// End the process if it is still running, along with the processes it
-    /// started. It still has to be waited for.
+    /// started, telling a `--watch` compiler child that no signal asked for
+    /// it. It still has to be waited for.
     pub fn terminate(self: *Child) void {
         const mask = lock();
         defer unlock(mask);
@@ -143,7 +195,7 @@ pub const Child = struct {
             const id = self.id orelse return;
             _ = std.os.windows.ntdll.NtTerminateProcess(id, @fromBackingInt(@intCast(1)));
         } else {
-            self.send(self.endingSignal());
+            self.end(null);
         }
     }
 
@@ -157,10 +209,23 @@ pub const Child = struct {
     /// Stop handling signals for this child. After the last child's release,
     /// they do to Roc what they did before.
     pub fn release(self: *Child) void {
-        const mask = lock();
-        defer unlock(mask);
-        self.unlink();
-        if (!wantsSignals()) unclaimSignals();
+        {
+            const mask = lock();
+            defer unlock(mask);
+            self.unlink();
+            if (!wantsSignals()) unclaimSignals();
+        }
+        // No handler writes to the pipe once the child is unlinked.
+        self.reason.close();
+        self.reason = .none;
+    }
+
+    /// Close this process's copy of the end the child inherited.
+    fn closeReadEnd(self: *Child) void {
+        if (comptime is_windows) return;
+        if (self.reason.read == -1) return;
+        _ = std.c.close(self.reason.read);
+        self.reason.read = -1;
     }
 
     fn unlink(self: *Child) void {
@@ -176,6 +241,22 @@ pub const Child = struct {
     fn send(self: *const Child, signal: posix.SIG) void {
         const id = self.id orelse return;
         posix.kill(id, signal) catch {};
+    }
+
+    /// End the child by its `endingSignal`, first telling a `--watch`
+    /// compiler child the signal Roc received, or that it received none. A
+    /// child Roc stopped is continued, so it gets to end.
+    fn end(self: *const Child, received_signal: ?posix.SIG) void {
+        if (comptime is_windows) unreachable; // Windows ends its children by `NtTerminateProcess`
+        if (self.id == null) return;
+        if (self.reason.write != -1) {
+            const byte: u8 = if (received_signal) |signal| @intCast(@backingInt(signal)) else no_signal_byte;
+            // The pipe is the child's own and holds at most this byte, so the
+            // write fits.
+            _ = std.c.write(self.reason.write, @ptrCast(&byte), 1);
+        }
+        self.send(self.endingSignal());
+        if (self.kind == .compiler) self.send(.CONT);
     }
 
     /// The signal that is certain to end this child. Another `roc` process gets
@@ -196,6 +277,37 @@ pub fn recordInherited() void {
     for (handled_signals, &state.inherited_ignored) |signal, *ignored| {
         ignored.* = dispositionOf(signal) == posix.SIG.IGN;
     }
+}
+
+/// Read why this process is ended from `fd`, the read end of the pipe its
+/// watching `roc` opened (`ReasonPipe`).
+pub fn setReasonSource(fd: posix.fd_t) void {
+    if (comptime is_windows) return;
+    // The handler reads it, where a read must never wait, and no process
+    // this one starts inherits it.
+    _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    const flags = std.c.fcntl(fd, std.c.F.GETFL);
+    const nonblock: u32 = @bitCast(std.c.O{ .NONBLOCK = true });
+    if (flags == -1 or std.c.fcntl(fd, std.c.F.SETFL, flags | @as(c_int, @bitCast(nonblock))) == -1) return;
+    reason_source.store(fd, .release);
+}
+
+/// The read end of the pipe that says why this process is ended, if its
+/// watching `roc` gave one (`setReasonSource`).
+var reason_source = std.atomic.Value(if (is_windows) c_int else posix.fd_t).init(-1);
+
+/// The byte a watching `roc` writes to the reason pipe when it ends its child
+/// without having received a signal. No signal is 0.
+const no_signal_byte: u8 = 0;
+
+/// What the watching `roc` wrote to the reason pipe: the signal it received,
+/// `no_signal_byte`, or null when it wrote nothing, because the signal came
+/// to this process directly. Called by a handler.
+fn reasonGiven() ?u8 {
+    const fd = reason_source.load(.acquire);
+    if (fd == -1) return null;
+    var byte: u8 = undefined;
+    return if (std.c.read(fd, @ptrCast(&byte), 1) == 1) byte else null;
 }
 
 /// Whether a signal arrived while a child was registered.
@@ -316,6 +428,9 @@ var reporter_started = std.atomic.Value(bool).init(false);
 var reporter_mutex: std.atomic.Mutex = .unlocked;
 var reporter_thread: ?std.Thread = null;
 var stop_at_exit_registered = false;
+/// The signal the report's heading names, which the handler stores before it
+/// wakes the reporting thread to end Roc.
+var heading_signal = std.atomic.Value(u8).init(0);
 
 extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
 
@@ -416,8 +531,9 @@ fn reporterMain(wake_fd: posix.fd_t) void {
         const signal: posix.SIG = @fromBackingInt(@as(@typeInfo(posix.SIG).@"enum".tag_type, byte));
         const ending = signal != info_signal;
         var heading_buf: [96]u8 = undefined;
+        const named: posix.SIG = @fromBackingInt(@as(@typeInfo(posix.SIG).@"enum".tag_type, heading_signal.load(.acquire)));
         const heading = if (ending)
-            std.fmt.bufPrint(&heading_buf, "roc received SIG{s} while running this, longest-running first:", .{@tagName(signal)}) catch unreachable // every signal name fits
+            std.fmt.bufPrint(&heading_buf, "roc received SIG{s} while running this, longest-running first:", .{@tagName(named)}) catch unreachable // every signal name fits
         else
             "roc is running this, longest-running first:";
         const text = formatReport(heading);
@@ -809,6 +925,11 @@ fn act(signal: posix.SIG, recipient: Recipient) void {
     if (child_decides) return;
 
     if (state.scopes > 0 and !builtProgramRunning()) {
+        // A `--watch` compiler child names the signal its watching `roc`
+        // received, and reports nothing when that received none.
+        const reason = reasonGiven();
+        if (reason) |byte| if (byte == no_signal_byte) endChildrenAndRoc(signal);
+        heading_signal.store(reason orelse @intCast(@backingInt(signal)), .release);
         state.report = signal;
         wakeReporter(signal);
         return;
@@ -818,9 +939,18 @@ fn act(signal: posix.SIG, recipient: Recipient) void {
 
 /// End every registered child, then Roc. Requires the lock, which stays
 /// held, so no other thread gets to report how its child ended.
+///
+/// Roc ends only once its `roc` children have: a `--watch` child may still
+/// be printing its report, which then comes before whatever Roc's parent
+/// prints once Roc has ended.
 fn endChildrenAndRoc(signal: posix.SIG) noreturn {
     var next = state.first;
-    while (next) |child| : (next = child.next) child.send(child.endingSignal());
+    while (next) |child| : (next = child.next) child.end(signal);
+    next = state.first;
+    while (next) |child| : (next = child.next) {
+        if (child.kind != .compiler) continue;
+        if (child.id) |id| waitUntilExited(id);
+    }
     endBySignal(signal);
 }
 

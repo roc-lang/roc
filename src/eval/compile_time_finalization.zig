@@ -100,11 +100,6 @@ pub const Options = struct {
     /// evaluating their roots again. Borrowed only for finalization.
     cached_debug_modules: []const *const checked.CheckedModuleArtifact = &.{},
     std_io: ?std.Io = null,
-    slow_root_threshold_ns: u64 = 3 * std.time.ns_per_s,
-    slow_root_period_ns: u64 = std.time.ns_per_s,
-    /// The slow-root reporter of the evaluation session, which
-    /// `finalizeProgram` and `finalizeProgramBoxy` install.
-    dev_progress: ?*DevProgressReporter = null,
     timing: ?*Timing = null,
     /// Retain each stage's native excerpts for in-memory consumers.
     keep_artifacts: bool = false,
@@ -1039,13 +1034,6 @@ pub fn finalizeProgram(
     runtime_target: ?lir.CheckedPipeline.TargetConfig,
     unfiltered_options: Options,
 ) FinalizeError!ProgramSession {
-    if (unfiltered_options.dev_progress == null) {
-        var progress = DevProgressReporter.init(unfiltered_options);
-        defer progress.deinit();
-        var session_options = unfiltered_options;
-        session_options.dev_progress = &progress;
-        return finalizeProgram(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, session_options);
-    }
     const total_started_ns = if (unfiltered_options.timing) |timing| timing.start() else 0;
     defer if (unfiltered_options.timing) |timing| timing.finish(total_started_ns, .total);
     if (unfiltered_program_roots.source_modules.len != 0 and unfiltered_program_roots.source_modules.len != unfiltered_program_roots.requests.len)
@@ -2138,13 +2126,6 @@ fn finalizeProgramBoxy(
     runtime_target: ?lir.CheckedPipeline.TargetConfig,
     options: Options,
 ) FinalizeError!ProgramSession {
-    if (options.dev_progress == null) {
-        var progress = DevProgressReporter.init(options);
-        defer progress.deinit();
-        var session_options = options;
-        session_options.dev_progress = &progress;
-        return finalizeProgramBoxy(allocator, modules, lowering_modules, program_roots, runtime_roots, runtime_target, session_options);
-    }
     var debug_events = DebugEvents{ .allocator = allocator };
     defer debug_events.deinit();
     if (options.early_evaluation) |early| try debug_events.adopt(&early.debug_events);
@@ -2560,7 +2541,6 @@ pub const EarlyEvaluation = struct {
     allocator: Allocator,
     options: Options,
     debug_events: DebugEvents,
-    progress: DevProgressReporter,
     images: BoxyLinkedImages,
     function_types: checked_root_graph.FunctionTypeMemo = .{},
     /// The value schema of every module taken so far, once one has a
@@ -2638,7 +2618,6 @@ pub const EarlyEvaluation = struct {
             .allocator = allocator,
             .options = options,
             .debug_events = .{ .allocator = allocator },
-            .progress = undefined,
             .images = .{ .allocator = allocator },
         };
         self.options.strategy = .boxy;
@@ -2646,8 +2625,6 @@ pub const EarlyEvaluation = struct {
         self.options.publish_shared_slots = true;
         self.options.keep_artifacts = false;
         self.options.retry = null;
-        self.progress = DevProgressReporter.init(self.options);
-        self.options.dev_progress = &self.progress;
         self.options.store_lock = &self.store_lock;
         return self;
     }
@@ -2669,7 +2646,6 @@ pub const EarlyEvaluation = struct {
         self.function_types.deinit(allocator);
         if (self.schema) |*schema| schema.deinit();
         self.images.deinit();
-        self.progress.deinit();
         self.debug_events.deinit();
         allocator.destroy(self);
     }
@@ -4791,8 +4767,6 @@ pub const Timing = struct {
         images_selected,
         /// Import images loaded into this process.
         images_loaded,
-        /// Threads spawned to report slow roots.
-        progress_threads,
     };
 
     /// The number of `Step` members.
@@ -5895,14 +5869,6 @@ pub fn compilerHostMustUseInterpreterForCtfe() bool {
     return builtin.target.os.tag == .freestanding or !backend.host_lir_codegen_available;
 }
 
-const DevRootProgressState = enum(u8) {
-    pending,
-    running,
-    done,
-};
-
-const ProgressMillis = usize;
-
 const DevRootResult = enum {
     pending,
     success,
@@ -5990,10 +5956,8 @@ const DevRootJob = struct {
     ret_buf: []align(collections.max_roc_alignment.toByteUnits()) u8,
     host: CompileTimeHost,
     result: DevRootResult = .pending,
-    progress: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(DevRootProgressState.pending)),
-    start_ms: std.atomic.Value(ProgressMillis) = std.atomic.Value(ProgressMillis).init(0),
-    last_progress_ms: std.atomic.Value(ProgressMillis) = std.atomic.Value(ProgressMillis).init(0),
-    /// The root's module, which the progress line names.
+    /// The root's module, which the report of an interrupted compilation
+    /// names.
     module: *const checked.CheckedModuleArtifact,
 
     fn deinit(self: *DevRootJob, allocator: Allocator) void {
@@ -6005,212 +5969,7 @@ const DevRootJob = struct {
 const DevRunContext = struct {
     program: *const DevProgram,
     jobs: []DevRootJob,
-    std_io: ?std.Io,
-    progress_reporter: ?*DevProgressReporter,
     had_oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-};
-
-const DevProgressThread = if (base.parallel.is_freestanding) struct {} else std.Thread;
-
-/// Prints a progress line for each root that runs long. One reporter serves
-/// an evaluation session: its thread starts with the first batch of roots
-/// and watches each batch's jobs while that batch runs.
-const DevProgressReporter = struct {
-    options: Options,
-    /// The running batches, most recent first: one per program running its
-    /// roots, which can be several at once (`EarlyEvaluation.RunTask`). The
-    /// reporter thread reads them only while holding `mutex`.
-    batches: ?*Batch = null,
-    mutex: std.Io.Mutex = .init,
-    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    wake_epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    thread: ?DevProgressThread = null,
-
-    fn init(options: Options) DevProgressReporter {
-        return .{ .options = options };
-    }
-
-    fn deinit(self: *DevProgressReporter) void {
-        self.finish();
-        self.* = undefined;
-    }
-
-    /// One running batch's jobs, owned by the program running them.
-    const Batch = struct {
-        jobs: []DevRootJob,
-        next: ?*Batch = null,
-        watched: bool = false,
-    };
-
-    /// Watch `batch`'s jobs until `endBatch`, starting the thread on the
-    /// first batch. Returns whether the reporter watches them.
-    fn beginBatch(self: *DevProgressReporter, batch: *Batch) std.Thread.SpawnError!bool {
-        if (comptime base.parallel.is_freestanding) return false;
-        if (self.options.stderr == null) return false;
-        if (self.options.std_io == null) return false;
-        if (batch.jobs.len == 0) return false;
-        if (self.options.slow_root_threshold_ns == 0) return false;
-        if (self.options.slow_root_period_ns == 0) return false;
-        self.lock();
-        defer self.unlock();
-        if (self.thread == null) {
-            self.thread = try std.Thread.spawn(.{}, progressThreadMain, .{self});
-            Timing.addCount(self.options.timing, .progress_threads, 1);
-        }
-        batch.next = self.batches;
-        batch.watched = true;
-        self.batches = batch;
-        return true;
-    }
-
-    /// Stop watching `batch`'s jobs before they are freed.
-    fn endBatch(self: *DevProgressReporter, batch: *Batch) void {
-        // Only the batch's own program sets `watched`.
-        if (!batch.watched) return;
-        self.lock();
-        defer self.unlock();
-        batch.watched = false;
-        var link = &self.batches;
-        while (link.*) |current| : (link = &current.next) {
-            if (current == batch) {
-                link.* = current.next;
-                return;
-            }
-        }
-    }
-
-    fn finish(self: *DevProgressReporter) void {
-        if (comptime base.parallel.is_freestanding) return;
-        const thread = self.thread orelse return;
-        self.stop.store(true, .release);
-        self.wake();
-        thread.join();
-        self.thread = null;
-    }
-
-    /// Only a reporter with an `std_io` watches jobs (`beginBatch`), so every
-    /// caller has one.
-    fn lock(self: *DevProgressReporter) void {
-        self.mutex.lockUncancelable(self.options.std_io.?);
-    }
-
-    fn unlock(self: *DevProgressReporter) void {
-        self.mutex.unlock(self.options.std_io.?);
-    }
-
-    fn rootStarted(self: *DevProgressReporter) void {
-        if (comptime base.parallel.is_freestanding) return;
-        if (self.thread == null) return;
-        self.wake();
-    }
-
-    fn wake(self: *DevProgressReporter) void {
-        const io = self.options.std_io orelse return;
-        _ = self.wake_epoch.fetchAdd(1, .acq_rel);
-        std.Io.futexWake(io, u32, &self.wake_epoch.raw, 1);
-    }
-
-    fn progressThreadMain(self: *DevProgressReporter) void {
-        const io = self.options.std_io orelse return;
-        while (!self.stop.load(.acquire)) {
-            const epoch = self.wake_epoch.load(.acquire);
-            const now = nowMs(io);
-            self.lock();
-            self.reportDue(now);
-            const next_wait_ms = self.nextWaitMs(now);
-            self.unlock();
-            if (self.stop.load(.acquire)) break;
-            if (next_wait_ms) |wait_ms| {
-                if (wait_ms == 0) continue;
-                self.waitForWake(io, epoch, .{ .duration = .{
-                    .raw = std.Io.Duration.fromMilliseconds(std.math.cast(i64, wait_ms) orelse std.math.maxInt(i64)),
-                    .clock = .awake,
-                } });
-            } else {
-                self.waitForWake(io, epoch, .none);
-            }
-        }
-    }
-
-    fn waitForWake(self: *DevProgressReporter, io: std.Io, epoch: u32, timeout: std.Io.Timeout) void {
-        std.Io.futexWaitTimeout(io, u32, &self.wake_epoch.raw, epoch, timeout) catch {};
-    }
-
-    fn reportDue(self: *DevProgressReporter, now: ProgressMillis) void {
-        const stderr = self.options.stderr orelse return;
-        const threshold = progressDurationMs(self.options.slow_root_threshold_ns);
-        const period = progressDurationMs(self.options.slow_root_period_ns);
-        const spinner = spinnerByte(now / 250);
-
-        var batch = self.batches;
-        while (batch) |current| : (batch = current.next) for (current.jobs) |*job| {
-            const progress: DevRootProgressState = @fromBackingInt(@intCast(job.progress.load(.acquire)));
-            if (progress != .running) continue;
-            const started_at = job.start_ms.load(.acquire);
-            const elapsed_since_start = elapsedMs(now, started_at) orelse continue;
-            if (elapsed_since_start < threshold) continue;
-            const last = job.last_progress_ms.load(.acquire);
-            if (last != 0) {
-                const elapsed_since_last = elapsedMs(now, last) orelse continue;
-                if (elapsed_since_last < period) continue;
-            }
-            if (job.last_progress_ms.cmpxchgStrong(last, now, .acq_rel, .acquire) != null) continue;
-            const elapsed_s = elapsed_since_start / std.time.ms_per_s;
-            var line_buf: [4096]u8 = undefined;
-            const line = progressLine(&line_buf, spinner, job.module, job.compile_time_root, @intCast(elapsed_s)) catch return;
-            stderr.writeAll(line);
-        };
-    }
-
-    fn nextWaitMs(self: *DevProgressReporter, now: ProgressMillis) ?ProgressMillis {
-        const threshold = progressDurationMs(self.options.slow_root_threshold_ns);
-        const period = progressDurationMs(self.options.slow_root_period_ns);
-        var next: ?ProgressMillis = null;
-
-        var batch = self.batches;
-        while (batch) |current| : (batch = current.next) for (current.jobs) |*job| {
-            const progress: DevRootProgressState = @fromBackingInt(@intCast(job.progress.load(.acquire)));
-            if (progress != .running) continue;
-            const started_at = job.start_ms.load(.acquire);
-            if (started_at == 0) continue;
-            const wait = blk: {
-                const threshold_wait = msUntilElapsed(now, started_at, threshold);
-                if (threshold_wait != 0) break :blk threshold_wait;
-                const last = job.last_progress_ms.load(.acquire);
-                if (last == 0) break :blk 0;
-                break :blk msUntilElapsed(now, last, period);
-            };
-            if (next == null or wait < next.?) next = wait;
-        };
-
-        return next;
-    }
-
-    /// The progress line of a root, located and quoted from its module's
-    /// source only when it is printed.
-    fn progressLine(
-        buf: []u8,
-        spinner: u8,
-        module: *const checked.CheckedModuleArtifact,
-        root: checked.CompileTimeRoot,
-        elapsed_s: u64,
-    ) std.fmt.BufPrintError![]u8 {
-        const location = devRootLocation(module, root);
-        const snippet = truncatedSnippetParts(location.line_text, dev_root_snippet_max_bytes);
-        return std.fmt.bufPrint(
-            buf,
-            "{c} Evaluating `{s}{s}` at compile time in {s}:{d}:{d} ({d}s)\n",
-            .{
-                spinner,
-                snippet.prefix,
-                snippet.suffix,
-                location.module_name,
-                location.line,
-                location.column,
-                elapsed_s,
-            },
-        );
-    }
 };
 
 const CompletedNativeRoot = struct {
@@ -7293,15 +7052,9 @@ fn evalDevProgramRoots(
     }
 
     const execution_started_ns = if (options.timing) |timing| timing.start() else 0;
-    const progress = options.dev_progress orelse finalizationInvariant("compile-time evaluation ran roots outside a session's progress reporter");
-    var batch: DevProgressReporter.Batch = .{ .jobs = jobs[0..jobs_len] };
-    const watched = try progress.beginBatch(&batch);
-    defer progress.endBatch(&batch);
     var run_context = DevRunContext{
         .program = native,
         .jobs = jobs[0..jobs_len],
-        .std_io = options.std_io,
-        .progress_reporter = if (watched) progress else null,
     };
     const max_threads = if (options.max_threads == 0)
         0
@@ -7346,7 +7099,6 @@ fn evalDevProgramRoots(
             },
         );
     }
-    progress.endBatch(&batch);
     if (options.timing) |timing| {
         timing.finishExecution(execution_started_ns);
     }
@@ -7494,10 +7246,6 @@ fn devRootWorker(_: Allocator, context: *DevRunContext, item_id: usize) void {
     base.dev_diagnostics.countTestWork(.ctfe_execution, 1);
     const job = &context.jobs[item_id];
     job.host.resetForRun();
-    job.start_ms.store(if (context.std_io) |io| nowMs(io) else 0, .release);
-    job.last_progress_ms.store(0, .release);
-    job.progress.store(@backingInt(DevRootProgressState.running), .release);
-    if (context.progress_reporter) |progress| progress.rootStarted();
 
     const work = base.in_progress.begin(rootActivity(job.module, job.compile_time_root));
     defer work.end();
@@ -7521,42 +7269,10 @@ fn devRootWorker(_: Allocator, context: *DevRunContext, item_id: usize) void {
             break :blk .host_oom;
         },
     };
-    job.progress.store(@backingInt(DevRootProgressState.done), .release);
 }
 
 fn nowNs(io: std.Io) i64 {
     return @intCast(@max(0, std.Io.Timestamp.now(io, .awake).nanoseconds));
-}
-
-fn nowMs(io: std.Io) ProgressMillis {
-    const ns: u64 = @intCast(nowNs(io));
-    return @truncate(ns / std.time.ns_per_ms);
-}
-
-fn elapsedMs(now: ProgressMillis, since: ProgressMillis) ?ProgressMillis {
-    if (since == 0 or now < since) return null;
-    return now - since;
-}
-
-fn msUntilElapsed(now: ProgressMillis, since: ProgressMillis, target: ProgressMillis) ProgressMillis {
-    if (since == 0) return target;
-    if (now < since) return saturatingAddMs(since - now, target);
-    const elapsed = now - since;
-    return if (elapsed < target) target - elapsed else 0;
-}
-
-fn saturatingAddMs(a: ProgressMillis, b: ProgressMillis) ProgressMillis {
-    return std.math.add(ProgressMillis, a, b) catch std.math.maxInt(ProgressMillis);
-}
-
-fn progressDurationMs(ns: u64) ProgressMillis {
-    const ms = ns / std.time.ns_per_ms;
-    return @intCast(@min(ms, std.math.maxInt(ProgressMillis)));
-}
-
-fn spinnerByte(tick: usize) u8 {
-    const frames = "|/-\\";
-    return frames[tick % frames.len];
 }
 
 const dev_root_snippet_max_bytes = 96;
@@ -8858,20 +8574,6 @@ test "module evaluations examine each root a constant number of times" {
     const small = try evaluationRootVisits(16);
     try std.testing.expectEqual(2 * small, try evaluationRootVisits(32));
     try std.testing.expectEqual(4 * small, try evaluationRootVisits(64));
-}
-
-test "compile-time progress elapsed rejects unset and future timestamps" {
-    try std.testing.expectEqual(@as(?ProgressMillis, null), elapsedMs(10, 0));
-    try std.testing.expectEqual(@as(?ProgressMillis, null), elapsedMs(10, 11));
-    try std.testing.expectEqual(@as(?ProgressMillis, 7), elapsedMs(18, 11));
-}
-
-test "compile-time progress wait avoids timestamp wraparound" {
-    try std.testing.expectEqual(@as(ProgressMillis, 3007), msUntilElapsed(10, 17, 3000));
-    try std.testing.expectEqual(@as(ProgressMillis, 2500), msUntilElapsed(500, 0, 2500));
-    try std.testing.expectEqual(@as(ProgressMillis, 4), msUntilElapsed(16, 10, 10));
-    try std.testing.expectEqual(@as(ProgressMillis, 0), msUntilElapsed(20, 10, 10));
-    try std.testing.expectEqual(std.math.maxInt(ProgressMillis), msUntilElapsed(0, std.math.maxInt(ProgressMillis), 1));
 }
 
 test "compile-time finalization declarations are referenced" {

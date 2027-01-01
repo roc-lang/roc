@@ -720,6 +720,9 @@ const CustomCase = enum {
     interrupt_report_hung_test,
     interrupt_report_idle_watch,
     interrupt_report_running_app,
+    interrupt_report_watch_hung_constant,
+    interrupt_report_watch_hung_test,
+    interrupt_report_watch_restart,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -1148,6 +1151,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .interrupt_report_hung_test,
         .interrupt_report_idle_watch,
         .interrupt_report_running_app,
+        .interrupt_report_watch_hung_constant,
+        .interrupt_report_watch_hung_test,
+        .interrupt_report_watch_restart,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
         .hot_reload_model_boundary,
@@ -4304,6 +4310,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test interrupted in a hung expect reports it and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_hung_test } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test --watch interrupted while waiting for a change reports nothing and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_idle_watch } },
     .{ .id = 0, .suite = .subcommands, .name = "roc interrupted while the app it built runs reports nothing and ends by the signal", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_running_app } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check --watch interrupted in a hung compile-time evaluation reports it under the signal roc received", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_watch_hung_constant } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test --watch interrupted in a hung expect reports it under the signal roc received", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_watch_hung_test } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check --watch restarting a hung check for a change reports nothing", .skip = .{ .windows = "Windows has no SIGINT or SIGTERM to send" }, .body = .{ .custom = .interrupt_report_watch_restart } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -9074,6 +9083,9 @@ fn runCustomCase(
         .interrupt_report_hung_test => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .hung_test),
         .interrupt_report_idle_watch => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .idle_watch),
         .interrupt_report_running_app => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .running_app),
+        .interrupt_report_watch_hung_constant => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .watch_hung_constant),
+        .interrupt_report_watch_hung_test => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .watch_hung_test),
+        .interrupt_report_watch_restart => customInterruptReport(io, allocator, &env, &timer, timeout_ms, .watch_restart),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -10385,10 +10397,56 @@ const InterruptReportCommand = enum {
     idle_watch,
     /// `roc main.roc`, running an app that never finishes
     running_app,
+    /// `roc check --watch` of a module whose compile-time evaluation never
+    /// finishes
+    watch_hung_constant,
+    /// `roc test --watch` of an expect that never finishes
+    watch_hung_test,
+    /// `roc check --watch` of a module whose compile-time evaluation never
+    /// finishes, changed while it is checked into another such module
+    watch_restart,
+
+    /// Whether the signal waits a while for the work to start, since nothing
+    /// announces it.
+    fn startsUnannounced(self: InterruptReportCommand) bool {
+        return switch (self) {
+            .hung_constant, .hung_test, .watch_hung_constant, .watch_hung_test, .watch_restart => true,
+            .idle_watch, .running_app => false,
+        };
+    }
+};
+
+/// How the signal reaches `roc`.
+const InterruptReportDelivery = struct {
+    signal: posix.SIG,
+    /// Sent to the process group of `roc`, as a terminal sends what is typed
+    /// on it, rather than to `roc` alone.
+    to_group: bool = false,
 };
 
 /// `total` is evaluated at compile time, on line 11, and never finishes.
 const interrupt_report_constant_source = issue_14415_endless_check_source;
+
+/// `interrupt_report_constant_source` with `total` evaluated otherwise.
+const interrupt_report_changed_constant_source =
+    \\add_up : U64 -> U64
+    \\add_up = |n| {
+    \\    var $i = 0
+    \\    var $sum = 0
+    \\    while $i < n {
+    \\        $sum = $sum + $i
+    \\    }
+    \\    $sum
+    \\}
+    \\
+    \\total = add_up(4)
+    \\
+    \\main! = |_| {
+    \\    echo!(total.to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
 
 /// The expect on line 6 never finishes.
 const interrupt_report_test_source =
@@ -10414,8 +10472,10 @@ const interrupt_report_idle_source =
 const interrupt_report_heading = "while running this, longest-running first:";
 
 /// When `roc` is interrupted while it builds or runs tests, it prints what is
-/// still running, longest-running first, and then still ends by the signal.
-/// It prints nothing when nothing is running, or once the app it built runs.
+/// still running, longest-running first, once, under the signal `roc`
+/// received, and then still ends by the signal. It prints nothing when nothing
+/// is running, or once the app it built runs. Under `--watch`, the run that a
+/// change restarts prints nothing.
 fn customInterruptReport(
     io: std.Io,
     allocator: Allocator,
@@ -10428,16 +10488,16 @@ fn customInterruptReport(
 
     const work_dir = env.dirs.work_dir;
     const file_name = switch (command) {
-        .hung_constant, .running_app => "main.roc",
-        .hung_test => "Hang.roc",
+        .hung_constant, .running_app, .watch_hung_constant, .watch_restart => "main.roc",
+        .hung_test, .watch_hung_test => "Hang.roc",
         .idle_watch => "Fine.roc",
     };
     const source_path = std.fs.path.join(allocator, &.{ work_dir, file_name }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate source path: {}", .{err});
     defer allocator.free(source_path);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = switch (command) {
-        .hung_constant => interrupt_report_constant_source,
-        .hung_test => interrupt_report_test_source,
+        .hung_constant, .watch_hung_constant, .watch_restart => interrupt_report_constant_source,
+        .hung_test, .watch_hung_test => interrupt_report_test_source,
         .idle_watch => interrupt_report_idle_source,
         .running_app => issue_14415_app_source,
     } }) catch |err| return customInfraFailure(allocator, timer, "failed to write source: {}", .{err});
@@ -10447,25 +10507,36 @@ fn customInterruptReport(
         .hung_test => &.{ roc_binary_path, "test", "--no-cache", file_name },
         .idle_watch => &.{ roc_binary_path, "test", "--watch", "--no-cache", file_name },
         .running_app => &.{ roc_binary_path, "--no-cache", file_name },
+        .watch_hung_constant, .watch_restart => &.{ roc_binary_path, "check", "--watch", "--no-cache", file_name },
+        .watch_hung_test => &.{ roc_binary_path, "test", "--watch", "--no-cache", file_name },
     };
     // What the report must name, in the order it names them.
     const culprit: []const []const u8 = switch (command) {
-        .hung_constant => &.{ "compile-time evaluation of `total` at main.roc:11:1", "| total = add_up(3)" },
-        .hung_test => &.{ "expect at Hang.roc:6:1", "| expect {", "|     spin(1) == 0", "| }" },
+        .hung_constant, .watch_hung_constant => &.{ "compile-time evaluation of `total` at main.roc:11:1", "| total = add_up(3)" },
+        .watch_restart => &.{ "compile-time evaluation of `total` at main.roc:11:1", "| total = add_up(4)" },
+        .hung_test, .watch_hung_test => &.{ "expect at Hang.roc:6:1", "| expect {", "|     spin(1) == 0", "| }" },
         .idle_watch, .running_app => &.{},
     };
 
-    const signals = [_]posix.SIG{ .INT, .TERM };
-    for (signals) |signal| {
-        // A hung test announces nothing, so the signal waits a while for it
-        // to start, and longer on each attempt that came too early.
+    // A `--watch` run is ended by the watching `roc`, which its report must
+    // not mistake for the signal `roc` received, whether the signal reached
+    // the run through the watching `roc` alone or directly too.
+    const deliveries: []const InterruptReportDelivery = switch (command) {
+        .hung_constant, .hung_test, .idle_watch, .running_app => &.{ .{ .signal = .INT }, .{ .signal = .TERM } },
+        .watch_hung_constant, .watch_hung_test => &.{ .{ .signal = .INT }, .{ .signal = .TERM }, .{ .signal = .INT, .to_group = true } },
+        .watch_restart => &.{.{ .signal = .TERM }},
+    };
+    for (deliveries, 0..) |delivery, delivery_index| {
+        const signal = delivery.signal;
+        // Hung work announces nothing, so the signal waits a while for it to
+        // start, and longer on each attempt that came too early.
         var wait_ms: u64 = 1_000;
         var attempt: u32 = 0;
         while (true) : ({
             attempt += 1;
             wait_ms *= 2;
         }) {
-            const outcome = switch (interruptReportRun(io, allocator, env, timer, timeout_ms, argv, command, signal, wait_ms, attempt)) {
+            const outcome = switch (interruptReportRun(io, allocator, env, timer, timeout_ms, argv, command, source_path, delivery, delivery_index, wait_ms, attempt)) {
                 .ran => |ran| ran,
                 .failed => |failure| return failure,
             };
@@ -10487,6 +10558,10 @@ fn customInterruptReport(
                 break;
             }
 
+            const reports = std.mem.count(u8, outcome.stderr, interrupt_report_heading);
+            if (reports > 1) {
+                return customFailure(allocator, timer, "roc sent SIG{t} reported {d} times; stderr:\n{s}", .{ signal, reports, outcome.stderr });
+            }
             const named = named: {
                 var rest = std.mem.find(u8, outcome.stderr, heading) orelse break :named false;
                 for (culprit) |text| {
@@ -10496,8 +10571,8 @@ fn customInterruptReport(
                 break :named true;
             };
             if (named) break;
-            if (command == .hung_test and attempt < 4) continue;
-            return customFailure(allocator, timer, "roc sent SIG{t} did not report {s}; stderr:\n{s}", .{ signal, culprit[0], outcome.stderr });
+            if (command.startsUnannounced() and attempt < 4) continue;
+            return customFailure(allocator, timer, "roc sent SIG{t} did not report {s} under \"{s}\"; stderr:\n{s}", .{ signal, culprit[0], heading, outcome.stderr });
         }
     }
     return null;
@@ -10516,8 +10591,8 @@ const InterruptReportRun = union(enum) {
     failed: TestResult,
 };
 
-/// Starts `roc`, sends it `signal` once it is running the work of `command`,
-/// and collects what it printed and how it ended.
+/// Starts `roc`, sends it the signal of `delivery` once it is running the
+/// work of `command`, and collects what it printed and how it ended.
 fn interruptReportRun(
     io: std.Io,
     allocator: Allocator,
@@ -10526,15 +10601,18 @@ fn interruptReportRun(
     timeout_ms: u64,
     argv: []const []const u8,
     command: InterruptReportCommand,
-    signal: posix.SIG,
+    source_path: []const u8,
+    delivery: InterruptReportDelivery,
+    delivery_index: usize,
     wait_ms: u64,
     attempt: u32,
 ) InterruptReportRun {
+    const signal = delivery.signal;
     const work_dir = env.dirs.work_dir;
-    const stdout_path = std.fmt.allocPrint(allocator, "{s}/stdout-{t}-{d}", .{ work_dir, signal, attempt }) catch |err|
+    const stdout_path = std.fmt.allocPrint(allocator, "{s}/stdout-{d}-{d}", .{ work_dir, delivery_index, attempt }) catch |err|
         return .{ .failed = customInfraFailure(allocator, timer, "failed to allocate stdout path: {}", .{err}) };
     defer allocator.free(stdout_path);
-    const stderr_path = std.fmt.allocPrint(allocator, "{s}/stderr-{t}-{d}", .{ work_dir, signal, attempt }) catch |err|
+    const stderr_path = std.fmt.allocPrint(allocator, "{s}/stderr-{d}-{d}", .{ work_dir, delivery_index, attempt }) catch |err|
         return .{ .failed = customInfraFailure(allocator, timer, "failed to allocate stderr path: {}", .{err}) };
     defer allocator.free(stderr_path);
     const stdout_file = std.Io.Dir.cwd().createFile(io, stdout_path, .{}) catch |err|
@@ -10574,34 +10652,48 @@ fn interruptReportRun(
 
     // What shows that `roc` is running the work of `command`.
     const started: ?struct { path: []const u8, text: []const u8 } = switch (command) {
-        .hung_constant => .{ .path = stderr_path, .text = "Evaluating `total" },
-        .hung_test => null,
+        .hung_constant, .hung_test, .watch_hung_constant, .watch_hung_test, .watch_restart => null,
         .idle_watch => .{ .path = stdout_path, .text = "passed" },
         .running_app => .{ .path = stdout_path, .text = "started" },
     };
-    var waited_ms: u64 = 0;
-    while (true) : (waited_ms += 20) {
-        if (started) |s| {
-            const printed = std.Io.Dir.cwd().readFileAlloc(io, s.path, allocator, .limited(1024 * 1024)) catch |err|
-                return .{ .failed = customInfraFailure(allocator, timer, "failed to read output: {}", .{err}) };
-            defer allocator.free(printed);
-            if (std.mem.find(u8, printed, s.text) != null) break;
-        } else if (waited_ms >= wait_ms) break;
-
-        const reaped = harness.waitpid(roc_pid, std.c.W.NOHANG);
-        if (reaped.pid == roc_pid) status = reaped.status;
-        if (status != null or childCommandTimeoutMs(timer, timeout_ms) == null) {
-            const stderr = std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(1024 * 1024)) catch "";
-            return .{ .failed = customFailure(allocator, timer, "roc {s} before it was sent SIG{t}; stderr:\n{s}", .{ if (status != null) "ended" else "timed out", signal, stderr }) };
+    // A restart waits for the first run's work to start, changes the source,
+    // and waits for the next run's. Nothing shows whether the first run's
+    // work started when the change ended it, so it gets a longer while, under
+    // which a busy machine still gets that far.
+    const phases: u32 = if (command == .watch_restart) 2 else 1;
+    if (command == .watch_restart) {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = interrupt_report_constant_source }) catch |err|
+            return .{ .failed = customInfraFailure(allocator, timer, "failed to write source: {}", .{err}) };
+    }
+    for (0..phases) |phase| {
+        if (phase == 1) {
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = interrupt_report_changed_constant_source }) catch |err|
+                return .{ .failed = customInfraFailure(allocator, timer, "failed to change source: {}", .{err}) };
         }
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        var waited_ms: u64 = 0;
+        while (true) : (waited_ms += 20) {
+            if (started) |s| {
+                const printed = std.Io.Dir.cwd().readFileAlloc(io, s.path, allocator, .limited(1024 * 1024)) catch |err|
+                    return .{ .failed = customInfraFailure(allocator, timer, "failed to read output: {}", .{err}) };
+                defer allocator.free(printed);
+                if (std.mem.find(u8, printed, s.text) != null) break;
+            } else if (waited_ms >= if (command == .watch_restart and phase == 0) 3 * wait_ms else wait_ms) break;
+
+            const reaped = harness.waitpid(roc_pid, std.c.W.NOHANG);
+            if (reaped.pid == roc_pid) status = reaped.status;
+            if (status != null or childCommandTimeoutMs(timer, timeout_ms) == null) {
+                const stderr = std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(1024 * 1024)) catch "";
+                return .{ .failed = customFailure(allocator, timer, "roc {s} before it was sent SIG{t}; stderr:\n{s}", .{ if (status != null) "ended" else "timed out", signal, stderr }) };
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
     }
 
-    posix.kill(roc_pid, signal) catch |err|
+    posix.kill(if (delivery.to_group) -roc_pid else roc_pid, signal) catch |err|
         return .{ .failed = customInfraFailure(allocator, timer, "failed to signal roc: {}", .{err}) };
 
     const grace_ms = 10_000;
-    waited_ms = 0;
+    var waited_ms: u64 = 0;
     while (status == null) : (waited_ms += 20) {
         const reaped = harness.waitpid(roc_pid, std.c.W.NOHANG);
         if (reaped.pid == roc_pid) {

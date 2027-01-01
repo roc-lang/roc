@@ -1398,6 +1398,7 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
     // A signal that ends a command while it builds or runs tests reports what
     // was still running (design.md "Signals And Child Processes").
     if (parsed_args.watchReportFd()) |fd| if (comptime !is_windows) child_signals.setReportDestination(@intCast(fd));
+    if (parsed_args.watchReasonFd()) |fd| if (comptime !is_windows) child_signals.setReasonSource(@intCast(fd));
     const report_scope: child_signals.ReportScope = if (reportsWorkInProgress(parsed_args)) child_signals.beginReporting() else .{ .open = false };
     defer report_scope.end();
 
@@ -4279,7 +4280,7 @@ fn spawnHotReloadRebuild(
     var argv = try buildHotReloadChildArgv(ctx, arg0, args, selected_target, shm_handle, expected_host_identity, generation, allocation, inputs_path, source_rewrite);
     errdefer argv.deinit(ctx.gpa);
 
-    const child = try spawnWatchChild(ctx, argv.argv);
+    const child = try spawnWatchChild(ctx, argv.argv, .none);
     errdefer {
         terminateWatchChild(child);
         joinWatchChild(child);
@@ -18062,7 +18063,7 @@ fn watchReportFd() ?c_int {
     return State.fd;
 }
 
-fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, inputs_path: []const u8) Allocator.Error!WatchChildArgv {
+fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, inputs_path: []const u8, reason: child_signals.ReasonPipe) Allocator.Error!WatchChildArgv {
     var argv = std.ArrayList([]const u8).empty;
     errdefer argv.deinit(ctx.gpa);
     var owned = std.ArrayList([]const u8).empty;
@@ -18117,6 +18118,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
         },
     }
     if (watchReportFd()) |fd| try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-report-fd={d}", .{fd});
+    if (reason.read != -1) try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-reason-fd={d}", .{reason.read});
     if (ctx.streamSupportsAnsi(.stdout)) try argv.append(ctx.gpa, "--watch-ansi-stdout");
     if (ctx.streamSupportsAnsi(.stderr)) try argv.append(ctx.gpa, "--watch-ansi-stderr");
     try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
@@ -18135,7 +18137,7 @@ test "watch check child argv preserves the compile-time strategy" {
     defer ctx.deinit();
 
     for ([_]?base.SpecializationStrategy{ null, .boxy, .lss }) |strategy| {
-        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .check = .{ .specialization_strategy = strategy } }, "watch-inputs");
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .check = .{ .specialization_strategy = strategy } }, "watch-inputs", .none);
         defer child_argv.deinit(std.testing.allocator);
         const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
         defer parsed.deinit(std.testing.allocator);
@@ -18161,7 +18163,7 @@ test "watch child argv forwards every dependency replacement" {
         .{ .test_cmd = .{ .path = "app.roc", .opt = .dev, .main = null, .resolve_limits = .{ .replace_deps = replace_deps } } },
     };
     for (commands) |command| {
-        var child_argv = try buildWatchChildArgv(&ctx, "roc", command, "watch-inputs");
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", command, "watch-inputs", .none);
         defer child_argv.deinit(std.testing.allocator);
 
         // Re-parse the child command line exactly as the child will.
@@ -18188,7 +18190,7 @@ test "watch child argv preserves the replay destinations' ANSI capabilities" {
 
     for ([_]cli_context.AnsiStreams{ .{}, .{ .stdout = true }, .{ .stderr = true }, .{ .stdout = true, .stderr = true } }) |streams| {
         ctx.replay_ansi = streams;
-        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .test_cmd = .{} }, "watch-inputs");
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .test_cmd = .{} }, "watch-inputs", .none);
         defer child_argv.deinit(std.testing.allocator);
         const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
         try std.testing.expectEqual(streams, parsed.watchReplayAnsi().?);
@@ -18207,18 +18209,26 @@ test "watch child argv propagates no-color" {
         "roc",
         .{ .check = .{ .path = "app.roc", .main = null } },
         "watch-inputs",
+        .none,
     );
     defer child_argv.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("--no-color", child_argv.argv[1]);
 }
 
-fn spawnWatchChild(ctx: *CliCtx, argv: []const []const u8) WatchSpawnChildError!*WatchChild {
-    const watched = try ctx.gpa.create(WatchChild);
+/// Start a compiler child of `--watch`, which takes `reason`: the pipe that
+/// tells a child that reports interrupted work why it is ended
+/// (`child_signals.ReasonPipe`), or none for a hot-reload rebuild, which runs
+/// while the app does.
+fn spawnWatchChild(ctx: *CliCtx, argv: []const []const u8, reason: child_signals.ReasonPipe) WatchSpawnChildError!*WatchChild {
+    const watched = ctx.gpa.create(WatchChild) catch |err| {
+        reason.close();
+        return err;
+    };
     errdefer ctx.gpa.destroy(watched);
     watched.* = .{
         .child = undefined,
-        .signals = .{ .kind = .compiler },
+        .signals = .{ .kind = .compiler, .reason = reason },
         .thread = undefined,
     };
 
@@ -18291,11 +18301,17 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
-        var child_argv = try buildWatchChildArgv(ctx, arg0, command, inputs_path);
+        // The child's report names the signal this process received, which
+        // the child learns through a pipe of its own.
+        const reason: child_signals.ReasonPipe = if (comptime is_windows) .none else try child_signals.ReasonPipe.open();
+        var child_argv = buildWatchChildArgv(ctx, arg0, command, inputs_path, reason) catch |err| {
+            reason.close();
+            return err;
+        };
         defer child_argv.deinit(ctx.gpa);
 
         {
-            const child = try spawnWatchChild(ctx, child_argv.argv);
+            const child = try spawnWatchChild(ctx, child_argv.argv, reason);
             defer destroyWatchChild(ctx, child);
 
             var restart_now = false;
@@ -22289,7 +22305,6 @@ fn compileTimeCountLabel(count: eval.CompileTimeFinalization.Timing.Count) []con
         .units_built => "Units built",
         .images_selected => "Import images selected",
         .images_loaded => "Import images loaded",
-        .progress_threads => "Slow-root progress threads",
     };
 }
 

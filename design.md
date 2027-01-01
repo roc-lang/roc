@@ -37550,26 +37550,6 @@ both success and failure; it never invokes Monotype lowering again. Native and
 interpreter root evaluation consume borrowed LIR plus an explicit root-plan
 slice, so the evaluator does not own the compilation's lowered program.
 
-Slow-root progress reporting observes the same root job state without changing
-evaluation. By default, a root that has been running for more than three seconds
-may be reported periodically on both TTY and non-TTY stderr. The message names
-the one-line source snippet for the root, truncated with `…` if needed, plus the
-module, line, column, and elapsed seconds. If the root belongs to a binding, the
-snippet should include enough of that binding line to identify the binding.
-
-Progress reporting must not add a fixed latency penalty to fast compile-time
-evaluation. A reporting worker may be started when stderr/std_io reporting is
-configured, but every wait in that worker must be interruptible by the
-finalizer. The worker waits for the earliest running root's slow-report
-deadline, normally `root_start + 3s`, or for a stop signal, whichever comes
-first. When a root starts, the worker is signaled so it can recompute the next
-deadline without polling. When finalization finishes, it signals the worker and
-joins it immediately; it must never wait for a plain sleep interval to expire.
-Roots that finish before the slow threshold therefore pay only monitor setup and
-signaling overhead, not the reporting period. Roots that exceed the threshold
-are reported, then the worker waits interruptibly until the next per-root report
-deadline or finalization stop.
-
 ### Stored Images
 
 A compile-time root whose value is data alone, holding no function value
@@ -41293,10 +41273,31 @@ clears the display's active line and is written below it, and a report that
 does not end Roc is followed by the display drawing again.
 
 A `--watch` compiler child's stderr is captured by the watching `roc`, which
-replays only what completed runs wrote, and which has ended before an
-interrupted child writes its report. So the watching `roc` passes each child a
+replays only what completed runs wrote. So the watching `roc` passes each child a
 copy of its own stderr, inherited across the spawn, as `--watch-report-fd`, and
-the child writes its report there.
+the child writes its report there. A watching `roc` that is ending waits for
+its `roc` children to exit before it ends itself, so a child's report comes
+before whatever the watcher's own parent (a shell) prints next.
+
+The watching `roc` ends its child with SIGTERM, or SIGKILL when SIGTERM was
+inherited as ignored, whatever signal it received itself, so that the child
+ends for certain: passing on SIGQUIT would dump the child's core, and a child
+outside any scope has no handler for a signal at all. It continues the child
+too, in case it was stopped. The child's report must still name the signal
+the user sent, and a child ended because its inputs changed, with no signal
+sent, must report nothing. So every spawn gets a pipe of its own
+(`Child.openReason`): the child inherits the read end as `--watch-reason-fd`
+and makes it non-blocking, and the watching `roc` keeps the close-on-exec,
+non-blocking write end until the child is released. Before the watching `roc`
+signals the child, it writes one byte to the pipe: the number of the signal it
+received, or 0 when it restarts the child. The child's handler reads that byte
+when it is about to report. A 0 ends the child without a report; a signal
+number names the heading's signal; no byte means the signal reached the child
+directly, as a signal typed on the terminal reaches its whole process group,
+and the heading names the child's own signal. The child reports once, whichever
+of the typed signal and the watcher's arrives first: every later ending signal
+is ignored once a report began. The child still ends by the signal it
+received.
 
 Windows has none of these signals. There the scope installs a console control
 handler, which the system runs on a thread of its own: on Ctrl+C, Ctrl+Break or
@@ -41617,8 +41618,7 @@ procedure code generation, entry wrappers, import image selection, host
 splice, static data placement, program runs, root job setup, unit keys, the
 wait for every unit, module commit, checked cache writes) and counts the
 roots it completes by kind, its programs, batches, retry passes, units
-restored and built, import images selected and loaded, and slow-root
-progress threads. Its root counts separate the roots an evaluator ran from
+restored and built, and import images selected and loaded. Its root counts separate the roots an evaluator ran from
 the roots the checked-value writer completed ("Value-Form Roots").
 
 Checked-artifact publication reports its steps (`PublicationTiming.Step`:
