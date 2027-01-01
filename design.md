@@ -22439,6 +22439,17 @@ closed. No code compares a field or tag name at runtime, and a descriptor
 holds no names at all: a type's labels and tag names are its names block
 ("Names Blocks"), which only printing a value reads.
 
+Descriptor addresses do not identify source types. Construction and demand
+use the closed type, recursion box and override scope until all methods are
+known. Within one lowering, the completed descriptors, field tables (including
+reference slots), variant tables and method tables share by their target
+bytes, alignment and ordered relocations. Children compare by infinite
+unfolding ("Recursive Type Digests"); an override must name the very same
+callable, including its captures. Inspection still takes the original type's
+names block. Type tables and capture-record descriptors carry separate
+producer identities and never participate in this sharing ("Function Values
+Of Loaded Units").
+
 #### Names Blocks
 
 A type's field labels and tag names are its names block
@@ -22455,6 +22466,12 @@ than native stack frames. Label reachability reuses the shared demand-driven
 SCC analysis: every reached type is expanded once, and a negative answer is
 stored only after its complete component has no path to a label. Building
 nested unnamed wrappers therefore does not repeatedly traverse their suffixes.
+
+Labels are for display, not identity. Lowering interns the text of each field
+label or tag name and emits it once as a `u32` byte length followed by its
+UTF-8 bytes. No digest or pointer to separate text is needed. Nominal
+declarations remain distinct by their checked declaration keys, even when
+their names have identical text.
 
 Only code that reflects over a type reads a names block: `dyn_inspect`
 (`Str.inspect`, `dbg`, and the rendered value of a failed `expect`'s `Err`)
@@ -22607,7 +22624,7 @@ ownership, construction, or matching therefore roots none of its overrides,
 and their procedures are emitted only where something else calls them.
 
 The only readers of a `Methods` slot are the runtime walkers behind
-`roc_desc_eq`, `roc_desc_hash`, and `roc_desc_inspect`, reached only through
+`roc_desc_eq`, `roc_desc_hash`, and the `roc_desc_inspect` family, reached only through
 LIR `dyn` `eq`, `hash`, and `inspect` operations. The descriptor operand of each
 such operation is a word of the executing worker: a static descriptor, one of
 its inputs, or a slot of its type table. Nothing else produces a descriptor at
@@ -22654,6 +22671,21 @@ followed once. Only after that fixed point are the `Methods` nodes written,
 each holding exactly its demanded overrides. A descriptor's bytes and
 relocations are therefore a function of the whole lowering's demand, and
 each unit's static descriptors are its own static data.
+
+Whole-program lowering also uses this closure to select the linked runtime
+entry points (`Program.BoxyCalls`). Inspection reaching an `F32` or `F64`
+demands the binary float formatter; reaching `Dec` demands the independent
+scaled-integer formatter. Neither a descriptor used for layout alone nor
+the backing of an inspection override demands either formatter.
+
+A descriptor list operation that takes item callbacks demands `list_item`
+of its item descriptor by the same static-word and table-word rules. This
+demand stops at the item's committed layout, without reading any `Methods`.
+When none of these layouts contains references, lowering names the plain
+list entry points. Otherwise the general entry points choose callbacks from
+the actual descriptor. A separately compiled worker can receive tables
+from other units and uses the general ABI. No backend examines ownership
+to make this choice, and no explicit ARC operation changes.
 
 #### Type Tables
 
@@ -22845,7 +22877,9 @@ descriptor explicitly as an operand:
 - `dyn_eq`, `dyn_hash`, and `dyn_inspect` call the descriptor-guided runtime
   walkers, which honor nominal method overrides recorded in the descriptor.
 - The list low-level operations a generic body emits pass the item
-  descriptor where their monomorphic forms pass a static item layout; the
+  descriptor where their monomorphic forms pass a static item layout. Each
+  has a separate `roc_desc_list_*` entry point, so uncalled operations
+  are dead at link time. The request holds operands, not an opcode. The
   builtin list runtime is already layout-polymorphic (item width,
   alignment, and refcount callbacks are runtime arguments), so no second set
   of list builtins exists.
@@ -24018,8 +24052,8 @@ and Per-Module Output is the invariant that makes it possible:
   name, its registered methods (each by its owner's name and position among
   declarations of that name, its method name and its target, in an order no
   checked id decides), its defaults' count, the names of its nominal
-  declarations with the number of declarations of each, which is all their
-  runtime names depend on, and the stored values an importer restores: its
+  declarations with the number of declarations of each, and the stored
+  values an importer restores: its
   exposed constants' and its callable bindings'. A private constant is read
   only by its own module's code, whose object holds its value, so it is no
   part of the interface; a Debug compiler fails when a lowering reads a
@@ -24052,8 +24086,8 @@ and Per-Module Output is the invariant that makes it possible:
   compile-time value a module computes by running an
   import's code is part of the module's own evaluation output, so an edit that
   changes that value rebuilds the module.
-- NAMES come from the link, not from content. A worker's symbol and a nominal
-  type's runtime name digest the module's link name (`Types.ModuleNames`), so
+- NAMES come from the link, not from content. A worker's symbol digests the
+  module's link name (`Types.ModuleNames`), so
   that one object can name another across an edit to its bodies: a module's
   name digests its module name and checking interface, which such an edit
   leaves alone, so a unit needs no other module to name its own. Every checked module of the compilation is in the

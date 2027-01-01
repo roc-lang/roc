@@ -533,11 +533,28 @@ pub const ListOp = enum(u32) {
     clear,
     release_excess_capacity,
     reverse,
+
+    /// The entry points with a second, plain-item implementation.
+    pub fn usesCallbacks(op: ListOp) bool {
+        return switch (op) {
+            .concat, .append_range_within, .copy_range_within, .append_range_within_unsafe, .append_sublist, .prepend, .swap, .sublist, .drop_at, .replace_unsafe, .set, .set_in_place_unsafe, .reserve, .reserve_for_append, .clear, .release_excess_capacity, .reverse => true,
+            .capacity, .slack_unique, .owned_unique, .get_unsafe, .append_unsafe, .map_can_reuse, .item_size_at_most, .map_cast_unsafe, .map_extract_unsafe, .map_write_unsafe, .set_len_unsafe, .sublist_borrowed, .with_capacity => false,
+        };
+    }
+
+    /// The family is the linked program's `BoxyCalls.list`, or `.general`
+    /// for a worker which callers in other objects may instantiate.
+    pub fn symbol(comptime op: ListOp, comptime family: anytype) []const u8 {
+        const prefix = if (family == .plain and op.usesCallbacks()) "roc_desc_list_plain_" else "roc_desc_list_";
+        return prefix ++ @tagName(op);
+    }
 };
+
+/// Plain-item implementations need no descriptor-guided item callbacks.
+pub const ListFamily = enum { general, plain };
 
 /// One list operation's operands, which compiled code lays out in its frame.
 pub const ListOpRequest = extern struct {
-    op: ListOp,
     /// Bit 0: the first list operand is unique, bit 1: the second is.
     unique_args: u32,
     elem: *const TypeDesc,
@@ -579,8 +596,9 @@ const ElemFacts = struct {
     inc: list.Inc,
     dec: list.Dec,
 
-    fn of(elem: *const TypeDesc) ElemFacts {
-        const rc = elem.flags.contains_refcounted;
+    inline fn of(comptime family: ListFamily, elem: *const TypeDesc) ElemFacts {
+        std.debug.assert(family == .general or !elem.flags.contains_refcounted);
+        const rc = family == .general and elem.flags.contains_refcounted;
         return .{
             .alignment = if (elem.size == 0) 1 else elem.alignment,
             .width = elem.size,
@@ -604,12 +622,13 @@ fn writeU64(out: [*]u8, value: u64) void {
     std.mem.writeInt(u64, out[0..8], value, .little);
 }
 
-/// Run the list operation `req` names over items its descriptor describes.
-pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
-    const e = ElemFacts.of(req.elem);
+/// The operation is part of the symbol, not the request: each entry point
+/// references only the list builtins its implementation calls.
+pub fn listOp(comptime op: ListOp, comptime family: ListFamily, req: *const ListOpRequest, ops: *RocOps) void {
+    const e = ElemFacts.of(family, req.elem);
     const a: RocList = if (req.list) |l| l.* else RocList.empty();
     const m0 = mode(req.unique_args, 0);
-    switch (req.op) {
+    switch (op) {
         .capacity => writeU64(req.out, @intCast(a.getCapacity())),
         .slack_unique => writeU64(req.out, list.listSlackUnique(a, ops)),
         .owned_unique => writeU64(req.out, list.listOwnedUnique(a, ops)),
@@ -691,7 +710,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             const len = req.n[1];
             if (e.width == 0) {
                 writeList(req.out, zstList(zstSublistLen(a.len(), start, len)));
-            } else if (req.op == .sublist_borrowed) {
+            } else if (op == .sublist_borrowed) {
                 writeList(req.out, list.listSublistBorrowed(a, e.width, start, len, e.rc, ops));
             } else {
                 writeList(req.out, list.listSublist(a, e.alignment, e.width, e.rc, start, len, e.context, e.dec, m0, ops));
@@ -733,7 +752,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 return;
             }
             // `set` does not return the displaced element; `listSet` releases it.
-            const set_mode: UpdateMode = if (req.op == .set_in_place_unsafe) .InPlace else m0;
+            const set_mode: UpdateMode = if (op == .set_in_place_unsafe) .InPlace else m0;
             writeList(req.out, list.listSet(a, e.alignment, req.n[0], req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, set_mode, &walk.elemCopy, ops));
         },
         .with_capacity => writeList(req.out, if (e.width == 0)
@@ -745,7 +764,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 writeList(req.out, a.zeroSizedReserving(req.n[0]));
                 return;
             }
-            const reserve = if (req.op == .reserve) &list.listReserve else &list.listReserveForAppend;
+            const reserve = if (op == .reserve) list.listReserve else list.listReserveForAppend;
             writeList(req.out, reserve(a, e.alignment, req.n[0], e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .release_excess_capacity => writeList(req.out, if (e.width == 0)
@@ -763,13 +782,12 @@ test "list op requests and erased callable payloads at 32-bit" {
     // The dev backend lays these out at the target's pointer width; a 32-bit
     // target cannot build the backend yet, so pin the 32-bit layouts here.
     const request = desc_mod.externLayout(ListOpRequest, .u32);
-    try std.testing.expectEqual(@as(u32, 0), request.of(.op));
-    try std.testing.expectEqual(@as(u32, 4), request.of(.unique_args));
-    try std.testing.expectEqual(@as(u32, 8), request.of(.elem));
-    try std.testing.expectEqual(@as(u32, 12), request.of(.out));
-    try std.testing.expectEqual(@as(u32, 32), request.of(.element));
-    try std.testing.expectEqual(@as(u32, 40), request.of(.n));
-    try std.testing.expectEqual(@as(u32, 64), request.size);
+    try std.testing.expectEqual(@as(u32, 0), request.of(.unique_args));
+    try std.testing.expectEqual(@as(u32, 4), request.of(.elem));
+    try std.testing.expectEqual(@as(u32, 8), request.of(.out));
+    try std.testing.expectEqual(@as(u32, 28), request.of(.element));
+    try std.testing.expectEqual(@as(u32, 32), request.of(.n));
+    try std.testing.expectEqual(@as(u32, 56), request.size);
 
     const payload = desc_mod.externLayout(builtins.erased_callable.Payload, .u32);
     try std.testing.expectEqual(@as(u32, 4), payload.of(.on_drop));
