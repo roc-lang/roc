@@ -19580,8 +19580,7 @@ fn findDerivedMethodNeeds(
             .hash => try self.deriveComparisonOpen(.hash, run, owner_var, nominal, env, region),
             .encoder => try self.deriveCodecOpen(.encode, run, owner_var, env, region),
             .parser => try self.deriveCodecOpen(.parse, run, owner_var, env, region),
-            // Only an anonymous tag union derives these; no declaration is marked with one.
-            .map, .map_effectful => unreachable,
+            .map, .map_effectful => unreachable, // canonicalization marks no declaration with a derived map; only an anonymous tag union derives one
         }
         run.dispatchers_start = @max(run.dispatchers_start, probing.lists.instantiation_dispatchers_len);
         try self.collectOpenVariableNeeds(run);

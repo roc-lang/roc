@@ -12301,28 +12301,28 @@ checked like any other definition's.
 name is one of the eight, and its type is either `_` or a signature of the
 method's own form over one of the owner's parameters
 (`traversalParamFromAnnotation`): the owner applied to its parameters in
-order, then the method's other arguments, with the element position naming a
+order, then the method's other arguments, with the item position naming a
 parameter. Any other bodyless signature stays an ordinary annotation-only
 declaration, which is what a platform package's hosted functions and the
 builtins' own bodyless methods are. With `_` the definition carries no
 annotation and its type is inferred from the written body; with a signature
 the signature is the definition's annotation.
 
-**Which parameter.** A signature names the element parameter. With `_` it is
+**Which parameter.** A signature names the item parameter. With `_` it is
 the one parameter the backing annotation mentions; none is
 `derived_traversal_unsupported` and more than one is
 `derived_traversal_ambiguous`, which tells the user to write the signature.
 Nothing about the choice is guessed from how the method is used.
 
-**Which values are elements.** `traversalShape` reads the owner's backing
-annotation, never a solved type, into a shape: an element, the owner applied to
+**Which values are items.** `traversalShape` reads the owner's backing
+annotation, never a solved type, into a shape: an item, the owner applied to
 its own parameters (`self`), a named type applied to arguments of which
-exactly one mentions the element (`apply`), a tuple, a record, a closed tag
+exactly one mentions the item (`apply`), a tuple, a record, a closed tag
 union, or nothing. The rest is rejected with `derived_traversal_unsupported`:
-an element under a function type, under more than one argument of a named
+an item under a function type, under more than one argument of a named
 type, behind a local alias, in an open record or tag union, and a
-non-exhaustive owner. Elements are visited in declaration order: a tag's
-payloads left to right, a record's fields as written, a tuple's elements in
+non-exhaustive owner. Items are visited in declaration order: a tag's
+payloads left to right, a record's fields as written, a tuple's items in
 order, and tags in the order the union lists them (only one is ever present).
 
 **Nested types.** An `apply` shape is traversed by a method call on the field
@@ -12330,8 +12330,8 @@ order, and tags in the order the union lists them (only one is ever present).
 is a builtin, derived or hand-written, and a missing one is the ordinary
 missing-method error at the derive request. `fold` calls the inner `fold`,
 `map` the inner `map`, `iter` the inner `iter`, and so on for the effectful
-ones. `map_with_index` numbers elements across the whole value, so for an
-inner container of elements it calls the inner `map_with_index` with the
+ones. `map_with_index` numbers items across the whole value, so for an
+inner container of items it calls the inner `map_with_index` with the
 running offset and the inner `fold` to count what it passed; for an inner
 container of containers it folds the inner container once to map every item
 in order into a `List`, then puts the results back with the inner pure
@@ -12352,7 +12352,7 @@ binds every leaf. No generated code allocates to hold pending work except
   One returns the mapped value and the index after it, for a position
   something follows; the other returns only the mapped value, for the last
   position, so a trailing `self` leaf keeps the modulo-cons form.
-- `iter`: `Iter.custom` over an explicit work list of `Elem(item)`,
+- `iter`: `Iter.custom` over an explicit work list of an item tag,
   `Self(value)` and one `Inner` tag per nested container shape holding that
   container's own iterator. Advancing pops the list, pushes a value's leaves
   in reverse, and is a self tail call until it yields, so no shape recurses.

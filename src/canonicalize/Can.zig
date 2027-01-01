@@ -6481,7 +6481,7 @@ fn traversalParamFromAnnotation(
                     if (callback_args.len != 1) return null;
                     break :blk callback_args[0];
                 },
-                .iter => unreachable,
+                .iter => unreachable, // the outer switch gives `iter` its own prong
             }
         },
     };
@@ -6545,7 +6545,7 @@ const TraversalBuilder = struct {
     fn newBinder(b: *TraversalBuilder, name: []const u8, effectful: bool, captured: bool) Error!Pattern.Idx {
         b.binder_count += 1;
         var buffer: [64]u8 = undefined;
-        const text = std.fmt.bufPrint(&buffer, "#{s}{d}{s}", .{ name, b.binder_count, if (effectful) "!" else "" }) catch unreachable;
+        const text = std.fmt.bufPrint(&buffer, "#{s}{d}{s}", .{ name, b.binder_count, if (effectful) "!" else "" }) catch unreachable; // every binder name the builder passes is far shorter than 64 bytes less a u32's digits
         const pattern = try b.can.env.addPattern(Pattern{ .assign = .{ .ident = try b.ident(text) } }, b.region);
         if (captured) try b.binder_depths.put(b.arena, pattern, @intCast(b.frames.items.len));
         try b.can.used_patterns.put(pattern, {});
@@ -6581,7 +6581,7 @@ const TraversalBuilder = struct {
     fn look(b: *TraversalBuilder, pattern: Pattern.Idx) Error!Expr.Idx {
         if (b.binder_depths.get(pattern)) |depth| {
             for (b.frames.items[depth..]) |*frame| {
-                if (std.mem.indexOfScalar(Pattern.Idx, frame.items, pattern) == null) try frame.append(b.arena, pattern);
+                if (std.mem.findScalar(Pattern.Idx, frame.items, pattern) == null) try frame.append(b.arena, pattern);
             }
         }
         return b.addExpr(.{ .e_lookup_local = .{ .pattern_idx = pattern } });
@@ -7176,12 +7176,12 @@ const TraversalBuilder = struct {
     // iter
 
     fn innerIterTag(b: *TraversalBuilder, item_shape: *const TraversalShape) Error!Ident.Idx {
-        const index = std.mem.indexOfScalar(*const TraversalShape, b.inner_iters.items, item_shape) orelse blk: {
+        const index = std.mem.findScalar(*const TraversalShape, b.inner_iters.items, item_shape) orelse blk: {
             try b.inner_iters.append(b.arena, item_shape);
             break :blk b.inner_iters.items.len - 1;
         };
         var buffer: [32]u8 = undefined;
-        return b.ident(std.fmt.bufPrint(&buffer, "Inner{d}", .{index + 1}) catch unreachable);
+        return b.ident(std.fmt.bufPrint(&buffer, "Inner{d}", .{index + 1}) catch unreachable); // "Inner" plus a usize's digits fits in 32 bytes
     }
 
     fn pushWork(b: *TraversalBuilder, stack: Expr.Idx, work: Expr.Idx) Error!Expr.Idx {
