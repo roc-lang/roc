@@ -11,6 +11,7 @@ const WasmModule = @import("WasmModule.zig");
 const SymbolIndex = @import("index_types.zig").SymbolIndex;
 const BuiltinSignatures = @import("builtin_signatures.zig");
 const exports = @import("boxy_runtime").exports;
+const ListOp = @import("boxy_runtime").compiled.ListOp;
 
 const ValType = WasmModule.ValType;
 
@@ -30,6 +31,15 @@ pub const Entry = blk: {
     const Tag = std.math.IntFittingRange(0, count - 1);
     const frozen = names[0..count].*;
     break :blk @Enum(Tag, .exhaustive, &frozen, &std.simd.iota(Tag, count));
+};
+
+/// The general list entry point of each descriptor operation.
+pub const list_entries = blk: {
+    var entries = std.enums.EnumArray(ListOp, Entry).initUndefined();
+    for (std.enums.values(ListOp)) |op| {
+        entries.set(op, @field(Entry, op.symbol(.general)[prefix.len..]));
+    }
+    break :blk entries;
 };
 
 /// An entry point's symbol name and wasm32 ABI.

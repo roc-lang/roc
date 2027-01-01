@@ -1,8 +1,9 @@
 //! UTF-8 validation for the `Str` builtins.
 //!
 //! `validate` reports the first ill-formed sequence of a byte slice, or null for
-//! well-formed UTF-8 (Unicode Table 3-7). Two kernels implement it with identical
-//! results. CPUs with a 16-lane byte table lookup (x86 SSSE3 `pshufb`, AArch64
+//! well-formed UTF-8 (Unicode Table 3-7). Size payloads run the scalar reference
+//! implementation without tables. Otherwise CPUs with a 16-lane byte table
+//! lookup (x86 SSSE3 `pshufb`, AArch64
 //! NEON `tbl`, Wasm simd128 `i8x16.swizzle`) run the "lookup" algorithm of John
 //! Keiser and Daniel Lemire, "Validating UTF-8 In Less Than One Instruction Per
 //! Byte" (Software: Practice and Experience, 2021), with the three nibble tables
@@ -14,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
+const llvm_payload = @import("llvm_payload.zig");
 
 /// Why a UTF-8 sequence is ill-formed.
 /// Values must be in alphabetical order. That is, lowest values are the first alphabetically.
@@ -78,13 +80,14 @@ pub const target_kernel: Kernel = if (x86_floor or builtin.zig_backend == .stage
 /// 90), `EncodesSurrogateHalf` (ED from A0), or `CodepointTooLarge` (F4 from 90,
 /// F5-F7).
 ///
-/// The LLVM builtins bitcode is compiled for wasm64 or wasm32 and retargeted,
+/// The LLVM speed bitcode is compiled for wasm64 or wasm32 and retargeted,
 /// so it cannot select a kernel when it is compiled: it calls
 /// `validate_symbol`, which the LLVM backend defines by linking
 /// `utf8_kernel_lib.zig` compiled for the kernel the target's CPU features
 /// select.
 pub fn validate(bytes: []const u8) ?Utf8Error {
-    if (comptime llvm_payload) return validateLinked(bytes);
+    if (comptime llvm_payload.compact) return validateScalar(bytes);
+    if (comptime llvm_payload.enabled) return validateLinked(bytes);
     return validateWith(target_kernel, bytes);
 }
 
@@ -97,12 +100,6 @@ pub fn validateWith(comptime kernel: Kernel, bytes: []const u8) ?Utf8Error {
         .wasm_simd128 => validateLookup(lookupWasmSimd128, bytes),
     };
 }
-
-/// Whether this code is the LLVM builtins bitcode: the 64-bit payload, the only
-/// code compiled for wasm64, or a 32-bit payload, whose root (an `llvm32_*`
-/// wrapper) declares `roc_llvm_payload`.
-const llvm_payload = builtin.cpu.arch == .wasm64 or
-    (@hasDecl(@import("root"), "roc_llvm_payload") and @import("root").roc_llvm_payload);
 
 /// The C ABI of the validation function the LLVM builtins bitcode links
 /// in for its target: validates `len` bytes at `bytes`, returns `valid_code`
@@ -560,9 +557,9 @@ fn sameResult(a: ?Utf8Error, b: ?Utf8Error) bool {
     return a.?.index == b.?.index and a.?.problem == b.?.problem;
 }
 
-/// `validate`'s result specified independently of every kernel, by the byte
-/// ranges of Unicode Table 3-7 and the problem order `validate` documents.
-fn referenceResult(bytes: []const u8) ?Utf8Error {
+/// The table-free size kernel, also the independent specification for the
+/// DFA and vector kernels. Decide the error in `validate`'s documented order.
+fn validateScalar(bytes: []const u8) ?Utf8Error {
     var i: usize = 0;
     while (i < bytes.len) {
         const lead = bytes[i];
@@ -573,7 +570,7 @@ fn referenceResult(bytes: []const u8) ?Utf8Error {
             0xF0...0xF7 => 4,
             else => return .{ .index = i, .problem = .InvalidStartByte },
         };
-        if (i + len > bytes.len) return .{ .index = i, .problem = .UnexpectedEndOfSequence };
+        if (bytes.len - i < len) return .{ .index = i, .problem = .UnexpectedEndOfSequence };
         for (bytes[i + 1 .. i + len]) |byte| {
             if (byte & 0xC0 != 0x80) return .{ .index = i, .problem = .ExpectedContinuation };
         }
@@ -599,7 +596,7 @@ fn referenceResult(bytes: []const u8) ?Utf8Error {
 /// (and agrees with `std.unicode.utf8ValidateSlice` on whether `bytes` is
 /// well-formed), and that the vector kernels match the DFA exactly.
 fn expectKernelsAgree(bytes: []const u8) error{TestUnexpectedResult}!void {
-    const reference = referenceResult(bytes);
+    const reference = validateScalar(bytes);
     if ((reference == null) != std.unicode.utf8ValidateSlice(bytes)) {
         std.debug.print("the reference disagrees with std.unicode on {x}\n", .{bytes});
         return error.TestUnexpectedResult;

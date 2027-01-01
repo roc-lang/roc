@@ -82,7 +82,9 @@ F0-F7: 4), and a sequence running past the end of the input is
 outside 80-BF is `ExpectedContinuation`; otherwise the lead and second byte
 decide `OverlongEncoding`, `EncodesSurrogateHalf`, or `CodepointTooLarge`.
 
-Validation never decodes code points, and two kernels implement it with
+Validation never decodes code points. Linked LLVM size builds use the scalar
+reference implementation of Table 3-7: a single pass over the sequences, with
+no tables or separate error-localization path. The two speed kernels give
 identical results. The DFA kernel skips ASCII in 32- and 16-byte blocks while no
 sequence is in progress, checks a tail shorter than 16 bytes with loads that may
 overlap already-validated bytes, and runs every other byte through a
@@ -100,7 +102,8 @@ sequence. Inputs shorter than 16 bytes use the DFA kernel. In both kernels only
 a rejection reruns the DFA, out of line, from the start of the sequence in
 progress to find where the ill-formed sequence begins.
 
-The kernel is fixed by the CPU features the builtins are compiled for
+Outside linked LLVM size builds the kernel is fixed by the CPU features
+the builtins are compiled for
 (`Kernel.forCpu`), never by a runtime probe: a lookup kernel exactly when the
 features carry a 16-lane byte table lookup (x86 SSSE3 `pshufb`, AArch64 NEON
 `tbl`, Wasm simd128 `i8x16.swizzle`), and the DFA otherwise. Generic
@@ -3845,6 +3848,13 @@ cleans up definitions and aliases whose final reachability is only visible
 after app calls have been resolved. Both passes preserve real definitions for
 builtin calls that the application can inline.
 
+Numeric parsing keeps the destination type in the builtin symbol for both
+whole strings and prefixes. A runtime width switch would make every parser
+reachable unless the optimizer inlined it at every call. Integer destinations
+share a single scan of the sign and unsigned magnitude; only the final range
+check and store depend on the destination. F32 and F64 share the unrounded
+mantissa scan but round directly to their own precision.
+
 The `Crypto` builtins' SHA-256 compresses with the target's SHA-256
 instructions exactly when the CPU features the target's builtins are compiled
 with carry them (the x86 SHA extension with SSSE3, or the ARMv8 `sha2`
@@ -3867,7 +3877,7 @@ SHA-256 state is the builtin's own versioned format (the chaining words, the
 pending partial block, and the message length), independent of which rounds
 produced it, so saved states resume identically on every target.
 
-Both LLVM payload families link their UTF-8 validation kernel the same way:
+Both speed payload families link their UTF-8 validation kernel the same way:
 they reference `roc_builtins_utf8_validate`, and the LLVM backend links the
 payload built for the kernel the target machine's CPU features select (see
 "UTF-8 validation").
@@ -3965,6 +3975,14 @@ is the one measure of every inlining decision, exactly as it is for a C or
 Zig module built for minimum size. The builtins pinned in every
 build keep `alwaysinline`; those pinned only in speed builds, `list_set` and
 `list_swap`, leave the decision to the size cost model.
+
+The linked program's optimization goal applies from the first compilation
+of the builtin and private runtime bitcode. `minsize` cannot undo unrolling
+or vectorization that has already happened. Size builds use `ReleaseSmall`
+payloads and omit the speed pipeline's extra unrolling, interleaving, SLP
+and late vectorization. Integer formatting writes one digit per iteration
+without the speed formatter's pair table, using native-width division even
+for a 128-bit input.
 
 A size build for a WebAssembly target with bulk memory (`wasm32`, not
 `wasm32v1`) also lowers every `llvm.memcpy`, `llvm.memmove` and
@@ -22439,6 +22457,17 @@ closed. No code compares a field or tag name at runtime, and a descriptor
 holds no names at all: a type's labels and tag names are its names block
 ("Names Blocks"), which only printing a value reads.
 
+Descriptor addresses do not identify source types. Construction and demand
+use the closed type, recursion box and override scope until all methods are
+known. Within one lowering, the completed descriptors, field tables (including
+reference slots), variant tables and method tables share by their target
+bytes, alignment and ordered relocations. Children compare by infinite
+unfolding ("Recursive Type Digests"); an override must name the very same
+callable, including its captures. Inspection still takes the original type's
+names block. Type tables and capture-record descriptors carry separate
+producer identities and never participate in this sharing ("Function Values
+Of Loaded Units").
+
 #### Names Blocks
 
 A type's field labels and tag names are its names block
@@ -22455,6 +22484,12 @@ than native stack frames. Label reachability reuses the shared demand-driven
 SCC analysis: every reached type is expanded once, and a negative answer is
 stored only after its complete component has no path to a label. Building
 nested unnamed wrappers therefore does not repeatedly traverse their suffixes.
+
+Labels are for display, not identity. Lowering interns the text of each field
+label or tag name and emits it once as a `u32` byte length followed by its
+UTF-8 bytes. No digest or pointer to separate text is needed. Nominal
+declarations remain distinct by their checked declaration keys, even when
+their names have identical text.
 
 Only code that reflects over a type reads a names block: `dyn_inspect`
 (`Str.inspect`, `dbg`, and the rendered value of a failed `expect`'s `Err`)
@@ -22607,7 +22642,7 @@ ownership, construction, or matching therefore roots none of its overrides,
 and their procedures are emitted only where something else calls them.
 
 The only readers of a `Methods` slot are the runtime walkers behind
-`roc_desc_eq`, `roc_desc_hash`, and `roc_desc_inspect`, reached only through
+`roc_desc_eq`, `roc_desc_hash`, and the `roc_desc_inspect` family, reached only through
 LIR `dyn` `eq`, `hash`, and `inspect` operations. The descriptor operand of each
 such operation is a word of the executing worker: a static descriptor, one of
 its inputs, or a slot of its type table. Nothing else produces a descriptor at
@@ -22654,6 +22689,21 @@ followed once. Only after that fixed point are the `Methods` nodes written,
 each holding exactly its demanded overrides. A descriptor's bytes and
 relocations are therefore a function of the whole lowering's demand, and
 each unit's static descriptors are its own static data.
+
+Whole-program lowering also uses this closure to select the linked runtime
+entry points (`Program.BoxyCalls`). Inspection reaching an `F32` or `F64`
+demands the binary float formatter; reaching `Dec` demands the independent
+scaled-integer formatter. Neither a descriptor used for layout alone nor
+the backing of an inspection override demands either formatter.
+
+A descriptor list operation that takes item callbacks demands `list_item`
+of its item descriptor by the same static-word and table-word rules. This
+demand stops at the item's committed layout, without reading any `Methods`.
+When none of these layouts contains references, lowering names the plain
+list entry points. Otherwise the general entry points choose callbacks from
+the actual descriptor. A separately compiled worker can receive tables
+from other units and uses the general ABI. No backend examines ownership
+to make this choice, and no explicit ARC operation changes.
 
 #### Type Tables
 
@@ -22845,7 +22895,9 @@ descriptor explicitly as an operand:
 - `dyn_eq`, `dyn_hash`, and `dyn_inspect` call the descriptor-guided runtime
   walkers, which honor nominal method overrides recorded in the descriptor.
 - The list low-level operations a generic body emits pass the item
-  descriptor where their monomorphic forms pass a static item layout; the
+  descriptor where their monomorphic forms pass a static item layout. Each
+  has a separate `roc_desc_list_*` entry point, so uncalled operations
+  are dead at link time. The request holds operands, not an opcode. The
   builtin list runtime is already layout-polymorphic (item width,
   alignment, and refcount callbacks are runtime arguments), so no second set
   of list builtins exists.
@@ -24018,8 +24070,8 @@ and Per-Module Output is the invariant that makes it possible:
   name, its registered methods (each by its owner's name and position among
   declarations of that name, its method name and its target, in an order no
   checked id decides), its defaults' count, the names of its nominal
-  declarations with the number of declarations of each, which is all their
-  runtime names depend on, and the stored values an importer restores: its
+  declarations with the number of declarations of each, and the stored
+  values an importer restores: its
   exposed constants' and its callable bindings'. A private constant is read
   only by its own module's code, whose object holds its value, so it is no
   part of the interface; a Debug compiler fails when a lowering reads a
@@ -24052,8 +24104,8 @@ and Per-Module Output is the invariant that makes it possible:
   compile-time value a module computes by running an
   import's code is part of the module's own evaluation output, so an edit that
   changes that value rebuilds the module.
-- NAMES come from the link, not from content. A worker's symbol and a nominal
-  type's runtime name digest the module's link name (`Types.ModuleNames`), so
+- NAMES come from the link, not from content. A worker's symbol digests the
+  module's link name (`Types.ModuleNames`), so
   that one object can name another across an edit to its bodies: a module's
   name digests its module name and checking interface, which such an edit
   leaves alone, so a unit needs no other module to name its own. Every checked module of the compilation is in the
@@ -39046,6 +39098,12 @@ memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
 writable directory. Commands that link an executable write the sources into the
 scratch directory that already holds their link inputs.
 
+The ELF default host is an object, not an archive. The linked program's
+references keep its hosted functions alive, without rooting calls that
+disappeared during optimization. Size and speed links share the same
+startup and compiler-rt objects so the CLI need not carry a second set
+for every Linux target.
+
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
@@ -39520,7 +39578,13 @@ when optimizing for size, and a stack frame larger than a page on Windows to
 `__chkstk` or `___chkstk_ms`. Every such object therefore links a private runtime,
 src/builtins/llvm_private_runtime.zig (Zig's compiler-rt, plus `bzero` on
 Darwin), compiled to bitcode for the lowest CPU of each target
-`RocTarget.llvmPrivateRuntimeTarget` names. The backend links it after the
+`RocTarget.llvmPrivateRuntimeTarget` names. The host tool `prune_llvm_runtime`
+prepares both speed and size payloads before embedding. The root set is
+`shim_symbols.llvm_private_runtime_set`, never the calls visible in an app's
+IR. The tool removes Zig's retention lists and CPU attributes, internalizes
+non-roots, runs global DCE and checks that the target's required roots survive
+with no unresolved non-intrinsic references. This work depends only on the
+target runtime, not on the program. The backend links it after the
 builtins, gives every routine `shim_symbols.llvm_private_runtime_set` names
 internal linkage, and lists them in `llvm.compiler.used`. That keeps each
 definition until the code generator has introduced its calls, so every call
@@ -39759,8 +39823,14 @@ shrink level 2, validate the resulting module, and remove debug, producer, and
 target-feature custom sections from non-debug output. Removing the
 target-feature custom section does not alter the wasm code section; Binaryen
 validates the module after the metadata is removed. The removed custom section
-is not part of the runtime ABI. Debug builds retain debugging and
-target-feature metadata.
+is not part of the runtime ABI. Non-debug size builds enable StackIR
+generation and optimization in the binary writer so values can stay on
+the operand stack across instructions instead of spilling to locals.
+Debug builds retain debugging and target-feature metadata.
+
+`wasm32v1` has no bulk memory. For `--opt=size` it links a separate
+size-built compiler-rt so its memory routines are compact loops, independent
+of how the compiler was built. Speed and dev builds keep their own object.
 
 Validation and metadata stripping are independent of optimization pass
 selection. Both speed and size builds validate the final module, preserve
@@ -39818,9 +39888,11 @@ symbol-backed adapter, whose entries forward to those symbols, so the
 dispatch would only add a load from a mutable global and an indirect call
 to every allocation. The dispatch stays in an in-process host, which enters
 a per-thread `RocOps` the symbols cannot name. `crash`, `dbg` and
-`expectFailed` dispatch through the table in every build. They are off the
-hot path, and the table is what an isolated-effects process replaces to
-record them ("Isolated Effects").
+`expectFailed` use the table where an isolated-effects process can replace
+it to record them ("Isolated Effects"). In the linked LLVM size payload
+there is no redirection entrypoint, so diagnostics too call the symbols
+directly. An app that needs no adapter therefore takes no callback
+addresses merely to report a crash.
 
 An isolated-effects link additionally resolves `roc_isolated_run`, which the
 compiler defines and the platform's isolated host calls once. It is the only
@@ -40379,6 +40451,13 @@ musl `rcrt1.o`). Platform authors own startup correctness; selecting PIE never
 substitutes startup inputs or infers compatibility from filenames. The
 compiler-owned Linux default platform applies relocations before initialization,
 without libc. macOS and Windows loaders relocate their images before startup.
+
+ELF size links without `--debug` strip the static symbol and debug tables,
+not the build ID, unwind tables or Linux default platform's function records.
+On x86-64 Linux the default platform's file-backed writable data lets size
+links pack the writable segments without sharing executable pages with data.
+Other hosts need separate loadable pages: a zero-fill segment with no file
+bytes starting partway into a page fails to load under Rosetta.
 
 A `.boxy` dev `roc run` of an app without a platform header builds it
 against the synthetic default platform with a fast dev link and runs the

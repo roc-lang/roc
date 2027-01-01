@@ -2161,57 +2161,55 @@ test "direct float wrapper f32" {
 
 // ── Numeric-from-string wrappers ──
 
-fn writeIntParseResult(comptime T: type, out: [*]u8, disc_offset: u32, roc_str: RocStr) void {
-    const r = num.parseIntFromStr(T, roc_str);
-    const value_bytes = std.mem.asBytes(&r.value);
-    @memcpy(out[0..value_bytes.len], value_bytes);
-    // Roc discriminants: Err=0, Ok=1 (alphabetically sorted)
-    // parseIntFromStr errorcode: 0=success, 1=failure
-    // So: Ok discriminant = 1 - errorcode
-    out[disc_offset] = 1 - r.errorcode;
+/// The low-level op already names T. Keep that choice in the symbol so
+/// linking one width never roots the conversions for the other widths.
+fn NumericParser(comptime T: type) type {
+    return struct {
+        const parse = if (@typeInfo(T) == .int) num.parseIntFromStr else num.parseFloatFromStr;
+        const prefix = if (@typeInfo(T) == .int) num.parseIntPrefix else num.parseFloatPrefix;
+
+        fn fromStr(out: [*]u8, bytes: ?[*]u8, len: usize, cap: usize, disc_offset: u32) callconv(.c) void {
+            const result = parse(T, .{ .bytes = bytes, .length = len, .capacity_or_alloc_ptr = cap });
+            @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(&result.value));
+            out[disc_offset] = 1 - result.errorcode; // Err=0, Ok=1
+        }
+
+        fn fromStrPrefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, layout: *const NumPrefixParseLayout) callconv(.c) void {
+            // A small Str keeps its bytes inline, so the view must live in this frame.
+            const source = RocStr{ .bytes = bytes, .length = len, .capacity_or_alloc_ptr = cap };
+            writeNumPrefixParseResult(T, .str, out, bytes, len, cap, layout, prefix(T, source.asSlice()));
+        }
+
+        fn fromUtf8Prefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, layout: *const NumPrefixParseLayout) callconv(.c) void {
+            writeNumPrefixParseResult(T, .utf8, out, bytes, len, cap, layout, prefix(T, listBytes(bytes, len)));
+        }
+    };
 }
 
-fn writeFloatParseResult(comptime T: type, out: [*]u8, disc_offset: u32, roc_str: RocStr) void {
-    const r = num.parseFloatFromStr(T, roc_str);
-    const value_bytes = std.mem.asBytes(&r.value);
-    @memcpy(out[0..value_bytes.len], value_bytes);
-    out[disc_offset] = 1 - r.errorcode;
-}
-
-/// Unified integer-from-string wrapper: parses a string into an integer of the given width.
-/// Writes the result directly into the tag union memory at `out`:
-///   - Payload (parsed value) at offset 0
-///   - Discriminant (Ok=1, Err=0) at disc_offset
-pub fn roc_builtins_int_from_str(
-    out: [*]u8,
-    str_bytes: ?[*]u8,
-    str_len: usize,
-    str_cap: usize,
-    int_width: u8,
-    is_signed: bool,
-    disc_offset: u32,
-) callconv(.c) void {
-    const roc_str = RocStr{ .bytes = str_bytes, .length = str_len, .capacity_or_alloc_ptr = str_cap };
-    if (is_signed) {
-        switch (int_width) {
-            1 => writeIntParseResult(i8, out, disc_offset, roc_str),
-            2 => writeIntParseResult(i16, out, disc_offset, roc_str),
-            4 => writeIntParseResult(i32, out, disc_offset, roc_str),
-            8 => writeIntParseResult(i64, out, disc_offset, roc_str),
-            16 => writeIntParseResult(i128, out, disc_offset, roc_str),
-            else => utils.builtinInvariant(in_process_host.ops(), "integer parse width is not 1, 2, 4, 8, or 16 bytes"),
-        }
-    } else {
-        switch (int_width) {
-            1 => writeIntParseResult(u8, out, disc_offset, roc_str),
-            2 => writeIntParseResult(u16, out, disc_offset, roc_str),
-            4 => writeIntParseResult(u32, out, disc_offset, roc_str),
-            8 => writeIntParseResult(u64, out, disc_offset, roc_str),
-            16 => writeIntParseResult(u128, out, disc_offset, roc_str),
-            else => utils.builtinInvariant(in_process_host.ops(), "integer parse width is not 1, 2, 4, 8, or 16 bytes"),
-        }
-    }
-}
+/// Parse a complete U8 string.
+pub const roc_builtins_u8_from_str = NumericParser(u8).fromStr;
+/// Parse a complete I8 string.
+pub const roc_builtins_i8_from_str = NumericParser(i8).fromStr;
+/// Parse a complete U16 string.
+pub const roc_builtins_u16_from_str = NumericParser(u16).fromStr;
+/// Parse a complete I16 string.
+pub const roc_builtins_i16_from_str = NumericParser(i16).fromStr;
+/// Parse a complete U32 string.
+pub const roc_builtins_u32_from_str = NumericParser(u32).fromStr;
+/// Parse a complete I32 string.
+pub const roc_builtins_i32_from_str = NumericParser(i32).fromStr;
+/// Parse a complete U64 string.
+pub const roc_builtins_u64_from_str = NumericParser(u64).fromStr;
+/// Parse a complete I64 string.
+pub const roc_builtins_i64_from_str = NumericParser(i64).fromStr;
+/// Parse a complete U128 string.
+pub const roc_builtins_u128_from_str = NumericParser(u128).fromStr;
+/// Parse a complete I128 string.
+pub const roc_builtins_i128_from_str = NumericParser(i128).fromStr;
+/// Parse a complete string directly to F32 precision.
+pub const roc_builtins_f32_from_str = NumericParser(f32).fromStr;
+/// Parse a complete string directly to F64 precision.
+pub const roc_builtins_f64_from_str = NumericParser(f64).fromStr;
 
 /// Dec-from-string wrapper: parses a string into a Dec (i128).
 /// Writes the result directly into the tag union memory at `out`.
@@ -2227,24 +2225,6 @@ pub fn roc_builtins_dec_from_str(
     const value_bytes = std.mem.asBytes(&r.value);
     @memcpy(out[0..value_bytes.len], value_bytes);
     out[disc_offset] = 1 - r.errorcode;
-}
-
-/// Float-from-string wrapper: parses a string into f32 or f64.
-/// Writes the result directly into the tag union memory at `out`.
-pub fn roc_builtins_float_from_str(
-    out: [*]u8,
-    str_bytes: ?[*]u8,
-    str_len: usize,
-    str_cap: usize,
-    float_width: u8,
-    disc_offset: u32,
-) callconv(.c) void {
-    const roc_str = RocStr{ .bytes = str_bytes, .length = str_len, .capacity_or_alloc_ptr = str_cap };
-    switch (float_width) {
-        4 => writeFloatParseResult(f32, out, disc_offset, roc_str),
-        8 => writeFloatParseResult(f64, out, disc_offset, roc_str),
-        else => utils.builtinInvariant(in_process_host.ops(), "float parse width is not 4 or 8 bytes"),
-    }
 }
 
 // ── Numeric prefix parse wrappers ──
@@ -2287,67 +2267,55 @@ fn writeNumPrefixParseResult(
     }
 }
 
-fn intFromPrefix(
-    comptime input: NumPrefixInput,
-    out: *anyopaque,
-    bytes: ?[*]u8,
-    len: usize,
-    cap: usize,
-    input_bytes: []const u8,
-    int_width: u8,
-    is_signed: bool,
-    layout: *const NumPrefixParseLayout,
-) void {
-    if (is_signed) {
-        switch (int_width) {
-            1 => writeNumPrefixParseResult(i8, input, out, bytes, len, cap, layout, num.parseIntPrefix(i8, input_bytes)),
-            2 => writeNumPrefixParseResult(i16, input, out, bytes, len, cap, layout, num.parseIntPrefix(i16, input_bytes)),
-            4 => writeNumPrefixParseResult(i32, input, out, bytes, len, cap, layout, num.parseIntPrefix(i32, input_bytes)),
-            8 => writeNumPrefixParseResult(i64, input, out, bytes, len, cap, layout, num.parseIntPrefix(i64, input_bytes)),
-            16 => writeNumPrefixParseResult(i128, input, out, bytes, len, cap, layout, num.parseIntPrefix(i128, input_bytes)),
-            else => utils.builtinInvariant(in_process_host.ops(), "integer parse width is not 1, 2, 4, 8, or 16 bytes"),
-        }
-    } else {
-        switch (int_width) {
-            1 => writeNumPrefixParseResult(u8, input, out, bytes, len, cap, layout, num.parseIntPrefix(u8, input_bytes)),
-            2 => writeNumPrefixParseResult(u16, input, out, bytes, len, cap, layout, num.parseIntPrefix(u16, input_bytes)),
-            4 => writeNumPrefixParseResult(u32, input, out, bytes, len, cap, layout, num.parseIntPrefix(u32, input_bytes)),
-            8 => writeNumPrefixParseResult(u64, input, out, bytes, len, cap, layout, num.parseIntPrefix(u64, input_bytes)),
-            16 => writeNumPrefixParseResult(u128, input, out, bytes, len, cap, layout, num.parseIntPrefix(u128, input_bytes)),
-            else => utils.builtinInvariant(in_process_host.ops(), "integer parse width is not 1, 2, 4, 8, or 16 bytes"),
-        }
-    }
-}
+/// Parse a U8 prefix of a borrowed Str.
+pub const roc_builtins_u8_from_str_prefix = NumericParser(u8).fromStrPrefix;
+/// Parse an I8 prefix of a borrowed Str.
+pub const roc_builtins_i8_from_str_prefix = NumericParser(i8).fromStrPrefix;
+/// Parse a U16 prefix of a borrowed Str.
+pub const roc_builtins_u16_from_str_prefix = NumericParser(u16).fromStrPrefix;
+/// Parse an I16 prefix of a borrowed Str.
+pub const roc_builtins_i16_from_str_prefix = NumericParser(i16).fromStrPrefix;
+/// Parse a U32 prefix of a borrowed Str.
+pub const roc_builtins_u32_from_str_prefix = NumericParser(u32).fromStrPrefix;
+/// Parse an I32 prefix of a borrowed Str.
+pub const roc_builtins_i32_from_str_prefix = NumericParser(i32).fromStrPrefix;
+/// Parse a U64 prefix of a borrowed Str.
+pub const roc_builtins_u64_from_str_prefix = NumericParser(u64).fromStrPrefix;
+/// Parse an I64 prefix of a borrowed Str.
+pub const roc_builtins_i64_from_str_prefix = NumericParser(i64).fromStrPrefix;
+/// Parse a U128 prefix of a borrowed Str.
+pub const roc_builtins_u128_from_str_prefix = NumericParser(u128).fromStrPrefix;
+/// Parse an I128 prefix of a borrowed Str.
+pub const roc_builtins_i128_from_str_prefix = NumericParser(i128).fromStrPrefix;
+/// Parse an F32 prefix of a borrowed Str.
+pub const roc_builtins_f32_from_str_prefix = NumericParser(f32).fromStrPrefix;
+/// Parse an F64 prefix of a borrowed Str.
+pub const roc_builtins_f64_from_str_prefix = NumericParser(f64).fromStrPrefix;
 
-fn floatFromPrefix(
-    comptime input: NumPrefixInput,
-    out: *anyopaque,
-    bytes: ?[*]u8,
-    len: usize,
-    cap: usize,
-    input_bytes: []const u8,
-    float_width: u8,
-    layout: *const NumPrefixParseLayout,
-) void {
-    switch (float_width) {
-        4 => writeNumPrefixParseResult(f32, input, out, bytes, len, cap, layout, num.parseFloatPrefix(f32, input_bytes)),
-        8 => writeNumPrefixParseResult(f64, input, out, bytes, len, cap, layout, num.parseFloatPrefix(f64, input_bytes)),
-        else => utils.builtinInvariant(in_process_host.ops(), "float parse width is not 4 or 8 bytes"),
-    }
-}
-
-/// `{int}_from_str_prefix`: parse the longest integer token at the start of a
-/// borrowed Str into `{ err, rest, value }`. `rest` is owned; empty on error.
-pub fn roc_builtins_int_from_str_prefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, int_width: u8, is_signed: bool, layout: *const NumPrefixParseLayout) callconv(.c) void {
-    // A small Str keeps its bytes inline, so the view must live in this frame.
-    const source = RocStr{ .bytes = bytes, .length = len, .capacity_or_alloc_ptr = cap };
-    intFromPrefix(.str, out, bytes, len, cap, source.asSlice(), int_width, is_signed, layout);
-}
-
-/// `{int}_from_utf8_prefix`: like `roc_builtins_int_from_str_prefix` over a borrowed List(U8).
-pub fn roc_builtins_int_from_utf8_prefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, int_width: u8, is_signed: bool, layout: *const NumPrefixParseLayout) callconv(.c) void {
-    intFromPrefix(.utf8, out, bytes, len, cap, listBytes(bytes, len), int_width, is_signed, layout);
-}
+/// Parse a U8 prefix of a borrowed List(U8).
+pub const roc_builtins_u8_from_utf8_prefix = NumericParser(u8).fromUtf8Prefix;
+/// Parse an I8 prefix of a borrowed List(U8).
+pub const roc_builtins_i8_from_utf8_prefix = NumericParser(i8).fromUtf8Prefix;
+/// Parse a U16 prefix of a borrowed List(U8).
+pub const roc_builtins_u16_from_utf8_prefix = NumericParser(u16).fromUtf8Prefix;
+/// Parse an I16 prefix of a borrowed List(U8).
+pub const roc_builtins_i16_from_utf8_prefix = NumericParser(i16).fromUtf8Prefix;
+/// Parse a U32 prefix of a borrowed List(U8).
+pub const roc_builtins_u32_from_utf8_prefix = NumericParser(u32).fromUtf8Prefix;
+/// Parse an I32 prefix of a borrowed List(U8).
+pub const roc_builtins_i32_from_utf8_prefix = NumericParser(i32).fromUtf8Prefix;
+/// Parse a U64 prefix of a borrowed List(U8).
+pub const roc_builtins_u64_from_utf8_prefix = NumericParser(u64).fromUtf8Prefix;
+/// Parse an I64 prefix of a borrowed List(U8).
+pub const roc_builtins_i64_from_utf8_prefix = NumericParser(i64).fromUtf8Prefix;
+/// Parse a U128 prefix of a borrowed List(U8).
+pub const roc_builtins_u128_from_utf8_prefix = NumericParser(u128).fromUtf8Prefix;
+/// Parse an I128 prefix of a borrowed List(U8).
+pub const roc_builtins_i128_from_utf8_prefix = NumericParser(i128).fromUtf8Prefix;
+/// Parse an F32 prefix of a borrowed List(U8).
+pub const roc_builtins_f32_from_utf8_prefix = NumericParser(f32).fromUtf8Prefix;
+/// Parse an F64 prefix of a borrowed List(U8).
+pub const roc_builtins_f64_from_utf8_prefix = NumericParser(f64).fromUtf8Prefix;
 
 /// `dec_from_str_prefix`: parse the longest Dec token at the start of a
 /// borrowed Str into `{ err, rest, value }`. `rest` is owned; empty on error.
@@ -2360,19 +2328,6 @@ pub fn roc_builtins_dec_from_str_prefix(out: *anyopaque, bytes: ?[*]u8, len: usi
 /// `dec_from_utf8_prefix`: like `roc_builtins_dec_from_str_prefix` over a borrowed List(U8).
 pub fn roc_builtins_dec_from_utf8_prefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, layout: *const NumPrefixParseLayout) callconv(.c) void {
     writeNumPrefixParseResult(i128, .utf8, out, bytes, len, cap, layout, dec.parsePrefix(listBytes(bytes, len)));
-}
-
-/// `{f32,f64}_from_str_prefix`: parse the longest float token at the start of a
-/// borrowed Str into `{ err, rest, value }`. `rest` is owned; empty on error.
-pub fn roc_builtins_float_from_str_prefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, float_width: u8, layout: *const NumPrefixParseLayout) callconv(.c) void {
-    // A small Str keeps its bytes inline, so the view must live in this frame.
-    const source = RocStr{ .bytes = bytes, .length = len, .capacity_or_alloc_ptr = cap };
-    floatFromPrefix(.str, out, bytes, len, cap, source.asSlice(), float_width, layout);
-}
-
-/// `{f32,f64}_from_utf8_prefix`: like `roc_builtins_float_from_str_prefix` over a borrowed List(U8).
-pub fn roc_builtins_float_from_utf8_prefix(out: *anyopaque, bytes: ?[*]u8, len: usize, cap: usize, float_width: u8, layout: *const NumPrefixParseLayout) callconv(.c) void {
-    floatFromPrefix(.utf8, out, bytes, len, cap, listBytes(bytes, len), float_width, layout);
 }
 
 // ── List reverse wrappers ──
@@ -2472,7 +2427,7 @@ test "numeric prefix wrappers return an owned rest slice and borrow the input" {
     try std.testing.expect(!source_str.isSmallStr());
 
     var record: NumPrefixTestRecord = undefined;
-    roc_builtins_int_from_str_prefix(&record, source_str.bytes, source_str.length, source_str.capacity_or_alloc_ptr, 4, false, &num_prefix_test_layout);
+    roc_builtins_u32_from_str_prefix(&record, source_str.bytes, source_str.length, source_str.capacity_or_alloc_ptr, &num_prefix_test_layout);
     try std.testing.expectEqual(@as(u8, 0), record.err);
     try std.testing.expectEqual(@as(u32, 12345), @as(*const u32, @ptrCast(&record.value)).*);
     const rest_str = numPrefixRecordRestStr(&record);
@@ -2482,7 +2437,7 @@ test "numeric prefix wrappers return an owned rest slice and borrow the input" {
     try std.testing.expect(source_str.isUnique());
 
     // On error the rest is empty and the source is not retained.
-    roc_builtins_int_from_str_prefix(&record, source_str.bytes, source_str.length, source_str.capacity_or_alloc_ptr, 1, false, &num_prefix_test_layout);
+    roc_builtins_u8_from_str_prefix(&record, source_str.bytes, source_str.length, source_str.capacity_or_alloc_ptr, &num_prefix_test_layout);
     try std.testing.expectEqual(num.prefix_parse_out_of_range, record.err);
     try std.testing.expectEqual(@as(usize, 0), numPrefixRecordRestStr(&record).len());
     try std.testing.expect(source_str.isUnique());
@@ -2495,7 +2450,7 @@ test "numeric prefix wrappers return an owned rest slice and borrow the input" {
     };
     const source_list = RocList.fromSlice(u8, &bytes, false, ops);
     defer source_list.decref(@alignOf(u8), @sizeOf(u8), false, null, list.rcNone, ops);
-    roc_builtins_int_from_utf8_prefix(&record, source_list.bytes, source_list.length, source_list.capacity_or_alloc_ptr, 1, false, &num_prefix_test_layout);
+    roc_builtins_u8_from_utf8_prefix(&record, source_list.bytes, source_list.length, source_list.capacity_or_alloc_ptr, &num_prefix_test_layout);
     try std.testing.expectEqual(@as(u8, 0), record.err);
     try std.testing.expectEqual(@as(u8, 5), @as(*const u8, @ptrCast(&record.value)).*);
     const rest_list = numPrefixRecordRestList(&record);
@@ -2532,27 +2487,13 @@ test "numeric prefix Str and List(U8) wrappers agree on generated inputs" {
         const source_list = RocList.fromSlice(u8, text, false, ops);
         defer source_list.decref(@alignOf(u8), @sizeOf(u8), false, null, list.rcNone, ops);
 
-        inline for (.{ "int_signed", "int_unsigned", "dec", "f32", "f64" }) |family| {
+        inline for (.{ "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "dec", "f32", "f64" }) |family| {
             var from_str: NumPrefixTestRecord = std.mem.zeroes(NumPrefixTestRecord);
             var from_utf8: NumPrefixTestRecord = std.mem.zeroes(NumPrefixTestRecord);
-            const s = .{ source_str.bytes, source_str.length, source_str.capacity_or_alloc_ptr };
-            const l = .{ source_list.bytes, source_list.length, source_list.capacity_or_alloc_ptr };
-            if (comptime std.mem.eql(u8, family, "int_signed")) {
-                roc_builtins_int_from_str_prefix(&from_str, s[0], s[1], s[2], 8, true, &num_prefix_test_layout);
-                roc_builtins_int_from_utf8_prefix(&from_utf8, l[0], l[1], l[2], 8, true, &num_prefix_test_layout);
-            } else if (comptime std.mem.eql(u8, family, "int_unsigned")) {
-                roc_builtins_int_from_str_prefix(&from_str, s[0], s[1], s[2], 16, false, &num_prefix_test_layout);
-                roc_builtins_int_from_utf8_prefix(&from_utf8, l[0], l[1], l[2], 16, false, &num_prefix_test_layout);
-            } else if (comptime std.mem.eql(u8, family, "dec")) {
-                roc_builtins_dec_from_str_prefix(&from_str, s[0], s[1], s[2], &num_prefix_test_layout);
-                roc_builtins_dec_from_utf8_prefix(&from_utf8, l[0], l[1], l[2], &num_prefix_test_layout);
-            } else if (comptime std.mem.eql(u8, family, "f32")) {
-                roc_builtins_float_from_str_prefix(&from_str, s[0], s[1], s[2], 4, &num_prefix_test_layout);
-                roc_builtins_float_from_utf8_prefix(&from_utf8, l[0], l[1], l[2], 4, &num_prefix_test_layout);
-            } else {
-                roc_builtins_float_from_str_prefix(&from_str, s[0], s[1], s[2], 8, &num_prefix_test_layout);
-                roc_builtins_float_from_utf8_prefix(&from_utf8, l[0], l[1], l[2], 8, &num_prefix_test_layout);
-            }
+            const parse_str = @field(@This(), "roc_builtins_" ++ family ++ "_from_str_prefix");
+            const parse_utf8 = @field(@This(), "roc_builtins_" ++ family ++ "_from_utf8_prefix");
+            parse_str(&from_str, source_str.bytes, source_str.length, source_str.capacity_or_alloc_ptr, &num_prefix_test_layout);
+            parse_utf8(&from_utf8, source_list.bytes, source_list.length, source_list.capacity_or_alloc_ptr, &num_prefix_test_layout);
 
             try std.testing.expectEqual(from_str.err, from_utf8.err);
             try std.testing.expectEqual(from_str.value, from_utf8.value);

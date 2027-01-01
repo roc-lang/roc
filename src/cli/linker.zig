@@ -54,6 +54,7 @@ const RocBinaryenOptimizeConfig = extern struct {
     strip_debug: u8,
     strip_producers: u8,
     strip_target_features: u8,
+    optimize_stack_ir: u8,
     webassembly_1_0: u8,
     validate: u8,
 };
@@ -205,6 +206,12 @@ pub const LinkConfig = struct {
     /// internal artifact construction/tests; platforms cannot disable PIE.
     /// Static links require platform-owned self-relocating startup.
     elf_pie: ?bool = null,
+
+    /// Final ELF artifacts only. Debug builds and prelinks need their symbols.
+    strip_elf: bool = false,
+    /// The Linux host guarantees a file-backed writable segment even when
+    /// the app contributes only zero-fill data.
+    file_backed_linux_data: bool = false,
 
     /// Link platform archives lazily (no whole-archive wrapping). Symbol-ABI
     /// links resolve host code by symbol reference, so only reachable archive
@@ -795,17 +802,12 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append("-z");
                 try args.append("text");
             }
-            // Start every loadable segment of an x86-64 executable on its own
-            // page, in the file and in memory. Without this, lld places a
-            // zero-fill segment (e.g. `.bss` in a program with no `.data`)
-            // partway into a page that holds no bytes from the file, and
-            // Rosetta 2's ELF loader rejects that layout with "bss_size
-            // overflow", so the program never starts in an x86-64 Linux
-            // container on Apple Silicon. Padding costs at most one 4 KiB page
-            // per segment.
+            // Rosetta rejects a zero-file-size LOAD starting mid-page
+            // (#9571). With file-backed .data we can pack the two writable
+            // segments in the file while still isolating executable pages.
             if (target_arch == .x86_64 and !is_shared_lib) {
                 try args.append("-z");
-                try args.append("separate-loadable-segments");
+                try args.append(if (config.file_backed_linux_data) "separate-code" else "separate-loadable-segments");
             }
             // Suppress linker warnings
             if (suppress_linker_warnings) {
@@ -1141,6 +1143,8 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
         },
     }
 
+    if (target_is_elf and config.strip_elf) try args.append("--strip-all");
+
     for (config.force_undefined_symbols) |symbol| {
         try appendForceUndefinedSymbol(ctx, &args, target_os, symbol);
     }
@@ -1376,6 +1380,7 @@ fn binaryenConfig(config: LinkConfig) RocBinaryenOptimizeConfig {
         .size => .{ .optimize = 2, .shrink = 2 },
         .speed => .{ .optimize = 3, .shrink = 0 },
     };
+    const final_size = config.wasm_optimize == .size and !config.wasm_debug_info;
     return .{
         .optimize_level = levels.optimize,
         .shrink_level = levels.shrink,
@@ -1385,7 +1390,8 @@ fn binaryenConfig(config: LinkConfig) RocBinaryenOptimizeConfig {
         .debug_info = @intFromBool(config.wasm_debug_info),
         .strip_debug = @intFromBool(!config.wasm_debug_info),
         .strip_producers = 1,
-        .strip_target_features = @intFromBool(config.wasm_optimize == .size and !config.wasm_debug_info),
+        .strip_target_features = @intFromBool(final_size),
+        .optimize_stack_ir = @intFromBool(final_size),
         .webassembly_1_0 = @intFromBool(config.wasm_cpu_level == .v1),
         .validate = 1,
     };
@@ -1484,15 +1490,18 @@ fn hasArgPair(args: []const []const u8, flag: []const u8, value: []const u8) boo
     return false;
 }
 
-test "size wasm strips final target feature metadata" {
+test "only non-debug size wasm optimizes StackIR and strips target features" {
     const size = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .size });
     try std.testing.expectEqual(@as(u8, 1), size.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 1), size.optimize_stack_ir);
 
     const size_debug = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .size, .wasm_debug_info = true });
     try std.testing.expectEqual(@as(u8, 0), size_debug.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 0), size_debug.optimize_stack_ir);
 
     const speed = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .speed });
     try std.testing.expectEqual(@as(u8, 0), speed.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 0), speed.optimize_stack_ir);
     try std.testing.expectEqual(@as(u8, 0), speed.webassembly_1_0);
 
     const v1 = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .speed, .wasm_cpu_level = .v1 });
@@ -2109,7 +2118,7 @@ test "native glibc executables name the canonical program interpreter" {
     }
 }
 
-test "x86-64 Linux executables start every loadable segment on its own page" {
+test "x86-64 Linux protects zero-fill segments unless the host guarantees file-backed data" {
     // repro for https://github.com/roc-lang/roc/issues/9571
     const abis = [_]TargetAbi{ .musl, .gnu };
 
@@ -2135,6 +2144,19 @@ test "x86-64 Linux executables start every loadable segment on its own page" {
 
         const z_idx = findArg(args.items, "separate-loadable-segments") orelse return error.MissingSeparateLoadableSegments;
         try std.testing.expectEqualStrings("-z", args.items[z_idx - 1]);
+        try std.testing.expect(findArg(args.items, "--strip-all") == null);
+
+        var compact = config;
+        compact.file_backed_linux_data = true;
+        compact.strip_elf = true;
+        const size = try buildLinkArgs(&ctx, compact);
+        try std.testing.expect(findArg(size.items, "separate-loadable-segments") == null);
+        try std.testing.expect(findArg(size.items, "separate-code") != null);
+        try std.testing.expect(findArg(size.items, "--strip-all") != null);
+        try std.testing.expect(findArg(size.items, "--eh-frame-hdr") != null);
+        try std.testing.expect(findArg(size.items, "--build-id") != null);
+        try std.testing.expect(findArg(size.items, "-pie") != null);
+        try std.testing.expect(findArg(size.items, "norelro") == null);
     }
 }
 

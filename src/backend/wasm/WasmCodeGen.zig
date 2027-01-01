@@ -804,18 +804,6 @@ fn updateModeImmForArg(unique_args: u64, arg_index: u6) i32 {
     return @backingInt(if ((unique_args >> arg_index) & 1 != 0) builtins.utils.UpdateMode.InPlace else builtins.utils.UpdateMode.Immutable);
 }
 
-/// Push the width (and, for integers, signedness) args of a prefix-parse call.
-fn emitNumPrefixParseScalars(self: *Self, parse: numeric_conversion.NumericParseSpec) Allocator.Error!void {
-    switch (parse) {
-        .int => |int| {
-            try self.emitI32Const(int.width_bytes);
-            try self.emitI32Const(if (int.signed) 1 else 0);
-        },
-        .float => |float| try self.emitI32Const(float.width_bytes),
-        .dec => {},
-    }
-}
-
 fn loadRocListFields(self: *Self, list_ptr: u32) Allocator.Error!RocListFields {
     const fields = RocListFields{
         .bytes = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory,
@@ -10418,8 +10406,6 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
     const request_slot = try self.allocStackMemory(comptime wasm32StructSize(BoxyListOpRequest), 8);
     const request = try self.emitFpOffsetToNewLocal(request_slot);
     try self.emitZeroInit(request, comptime wasm32StructSize(BoxyListOpRequest));
-    try self.emitI32Const(@intCast(@backingInt(list_op)));
-    try self.emitRequestStore(request, "op", .i32, 0);
     try self.emitI32Const(@intCast(extra.unique_args & 3));
     try self.emitRequestStore(request, "unique_args", .i32, 0);
     try self.emitProcLocal(elem_desc);
@@ -10505,7 +10491,7 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
     }
 
     try self.emitLocalGet(request);
-    try self.emitBoxyRuntimeCall(.list_op);
+    try self.emitBoxyRuntimeCall(BoxyRuntimeSignatures.list_entries.get(list_op));
 
     if (!direct and dynamic_target) {
         // A list result of a dynamic target: move the list's words into its
@@ -13022,32 +13008,11 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
 
             const input = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
-            switch (parse_spec) {
-                .dec => {
-                    const input_fields = try self.loadRocStrFields(input);
-                    try self.emitFpOffset(result_offset);
-                    try self.emitRocStrFields(input_fields);
-                    try self.emitI32Const(@intCast(disc_offset));
-                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.dec)));
-                },
-                .float => |float| {
-                    const input_fields = try self.loadRocStrFields(input);
-                    try self.emitFpOffset(result_offset);
-                    try self.emitRocStrFields(input_fields);
-                    try self.emitI32Const(float.width_bytes);
-                    try self.emitI32Const(@intCast(disc_offset));
-                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.float)));
-                },
-                .int => |int| {
-                    const input_fields = try self.loadRocStrFields(input);
-                    try self.emitFpOffset(result_offset);
-                    try self.emitRocStrFields(input_fields);
-                    try self.emitI32Const(int.width_bytes);
-                    try self.emitI32Const(if (int.signed) 1 else 0);
-                    try self.emitI32Const(@intCast(disc_offset));
-                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.int)));
-                },
-            }
+            const input_fields = try self.loadRocStrFields(input);
+            try self.emitFpOffset(result_offset);
+            try self.emitRocStrFields(input_fields);
+            try self.emitI32Const(@intCast(disc_offset));
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(LowLevelBuiltins.numFromStr(parse_spec)));
 
             try self.emitFpOffset(result_offset);
         },
@@ -13097,11 +13062,6 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             const rest_offset: u32 = @intCast(ls.getStructFieldOffsetByOriginalIndex(record_idx, 1));
             const value_offset: u32 = @intCast(ls.getStructFieldOffsetByOriginalIndex(record_idx, 2));
 
-            const class: LowLevelBuiltins.NumericClass = switch (spec.parse) {
-                .int => .int,
-                .float => .float,
-                .dec => .dec,
-            };
             const Layout = builtins.dev_wrappers.NumPrefixParseLayout;
             const layout_offset = try self.allocStackMemory(@sizeOf(Layout), @alignOf(Layout));
             try self.emitFpOffset(layout_offset);
@@ -13118,16 +13078,8 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 .str => try self.emitRocStrFields(try self.loadRocStrFields(input)),
                 .utf8 => try self.emitRocListFields(try self.loadRocListFields(input)),
             }
-            try self.emitNumPrefixParseScalars(spec.parse);
             try self.emitFpOffset(layout_offset);
-            switch (class) {
-                inline .int, .float, .dec => |c| switch (spec.source) {
-                    inline .str, .utf8 => |src| {
-                        const f = comptime LowLevelBuiltins.numFromStrPrefix(c, src);
-                        try self.emitBuiltinCall(BuiltinSignatures.kindOf(f));
-                    },
-                },
-            }
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(LowLevelBuiltins.numFromStrPrefix(spec)));
             try self.emitFpOffset(result_offset);
         },
 

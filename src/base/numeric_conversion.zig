@@ -150,33 +150,20 @@ pub fn getStringConversionSpec(op: LowLevel) ?StringConversion {
     return string_conversion_by_op[@backingInt(op)];
 }
 
-/// What a `*_from_str` op needs in order to parse text into its number type.
-pub const NumericParseSpec = union(enum) {
-    int: struct {
-        width_bytes: u8,
-        signed: bool,
-    },
-    float: struct {
-        width_bytes: u8,
-    },
-    dec,
-};
-
-/// Look up what a `*_from_str` op needs to parse text into its number type: the
-/// width, and the signedness for integers. Returns null for any other op.
-pub fn getNumericParseSpec(op: LowLevel) ?NumericParseSpec {
+/// The destination of a `*_from_str` op, or null for any other op.
+pub fn getNumericParseSpec(op: LowLevel) ?NumType {
     const conversion = getStringConversionSpec(op) orelse return null;
     if (conversion.direction != .from_str) return null;
-    return parseSpecFor(conversion.num);
+    return conversion.num;
 }
 
 /// Where a prefix-parsing op reads its text from.
 pub const PrefixParseSource = enum { str, utf8 };
 
 /// What a `*_from_str_prefix` / `*_from_utf8_prefix` op needs: its number
-/// type's parse spec and the kind of value it reads (and returns as `rest`).
+/// type and the kind of value it reads (and returns as `rest`).
 pub const NumericPrefixParseSpec = struct {
-    parse: NumericParseSpec,
+    num: NumType,
     source: PrefixParseSource,
 };
 
@@ -189,18 +176,7 @@ pub fn getNumericPrefixParseSpec(op: LowLevel) ?NumericPrefixParseSpec {
         .from_utf8_prefix => .utf8,
         .to_str, .from_str => return null,
     };
-    return .{ .parse = parseSpecFor(conversion.num), .source = source };
-}
-
-fn parseSpecFor(num: NumType) NumericParseSpec {
-    return switch (num.class()) {
-        .int => .{ .int = .{
-            .width_bytes = @intCast(num.bytes()),
-            .signed = num.isSigned(),
-        } },
-        .float => .{ .float = .{ .width_bytes = @intCast(num.bytes()) } },
-        .dec => .dec,
-    };
+    return .{ .num = conversion.num, .source = source };
 }
 
 /// Look up a `NumType` by name. Returns null when no variant has that name.
@@ -387,10 +363,10 @@ test "prefix parse ops classify by number type and source" {
         getStringConversionSpec(.i16_from_str_prefix).?,
     );
     try std.testing.expectEqual(
-        NumericPrefixParseSpec{ .parse = .{ .int = .{ .width_bytes = 16, .signed = false } }, .source = .utf8 },
+        NumericPrefixParseSpec{ .num = .u128, .source = .utf8 },
         getNumericPrefixParseSpec(.u128_from_utf8_prefix).?,
     );
-    try std.testing.expectEqual(@as(?NumericParseSpec, null), getNumericParseSpec(.dec_from_str_prefix));
+    try std.testing.expectEqual(@as(?NumType, null), getNumericParseSpec(.dec_from_str_prefix));
     try std.testing.expectEqual(@as(?NumericPrefixParseSpec, null), getNumericPrefixParseSpec(.dec_from_str));
 }
 

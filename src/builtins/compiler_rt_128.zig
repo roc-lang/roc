@@ -673,10 +673,55 @@ fn digitPair(value: u64) [2]u8 {
     return digit_pairs[@as(usize, @intCast(value)) * 2 ..][0..2].*;
 }
 
-/// Writes `val` in decimal so the digits end at `buf.len`. Values past the
-/// u64 range are split into 19-digit chunks with one 128-bit division each;
-/// every digit is then produced by native 64-bit arithmetic, two at a time.
+/// Write one digit at a time without a lookup table or a wide division
+/// libcall. Above u64, carry the remainder (0..9) into each next 32-bit
+/// limb, so even the largest dividend fits in a u64.
+fn compactDecimal(buf: []u8, val: u128) FormatResult {
+    var pos = buf.len;
+    var high = hi64(val);
+    var low: u64 = @truncate(val);
+    while (high != 0) {
+        const middle = ((high % 10) << 32) | (low >> 32);
+        const last = ((middle % 10) << 32) | (low & 0xffff_ffff);
+        high /= 10;
+        low = ((middle / 10) << 32) | (last / 10);
+        pos -= 1;
+        buf[pos] = '0' + @as(u8, @intCast(last % 10));
+    }
+    while (true) {
+        pos -= 1;
+        buf[pos] = '0' + @as(u8, @intCast(low % 10));
+        low /= 10;
+        if (low == 0) break;
+    }
+    return .{ .str = buf[pos..], .start = pos };
+}
+
+test "compact decimal carries across both 32-bit limbs and the u64 boundary" {
+    var buf: [40]u8 = undefined;
+    const cases = [_]struct { u128, []const u8 }{
+        .{ 0, "0" },
+        .{ 9, "9" },
+        .{ 10, "10" },
+        .{ math.maxInt(u32), "4294967295" },
+        .{ math.maxInt(u64), "18446744073709551615" },
+        .{ 1 << 64, "18446744073709551616" },
+        .{ 1 << 96, "79228162514264337593543950336" },
+        .{ 1 << 127, "170141183460469231731687303715884105728" },
+        .{ math.maxInt(u128), "340282366920938463463374607431768211455" },
+    };
+    for (cases) |case| {
+        const result = compactDecimal(&buf, case[0]);
+        try std.testing.expectEqualStrings(case[1], result.str);
+        try std.testing.expectEqual(buf.len, result.start + result.str.len);
+    }
+}
+
+/// Writes `val` in decimal so the digits end at `buf.len`. Outside size
+/// payloads, values past the u64 range are split into 19-digit chunks with
+/// one 128-bit division each, then written two digits at a time.
 fn u128_to_str_inner(buf: []u8, val: u128) FormatResult {
+    if (comptime @import("llvm_payload.zig").compact) return compactDecimal(buf, val);
     var pos: usize = buf.len;
     var v = val;
     while (v > math.maxInt(u64)) {

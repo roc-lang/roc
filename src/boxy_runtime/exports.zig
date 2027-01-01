@@ -9,6 +9,7 @@
 //! under their own names, and the dev backend calls them by address when it
 //! runs code in the compiler's own process.
 
+const std = @import("std");
 const builtins = @import("builtins");
 const desc_mod = @import("desc.zig");
 const walk = @import("walk.zig");
@@ -109,6 +110,21 @@ pub fn roc_desc_inspect(out: *RocStr, desc: *const TypeDesc, names: ?*const desc
     out.* = walk.inspect(desc, names, valuePtr(ptr), ops());
 }
 
+/// Inspect without either fractional formatter.
+pub fn roc_desc_inspect_basic(out: *RocStr, desc: *const TypeDesc, names: ?*const desc_mod.Names, ptr: ?[*]u8) callconv(.c) void {
+    out.* = walk.inspectWith(desc, names, valuePtr(ptr), ops(), .{});
+}
+
+/// Inspect with Dec formatting but without binary float tables.
+pub fn roc_desc_inspect_dec(out: *RocStr, desc: *const TypeDesc, names: ?*const desc_mod.Names, ptr: ?[*]u8) callconv(.c) void {
+    out.* = walk.inspectWith(desc, names, valuePtr(ptr), ops(), .{ .dec = &builtins.dec.RocDec.format_to_buf });
+}
+
+/// Inspect with binary float formatting but without Dec formatting.
+pub fn roc_desc_inspect_float(out: *RocStr, desc: *const TypeDesc, names: ?*const desc_mod.Names, ptr: ?[*]u8) callconv(.c) void {
+    out.* = walk.inspectWith(desc, names, valuePtr(ptr), ops(), .{ .float = &builtins.str.floatToStrBytes });
+}
+
 /// The `Payload.on_drop` of an erased callable whose capture record is
 /// dynamic. Compiled code passes no ops in the second slot, so it is ignored.
 pub fn roc_desc_capture_drop(capture: ?[*]u8, _: ?*RocOps) callconv(.c) void {
@@ -190,9 +206,134 @@ pub fn roc_desc_build_box(desc: *const TypeDesc, dst: *usize, payload: ?[*]u8) c
     compiled.buildBox(desc, dst, valuePtr(payload), ops());
 }
 
-/// The C-ABI form of `compiled.listOp`.
-pub fn roc_desc_list_op(request: *const compiled.ListOpRequest) callconv(.c) void {
-    compiled.listOp(request, ops());
+fn listEntry(comptime op: compiled.ListOp, comptime family: compiled.ListFamily) fn (*const compiled.ListOpRequest) callconv(.c) void {
+    return struct {
+        fn call(request: *const compiled.ListOpRequest) callconv(.c) void {
+            compiled.listOp(op, family, request, ops());
+        }
+    }.call;
+}
+
+// As with the other exports, the static object, dev resolver and wasm
+// signature table all consume these same declarations.
+/// Read the list's capacity.
+pub const roc_desc_list_capacity = listEntry(.capacity, .general);
+/// Query the available slack of a unique list.
+pub const roc_desc_list_slack_unique = listEntry(.slack_unique, .general);
+/// Query whether the list has a unique owned allocation.
+pub const roc_desc_list_owned_unique = listEntry(.owned_unique, .general);
+/// Copy the bytes of an in-bounds item.
+pub const roc_desc_list_get_unsafe = listEntry(.get_unsafe, .general);
+/// Append into already reserved capacity.
+pub const roc_desc_list_append_unsafe = listEntry(.append_unsafe, .general);
+/// Concatenate two lists with the same item descriptor.
+pub const roc_desc_list_concat = listEntry(.concat, .general);
+/// Append a range of the list to itself.
+pub const roc_desc_list_append_range_within = listEntry(.append_range_within, .general);
+/// Copy a range within the list.
+pub const roc_desc_list_copy_range_within = listEntry(.copy_range_within, .general);
+/// Append a range of the list to itself into reserved capacity.
+pub const roc_desc_list_append_range_within_unsafe = listEntry(.append_range_within_unsafe, .general);
+/// Append a range from another list.
+pub const roc_desc_list_append_sublist = listEntry(.append_sublist, .general);
+/// Insert an item at the beginning.
+pub const roc_desc_list_prepend = listEntry(.prepend, .general);
+/// Exchange the items at two indices.
+pub const roc_desc_list_swap = listEntry(.swap, .general);
+/// Check item compatibility and allocation reuse for a map.
+pub const roc_desc_list_map_can_reuse = listEntry(.map_can_reuse, .general);
+/// Compare the item width with a byte limit.
+pub const roc_desc_list_item_size_at_most = listEntry(.item_size_at_most, .general);
+/// Reinterpret a reused map allocation as its output list.
+pub const roc_desc_list_map_cast_unsafe = listEntry(.map_cast_unsafe, .general);
+/// Extract an input item during an in-place map.
+pub const roc_desc_list_map_extract_unsafe = listEntry(.map_extract_unsafe, .general);
+/// Write an output item during an in-place map.
+pub const roc_desc_list_map_write_unsafe = listEntry(.map_write_unsafe, .general);
+/// Set the length after initializing the items.
+pub const roc_desc_list_set_len_unsafe = listEntry(.set_len_unsafe, .general);
+/// Take a sublist of a consumed list.
+pub const roc_desc_list_sublist = listEntry(.sublist, .general);
+/// Take a sublist of a borrowed list.
+pub const roc_desc_list_sublist_borrowed = listEntry(.sublist_borrowed, .general);
+/// Remove the item at an index.
+pub const roc_desc_list_drop_at = listEntry(.drop_at, .general);
+/// Replace an in-bounds item and return the displaced value.
+pub const roc_desc_list_replace_unsafe = listEntry(.replace_unsafe, .general);
+/// Replace an item and release the displaced value.
+pub const roc_desc_list_set = listEntry(.set, .general);
+/// Replace an in-bounds item in a unique list.
+pub const roc_desc_list_set_in_place_unsafe = listEntry(.set_in_place_unsafe, .general);
+/// Allocate capacity for items with this descriptor.
+pub const roc_desc_list_with_capacity = listEntry(.with_capacity, .general);
+/// Reserve the requested spare capacity.
+pub const roc_desc_list_reserve = listEntry(.reserve, .general);
+/// Reserve spare capacity with amortized growth.
+pub const roc_desc_list_reserve_for_append = listEntry(.reserve_for_append, .general);
+/// Remove all items.
+pub const roc_desc_list_clear = listEntry(.clear, .general);
+/// Release unused capacity.
+pub const roc_desc_list_release_excess_capacity = listEntry(.release_excess_capacity, .general);
+/// Reverse the item order.
+pub const roc_desc_list_reverse = listEntry(.reverse, .general);
+
+/// Plain-item `roc_desc_list_concat`.
+pub const roc_desc_list_plain_concat = listEntry(.concat, .plain);
+/// Plain-item `roc_desc_list_append_range_within`.
+pub const roc_desc_list_plain_append_range_within = listEntry(.append_range_within, .plain);
+/// Plain-item `roc_desc_list_copy_range_within`.
+pub const roc_desc_list_plain_copy_range_within = listEntry(.copy_range_within, .plain);
+/// Plain-item `roc_desc_list_append_range_within_unsafe`.
+pub const roc_desc_list_plain_append_range_within_unsafe = listEntry(.append_range_within_unsafe, .plain);
+/// Plain-item `roc_desc_list_append_sublist`.
+pub const roc_desc_list_plain_append_sublist = listEntry(.append_sublist, .plain);
+/// Plain-item `roc_desc_list_prepend`.
+pub const roc_desc_list_plain_prepend = listEntry(.prepend, .plain);
+/// Plain-item `roc_desc_list_swap`.
+pub const roc_desc_list_plain_swap = listEntry(.swap, .plain);
+/// Plain-item `roc_desc_list_sublist`.
+pub const roc_desc_list_plain_sublist = listEntry(.sublist, .plain);
+/// Plain-item `roc_desc_list_drop_at`.
+pub const roc_desc_list_plain_drop_at = listEntry(.drop_at, .plain);
+/// Plain-item `roc_desc_list_replace_unsafe`.
+pub const roc_desc_list_plain_replace_unsafe = listEntry(.replace_unsafe, .plain);
+/// Plain-item `roc_desc_list_set`.
+pub const roc_desc_list_plain_set = listEntry(.set, .plain);
+/// Plain-item `roc_desc_list_set_in_place_unsafe`.
+pub const roc_desc_list_plain_set_in_place_unsafe = listEntry(.set_in_place_unsafe, .plain);
+/// Plain-item `roc_desc_list_reserve`.
+pub const roc_desc_list_plain_reserve = listEntry(.reserve, .plain);
+/// Plain-item `roc_desc_list_reserve_for_append`.
+pub const roc_desc_list_plain_reserve_for_append = listEntry(.reserve_for_append, .plain);
+/// Plain-item `roc_desc_list_clear`.
+pub const roc_desc_list_plain_clear = listEntry(.clear, .plain);
+/// Plain-item `roc_desc_list_release_excess_capacity`.
+pub const roc_desc_list_plain_release_excess_capacity = listEntry(.release_excess_capacity, .plain);
+/// Plain-item `roc_desc_list_reverse`.
+pub const roc_desc_list_plain_reverse = listEntry(.reverse, .plain);
+
+const ListEntry = struct { symbol: []const u8, function: *const @TypeOf(roc_desc_list_capacity) };
+
+/// Native execution calls the function directly. Object emission names
+/// that same function in a relocation.
+pub fn listEntries(comptime family: anytype) std.enums.EnumArray(compiled.ListOp, ListEntry) {
+    var entries = std.enums.EnumArray(compiled.ListOp, ListEntry).initUndefined();
+    for (std.enums.values(compiled.ListOp)) |op| {
+        const symbol = op.symbol(family);
+        entries.set(op, .{ .symbol = symbol, .function = &@field(@This(), symbol) });
+    }
+    return entries;
+}
+
+test "issue 14481: each descriptor list symbol enters exactly its compiled operation" {
+    try std.testing.expect(!@hasDecl(@This(), "roc_desc_list_op"));
+    inline for (comptime std.enums.values(compiled.ListOp)) |op| {
+        inline for (comptime std.enums.values(compiled.ListFamily)) |family| {
+            const entry = @field(@This(), op.symbol(family));
+            const expected = listEntry(op, if (op.usesCallbacks()) family else .general);
+            try std.testing.expect(&entry == &expected);
+        }
+    }
 }
 
 /// Storage for the dynamic arguments a frame-replacing call moves out of the

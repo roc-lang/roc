@@ -23,6 +23,24 @@ const Names = desc_mod.Names;
 const Methods = desc_mod.Methods;
 const Kind = desc_mod.Kind;
 
+/// A static label for hand-built descriptors.
+pub fn nameLiteral(comptime label: []const u8) *const Name {
+    const Literal = struct {
+        const value = extern struct { header: Name, bytes: [label.len]u8 }{
+            .header = .{ .len = label.len },
+            .bytes = label[0..label.len].*,
+        };
+    };
+    return &Literal.value.header;
+}
+
+/// A generated label, owned by the descriptor fixture's arena.
+pub fn allocName(arena: std.mem.Allocator, label: []const u8) std.mem.Allocator.Error!*const Name {
+    const bytes = try arena.alignedAlloc(u8, .of(Name), Name.size(label));
+    Name.write(bytes, label);
+    return @ptrCast(bytes.ptr);
+}
+
 /// One record field: its label and its value's descriptor.
 pub const FieldInput = struct {
     name: *const Name,

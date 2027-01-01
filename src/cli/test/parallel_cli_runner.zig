@@ -820,9 +820,11 @@ const CustomCase = enum {
     issue_12741_wasm_generic_tail_calls_speed,
     issue_13356_wasm_cross_module_tail_group_dev,
     issue_12848_wasm_shared_helper_emitted_once_size,
+    issue_15254_wasm_numeric_parsers,
     issue_13028_wasm_size_small_copy_is_memory_copy,
     issue_13028_wasm_speed_small_copy_is_scalar,
     issue_13029_wasm_size_static_data_segments_merged,
+    issue_14480_wasm_size_builtins,
     boxy_recursive_method_dispatch_wasm_dev,
     boxy_recursive_method_dispatch_wasm_size,
     boxy_padded_records_wasm_dev,
@@ -1090,9 +1092,11 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_12741_wasm_generic_tail_calls_speed,
         .issue_13356_wasm_cross_module_tail_group_dev,
         .issue_12848_wasm_shared_helper_emitted_once_size,
+        .issue_15254_wasm_numeric_parsers,
         .issue_13028_wasm_size_small_copy_is_memory_copy,
         .issue_13028_wasm_speed_small_copy_is_scalar,
         .issue_13029_wasm_size_static_data_segments_merged,
+        .issue_14480_wasm_size_builtins,
         .boxy_recursive_method_dispatch_wasm_dev,
         .boxy_recursive_method_dispatch_wasm_size,
         .boxy_padded_records_wasm_dev,
@@ -7322,9 +7326,11 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12741: generic tail calls run in constant stack on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_12741_wasm_generic_tail_calls_size } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13356: a call from another module into a cycle of tail calls returns the cycle's result on wasm32 (dev, --specialize=no)", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .issue_13356_wasm_cross_module_tail_group_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12848: a helper with many callers is emitted once on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_12848_wasm_shared_helper_emitted_once_size } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 15254: numeric parsers share the integer scanner and link only the requested float width on wasm32", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .issue_15254_wasm_numeric_parsers } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13028: a twelve-byte copy is one memory.copy on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13028_wasm_size_small_copy_is_memory_copy } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13028: a twelve-byte copy stays loads and stores on wasm32 (speed)", .timeout_ms = 600_000, .backend = .speed, .body = .{ .custom = .issue_13028_wasm_speed_small_copy_is_scalar } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13029: static data is a few merged segments on wasm32 and unused constants are dropped (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_13029_wasm_size_static_data_segments_merged } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14480: compact wasm builtins without lookup or callback tables (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .issue_14480_wasm_size_builtins } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12741: generic tail calls run in constant stack on wasm32 (speed)", .timeout_ms = 600_000, .backend = .speed, .body = .{ .custom = .issue_12741_wasm_generic_tail_calls_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "Boxy composes the dictionaries of a method whose scheme requires itself on wasm32 (dev)", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .boxy_recursive_method_dispatch_wasm_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "Boxy composes the dictionaries of a method whose scheme requires itself on wasm32 (size)", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .boxy_recursive_method_dispatch_wasm_size } },
@@ -9167,9 +9173,11 @@ fn runCustomCase(
         .issue_12741_wasm_generic_tail_calls_size => customIssue12741WasmGenericTailCalls(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
         .issue_13356_wasm_cross_module_tail_group_dev => customIssue13356WasmCrossModuleTailGroup(io, allocator, &env, &timer, timeout_ms),
         .issue_12848_wasm_shared_helper_emitted_once_size => customIssue12848WasmSharedHelperEmittedOnce(io, allocator, &env, &timer, timeout_ms),
+        .issue_15254_wasm_numeric_parsers => customIssue15254WasmNumericParsers(io, allocator, &env, &timer, timeout_ms),
         .issue_13028_wasm_size_small_copy_is_memory_copy => customIssue13028WasmSizeSmallCopyIsMemoryCopy(io, allocator, &env, &timer, timeout_ms),
         .issue_13028_wasm_speed_small_copy_is_scalar => customIssue13028WasmSpeedSmallCopyIsScalar(io, allocator, &env, &timer, timeout_ms),
         .issue_13029_wasm_size_static_data_segments_merged => customIssue13029WasmSizeStaticDataSegmentsMerged(io, allocator, &env, &timer, timeout_ms),
+        .issue_14480_wasm_size_builtins => customIssue14480WasmSizeBuiltins(io, allocator, &env, &timer, timeout_ms),
         .issue_12741_wasm_generic_tail_calls_speed => customIssue12741WasmGenericTailCalls(io, allocator, &env, &timer, timeout_ms, "--opt=speed"),
         .boxy_recursive_method_dispatch_wasm_dev => customBoxyRecursiveMethodDispatchWasm(io, allocator, &env, &timer, timeout_ms, "--opt=dev"),
         .boxy_recursive_method_dispatch_wasm_size => customBoxyRecursiveMethodDispatchWasm(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
@@ -19012,6 +19020,46 @@ fn customIssue12848WasmSharedHelperEmittedOnce(
     return null;
 }
 
+/// The dev linker keeps the names of reachable functions with --debug.
+/// Count bodies rather than pinning a byte budget to one Zig version.
+fn customIssue15254WasmNumericParsers(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "numeric-parsers.wasm" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output path: {}", .{err});
+    defer allocator.free(path);
+    const output_arg = outputArg(allocator, path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output argument: {}", .{err});
+    defer allocator.free(output_arg);
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--target=wasm32", "--opt=dev", "--specialize=no", "--debug", "--no-cache", output_arg },
+        .roc_file = "test/wasm/issue_15254_numeric_parsers_app.roc",
+        .exit = .success,
+    })) |failure| return failure;
+    if (validateWasmOutput(io, allocator, timer, path)) |failure| return failure;
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read numeric parsers module: {}", .{err});
+    defer allocator.free(bytes);
+    for ([_][]const u8{ "num.scanIntPrefix", "num.parseFloatToken" }) |name| {
+        const count = std.mem.count(u8, bytes, name);
+        if (count != 1) return customFailure(allocator, timer, "expected one {s}, found {d}", .{ name, count });
+    }
+    var wasm = setupGlueRuntimeWasm(io, allocator, path) catch |err|
+        return customFailure(allocator, timer, "failed to load numeric parsers module: {}", .{err});
+    defer wasm.deinit();
+    const result = callGlueRuntimeWasmMain(&wasm, allocator) catch |err|
+        return customFailure(allocator, timer, "numeric parsers execution failed: {}", .{err});
+    if (!std.mem.eql(u8, result, "42")) {
+        return customFailure(allocator, timer, "numeric parsers returned \"{s}\", expected \"42\"", .{result});
+    }
+    return null;
+}
+
 /// Under `--opt=size` on wasm32, whose instruction set has bulk memory, a
 /// copy of a constant twelve bytes is one `memory.copy`: `i32.const 12`
 /// (`41 0c`) then `memory.copy 0 0` (`fc 0a 00 00`) encodes smaller than the
@@ -19192,6 +19240,71 @@ fn customIssue13029WasmSizeStaticDataSegmentsMerged(
     }
     if (std.mem.find(u8, wasm_bytes, unused_marker) != null) {
         return customFailure(allocator, timer, "the module holds a static constant nothing references: the link kept it", .{});
+    }
+    return null;
+}
+
+/// Neither the app nor the host takes a function address. Allocation and
+/// checked arithmetic must not pull in a callback table through the builtins.
+fn customIssue14480WasmSizeBuiltins(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "builtins.wasm" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output path: {}", .{err});
+    defer allocator.free(output_path);
+    const output_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output argument: {}", .{err});
+    defer allocator.free(output_arg);
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--target=wasm32", "--opt=size", "--specialize=yes", "--no-cache", output_arg },
+        .roc_file = "test/wasm/issue_14480/app.roc",
+        .exit = .success,
+    })) |failure| return failure;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read wasm output: {}", .{err});
+    defer allocator.free(bytes);
+    var module = bytebox.createModuleDefinition(allocator, .{ .debug_name = "issue_14480" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to create wasm decoder: {}", .{err});
+    defer module.destroy();
+    module.decode(bytes) catch |err| return customFailure(allocator, timer, "invalid wasm: {}", .{err});
+    const data = (wasmSectionPayload(bytes, 11) catch |err|
+        return customFailure(allocator, timer, "invalid wasm data section: {}", .{err})) orelse "";
+
+    if (std.mem.find(u8, data, "00010203040506070809") != null or data.len >= 2048)
+        return customFailure(allocator, timer, "size builtins retained the digit-pair or UTF-8 table ({d} bytes of data)", .{data.len});
+    const elements = wasmSectionPayload(bytes, 9) catch |err|
+        return customFailure(allocator, timer, "invalid wasm element section: {}", .{err});
+    if (elements != null)
+        return customFailure(allocator, timer, "a program with no callbacks retained a function table initializer", .{});
+
+    var instance = bytebox.createModuleInstance(.Stack, module, allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to create wasm instance: {}", .{err});
+    defer instance.destroy();
+    instance.instantiate(.{ .stack_size = 1024 * 256 }) catch |err|
+        return customFailure(allocator, timer, "failed to instantiate wasm: {}", .{err});
+    const run = instance.getFunctionHandle("run") catch |err|
+        return customFailure(allocator, timer, "missing run export: {}", .{err});
+    var returns: [1]bytebox.Val = undefined;
+    // The bytes 0..20 are ASCII; byte 128 is an invalid lead.
+    for ([_]i64{ 21, 129 }, [_]i64{ 39, 0 }) |seed, expected| {
+        var params = [_]bytebox.Val{.{ .I64 = seed }};
+        _ = instance.invoke(run, &params, &returns, .{}) catch |err|
+            return customFailure(allocator, timer, "run({d}) failed: {}", .{ seed, err });
+        if (returns[0].I64 != expected)
+            return customFailure(allocator, timer, "run({d}) returned {d}, expected {d}", .{ seed, returns[0].I64, expected });
+    }
+    // U64.highest + 1 must still trap.
+    var overflow = [_]bytebox.Val{.{ .I64 = -1 }};
+    if (instance.invoke(run, &overflow, &returns, .{})) |_| {
+        return customFailure(allocator, timer, "addition overflow did not trap", .{});
+    } else |err| switch (err) {
+        error.TrapUnreachable => {},
+        else => return customFailure(allocator, timer, "unexpected overflow trap: {}", .{err}),
     }
     return null;
 }
@@ -20543,6 +20656,8 @@ const llvm_runtime_targets = [_]LlvmRuntimeTarget{
     .{ .name = "x64v1freebsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64netbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64v1netbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64openbsd", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
+    .{ .name = "x64v1openbsd", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64mac", .called = &llvm_runtime_base, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64v1mac", .called = &llvm_runtime_base_v1, .called_for_size = &llvm_runtime_wide_shifts },
     .{ .name = "x64win", .called = &llvm_runtime_base_chkstk, .defined = &.{"_fltused"} },

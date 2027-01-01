@@ -10620,35 +10620,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.zeroStackArea(result_offset, tu_size);
             const disc_offset: u32 = tu_data.discriminant_offset.get(ls.targetUsize());
 
-            switch (parse_spec) {
-                .dec => {
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
-                    try builder.addImmArg(@intCast(disc_offset));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(.dec));
-                },
-                .float => |float| {
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
-                    try builder.addImmArg(@intCast(float.width_bytes));
-                    try builder.addImmArg(@intCast(disc_offset));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(.float));
-                },
-                .int => |int| {
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
-                    try builder.addImmArg(@intCast(int.width_bytes));
-                    try builder.addImmArg(if (int.signed) @as(i64, 1) else @as(i64, 0));
-                    try builder.addImmArg(@intCast(disc_offset));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(.int));
-                },
-            }
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try builder.addLeaArg(frame_ptr, result_offset);
+            try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
+            try builder.addImmArg(@intCast(disc_offset));
+            try self.callBuiltin(&builder, LowLevelBuiltins.numFromStr(parse_spec));
 
             return .{ .stack = .{ .offset = result_offset } };
         }
@@ -10704,20 +10681,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addListBytesLenCapMemArgs(frame_ptr, src_off);
                 },
             }
-            const class: LowLevelBuiltins.NumericClass = switch (spec.parse) {
-                .int => |int| blk: {
-                    try builder.addImmArg(@intCast(int.width_bytes));
-                    try builder.addImmArg(if (int.signed) @as(i64, 1) else @as(i64, 0));
-                    break :blk .int;
-                },
-                .float => |float| blk: {
-                    try builder.addImmArg(@intCast(float.width_bytes));
-                    break :blk .float;
-                },
-                .dec => .dec,
-            };
             try builder.addLeaArg(frame_ptr, layout_slot);
-            try self.callBuiltin(&builder, LowLevelBuiltins.numFromStrPrefix(class, spec.source));
+            try self.callBuiltin(&builder, LowLevelBuiltins.numFromStrPrefix(spec));
 
             return self.stackLocationForLayout(ll.ret_layout, result_offset);
         }
@@ -19364,10 +19329,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Call the Boxy runtime entry point `name`: by its in-process address
         /// under native execution, by relocation everywhere else.
         fn callBoxyRuntime(self: *Self, builder: *Builder, comptime name: []const u8) Allocator.Error!void {
-            builder.assertArgWidths(name, comptime ParamWidths.of(@TypeOf(@field(boxy_runtime.exports, name))));
+            try self.callBoxyEntry(builder, name, &@field(boxy_runtime.exports, name));
+        }
+
+        fn callBoxyEntry(self: *Self, builder: *Builder, name: []const u8, function: anytype) Allocator.Error!void {
+            builder.assertArgWidths(name, comptime ParamWidths.of(@typeInfo(@TypeOf(function)).pointer.child));
             try self.spillAllVectorLocals();
             switch (self.generation_mode) {
-                .native_execution => try builder.call(@intFromPtr(&@field(boxy_runtime.exports, name))),
+                .native_execution => try builder.call(@intFromPtr(function)),
                 .shim_execution, .object_file => try builder.callRelocatable(try self.codegen.symbols.intern(self.allocator, name, .support), &self.codegen),
             }
             self.last_call_return_offset = builder.return_offset.?;
@@ -20537,8 +20506,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const req = self.codegen.allocStackSlot(runtimeStructSize(Request));
             const reg = try self.allocTempGeneral();
             defer self.codegen.freeGeneral(reg);
-            try self.emitLoadImm(widths.word_width, reg, @backingInt(list_op));
-            try self.emitStore(.w32, frame_ptr, req + runtimeFieldOffset(Request, .op), reg);
             try self.emitLoadImm(widths.word_width, reg, @intCast(extra.unique_args & 3));
             try self.emitStore(.w32, frame_ptr, req + runtimeFieldOffset(Request, .unique_args), reg);
             try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(elem_desc));
@@ -20624,7 +20591,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             try builder.addLeaArg(frame_ptr, req);
-            try self.callBoxyRuntime(&builder, "roc_desc_list_op");
+            const entries = comptime boxy_runtime.exports.listEntries(.general);
+            const entry = entries.get(list_op);
+            try self.callBoxyEntry(&builder, entry.symbol, entry.function);
 
             if (!direct and dynamic_target) {
                 // A list result of a dynamic target: move the list's words into

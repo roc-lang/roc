@@ -101,89 +101,26 @@ pub const Flags = packed struct(u8) {
     _: u4 = 0,
 };
 
-/// A field label or tag name, which a names block holds (`Names`). Static
-/// and immortal.
-///
-/// A name's identity is its content (design.md "Name Identity"): the SHA-256
-/// digest of a label's or tag's text, or of a nominal declaration's declaring
-/// module content identity and declaration. Two names are equal exactly when
-/// their ids are, whichever object file or lowering each node came from, so
-/// nodes are never interned, numbered, or merged at link time.
+/// A names block's field label or tag name. Inspection only prints it, so
+/// the UTF-8 bytes immediately follow their length, with no relocation.
 pub const Name = extern struct {
-    /// The content digest, as four little-endian words.
-    id: NameId,
     len: u32,
-    /// UTF-8 text, which inspection prints.
-    bytes: [*]const u8,
 
     pub fn text(self: *const Name) []const u8 {
-        return self.bytes[0..self.len];
+        const bytes: [*]const u8 = @ptrCast(self);
+        return bytes[@sizeOf(Name)..][0..self.len];
+    }
+
+    /// The same static data at both pointer widths.
+    pub fn size(label: []const u8) u32 {
+        return @intCast(@sizeOf(Name) + label.len);
+    }
+
+    pub fn write(bytes: []u8, label: []const u8) void {
+        std.mem.writeInt(u32, bytes[0..4], @intCast(label.len), .little);
+        @memcpy(bytes[@sizeOf(Name)..], label);
     }
 };
-
-/// A name's content digest: 32 bytes as four words, so a comparison is four
-/// word compares.
-pub const NameId = [4]u64;
-
-/// The `NameId` of the 32-byte digest `digest`.
-pub fn nameIdFromDigest(digest: [32]u8) NameId {
-    var id: NameId = undefined;
-    for (&id, 0..) |*word, index| word.* = std.mem.readInt(u64, digest[index * 8 ..][0..8], .little);
-    return id;
-}
-
-/// The 32-byte digest of `id`.
-pub fn nameIdDigest(id: NameId) [32]u8 {
-    var digest: [32]u8 = undefined;
-    for (id, 0..) |word, index| std.mem.writeInt(u64, digest[index * 8 ..][0..8], word, .little);
-    return digest;
-}
-
-/// The domain a label's or tag's id is hashed under: the SHA-256 of this
-/// text followed by the name's text.
-pub const label_name_domain = "roc.boxy.name.label.v1";
-
-/// The domain a nominal declaration's id is hashed under: the SHA-256 of
-/// this text, the declaring module's 32-byte link name, the declaration's
-/// little-endian `u32` position among the module's declarations sharing its
-/// name, and the declaration's name text.
-pub const nominal_name_domain = "roc.boxy.name.nominal.v1";
-
-/// The id of the label or tag `text` (design.md "Name Identity"). The
-/// compiler computes the same digest with its own SHA-256; this definition
-/// is the one tests and the runtime's own fixtures use.
-pub fn labelId(text: []const u8) NameId {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(label_name_domain);
-    hasher.update(text);
-    return nameIdFromDigest(hasher.finalResult());
-}
-
-/// The id of the `same_name_ordinal`th nominal declaration named `text` of
-/// the module with link name `module_name` (design.md "Name Identity").
-pub fn nominalId(module_name: [32]u8, same_name_ordinal: u32, text: []const u8) NameId {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(nominal_name_domain);
-    hasher.update(&module_name);
-    var index_bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &index_bytes, same_name_ordinal, .little);
-    hasher.update(&index_bytes);
-    hasher.update(text);
-    return nameIdFromDigest(hasher.finalResult());
-}
-
-test "a name id round-trips through its digest and tells names apart by content" {
-    const a = labelId("a");
-    try std.testing.expectEqual(a, nameIdFromDigest(nameIdDigest(a)));
-    try std.testing.expectEqual(a, labelId("a"));
-    try std.testing.expect(!std.meta.eql(a, labelId("b")));
-    // A nominal named like a label is a different name.
-    try std.testing.expect(!std.meta.eql(labelId("Point"), nominalId(@splat(1), 0, "Point")));
-    // Two declarations of one name in two modules, or at two places in one
-    // module, are different names.
-    try std.testing.expect(!std.meta.eql(nominalId(@splat(1), 0, "Point"), nominalId(@splat(2), 0, "Point")));
-    try std.testing.expect(!std.meta.eql(nominalId(@splat(1), 0, "Point"), nominalId(@splat(1), 1, "Point")));
-}
 
 /// An immutable, immortal description of one type's representation. It
 /// holds no names: a type's field labels and tag names are in its names block
