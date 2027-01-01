@@ -41225,8 +41225,10 @@ On POSIX the terminal sends Ctrl+C to the whole foreground process group.
 Once the app starts, it decides what that interrupt means: Roc waits even
 if the app handles it and keeps running. If the app dies from SIGINT, Roc
 finishes cleanup and terminates by SIGINT too, rather than reporting a crash
-or turning the signal into a normal exit code. This also applies to a
-hot-reloading host; until launch, Ctrl+C still interrupts compilation.
+or turning the signal into a normal exit code. Roc prints no report of its own
+work in progress then: the signal is the app's. This also applies to a
+hot-reloading host; until launch, Ctrl+C still interrupts compilation, and
+reports what the compilation was doing ("Signals And Child Processes").
 
 SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
 when it is sent to Roc's process ID alone. The app does not receive such a
@@ -41246,8 +41248,124 @@ signal, as described above. Any other child works for Roc alone (the `roc`
 processes of `--watch`, and the executables `roc test` runs), so Roc ends all
 of them and then terminates by the signal it received. The exception is an
 interrupt while the interactive REPL runs an effectful input: it ends the
-input, not the REPL. Roc handles these signals only while a child is
-registered, and leaves alone any that it inherited as ignored.
+input, not the REPL. SIGKILL cannot be handled, so it ends only Roc.
+
+A command that builds or runs tests (`run`, `check`, `build`, `test`, `glue`,
+`docs`, `repl` and `install`: `reportsWorkInProgress`) holds a report scope
+for as long as it runs (`child_signals.beginReporting`). A signal that ends
+Roc during a scope first prints what is still executing ("In-Progress Work"
+below) on stderr, then ends the registered children as above, and then
+terminates Roc by the signal. The work that hangs is usually compiled Roc
+code, a compile-time root or a pure `expect`, running natively or in the LIR
+interpreter on a thread of the compiler's own process, which nothing can ask
+to stop. So nothing unwinds and nothing waits for the workers: the handler
+records the signal and writes a byte to a pipe, and a thread that the first
+scope starts reads it, copies the in-progress registry, writes the report and
+ends Roc. From then on, further ending signals change nothing, no child is
+started, and a thread whose child exits (most likely by the same signal,
+typed on the terminal) waits instead of going on, so the report shows the
+test it was running. A scope that ends during a report waits for the report
+to end Roc, so Roc still ends by the signal.
+
+Nothing is printed when nothing is in progress (an idle `--watch`, a REPL
+waiting for input), and no report is printed while a program Roc built runs
+for the user (an app, a hot-reloading host, a REPL input's executable): the
+signal is the program's ("Runs Of A Built Executable").
+
+Roc handles the four signals while a child is registered or a scope is open,
+and leaves alone any that it inherited as ignored. A signal that another
+handler took over since Roc claimed it (the REPL's SIGINT handler around an
+effectful input) is claimed again when the next child is registered. When the
+last child ends outside a scope, or the last scope ends with no child, each
+signal gets its previous action back, unless a handler other than Roc's
+replaced Roc's in the meantime, which then stays. LLVM installs such handlers,
+which delete the files LLVM has not finished writing; Roc runs LLVM during
+scopes but never while a child is registered. LLVM's handler puts back the
+handler it replaced and raises the signal again, so the report still follows
+the cleanup.
+
+Where the system has SIGINFO (Ctrl+T on the terminals of macOS and the BSDs),
+it prints the same report during a scope, and Roc keeps running. The live
+phase display (`src/cli/progress.zig`) is paused around any report: the report
+clears the display's active line and is written below it, and a report that
+does not end Roc is followed by the display drawing again.
+
+A `--watch` compiler child's stderr is captured by the watching `roc`, which
+replays only what completed runs wrote, and which has ended before an
+interrupted child writes its report. So the watching `roc` passes each child a
+copy of its own stderr, inherited across the spawn, as `--watch-report-fd`, and
+the child writes its report there.
+
+Windows has none of these signals. There the scope installs a console control
+handler, which the system runs on a thread of its own: on Ctrl+C, Ctrl+Break or
+the console closing, it prints the same report and declines the event, so the
+system's default handler ends Roc as it would have without it. The processes
+Roc started in the same console receive the event themselves.
+
+### In-Progress Work
+
+`src/base/in_progress.zig` records what every thread is executing and since
+when, in a form any other thread can read while the thread that wrote it is
+stuck, or is finishing and freeing what it was working on. A unit of work calls
+`begin` with an `Activity` (its kind, a name, the source file, a 1-based line
+and column, and source text to quote) and ends it with the returned guard,
+in LIFO order. Each thread with work in progress owns one slot, claimed at its
+first `begin` and released at its last `end`, which holds a stack of up to four
+frames. A frame holds inline copies of the activity's strings (cut to fit,
+never splitting a UTF-8 sequence) and a start time on the monotonic clock,
+and no pointers, so a reader never follows one into memory that may have been
+freed. A slot's sequence counter is odd while its owner writes; the owner
+stores every word of a frame with release ordering, and a reader copies the
+words with acquire loads and keeps the copy only when it read the same even
+counter before and after. Slots live in chunks that are never freed, so any
+number of threads can record, and a reader can walk them at any time.
+Recording is a small copy per unit of work, cheap enough to be always on;
+builds without threads, and freestanding ones, record nothing.
+
+Work is recorded at the granularity that finds a hang, one root at a time:
+
+- the coordinator's parse, canonicalize and type-check task of each module,
+  with the module's file;
+- each post-check stage (`PipelineStageScope`), and each module's unit being
+  restored or built (`boxy_unit.restoreOrBuild`), with the module's file;
+- each compile-time root while it is evaluated, natively (`devRootWorker`) or
+  by the interpreter, with the name it binds, its file, its position and its
+  line, and each literal conversion root, with the literal's file, position
+  and line;
+- each test while it runs, with its file, position and source text: a pure
+  `expect` around its call on every path `roc test` runs one (`callBoolRoot`,
+  which the shared-program, unit-image and LLVM paths all use, and the
+  interpreter's test loop), and an `expect!` on the thread that owns its test
+  process's slot, from before the process starts until it has exited.
+
+A module's source file is `ModuleEnv.source_path`, workspace information that
+the coordinator records on every environment it installs, as it records
+`qualified_module_name`; it is never serialized or hashed. Only work that runs
+is recorded: a module parked waiting for imports, platform requirements or the
+end of the build (`WaitingOnImports`, `WaitingOnPlatformRequirements`,
+`WaitingToFinish`) has no frame.
+
+`snapshot` copies every slot that has work, and `writeReport` prints one entry
+per thread, longest-running first by its innermost frame: the elapsed time,
+what the work is, `path:line:column` relative to the working directory, the
+quoted source, and the frames enclosing it with their elapsed times. For
+example:
+
+```text
+roc received SIGINT while running this, longest-running first:
+
+  38.2s  compile-time evaluation of `table` at src/Data.roc:41:1
+         | table = build_table(0)
+
+  12.0s  expect at src/Util.roc:12:1
+         | expect {
+         |     slow_sum(1_000_000) == 500
+         | }
+```
+
+Timestamps stay in the process's memory: nothing the registry holds reaches a
+cache, an artifact, a test outcome file or anything else that persists, so it
+has no effect on reproducible builds.
 
 ## Relationship To Cor LSS
 
