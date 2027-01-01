@@ -17237,6 +17237,20 @@ const WatchState = struct {
     snapshot: []WatchSnapshotEntry = &.{},
     watcher: ?*watch_mod.Watcher = null,
 
+    /// An input set of this state's paths and recorded file states, owned by
+    /// the caller. `refreshWatchState` can consume it while this state is live.
+    fn copyInputSet(self: *const WatchState, ctx: *CliCtx) Allocator.Error!WatchInputSet {
+        const paths = try ctx.gpa.alloc([]const u8, self.inputs.len);
+        errdefer ctx.gpa.free(paths);
+        var copied: usize = 0;
+        errdefer for (paths[0..copied]) |path| ctx.gpa.free(path);
+        for (self.inputs, paths) |path, *copy| {
+            copy.* = try ctx.gpa.dupe(u8, path);
+            copied += 1;
+        }
+        return .{ .inputs = paths, .snapshot = try ctx.gpa.dupe(WatchSnapshotEntry, self.snapshot) };
+    }
+
     fn deinit(self: *WatchState, ctx: *CliCtx) void {
         if (self.watcher) |watcher| {
             watcher.deinit();
@@ -17822,6 +17836,8 @@ fn watchSnapshotChanged(a: []const WatchSnapshotEntry, b: []const WatchSnapshotE
     return false;
 }
 
+/// Consumes `new_input_set` on both success and failure. On failure, `state`
+/// is unchanged.
 fn refreshWatchState(
     ctx: *CliCtx,
     state: *WatchState,
@@ -17878,19 +17894,7 @@ fn consumeDebouncedWatchChange(ctx: *CliCtx, signal: *WatchEventSignal, state: *
         // Coverage must advance even if creating a directory did not yet change
         // an input's bytes. Keep the old baseline through registration so edits
         // during the handoff are detected by refreshWatchState's snapshot check.
-        const input_set = blk: {
-            const paths = try ctx.gpa.alloc([]const u8, state.inputs.len);
-            errdefer ctx.gpa.free(paths);
-            var copied: usize = 0;
-            errdefer for (paths[0..copied]) |path| ctx.gpa.free(path);
-            for (state.inputs, 0..) |path, i| {
-                paths[i] = try ctx.gpa.dupe(u8, path);
-                copied += 1;
-            }
-            const snapshot = try ctx.gpa.dupe(WatchSnapshotEntry, state.snapshot);
-            break :blk WatchInputSet{ .inputs = paths, .snapshot = snapshot };
-        };
-        return refreshWatchState(ctx, state, signal, input_set);
+        return refreshWatchState(ctx, state, signal, try state.copyInputSet(ctx));
     }
     var changed = false;
     for (state.inputs, state.snapshot, 0..) |path, *entry, index| {
@@ -24585,23 +24589,55 @@ test "refreshWatchState reports stale snapshot for existing watch set" {
     const initial_inputs = try collectWatchInputSet(&ctx, null, &.{watched_path});
     try testing.expect(!try refreshWatchState(&ctx, &state, &signal, initial_inputs));
 
-    const refreshed_inputs = try allocator.alloc([]const u8, 1);
-    errdefer allocator.free(refreshed_inputs);
-    refreshed_inputs[0] = try allocator.dupe(u8, watched_path);
-    errdefer allocator.free(refreshed_inputs[0]);
-
-    const refreshed_snapshot = try allocator.alloc(WatchSnapshotEntry, 1);
-    errdefer allocator.free(refreshed_snapshot);
-    refreshed_snapshot[0] = state.snapshot[0];
-
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "new" });
 
-    const changed = try refreshWatchState(&ctx, &state, &signal, .{
-        .inputs = refreshed_inputs,
-        .snapshot = refreshed_snapshot,
-    });
+    // The copy keeps the recorded state of the old contents.
+    const changed = try refreshWatchState(&ctx, &state, &signal, try state.copyInputSet(&ctx));
 
     try testing.expect(changed);
+}
+
+test "refreshWatchState consumes its input set and keeps the watch state when it fails" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var io_state = Io.create(testing.io);
+    var ctx = CliCtx.init(allocator, arena.allocator(), &io_state, .check);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(tmp_root);
+
+    const watched_path = try std.fs.path.join(allocator, &.{ tmp_root, "watched.txt" });
+    defer allocator.free(watched_path);
+
+    var signal = WatchEventSignal{};
+    var state = WatchState{};
+    defer state.deinit(&ctx);
+
+    const initial_inputs = try collectWatchInputSet(&ctx, null, &.{watched_path});
+    try testing.expect(!try refreshWatchState(&ctx, &state, &signal, initial_inputs));
+    const watcher = state.watcher;
+
+    const refreshed_inputs = try state.copyInputSet(&ctx);
+    {
+        // The testing allocator reports an input set freed twice or not at all.
+        var failing = testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        ctx.gpa = failing.allocator();
+        defer ctx.gpa = allocator;
+        try testing.expectError(error.OutOfMemory, refreshWatchState(&ctx, &state, &signal, refreshed_inputs));
+    }
+
+    try testing.expectEqual(watcher, state.watcher);
+    try testing.expectEqual(@as(usize, 1), state.inputs.len);
+    try testing.expectEqualStrings(watched_path, state.inputs[0]);
 }
 
 test "watch exact inputs recover missing directories and atomic replacement" {
