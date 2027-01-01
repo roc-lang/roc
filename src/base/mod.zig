@@ -47,6 +47,9 @@ pub const expect_err_message = @import("expect_err_message.zig");
 /// Per-thread record of in-flight compiler work, printed when the compiler
 /// crashes.
 pub const ice_context = @import("ice_context.zig");
+/// What every thread is executing and since when, readable from any thread:
+/// the report Roc prints when interrupted.
+pub const in_progress = @import("in_progress.zig");
 /// The exhaustive classification of each phase-state field against the
 /// phase's definitional frames.
 pub const state_discipline = @import("state_discipline.zig");
@@ -249,6 +252,7 @@ test "base tests" {
     if (StaleBorrowAllocator.available) std.testing.refAllDecls(@import("stale_borrow_test.zig"));
     std.testing.refAllDecls(@import("Ident.zig"));
     std.testing.refAllDecls(@import("ice_context.zig"));
+    std.testing.refAllDecls(@import("in_progress.zig"));
     std.testing.refAllDecls(@import("InternedBytes.zig"));
     std.testing.refAllDecls(@import("LowLevel.zig"));
     std.testing.refAllDecls(@import("memory_fault.zig"));
