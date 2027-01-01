@@ -39046,6 +39046,12 @@ memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
 writable directory. Commands that link an executable write the sources into the
 scratch directory that already holds their link inputs.
 
+The ELF default host is an object, not an archive. The linked program's
+references keep its hosted functions alive, without rooting calls that
+disappeared during optimization. Size and speed links share the same
+startup and compiler-rt objects so the CLI need not carry a second set
+for every Linux target.
+
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
@@ -40379,6 +40385,13 @@ musl `rcrt1.o`). Platform authors own startup correctness; selecting PIE never
 substitutes startup inputs or infers compatibility from filenames. The
 compiler-owned Linux default platform applies relocations before initialization,
 without libc. macOS and Windows loaders relocate their images before startup.
+
+ELF size links without `--debug` strip the static symbol and debug tables,
+not the build ID, unwind tables or Linux default platform's function records.
+On x86-64 Linux the default platform's file-backed writable data lets size
+links pack the writable segments without sharing executable pages with data.
+Other hosts need separate loadable pages: a zero-fill segment with no file
+bytes starting partway into a page fails to load under Rosetta.
 
 A `.boxy` dev `roc run` of an app without a platform header builds it
 against the synthetic default platform with a fast dev link and runs the

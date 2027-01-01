@@ -11918,8 +11918,10 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
             // host archive the hosted symbols can silently resolve to null. Root
             // every hosted symbol the app uses so the link must resolve it from
             // the platform inputs. wasm hosted functions are imports, not archive
-            // members, so they are left alone.
-            const force_undefined_symbols = if (target_format == .wasm)
+            // members. The default ELF host is a direct object, not an
+            // archive: its live relocations (after LLVM optimization) alone
+            // determine which hosted functions --gc-sections should keep.
+            const force_undefined_symbols = if (target_format == .wasm or (target_format == .elf and enable_default_platform_runtime))
                 static_data_roots
             else
                 try std.mem.concat(ctx.arena, []const u8, &.{ static_data_roots, hosted_symbols });
@@ -11933,6 +11935,8 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
                 .target_arch = target_arch,
                 .output_path = final_output_path,
                 .output_kind = linkerOutputKind(link_type),
+                .strip_elf = args.opt == .size and !args.debug,
+                .file_backed_linux_data = enable_default_platform_runtime and target_os == .linux and args.opt == .size,
                 // LLVM output uses the symbol ABI, so host archives resolve
                 // by symbol reference and unused host code can be stripped.
                 .lazy_platform_archives = true,

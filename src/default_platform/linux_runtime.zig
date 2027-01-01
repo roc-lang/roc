@@ -70,7 +70,9 @@ comptime {
 /// Set when an inline `expect` fails. A failed inline expect reports and lets
 /// the program continue; `roc_default_exit` turns an otherwise-successful exit
 /// into status 1, matching the interpreter's default-app behavior.
-var inline_expect_failed: bool = false;
+/// Keep this byte file-backed: even an app with no other initialized data
+/// must not get a mid-page, zero-file-size writable LOAD under Rosetta (#9571).
+var inline_expect_failed: bool linksection(".data") = false;
 
 /// The architectures this runtime has process-entry and backtrace code for.
 const LinuxArch = enum { x86_64, aarch64, unsupported };
@@ -150,7 +152,7 @@ fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     linuxRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
-        writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
+        writeAll(stderr_fd, "Unable to allocate command-line arguments\n");
         exitFailure();
     };
     const status = roc_default_start_main(args);
@@ -189,22 +191,22 @@ fn runtimeInit() callconv(.c) void {
 }
 
 fn rocDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
-    writeLiteral(stderr_fd, "[dbg] ");
+    writeAll(stderr_fd, "[dbg] ");
     writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n");
+    writeAll(stderr_fd, "\n");
 }
 
 fn rocExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
     inline_expect_failed = true;
-    writeLiteral(stderr_fd, "Expect failed: ");
+    writeAll(stderr_fd, "Expect failed: ");
     writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n");
+    writeAll(stderr_fd, "\n");
 }
 
 fn rocCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
-    writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
+    writeAll(stderr_fd, "Roc application crashed with this message:\n\n\t");
     writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n\n");
+    writeAll(stderr_fd, "\n\n");
     printBacktrace(&.{}, .current());
     exitFailure();
 }
@@ -215,9 +217,9 @@ fn rocDefaultCrashedWithFrames(
     source_frames: [*]const SourceFrame,
     source_frame_count: usize,
 ) callconv(.c) noreturn {
-    writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
+    writeAll(stderr_fd, "Roc application crashed with this message:\n\n\t");
     writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n\n");
+    writeAll(stderr_fd, "\n\n");
     printBacktrace(source_frames[0..source_frame_count], .current());
     exitFailure();
 }
@@ -263,7 +265,7 @@ fn installSignalHandlers() void {
         0,
     );
     if (linux.errno(stack_addr) != .SUCCESS) {
-        writeLiteral(stderr_fd, "Roc runtime failed to allocate signal stack\n");
+        writeAll(stderr_fd, "Roc runtime failed to allocate signal stack\n");
         exitFailure();
     }
 
@@ -273,7 +275,7 @@ fn installSignalHandlers() void {
         .size = alt_signal_stack_size,
     };
     if (linux.errno(linux.sigaltstack(&stack, null)) != .SUCCESS) {
-        writeLiteral(stderr_fd, "Roc runtime failed to install signal stack\n");
+        writeAll(stderr_fd, "Roc runtime failed to install signal stack\n");
         exitFailure();
     }
 
@@ -292,7 +294,7 @@ fn installSignal(sig: linux.SIG) void {
         .flags = linux.SA.SIGINFO | linux.SA.ONSTACK,
     };
     if (linux.errno(linux.sigaction(sig, &action, null)) != .SUCCESS) {
-        writeLiteral(stderr_fd, "Roc runtime failed to install signal handler\n");
+        writeAll(stderr_fd, "Roc runtime failed to install signal handler\n");
         exitFailure();
     }
 }
@@ -309,18 +311,18 @@ fn signalHandler(sig: linux.SIG, info: *const linux.siginfo_t, ctx: ?*anyopaque)
         // pointer alone.
         const stack_pointer: ?usize = if (interrupted) |registers| registers.stackPointer() else null;
         switch (memory_fault.classifyFault(fault_addr, stack_pointer, null)) {
-            .stack_overflow => writeLiteral(stderr_fd, runtime_shared.stack_overflow_message),
+            .stack_overflow => writeAll(stderr_fd, runtime_shared.stack_overflow_message),
             .access_violation => {
                 var address_buf: [2 + 2 * @sizeOf(usize)]u8 = undefined;
-                writeLiteral(stderr_fd, "Roc process terminated by a segmentation fault at address ");
+                writeAll(stderr_fd, "Roc process terminated by a segmentation fault at address ");
                 writeAll(stderr_fd, memory_fault.formatHex(fault_addr, &address_buf));
-                writeLiteral(stderr_fd, "\n\n");
+                writeAll(stderr_fd, "\n\n");
             },
         }
     } else {
-        writeLiteral(stderr_fd, "Roc process terminated by signal ");
+        writeAll(stderr_fd, "Roc process terminated by signal ");
         writeUnsigned(stderr_fd, @backingInt(sig));
-        writeLiteral(stderr_fd, "\n\n");
+        writeAll(stderr_fd, "\n\n");
     }
 
     if (interrupted) |registers| {
@@ -395,7 +397,7 @@ const Aarch64UContext = extern struct {
 /// the calls inlined into the function that crashed, then every frame of the
 /// stack from `registers` outward that belongs to a Roc function.
 fn printBacktrace(source_frames: []const SourceFrame, registers: stack_walk.Registers) void {
-    if (source_frames.len != 0) writeLiteral(stderr_fd, backtrace_heading);
+    if (source_frames.len != 0) writeAll(stderr_fd, backtrace_heading);
     for (source_frames) |frame| printSourceFrame(frame);
 
     const records = procRecords() orelse return;
@@ -406,7 +408,7 @@ fn printBacktrace(source_frames: []const SourceFrame, registers: stack_walk.Regi
         const record = findProcRecord(records, walk.codeAddress());
         if (record) |found| {
             if (!found.adapts(callee)) {
-                if (!heading_printed) writeLiteral(stderr_fd, backtrace_heading);
+                if (!heading_printed) writeAll(stderr_fd, backtrace_heading);
                 heading_printed = true;
                 printSourceFrame(found.frame());
             }
@@ -419,23 +421,23 @@ fn printBacktrace(source_frames: []const SourceFrame, registers: stack_walk.Regi
 const backtrace_heading = "Backtrace:\n";
 
 fn printSourceFrame(frame: SourceFrame) void {
-    writeLiteral(stderr_fd, "  ");
-    writeLiteral(stderr_fd, ansi_function_name);
+    writeAll(stderr_fd, "  ");
+    writeAll(stderr_fd, ansi_function_name);
     writeAll(stderr_fd, frame.name_ptr[0..frame.name_len]);
-    writeLiteral(stderr_fd, ansi_reset);
+    writeAll(stderr_fd, ansi_reset);
     if (frame.file_len != 0) {
-        writeLiteral(stderr_fd, " ");
+        writeAll(stderr_fd, " ");
         writeAll(stderr_fd, frame.file_ptr[0..frame.file_len]);
         if (frame.line != 0) {
-            writeLiteral(stderr_fd, ":");
+            writeAll(stderr_fd, ":");
             writeUnsigned(stderr_fd, frame.line);
             if (frame.column != 0) {
-                writeLiteral(stderr_fd, ":");
+                writeAll(stderr_fd, ":");
                 writeUnsigned(stderr_fd, frame.column);
             }
         }
     }
-    writeLiteral(stderr_fd, "\n");
+    writeAll(stderr_fd, "\n");
 }
 
 /// Read a weak symbol's address, which is null when nothing defines it.
@@ -500,10 +502,6 @@ fn findProcRecord(records: []const u8, address: usize) ?ProcRecord {
         at = text + fields.name_len + fields.file_len;
     }
     return null;
-}
-
-fn writeLiteral(fd: i32, comptime text: []const u8) void {
-    writeAll(fd, text);
 }
 
 fn writeAll(fd: i32, bytes: []const u8) void {
