@@ -5391,7 +5391,9 @@ fn canonicalizeAssociatedItems(
                     }
                     const parent_text = self.env.getIdent(parent_name);
                     const name_text = self.env.getIdent(name_ident);
-                    const annotation_expr_kind: AnnotationExprKind = if (self.env.store.typeAnnoKind(type_anno_idx) == .underscore)
+                    const annotation_expr_kind: AnnotationExprKind = if (self.derivedTraversalRequest(owner_stmt_idx, name_ident, type_anno_idx)) |request|
+                        .{ .derived_traversal = request }
+                    else if (self.env.store.typeAnnoKind(type_anno_idx) == .underscore)
                         if (self.derivedMethodKind(name_ident)) |kind|
                             .{ .derived = .{ .kind = kind, .owner = owner_stmt_idx } }
                         else
@@ -5440,7 +5442,7 @@ fn canonicalizeAssociatedItems(
                     const anno_pattern_idx = def_cir_anno.pattern;
                     if (owner_is_module_visible) {
                         try self.markUncapturedPattern(anno_pattern_idx);
-                    } else {
+                    } else if (annotation_expr_kind != .derived_traversal) {
                         try self.recordBodylessLocalDef(def_idx);
                     }
                     if (assoc_key) |key| {
@@ -6189,15 +6191,23 @@ const AnnotationExprKind = union(enum) {
         owner: Statement.Idx,
     },
     unsupported_generated_method,
+    /// A traversal method whose body the compiler writes.
+    derived_traversal: DerivedTraversalRequest,
 };
 
+/// The expression of a definition source gave only a type. `pattern_idx` is
+/// the pattern the definition binds and `type_anno_idx` the type source gave.
 fn addAnnotationExpr(
     self: *Self,
     ident: Ident.Idx,
+    source_binding_ident: Ident.Idx,
+    pattern_idx: Pattern.Idx,
+    type_anno_idx: TypeAnno.Idx,
     annotation_expr_kind: AnnotationExprKind,
     region: Region,
 ) std.mem.Allocator.Error!Expr.Idx {
     const expr = switch (annotation_expr_kind) {
+        .derived_traversal => |request| return try self.derivedTraversalExpr(request, pattern_idx, source_binding_ident, type_anno_idx, region),
         .ordinary => Expr{ .e_anno_only = .{ .ident = ident } },
         .derived => |derived| Expr{ .e_derived_method = .{
             .ident = ident,
@@ -6210,6 +6220,1264 @@ fn addAnnotationExpr(
         } },
     };
     return self.env.addExpr(expr, region);
+}
+
+/// A traversal method the compiler derives for a nominal type by writing its
+/// body (design.md "Derived Traversal Methods").
+const DerivedTraversalKind = enum {
+    fold,
+    fold_effectful,
+    for_each_effectful,
+    map,
+    map_effectful,
+    map_with_index,
+    map_with_index_effectful,
+    iter,
+
+    fn methodName(self: DerivedTraversalKind) []const u8 {
+        return switch (self) {
+            .fold => "fold",
+            .fold_effectful => "fold!",
+            .for_each_effectful => "for_each!",
+            .map => "map",
+            .map_effectful => "map!",
+            .map_with_index => "map_with_index",
+            .map_with_index_effectful => "map_with_index!",
+            .iter => "iter",
+        };
+    }
+
+    fn isEffectful(self: DerivedTraversalKind) bool {
+        return switch (self) {
+            .fold_effectful, .for_each_effectful, .map_effectful, .map_with_index_effectful => true,
+            .fold, .map, .map_with_index, .iter => false,
+        };
+    }
+};
+
+fn derivedTraversalKind(self: *const Self, ident: Ident.Idx) ?DerivedTraversalKind {
+    const text = self.env.getIdent(ident);
+    inline for (comptime std.enums.values(DerivedTraversalKind)) |kind| {
+        if (std.mem.eql(u8, text, kind.methodName())) return kind;
+    }
+    return null;
+}
+
+/// Where the elements a derived traversal visits sit in a type, read from the
+/// owner's declaration. `none` holds no element.
+const TraversalShape = union(enum) {
+    none,
+    /// The element type parameter itself.
+    elem,
+    /// The owner applied to its own parameters.
+    self,
+    /// Another named type with the elements inside one of its arguments. The
+    /// derived method calls that type's method of the same name.
+    apply: *const TraversalShape,
+    tuple: []const TraversalShape,
+    record: []const TraversalField,
+    tags: []const TraversalTag,
+};
+
+const TraversalField = struct { name: Ident.Idx, shape: TraversalShape };
+const TraversalTag = struct { name: Ident.Idx, args: []const TraversalShape };
+
+const TraversalOwner = struct {
+    stmt: Statement.Idx,
+    /// The owner's declared type parameters.
+    params: []const TypeAnno.Idx,
+    /// The parameter the traversal ranges over.
+    elem: TypeAnno.Idx,
+};
+
+const TraversalShapeError = error{UnsupportedTraversalShape} || std.mem.Allocator.Error;
+
+fn typeAnnoMentions(self: *const Self, anno_idx: TypeAnno.Idx, param: TypeAnno.Idx) bool {
+    const store = &self.env.store;
+    switch (store.getTypeAnno(anno_idx)) {
+        .rigid_var_lookup => |lookup| return lookup.ref == param,
+        .rigid_var, .underscore, .lookup, .malformed => return false,
+        .parens => |parens| return self.typeAnnoMentions(parens.anno, param),
+        .apply => |apply| {
+            for (store.sliceTypeAnnos(apply.args)) |arg| {
+                if (self.typeAnnoMentions(arg, param)) return true;
+            }
+            return false;
+        },
+        .tag => |tag| {
+            for (store.sliceTypeAnnos(tag.args)) |arg| {
+                if (self.typeAnnoMentions(arg, param)) return true;
+            }
+            return false;
+        },
+        .tag_union => |tag_union| {
+            for (store.sliceTypeAnnos(tag_union.tags)) |tag| {
+                if (self.typeAnnoMentions(tag, param)) return true;
+            }
+            if (tag_union.ext) |ext| return self.typeAnnoMentions(ext, param);
+            return false;
+        },
+        .tuple => |tuple| {
+            for (store.sliceTypeAnnos(tuple.elems)) |elem| {
+                if (self.typeAnnoMentions(elem, param)) return true;
+            }
+            return false;
+        },
+        .record => |record| {
+            for (store.sliceAnnoRecordFields(record.fields)) |field_idx| {
+                if (self.typeAnnoMentions(store.getAnnoRecordField(field_idx).ty, param)) return true;
+            }
+            if (record.ext) |ext| return self.typeAnnoMentions(ext, param);
+            return false;
+        },
+        .@"fn" => |func| {
+            for (store.sliceTypeAnnos(func.args)) |arg| {
+                if (self.typeAnnoMentions(arg, param)) return true;
+            }
+            return self.typeAnnoMentions(func.ret, param);
+        },
+    }
+}
+
+/// The shape of one type in the owner's declaration. With `collapse`, a type
+/// holding no element is `none` whatever it is made of.
+fn traversalShape(
+    self: *const Self,
+    arena: std.mem.Allocator,
+    owner: TraversalOwner,
+    anno_idx: TypeAnno.Idx,
+    collapse: bool,
+) TraversalShapeError!TraversalShape {
+    const store = &self.env.store;
+    if (collapse and !self.typeAnnoMentions(anno_idx, owner.elem)) return .none;
+    switch (store.getTypeAnno(anno_idx)) {
+        .rigid_var_lookup => |lookup| return if (lookup.ref == owner.elem) .elem else .none,
+        .rigid_var, .underscore, .lookup, .malformed => return .none,
+        .parens => |parens| return try self.traversalShape(arena, owner, parens.anno, collapse),
+        // A function holds no elements to visit, and a tag is only ever read
+        // as a member of its union.
+        .@"fn", .tag => return if (self.typeAnnoMentions(anno_idx, owner.elem)) error.UnsupportedTraversalShape else .none,
+        .apply => |apply| {
+            const args = store.sliceTypeAnnos(apply.args);
+            var holder: ?TypeAnno.Idx = null;
+            for (args) |arg| {
+                if (!self.typeAnnoMentions(arg, owner.elem)) continue;
+                if (holder != null) return error.UnsupportedTraversalShape;
+                holder = arg;
+            }
+            const holding_arg = holder orelse return .none;
+            if (apply.base == .local) {
+                const decl_idx = apply.base.local.decl_idx;
+                if (decl_idx == owner.stmt and args.len == owner.params.len) {
+                    const applied_to_own_params = for (args, owner.params) |arg, param| {
+                        const arg_anno = store.getTypeAnno(arg);
+                        if (arg_anno != .rigid_var_lookup or arg_anno.rigid_var_lookup.ref != param) break false;
+                    } else true;
+                    if (applied_to_own_params) return .self;
+                }
+                // An alias names no type with methods of its own.
+                if (store.statementKind(decl_idx) == .s_alias_decl) return error.UnsupportedTraversalShape;
+            }
+            const inner = try arena.create(TraversalShape);
+            inner.* = try self.traversalShape(arena, owner, holding_arg, true);
+            return .{ .apply = inner };
+        },
+        .tuple => |tuple| {
+            const elems = store.sliceTypeAnnos(tuple.elems);
+            const shapes = try arena.alloc(TraversalShape, elems.len);
+            for (elems, shapes) |elem, *shape| shape.* = try self.traversalShape(arena, owner, elem, true);
+            return .{ .tuple = shapes };
+        },
+        .record => |record| {
+            if (record.ext != null) return error.UnsupportedTraversalShape;
+            const fields = store.sliceAnnoRecordFields(record.fields);
+            const shapes = try arena.alloc(TraversalField, fields.len);
+            for (fields, shapes) |field_idx, *shape| {
+                const field = store.getAnnoRecordField(field_idx);
+                if (field.is_optional or field.is_unnamed or field.default_value != null) return error.UnsupportedTraversalShape;
+                shape.* = .{ .name = field.name, .shape = try self.traversalShape(arena, owner, field.ty, true) };
+            }
+            return .{ .record = shapes };
+        },
+        .tag_union => |tag_union| {
+            if (tag_union.ext != null) return error.UnsupportedTraversalShape;
+            const tags = store.sliceTypeAnnos(tag_union.tags);
+            const shapes = try arena.alloc(TraversalTag, tags.len);
+            for (tags, shapes) |tag_idx, *shape| {
+                const tag_anno = store.getTypeAnno(tag_idx);
+                if (tag_anno != .tag) return error.UnsupportedTraversalShape;
+                const args = store.sliceTypeAnnos(tag_anno.tag.args);
+                const arg_shapes = try arena.alloc(TraversalShape, args.len);
+                for (args, arg_shapes) |arg, *arg_shape| arg_shape.* = try self.traversalShape(arena, owner, arg, true);
+                shape.* = .{ .name = tag_anno.tag.name, .args = arg_shapes };
+            }
+            return .{ .tags = shapes };
+        },
+    }
+}
+
+/// The name of the type variable a type annotation is, if it is one.
+fn typeAnnoVarName(self: *const Self, anno_idx: TypeAnno.Idx) ?Ident.Idx {
+    return switch (self.env.store.getTypeAnno(anno_idx)) {
+        .rigid_var => |rigid| rigid.name,
+        .rigid_var_lookup => |lookup| self.typeAnnoVarName(lookup.ref),
+        .parens => |parens| self.typeAnnoVarName(parens.anno),
+        else => null,
+    };
+}
+
+fn typeAnnoInsideParens(self: *const Self, anno_idx: TypeAnno.Idx) TypeAnno {
+    var current = self.env.store.getTypeAnno(anno_idx);
+    while (current == .parens) current = self.env.store.getTypeAnno(current.parens.anno);
+    return current;
+}
+
+/// Which of the owner's type parameters a written signature of a derived
+/// traversal ranges over: the one at the position of the variable the
+/// signature gives its callback (or, for `iter`, its `Iter`).
+fn traversalParamFromAnnotation(
+    self: *const Self,
+    kind: DerivedTraversalKind,
+    owner_stmt: Statement.Idx,
+    param_count: usize,
+    anno_idx: TypeAnno.Idx,
+) ?usize {
+    const store = &self.env.store;
+    const signature = self.typeAnnoInsideParens(anno_idx);
+    if (signature != .@"fn") return null;
+    const args = store.sliceTypeAnnos(signature.@"fn".args);
+    const arg_count: usize = switch (kind) {
+        .fold, .fold_effectful => 3,
+        .for_each_effectful, .map, .map_effectful, .map_with_index, .map_with_index_effectful => 2,
+        .iter => 1,
+    };
+    if (args.len != arg_count) return null;
+
+    const receiver = self.typeAnnoInsideParens(args[0]);
+    if (receiver != .apply or receiver.apply.base != .local or receiver.apply.base.local.decl_idx != owner_stmt) return null;
+    const receiver_args = store.sliceTypeAnnos(receiver.apply.args);
+    if (receiver_args.len != param_count) return null;
+
+    const elem_anno: TypeAnno.Idx = switch (kind) {
+        .iter => blk: {
+            const ret = self.typeAnnoInsideParens(signature.@"fn".ret);
+            if (ret != .apply) return null;
+            const ret_args = store.sliceTypeAnnos(ret.apply.args);
+            if (ret_args.len != 1) return null;
+            break :blk ret_args[0];
+        },
+        else => blk: {
+            const callback = self.typeAnnoInsideParens(args[args.len - 1]);
+            if (callback != .@"fn") return null;
+            const callback_args = store.sliceTypeAnnos(callback.@"fn".args);
+            switch (kind) {
+                .fold, .fold_effectful => {
+                    if (callback_args.len != 2) return null;
+                    break :blk callback_args[1];
+                },
+                .map_with_index, .map_with_index_effectful => {
+                    if (callback_args.len != 2) return null;
+                    break :blk callback_args[0];
+                },
+                .for_each_effectful, .map, .map_effectful => {
+                    if (callback_args.len != 1) return null;
+                    break :blk callback_args[0];
+                },
+                .iter => unreachable,
+            }
+        },
+    };
+    const elem_name = self.typeAnnoVarName(elem_anno) orelse return null;
+
+    var found: ?usize = null;
+    for (receiver_args, 0..) |receiver_arg, index| {
+        const name = self.typeAnnoVarName(receiver_arg) orelse continue;
+        if (!name.eql(elem_name)) continue;
+        if (found != null) return null;
+        found = index;
+    }
+    return found;
+}
+
+/// Builds the body of one derived traversal method. Every binder it
+/// introduces has a name source cannot spell, and it records which binders
+/// each function it builds reads from an enclosing function.
+const TraversalBuilder = struct {
+    can: *Self,
+    arena: std.mem.Allocator,
+    region: Region,
+    kind: DerivedTraversalKind,
+    owner_stmt: Statement.Idx,
+    backing: *const TraversalShape,
+    /// The derived method itself, which a step into the owner's own type calls.
+    def_pattern: Pattern.Idx,
+    frames: std.ArrayList(std.ArrayList(Pattern.Idx)) = .empty,
+    binder_depths: std.AutoHashMapUnmanaged(Pattern.Idx, u32) = .empty,
+    binder_count: u32 = 0,
+    /// The caller's function, as the function being built names it.
+    callback: Pattern.Idx = undefined,
+    /// The `map_with_index` worker that also returns the index after the
+    /// value it mapped, and the one that returns the mapped value alone.
+    indexed_worker: Pattern.Idx = undefined,
+    indexed_last_worker: Pattern.Idx = undefined,
+    indexed_worker_used: bool = false,
+    /// The `iter` step function, and the item shapes of the nested iterators
+    /// its work stack holds, in the order their tags are numbered.
+    advance: Pattern.Idx = undefined,
+    inner_iters: std.ArrayList(*const TraversalShape) = .empty,
+    try_target: TryNominalTarget = undefined,
+
+    const Error = std.mem.Allocator.Error;
+
+    /// A part of a value that a pattern bound whole.
+    const Leaf = struct { pattern: Pattern.Idx, shape: *const TraversalShape };
+
+    const Branch = struct { pattern: Pattern.Idx, value: Expr.Idx };
+
+    /// One way a value of a shape can be built, taken apart into leaves.
+    const Case = struct {
+        pattern: Pattern.Idx,
+        leaves: []const Leaf,
+        form: union(enum) { tag: *const TraversalTag, whole: *const TraversalShape },
+        nominal: bool,
+    };
+
+    const IndexAt = struct { base: Pattern.Idx, offset: u64 };
+
+    fn newBinder(b: *TraversalBuilder, name: []const u8, effectful: bool, captured: bool) Error!Pattern.Idx {
+        b.binder_count += 1;
+        var buffer: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buffer, "#{s}{d}{s}", .{ name, b.binder_count, if (effectful) "!" else "" }) catch unreachable;
+        const pattern = try b.can.env.addPattern(Pattern{ .assign = .{ .ident = try b.ident(text) } }, b.region);
+        if (captured) try b.binder_depths.put(b.arena, pattern, @intCast(b.frames.items.len));
+        try b.can.used_patterns.put(pattern, {});
+        return pattern;
+    }
+
+    fn binder(b: *TraversalBuilder, name: []const u8) Error!Pattern.Idx {
+        return b.newBinder(name, false, true);
+    }
+
+    /// A binder for the caller's function.
+    fn callbackBinder(b: *TraversalBuilder, name: []const u8) Error!Pattern.Idx {
+        return b.newBinder(name, b.kind.isEffectful(), true);
+    }
+
+    /// A binder for a function declared in the body, which no function captures.
+    fn functionBinder(b: *TraversalBuilder, name: []const u8) Error!Pattern.Idx {
+        return b.newBinder(name, b.kind.isEffectful(), false);
+    }
+
+    fn underscore(b: *TraversalBuilder) Error!Pattern.Idx {
+        return b.can.env.addPattern(Pattern{ .underscore = {} }, b.region);
+    }
+
+    fn ident(b: *TraversalBuilder, text: []const u8) Error!Ident.Idx {
+        return b.can.env.insertIdent(Ident.for_text(text));
+    }
+
+    fn addExpr(b: *TraversalBuilder, expr: Expr) Error!Expr.Idx {
+        return b.can.env.addExpr(expr, b.region);
+    }
+
+    fn look(b: *TraversalBuilder, pattern: Pattern.Idx) Error!Expr.Idx {
+        if (b.binder_depths.get(pattern)) |depth| {
+            for (b.frames.items[depth..]) |*frame| {
+                if (std.mem.indexOfScalar(Pattern.Idx, frame.items, pattern) == null) try frame.append(b.arena, pattern);
+            }
+        }
+        return b.addExpr(.{ .e_lookup_local = .{ .pattern_idx = pattern } });
+    }
+
+    fn exprSpan(b: *TraversalBuilder, exprs: []const Expr.Idx) Error!Expr.Span {
+        const top = b.can.env.store.scratchExprTop();
+        for (exprs) |expr| try b.can.env.store.addScratchExpr(expr);
+        return b.can.env.store.exprSpanFrom(top);
+    }
+
+    fn patternSpan(b: *TraversalBuilder, patterns: []const Pattern.Idx) Error!Pattern.Span {
+        const top = b.can.env.store.scratchPatternTop();
+        for (patterns) |pattern| try b.can.env.store.addScratchPattern(pattern);
+        return b.can.env.store.patternSpanFrom(top);
+    }
+
+    fn beginLambda(b: *TraversalBuilder) Error!void {
+        try b.frames.append(b.arena, .empty);
+    }
+
+    /// Finish the function `beginLambda` began. Its parameters are binders
+    /// made since then.
+    fn endLambda(b: *TraversalBuilder, params: []const Pattern.Idx, body: Expr.Idx) Error!Expr.Idx {
+        const captured = b.frames.pop().?;
+        const lambda = try b.addExpr(.{ .e_lambda = .{ .args = try b.patternSpan(params), .body = body } });
+        if (captured.items.len == 0) return lambda;
+
+        const store = &b.can.env.store;
+        const captures_top = store.scratch.?.captures.top();
+        for (captured.items) |pattern| {
+            const name = b.can.boundPatternIdent(pattern) orelse unreachable; // every binder is an assign pattern
+            const capture = try b.can.env.addCapture(.{ .name = name, .pattern_idx = pattern, .scope_depth = 0 }, b.region);
+            try store.addScratchCapture(capture);
+        }
+        return b.addExpr(.{ .e_closure = .{
+            .lambda_idx = lambda,
+            .captures = try store.capturesSpanFrom(captures_top),
+            .tag_name = try b.can.generateClosureTagName(null),
+        } });
+    }
+
+    fn call(b: *TraversalBuilder, func: Expr.Idx, args: []const Expr.Idx) Error!Expr.Idx {
+        return b.addExpr(.{ .e_call = .{ .func = func, .args = try b.exprSpan(args), .called_via = CalledVia.apply } });
+    }
+
+    fn method(b: *TraversalBuilder, receiver: Expr.Idx, name: []const u8, args: []const Expr.Idx) Error!Expr.Idx {
+        return b.addExpr(.{ .e_method_call = .{
+            .receiver = receiver,
+            .method_name = try b.ident(name),
+            .method_name_region = b.region,
+            .args = try b.exprSpan(args),
+        } });
+    }
+
+    fn tag(b: *TraversalBuilder, name: Ident.Idx, args: []const Expr.Idx) Error!Expr.Idx {
+        return b.addExpr(.{ .e_tag = .{ .name = name, .args = try b.exprSpan(args) } });
+    }
+
+    fn namedTag(b: *TraversalBuilder, name: []const u8, args: []const Expr.Idx) Error!Expr.Idx {
+        return b.tag(try b.ident(name), args);
+    }
+
+    fn tryTag(b: *TraversalBuilder, name: Ident.Idx, args: []const Expr.Idx) Error!Expr.Idx {
+        return b.can.addTryTagExpr(b.try_target, name, try b.exprSpan(args), b.region);
+    }
+
+    fn tuple(b: *TraversalBuilder, elems: []const Expr.Idx) Error!Expr.Idx {
+        return b.addExpr(.{ .e_tuple = .{ .elems = try b.exprSpan(elems) } });
+    }
+
+    fn u64Literal(b: *TraversalBuilder, value: u64) Error!Expr.Idx {
+        const expr_idx = try b.addExpr(.{ .e_typed_int = .{
+            .value = .{ .bytes = @bitCast(@as(u128, value)), .kind = .u128 },
+            .type_name = try b.ident("U64"),
+        } });
+        // The literal's base-256 digits, most significant first.
+        var digits: [8]u8 = undefined;
+        std.mem.writeInt(u64, &digits, value, .big);
+        const leading_zeros = @min(@clz(value) / 8, digits.len - 1);
+        const node_idx = ModuleEnv.nodeIdxFrom(expr_idx);
+        try b.can.env.recordNumeralLiteral(node_idx, digits[leading_zeros..], &.{}, 0, false, false, false, true);
+        try b.can.recordLiteralSuffixTarget(node_idx, .{ .resolved = .{ .builtin = .u64 } });
+        return expr_idx;
+    }
+
+    fn add(b: *TraversalBuilder, lhs: Expr.Idx, rhs: Expr.Idx) Error!Expr.Idx {
+        return b.addExpr(.{ .e_binop = Expr.Binop.init(.add, lhs, rhs) });
+    }
+
+    fn indexAt(b: *TraversalBuilder, at: IndexAt) Error!Expr.Idx {
+        const base_index = try b.look(at.base);
+        if (at.offset == 0) return base_index;
+        return b.add(base_index, try b.u64Literal(at.offset));
+    }
+
+    fn declStmt(b: *TraversalBuilder, pattern: Pattern.Idx, expr: Expr.Idx) Error!Statement.Idx {
+        return b.can.env.addStatement(Statement{ .s_decl = .{ .pattern = pattern, .expr = expr, .anno = null } }, b.region);
+    }
+
+    fn exprStmt(b: *TraversalBuilder, expr: Expr.Idx) Error!Statement.Idx {
+        return b.can.env.addStatement(Statement{ .s_expr = .{ .expr = expr } }, b.region);
+    }
+
+    fn block(b: *TraversalBuilder, stmts: []const Statement.Idx, final_expr: Expr.Idx) Error!Expr.Idx {
+        if (stmts.len == 0) return final_expr;
+        const store = &b.can.env.store;
+        const top = store.scratchTop("statements");
+        for (stmts) |stmt| try store.addScratchStatement(stmt);
+        return b.addExpr(.{ .e_block = .{ .stmts = try store.statementSpanFrom(top), .final_expr = final_expr } });
+    }
+
+    fn matchExpr(b: *TraversalBuilder, cond: Expr.Idx, branches: []const Branch) Error!Expr.Idx {
+        const store = &b.can.env.store;
+        const top = store.scratchMatchBranchTop();
+        for (branches) |branch| {
+            const branch_idx = try b.can.env.addMatchBranch(.{
+                .patterns = try b.can.addTryBranchPattern(branch.pattern, b.region),
+                .value = branch.value,
+                .guard = null,
+                .redundant = try b.can.env.types.fresh(),
+            }, b.region);
+            try store.addScratchMatchBranch(branch_idx);
+        }
+        return b.addExpr(.{ .e_match = .{
+            .cond = cond,
+            .branches = try store.matchBranchSpanFrom(top),
+            .exhaustive = try b.can.env.types.fresh(),
+            .is_try_suffix = false,
+            .skip_exhaustiveness = true,
+        } });
+    }
+
+    fn tagPattern(b: *TraversalBuilder, name: Ident.Idx, args: []const Pattern.Idx) Error!Pattern.Idx {
+        return b.can.env.addPattern(Pattern{ .applied_tag = .{ .name = name, .args = try b.patternSpan(args) } }, b.region);
+    }
+
+    fn namedTagPattern(b: *TraversalBuilder, name: []const u8, args: []const Pattern.Idx) Error!Pattern.Idx {
+        return b.tagPattern(try b.ident(name), args);
+    }
+
+    fn tryPattern(b: *TraversalBuilder, name: Ident.Idx, args: []const Pattern.Idx) Error!Pattern.Idx {
+        return b.can.addTryTagPattern(b.try_target, name, try b.patternSpan(args), b.region);
+    }
+
+    fn tuplePattern(b: *TraversalBuilder, elems: []const Pattern.Idx) Error!Pattern.Idx {
+        return b.can.env.addPattern(Pattern{ .tuple = .{ .patterns = try b.patternSpan(elems) } }, b.region);
+    }
+
+    fn recordPattern(b: *TraversalBuilder, names: []const Ident.Idx, patterns: []const Pattern.Idx) Error!Pattern.Idx {
+        const store = &b.can.env.store;
+        const top = store.scratchRecordDestructTop();
+        for (names, patterns) |name, pattern| {
+            const destruct = try b.can.env.addRecordDestruct(.{ .label = name, .ident = name, .kind = .{ .SubPattern = pattern } }, b.region);
+            try store.addScratchRecordDestruct(destruct);
+        }
+        return b.can.env.addPattern(Pattern{ .record_destructure = .{ .destructs = try store.recordDestructSpanFrom(top) } }, b.region);
+    }
+
+    /// The pattern that takes a value of `shape` apart as far as patterns
+    /// can, appending each part it binds whole. Without `keep_all`, a part
+    /// holding no element is matched by `_` and is no leaf.
+    fn bindShape(b: *TraversalBuilder, shape: *const TraversalShape, keep_all: bool, leaves: *std.ArrayList(Leaf)) Error!Pattern.Idx {
+        switch (shape.*) {
+            .none => if (!keep_all) return b.underscore(),
+            .elem, .self, .apply, .tags => {},
+            .tuple => |elems| {
+                const patterns = try b.arena.alloc(Pattern.Idx, elems.len);
+                for (elems, patterns) |*elem, *pattern| pattern.* = try b.bindShape(elem, keep_all, leaves);
+                return b.tuplePattern(patterns);
+            },
+            .record => |fields| {
+                const names = try b.arena.alloc(Ident.Idx, fields.len);
+                const patterns = try b.arena.alloc(Pattern.Idx, fields.len);
+                for (fields, names, patterns) |*field, *name, *pattern| {
+                    name.* = field.name;
+                    pattern.* = try b.bindShape(&field.shape, keep_all, leaves);
+                }
+                return b.recordPattern(names, patterns);
+            },
+        }
+        const pattern = try b.binder("part");
+        try leaves.append(b.arena, .{ .pattern = pattern, .shape = shape });
+        return pattern;
+    }
+
+    fn rebuildShape(b: *TraversalBuilder, shape: *const TraversalShape, values: []const Expr.Idx, next: *usize) Error!Expr.Idx {
+        switch (shape.*) {
+            .none, .elem, .self, .apply, .tags => {
+                const value = values[next.*];
+                next.* += 1;
+                return value;
+            },
+            .tuple => |elems| {
+                const exprs = try b.arena.alloc(Expr.Idx, elems.len);
+                for (elems, exprs) |*elem, *expr| expr.* = try b.rebuildShape(elem, values, next);
+                return b.tuple(exprs);
+            },
+            .record => |fields| {
+                const exprs = try b.arena.alloc(Expr.Idx, fields.len);
+                for (fields, exprs) |*field, *expr| expr.* = try b.rebuildShape(&field.shape, values, next);
+                const store = &b.can.env.store;
+                const top = store.scratch.?.record_fields.top();
+                for (fields, exprs) |field, expr| {
+                    const field_idx = try b.can.env.addRecordField(.{ .name = field.name, .value = expr }, b.region);
+                    try store.scratch.?.record_fields.append(field_idx);
+                }
+                return b.addExpr(.{ .e_record = .{
+                    .fields = try store.recordFieldSpanFrom(top),
+                    .unsets = .{ .span = DataSpan.empty() },
+                    .ext = null,
+                } });
+            },
+        }
+    }
+
+    fn backingType(shape: *const TraversalShape) Expr.NominalBackingType {
+        return switch (shape.*) {
+            .tags => .tag,
+            .record => .record,
+            .tuple => .tuple,
+            .none, .elem, .self, .apply => .value,
+        };
+    }
+
+    /// Every way a value of `shape` can be built. With `nominal`, the value
+    /// is one of the owner type and `shape` is its backing.
+    fn cases(b: *TraversalBuilder, shape: *const TraversalShape, nominal: bool, keep_all: bool) Error![]const Case {
+        var result: std.ArrayList(Case) = .empty;
+        switch (shape.*) {
+            .tags => |tags| for (tags) |*shape_tag| {
+                var leaves: std.ArrayList(Leaf) = .empty;
+                const patterns = try b.arena.alloc(Pattern.Idx, shape_tag.args.len);
+                for (shape_tag.args, patterns) |*arg, *pattern| pattern.* = try b.bindShape(arg, keep_all, &leaves);
+                try result.append(b.arena, .{
+                    .pattern = try b.tagPattern(shape_tag.name, patterns),
+                    .leaves = leaves.items,
+                    .form = .{ .tag = shape_tag },
+                    .nominal = nominal,
+                });
+            },
+            .none, .elem, .self, .apply, .tuple, .record => {
+                var leaves: std.ArrayList(Leaf) = .empty;
+                const pattern = try b.bindShape(shape, keep_all, &leaves);
+                try result.append(b.arena, .{
+                    .pattern = pattern,
+                    .leaves = leaves.items,
+                    .form = .{ .whole = shape },
+                    .nominal = nominal,
+                });
+            },
+        }
+        if (nominal) {
+            for (result.items) |*case| {
+                case.pattern = try b.can.env.addPattern(Pattern{ .nominal = .{
+                    .nominal_type_decl = b.owner_stmt,
+                    .backing_pattern = case.pattern,
+                    .backing_type = backingType(shape),
+                } }, b.region);
+            }
+        }
+        return result.items;
+    }
+
+    /// Build the value `case` matched again, from a value for each leaf.
+    fn rebuild(b: *TraversalBuilder, case: Case, values: []const Expr.Idx) Error!Expr.Idx {
+        var next: usize = 0;
+        var backing_type: Expr.NominalBackingType = .tag;
+        const backing_expr = switch (case.form) {
+            .tag => |shape_tag| blk: {
+                const args = try b.arena.alloc(Expr.Idx, shape_tag.args.len);
+                for (shape_tag.args, args) |*arg, *expr| expr.* = try b.rebuildShape(arg, values, &next);
+                break :blk try b.tag(shape_tag.name, args);
+            },
+            .whole => |shape| blk: {
+                backing_type = backingType(shape);
+                break :blk try b.rebuildShape(shape, values, &next);
+            },
+        };
+        std.debug.assert(next == values.len);
+        if (!case.nominal) return backing_expr;
+        return b.addExpr(.{ .e_nominal = .{
+            .nominal_type_decl = b.owner_stmt,
+            .backing_expr = backing_expr,
+            .backing_type = backing_type,
+        } });
+    }
+
+    // fold and fold!
+
+    fn foldValue(b: *TraversalBuilder, shape: *const TraversalShape, value: Pattern.Idx, state: Pattern.Idx) Error!Expr.Idx {
+        switch (shape.*) {
+            .none => return b.look(state),
+            .elem => return b.call(try b.look(b.callback), &.{ try b.look(state), try b.look(value) }),
+            .self => return b.call(try b.look(b.def_pattern), &.{ try b.look(value), try b.look(state), try b.look(b.callback) }),
+            .apply => |inner| {
+                const step = if (inner.* == .elem) try b.look(b.callback) else blk: {
+                    try b.beginLambda();
+                    const inner_state = try b.binder("state");
+                    const item = try b.binder("item");
+                    const body = try b.foldValue(inner, item, inner_state);
+                    break :blk try b.endLambda(&.{ inner_state, item }, body);
+                };
+                return b.method(try b.look(value), b.kind.methodName(), &.{ try b.look(state), step });
+            },
+            .tuple, .record, .tags => return b.foldCases(shape, false, value, state),
+        }
+    }
+
+    fn foldCases(b: *TraversalBuilder, shape: *const TraversalShape, nominal: bool, value: Pattern.Idx, state: Pattern.Idx) Error!Expr.Idx {
+        const shape_cases = try b.cases(shape, nominal, false);
+        const branches = try b.arena.alloc(Branch, shape_cases.len);
+        for (shape_cases, branches) |case, *branch| {
+            branch.* = .{ .pattern = case.pattern, .value = try b.foldLeaves(case.leaves, state) };
+        }
+        return b.matchExpr(try b.look(value), branches);
+    }
+
+    /// Thread the state through the leaves in order. The last leaf's fold is
+    /// the result itself, so a step into the owner's own type there is a
+    /// tail call.
+    fn foldLeaves(b: *TraversalBuilder, leaves: []const Leaf, state: Pattern.Idx) Error!Expr.Idx {
+        var stmts: std.ArrayList(Statement.Idx) = .empty;
+        var current = state;
+        for (leaves, 0..) |leaf, index| {
+            const folded = try b.foldValue(leaf.shape, leaf.pattern, current);
+            if (index + 1 == leaves.len) return b.block(stmts.items, folded);
+            const next = try b.binder("state");
+            try stmts.append(b.arena, try b.declStmt(next, folded));
+            current = next;
+        }
+        return b.look(state);
+    }
+
+    // for_each!
+
+    fn eachValue(b: *TraversalBuilder, shape: *const TraversalShape, value: Pattern.Idx) Error!Expr.Idx {
+        switch (shape.*) {
+            .none => return b.addExpr(.{ .e_empty_record = .{} }),
+            .elem => return b.call(try b.look(b.callback), &.{try b.look(value)}),
+            .self => return b.call(try b.look(b.def_pattern), &.{ try b.look(value), try b.look(b.callback) }),
+            .apply => |inner| {
+                const visit = if (inner.* == .elem) try b.look(b.callback) else blk: {
+                    try b.beginLambda();
+                    const item = try b.binder("item");
+                    const body = try b.eachValue(inner, item);
+                    break :blk try b.endLambda(&.{item}, body);
+                };
+                return b.method(try b.look(value), b.kind.methodName(), &.{visit});
+            },
+            .tuple, .record, .tags => return b.eachCases(shape, false, value),
+        }
+    }
+
+    fn eachCases(b: *TraversalBuilder, shape: *const TraversalShape, nominal: bool, value: Pattern.Idx) Error!Expr.Idx {
+        const shape_cases = try b.cases(shape, nominal, false);
+        const branches = try b.arena.alloc(Branch, shape_cases.len);
+        for (shape_cases, branches) |case, *branch| {
+            var stmts: std.ArrayList(Statement.Idx) = .empty;
+            var result: ?Expr.Idx = null;
+            for (case.leaves, 0..) |leaf, index| {
+                const visited = try b.eachValue(leaf.shape, leaf.pattern);
+                if (index + 1 == case.leaves.len) {
+                    result = visited;
+                } else {
+                    try stmts.append(b.arena, try b.exprStmt(visited));
+                }
+            }
+            branch.* = .{
+                .pattern = case.pattern,
+                .value = try b.block(stmts.items, result orelse try b.addExpr(.{ .e_empty_record = .{} })),
+            };
+        }
+        return b.matchExpr(try b.look(value), branches);
+    }
+
+    // map and map!
+
+    fn mapValue(b: *TraversalBuilder, shape: *const TraversalShape, value: Pattern.Idx) Error!Expr.Idx {
+        switch (shape.*) {
+            .none => return b.look(value),
+            .elem => return b.call(try b.look(b.callback), &.{try b.look(value)}),
+            .self => return b.call(try b.look(b.def_pattern), &.{ try b.look(value), try b.look(b.callback) }),
+            .apply => |inner| {
+                const transform = if (inner.* == .elem) try b.look(b.callback) else blk: {
+                    try b.beginLambda();
+                    const item = try b.binder("item");
+                    const body = try b.mapValue(inner, item);
+                    break :blk try b.endLambda(&.{item}, body);
+                };
+                return b.method(try b.look(value), b.kind.methodName(), &.{transform});
+            },
+            .tuple, .record, .tags => return b.mapCases(shape, false, value),
+        }
+    }
+
+    fn mapCases(b: *TraversalBuilder, shape: *const TraversalShape, nominal: bool, value: Pattern.Idx) Error!Expr.Idx {
+        const shape_cases = try b.cases(shape, nominal, true);
+        const branches = try b.arena.alloc(Branch, shape_cases.len);
+        for (shape_cases, branches) |case, *branch| {
+            const values = try b.arena.alloc(Expr.Idx, case.leaves.len);
+            for (case.leaves, values) |leaf, *mapped| mapped.* = try b.mapValue(leaf.shape, leaf.pattern);
+            branch.* = .{ .pattern = case.pattern, .value = try b.rebuild(case, values) };
+        }
+        return b.matchExpr(try b.look(value), branches);
+    }
+
+    // map_with_index and map_with_index!
+
+    /// The mapped value, whose first element has index `at`. With
+    /// `want_next`, a tuple of the mapped value and the index after its last
+    /// element.
+    fn indexedValue(b: *TraversalBuilder, shape: *const TraversalShape, value: Pattern.Idx, at: IndexAt, want_next: bool) Error!Expr.Idx {
+        switch (shape.*) {
+            .none => {
+                if (!want_next) return b.look(value);
+                return b.tuple(&.{ try b.look(value), try b.indexAt(at) });
+            },
+            .elem => {
+                const mapped = try b.call(try b.look(b.callback), &.{ try b.look(value), try b.indexAt(at) });
+                if (!want_next) return mapped;
+                return b.tuple(&.{ mapped, try b.indexAt(.{ .base = at.base, .offset = at.offset + 1 }) });
+            },
+            .self => {
+                if (want_next) b.indexed_worker_used = true;
+                const worker = if (want_next) b.indexed_worker else b.indexed_last_worker;
+                return b.call(try b.look(worker), &.{ try b.look(value), try b.indexAt(at), try b.look(b.callback) });
+            },
+            .apply => |inner| return b.indexedApply(inner, value, at, want_next),
+            .tuple, .record, .tags => return b.indexedCases(shape, false, value, at, want_next),
+        }
+    }
+
+    /// Map a value of another named type, whose items have the shape `inner`.
+    fn indexedApply(b: *TraversalBuilder, inner: *const TraversalShape, value: Pattern.Idx, at: IndexAt, want_next: bool) Error!Expr.Idx {
+        var stmts: std.ArrayList(Statement.Idx) = .empty;
+        const start = try b.binder("index");
+        try stmts.append(b.arena, try b.declStmt(start, try b.indexAt(at)));
+
+        if (inner.* == .elem and !b.kind.isEffectful()) {
+            // The other type's own `map_with_index` counts from zero, so each
+            // element's index is `start` plus that. Its `fold` counts the
+            // elements first, which leaves the map the value's last use.
+            var next: ?Pattern.Idx = null;
+            if (want_next) {
+                try b.beginLambda();
+                const count = try b.binder("count");
+                const ignored = try b.underscore();
+                const counted = try b.add(try b.look(count), try b.u64Literal(1));
+                const counter = try b.endLambda(&.{ count, ignored }, counted);
+                next = try b.binder("index");
+                try stmts.append(b.arena, try b.declStmt(next.?, try b.method(try b.look(value), "fold", &.{ try b.look(start), counter })));
+            }
+            try b.beginLambda();
+            const item = try b.binder("item");
+            const offset = try b.binder("offset");
+            const body = try b.call(try b.look(b.callback), &.{ try b.look(item), try b.add(try b.look(start), try b.look(offset)) });
+            const transform = try b.endLambda(&.{ item, offset }, body);
+            const mapped = try b.method(try b.look(value), "map_with_index", &.{transform});
+            if (next) |next_index| return b.block(stmts.items, try b.tuple(&.{ mapped, try b.look(next_index) }));
+            return b.block(stmts.items, mapped);
+        }
+
+        // The other type's fold threads the index through its items and
+        // collects each mapped item, and its `map_with_index` then puts the
+        // collected items where the originals were.
+        try b.beginLambda();
+        const collected = try b.binder("collected");
+        const index = try b.binder("index");
+        const item = try b.binder("item");
+        const state_pattern = try b.tuplePattern(&.{ collected, index });
+        const mapped_item = try b.binder("mapped");
+        const after = try b.binder("index");
+        const map_item = try b.declStmt(
+            try b.tuplePattern(&.{ mapped_item, after }),
+            try b.indexedValue(inner, item, .{ .base = index, .offset = 0 }, true),
+        );
+        const step_body = try b.block(&.{map_item}, try b.tuple(&.{
+            try b.method(try b.look(collected), "append", &.{try b.look(mapped_item)}),
+            try b.look(after),
+        }));
+        const step = try b.endLambda(&.{ state_pattern, item }, step_body);
+        const folded = try b.method(
+            try b.look(value),
+            if (b.kind.isEffectful()) "fold!" else "fold",
+            &.{ try b.tuple(&.{ try b.addExpr(.{ .e_empty_list = .{} }), try b.look(start) }), step },
+        );
+        const outputs = try b.binder("outputs");
+        const next = if (want_next) try b.binder("index") else try b.underscore();
+        try stmts.append(b.arena, try b.declStmt(try b.tuplePattern(&.{ outputs, next }), folded));
+
+        b.try_target = try b.can.resolveTryNominalTarget();
+        try b.beginLambda();
+        const ignored = try b.underscore();
+        const position = try b.binder("position");
+        const output = try b.binder("output");
+        const missing = try b.addExpr(.{ .e_crash = .{
+            .msg = try b.can.env.insertString("A derived map_with_index visited more items than its fold did."),
+        } });
+        const placed = try b.matchExpr(try b.method(try b.look(outputs), "get", &.{try b.look(position)}), &.{
+            .{ .pattern = try b.tryPattern(b.can.env.idents.ok, &.{output}), .value = try b.look(output) },
+            .{ .pattern = try b.tryPattern(b.can.env.idents.err, &.{try b.underscore()}), .value = missing },
+        });
+        const place = try b.endLambda(&.{ ignored, position }, placed);
+        const rebuilt = try b.method(try b.look(value), "map_with_index", &.{place});
+        if (want_next) return b.block(stmts.items, try b.tuple(&.{ rebuilt, try b.look(next) }));
+        return b.block(stmts.items, rebuilt);
+    }
+
+    fn indexedCases(b: *TraversalBuilder, shape: *const TraversalShape, nominal: bool, value: Pattern.Idx, at: IndexAt, want_next: bool) Error!Expr.Idx {
+        const shape_cases = try b.cases(shape, nominal, true);
+        const branches = try b.arena.alloc(Branch, shape_cases.len);
+        for (shape_cases, branches) |case, *branch| {
+            branch.* = .{ .pattern = case.pattern, .value = try b.indexedLeaves(case, at, want_next) };
+        }
+        return b.matchExpr(try b.look(value), branches);
+    }
+
+    fn leafThreadsIndex(shape: *const TraversalShape) bool {
+        return switch (shape.*) {
+            .none, .elem => false,
+            .self, .apply, .tuple, .record, .tags => true,
+        };
+    }
+
+    /// Map the leaves in order. A leaf that must report the index after it
+    /// is bound by a statement, and so is every mapped leaf before one, which
+    /// keeps the calls in order. The leaves after the last such statement are
+    /// mapped where the result is built, so a final step into the owner's own
+    /// type is a tail call but for that construction.
+    fn indexedLeaves(b: *TraversalBuilder, case: Case, start: IndexAt, want_next: bool) Error!Expr.Idx {
+        const leaves = case.leaves;
+        var last_with_elements: ?usize = null;
+        for (leaves, 0..) |leaf, index| {
+            if (leaf.shape.* != .none) last_with_elements = index;
+        }
+        var last_bound: ?usize = null;
+        for (leaves, 0..) |leaf, index| {
+            if (leafThreadsIndex(leaf.shape) and (want_next or index != last_with_elements.?)) last_bound = index;
+        }
+
+        var stmts: std.ArrayList(Statement.Idx) = .empty;
+        const values = try b.arena.alloc(Expr.Idx, leaves.len);
+        var at = start;
+        for (leaves, values, 0..) |leaf, *mapped, index| {
+            const bound = if (last_bound) |last| index <= last else false;
+            switch (leaf.shape.*) {
+                .none => mapped.* = try b.look(leaf.pattern),
+                .elem => {
+                    const called = try b.call(try b.look(b.callback), &.{ try b.look(leaf.pattern), try b.indexAt(at) });
+                    at.offset += 1;
+                    if (bound) {
+                        const result = try b.binder("mapped");
+                        try stmts.append(b.arena, try b.declStmt(result, called));
+                        mapped.* = try b.look(result);
+                    } else {
+                        mapped.* = called;
+                    }
+                },
+                .self, .apply, .tuple, .record, .tags => {
+                    if (bound) {
+                        const result = try b.binder("mapped");
+                        const after = try b.binder("index");
+                        try stmts.append(b.arena, try b.declStmt(
+                            try b.tuplePattern(&.{ result, after }),
+                            try b.indexedValue(leaf.shape, leaf.pattern, at, true),
+                        ));
+                        mapped.* = try b.look(result);
+                        at = .{ .base = after, .offset = 0 };
+                    } else {
+                        mapped.* = try b.indexedValue(leaf.shape, leaf.pattern, at, false);
+                    }
+                },
+            }
+        }
+        const rebuilt = try b.rebuild(case, values);
+        if (!want_next) return b.block(stmts.items, rebuilt);
+        return b.block(stmts.items, try b.tuple(&.{ rebuilt, try b.indexAt(at) }));
+    }
+
+    fn indexedWorker(b: *TraversalBuilder, want_next: bool) Error!Expr.Idx {
+        const outer_callback = b.callback;
+        defer b.callback = outer_callback;
+        try b.beginLambda();
+        const value = try b.binder("value");
+        const index = try b.binder("index");
+        b.callback = try b.callbackBinder("transform");
+        const body = try b.indexedCases(b.backing, true, value, .{ .base = index, .offset = 0 }, want_next);
+        return b.endLambda(&.{ value, index, b.callback }, body);
+    }
+
+    // iter
+
+    fn innerIterTag(b: *TraversalBuilder, item_shape: *const TraversalShape) Error!Ident.Idx {
+        const index = std.mem.indexOfScalar(*const TraversalShape, b.inner_iters.items, item_shape) orelse blk: {
+            try b.inner_iters.append(b.arena, item_shape);
+            break :blk b.inner_iters.items.len - 1;
+        };
+        var buffer: [32]u8 = undefined;
+        return b.ident(std.fmt.bufPrint(&buffer, "Inner{d}", .{index + 1}) catch unreachable);
+    }
+
+    fn pushWork(b: *TraversalBuilder, stack: Expr.Idx, work: Expr.Idx) Error!Expr.Idx {
+        return b.method(stack, "append", &.{work});
+    }
+
+    /// The stack `stack` with the work of one leaf on top.
+    fn pushLeaf(b: *TraversalBuilder, leaf: Leaf, stack: Pattern.Idx) Error!Expr.Idx {
+        switch (leaf.shape.*) {
+            .none => return b.look(stack),
+            .elem => return b.pushWork(try b.look(stack), try b.namedTag("Elem", &.{try b.look(leaf.pattern)})),
+            .self => return b.pushWork(try b.look(stack), try b.namedTag("Self", &.{try b.look(leaf.pattern)})),
+            .apply => |inner| {
+                const inner_iter = try b.method(try b.look(leaf.pattern), "iter", &.{});
+                return b.pushWork(try b.look(stack), try b.tag(try b.innerIterTag(inner), &.{inner_iter}));
+            },
+            .tuple, .record, .tags => {
+                const shape_cases = try b.cases(leaf.shape, false, false);
+                const branches = try b.arena.alloc(Branch, shape_cases.len);
+                for (shape_cases, branches) |case, *branch| {
+                    var stmts: std.ArrayList(Statement.Idx) = .empty;
+                    const top = try b.pushLeaves(case.leaves, stack, &stmts);
+                    branch.* = .{ .pattern = case.pattern, .value = try b.block(stmts.items, try b.look(top)) };
+                }
+                return b.matchExpr(try b.look(leaf.pattern), branches);
+            },
+        }
+    }
+
+    /// Push the leaves so that the first is on top, and return the binder of
+    /// the resulting stack.
+    fn pushLeaves(b: *TraversalBuilder, leaves: []const Leaf, stack: Pattern.Idx, stmts: *std.ArrayList(Statement.Idx)) Error!Pattern.Idx {
+        var current = stack;
+        var index = leaves.len;
+        while (index > 0) {
+            index -= 1;
+            const next = try b.binder("stack");
+            try stmts.append(b.arena, try b.declStmt(next, try b.pushLeaf(leaves[index], current)));
+            current = next;
+        }
+        return current;
+    }
+
+    /// The step's result once `leaves` are the next work above `stack`: the
+    /// first leaf itself when it is an element, and otherwise another step.
+    fn advanceOnto(b: *TraversalBuilder, leaves: []const Leaf, stack: Pattern.Idx) Error!Expr.Idx {
+        var stmts: std.ArrayList(Statement.Idx) = .empty;
+        if (leaves.len > 0 and leaves[0].shape.* == .elem) {
+            const top = try b.pushLeaves(leaves[1..], stack, &stmts);
+            const yielded = try b.tryTag(b.can.env.idents.ok, &.{try b.tuple(&.{ try b.look(leaves[0].pattern), try b.look(top) })});
+            return b.block(stmts.items, yielded);
+        }
+        const top = try b.pushLeaves(leaves, stack, &stmts);
+        return b.block(stmts.items, try b.call(try b.look(b.advance), &.{try b.look(top)}));
+    }
+
+    /// `iter` walks the value with an explicit stack of work still to do,
+    /// which `Iter.custom` carries from one item to the next.
+    fn iterBody(b: *TraversalBuilder, value: Pattern.Idx, custom: Expr.Idx) Error!Expr.Idx {
+        b.try_target = try b.can.resolveTryNominalTarget();
+        b.advance = try b.functionBinder("advance");
+
+        try b.beginLambda();
+        const stack = try b.binder("stack");
+        const work = try b.binder("work");
+        const rest = try b.binder("stack");
+        var branches: std.ArrayList(Branch) = .empty;
+        {
+            const item = try b.binder("item");
+            try branches.append(b.arena, .{
+                .pattern = try b.namedTagPattern("Elem", &.{item}),
+                .value = try b.tryTag(b.can.env.idents.ok, &.{try b.tuple(&.{ try b.look(item), try b.look(rest) })}),
+            });
+        }
+        {
+            const owned = try b.binder("value");
+            const shape_cases = try b.cases(b.backing, true, false);
+            const owned_branches = try b.arena.alloc(Branch, shape_cases.len);
+            for (shape_cases, owned_branches) |case, *branch| {
+                branch.* = .{ .pattern = case.pattern, .value = try b.advanceOnto(case.leaves, rest) };
+            }
+            try branches.append(b.arena, .{
+                .pattern = try b.namedTagPattern("Self", &.{owned}),
+                .value = try b.matchExpr(try b.look(owned), owned_branches),
+            });
+        }
+        const item_name = try b.ident("item");
+        const rest_name = try b.ident("rest");
+        var inner_index: usize = 0;
+        while (inner_index < b.inner_iters.items.len) : (inner_index += 1) {
+            const item_shape = b.inner_iters.items[inner_index];
+            const inner_tag = try b.innerIterTag(item_shape);
+            const inner_iter = try b.binder("iter");
+
+            const done = try b.call(try b.look(b.advance), &.{try b.look(rest)});
+
+            const skipped_rest = try b.binder("iter");
+            const skipped = try b.call(try b.look(b.advance), &.{
+                try b.pushWork(try b.look(rest), try b.tag(inner_tag, &.{try b.look(skipped_rest)})),
+            });
+
+            const item = try b.binder("item");
+            const item_rest = try b.binder("iter");
+            const resumed = try b.binder("stack");
+            const push_rest = try b.declStmt(resumed, try b.pushWork(try b.look(rest), try b.tag(inner_tag, &.{try b.look(item_rest)})));
+            const yielded = try b.block(&.{push_rest}, try b.advanceOnto(&.{.{ .pattern = item, .shape = item_shape }}, resumed));
+
+            const stepped = try b.matchExpr(try b.method(try b.look(inner_iter), "next", &.{}), &.{
+                .{ .pattern = try b.namedTagPattern("Done", &.{}), .value = done },
+                .{
+                    .pattern = try b.namedTagPattern("Skip", &.{try b.recordPattern(&.{rest_name}, &.{skipped_rest})}),
+                    .value = skipped,
+                },
+                .{
+                    .pattern = try b.namedTagPattern("One", &.{try b.recordPattern(&.{ item_name, rest_name }, &.{ item, item_rest })}),
+                    .value = yielded,
+                },
+            });
+            try branches.append(b.arena, .{ .pattern = try b.tagPattern(inner_tag, &.{inner_iter}), .value = stepped });
+        }
+        const popped = try b.declStmt(rest, try b.method(try b.look(stack), "drop_last", &.{try b.u64Literal(1)}));
+        const worked = try b.block(&.{popped}, try b.matchExpr(try b.look(work), branches.items));
+        const no_more = try b.tryTag(b.can.env.idents.err, &.{try b.namedTag("NoMore", &.{})});
+        const advance_body = try b.matchExpr(try b.method(try b.look(stack), "last", &.{}), &.{
+            .{ .pattern = try b.tryPattern(b.can.env.idents.ok, &.{work}), .value = worked },
+            .{ .pattern = try b.tryPattern(b.can.env.idents.err, &.{try b.underscore()}), .value = no_more },
+        });
+        const advance_fn = try b.endLambda(&.{stack}, advance_body);
+
+        const initial = try b.addExpr(.{ .e_list = .{ .elems = try b.exprSpan(&.{try b.namedTag("Self", &.{try b.look(value)})}) } });
+        const unknown_len = try b.tryTag(b.can.env.idents.err, &.{try b.namedTag("Unknown", &.{})});
+        const result = try b.call(custom, &.{ initial, unknown_len, try b.look(b.advance) });
+        return b.block(&.{try b.declStmt(b.advance, advance_fn)}, result);
+    }
+
+    /// The whole method: a function of the value and the caller's arguments.
+    fn build(b: *TraversalBuilder, custom: ?Expr.Idx) Error!Expr.Idx {
+        try b.beginLambda();
+        const value = try b.binder("value");
+        switch (b.kind) {
+            .fold, .fold_effectful => {
+                const state = try b.binder("state");
+                b.callback = try b.callbackBinder("step");
+                const body = try b.foldCases(b.backing, true, value, state);
+                return b.endLambda(&.{ value, state, b.callback }, body);
+            },
+            .for_each_effectful => {
+                b.callback = try b.callbackBinder("visit");
+                const body = try b.eachCases(b.backing, true, value);
+                return b.endLambda(&.{ value, b.callback }, body);
+            },
+            .map, .map_effectful => {
+                b.callback = try b.callbackBinder("transform");
+                const body = try b.mapCases(b.backing, true, value);
+                return b.endLambda(&.{ value, b.callback }, body);
+            },
+            .map_with_index, .map_with_index_effectful => {
+                b.callback = try b.callbackBinder("transform");
+                b.indexed_worker = try b.functionBinder("indexed");
+                b.indexed_last_worker = try b.functionBinder("indexed_last");
+                var stmts: std.ArrayList(Statement.Idx) = .empty;
+                const last_worker = try b.indexedWorker(false);
+                if (b.indexed_worker_used) try stmts.append(b.arena, try b.declStmt(b.indexed_worker, try b.indexedWorker(true)));
+                try stmts.append(b.arena, try b.declStmt(b.indexed_last_worker, last_worker));
+                const body = try b.block(stmts.items, try b.call(try b.look(b.indexed_last_worker), &.{
+                    try b.look(value),
+                    try b.u64Literal(0),
+                    try b.look(b.callback),
+                }));
+                return b.endLambda(&.{ value, b.callback }, body);
+            },
+            .iter => {
+                const body = try b.iterBody(value, custom.?);
+                return b.endLambda(&.{value}, body);
+            },
+        }
+    }
+};
+
+/// A reference to a method of a builtin type, as source naming it through
+/// its type would resolve.
+fn builtinMethodLookup(
+    self: *Self,
+    type_ident: Ident.Idx,
+    method_name: []const u8,
+    region: Region,
+) std.mem.Allocator.Error!?Expr.Idx {
+    const builtin_type = self.lookupBuiltinAutoImportedType(type_ident) orelse return null;
+    const type_stmt = builtin_type.statement_idx orelse return null;
+    const external_env = builtin_type.env;
+    const external_method_name = external_env.common.findIdent(method_name) orelse return null;
+    const owner = ModuleEnv.MethodOwner.initSelf(type_stmt);
+    const method_ident = external_env.lookupMethodIdentForMethodOwnerConst(owner, external_method_name) orelse return null;
+    const target_node_idx = external_env.getExposedValueNodeIndexById(method_ident) orelse return null;
+    const import_idx = try self.getOrCreateAutoImportedTypeImport(builtin_type);
+    return try self.env.addExpr(CIR.Expr{ .e_lookup_external = .{
+        .module_idx = import_idx,
+        .target_node_idx = target_node_idx,
+        .ident_idx = try self.insertQualifiedIdent(self.env.getIdent(type_ident), method_name),
+        .region = region,
+    } }, region);
+}
+
+const DerivedTraversalRequest = struct {
+    kind: DerivedTraversalKind,
+    owner: Statement.Idx,
+};
+
+/// Whether an associated item that source gave only a type asks for a
+/// derived traversal. It does when it is named for one, its owner is a
+/// nominal type, and its type is `_` or a signature of that traversal over
+/// one of the owner's type parameters. Any other type leaves it an ordinary
+/// declaration without a body.
+fn derivedTraversalRequest(
+    self: *const Self,
+    owner: Statement.Idx,
+    name: Ident.Idx,
+    type_anno_idx: TypeAnno.Idx,
+) ?DerivedTraversalRequest {
+    const kind = self.derivedTraversalKind(name) orelse return null;
+    if (self.env.store.statementKind(owner) != .s_nominal_decl) return null;
+    if (self.env.store.typeAnnoKind(type_anno_idx) != .underscore) {
+        const header = self.env.store.getTypeHeader(self.env.store.getStatement(owner).s_nominal_decl.header);
+        if (self.traversalParamFromAnnotation(kind, owner, header.args.span.len, type_anno_idx) == null) return null;
+    }
+    return .{ .kind = kind, .owner = owner };
+}
+
+/// Write the body of a derived traversal method of `request.owner`, whose
+/// definition binds `def_pattern`. `type_anno_idx` is what source gave the
+/// method as its type: `_`, or the signature that says which of the owner's
+/// type parameters holds the elements.
+fn derivedTraversalExpr(
+    self: *Self,
+    request: DerivedTraversalRequest,
+    def_pattern: Pattern.Idx,
+    method_ident: Ident.Idx,
+    type_anno_idx: TypeAnno.Idx,
+    region: Region,
+) std.mem.Allocator.Error!Expr.Idx {
+    var arena_state = std.heap.ArenaAllocator.init(self.env.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const owner_decl = self.env.store.getStatement(request.owner).s_nominal_decl;
+    const header = self.env.store.getTypeHeader(owner_decl.header);
+    const unsupported = Diagnostic{ .derived_traversal_unsupported = .{
+        .type_name = header.relative_name,
+        .method_name = method_ident,
+        .region = region,
+    } };
+    if (owner_decl.is_non_exhaustive) return try self.env.pushMalformed(Expr.Idx, unsupported);
+
+    const params = try arena.dupe(TypeAnno.Idx, self.env.store.sliceTypeAnnos(header.args));
+    const elem_index: usize = if (self.env.store.typeAnnoKind(type_anno_idx) == .underscore) blk: {
+        var candidate: ?usize = null;
+        for (params, 0..) |param, index| {
+            if (!self.typeAnnoMentions(owner_decl.anno, param)) continue;
+            if (candidate != null) {
+                return try self.env.pushMalformed(Expr.Idx, Diagnostic{ .derived_traversal_ambiguous = .{
+                    .type_name = header.relative_name,
+                    .method_name = method_ident,
+                    .region = region,
+                } });
+            }
+            candidate = index;
+        }
+        break :blk candidate orelse return try self.env.pushMalformed(Expr.Idx, unsupported);
+    } else self.traversalParamFromAnnotation(request.kind, request.owner, params.len, type_anno_idx) orelse
+        unreachable; // `derivedTraversalRequest` made the request of this signature
+
+    const owner = TraversalOwner{ .stmt = request.owner, .params = params, .elem = params[elem_index] };
+    const backing = try arena.create(TraversalShape);
+    backing.* = self.traversalShape(arena, owner, owner_decl.anno, false) catch |err| switch (err) {
+        error.UnsupportedTraversalShape => return try self.env.pushMalformed(Expr.Idx, unsupported),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+
+    const custom: ?Expr.Idx = if (request.kind == .iter)
+        (try self.builtinMethodLookup(self.env.idents.iter, "custom", region)) orelse
+            return try self.env.pushMalformed(Expr.Idx, unsupported)
+    else
+        null;
+
+    var builder = TraversalBuilder{
+        .can = self,
+        .arena = arena,
+        .region = region,
+        .kind = request.kind,
+        .owner_stmt = request.owner,
+        .backing = backing,
+        .def_pattern = def_pattern,
+    };
+    return try builder.build(custom);
 }
 
 fn defPatternIdent(store: *const CIR.NodeStore, pattern_idx: CIR.Pattern.Idx) ?Ident.Idx {
@@ -6361,20 +7629,13 @@ fn createAnnotationDef(
         break :blk forward_pattern;
     } else try self.createAnnotationPattern(ident, region);
 
-    const annotation_expr = try self.addAnnotationExpr(ident, annotation_expr_kind, region);
-
-    // Create the annotation structure
-    const annotation = CIR.Annotation{
-        .anno = type_anno_idx,
-        .where = where_clauses,
-    };
-    const annotation_idx = try self.env.addAnnotation(annotation, region);
+    const annotation_expr = try self.addAnnotationExpr(ident, source_binding_ident, pattern_idx, type_anno_idx, annotation_expr_kind, region);
 
     // Create and return the def
     return try self.env.addDef(.{
         .pattern = pattern_idx,
         .expr = annotation_expr,
-        .annotation = annotation_idx,
+        .annotation = try self.annotationOfAnnotationDef(type_anno_idx, annotation_expr_kind, where_clauses, region),
         .kind = .let,
     }, region);
 }
@@ -6424,20 +7685,28 @@ fn createAnnotationDefWithPattern(
     try self.putScopeIdent(self.scopes.items.len - 1, ident, pattern_idx);
     self.env.store.setRegionAt(ModuleEnv.nodeIdxFrom(pattern_idx), region);
 
-    const annotation_expr = try self.addAnnotationExpr(ident, annotation_expr_kind, region);
-
-    const annotation = CIR.Annotation{
-        .anno = type_anno_idx,
-        .where = where_clauses,
-    };
-    const annotation_idx = try self.env.addAnnotation(annotation, region);
+    const annotation_expr = try self.addAnnotationExpr(ident, source_binding_ident, pattern_idx, type_anno_idx, annotation_expr_kind, region);
 
     return try self.env.addDef(.{
         .pattern = pattern_idx,
         .expr = annotation_expr,
-        .annotation = annotation_idx,
+        .annotation = try self.annotationOfAnnotationDef(type_anno_idx, annotation_expr_kind, where_clauses, region),
         .kind = .let,
     }, region);
+}
+
+/// The annotation of a definition source gave only a type. A derived
+/// traversal whose type source left as `_` has none: its type is the one its
+/// body has.
+fn annotationOfAnnotationDef(
+    self: *Self,
+    type_anno_idx: TypeAnno.Idx,
+    annotation_expr_kind: AnnotationExprKind,
+    where_clauses: ?WhereClause.Span,
+    region: Region,
+) std.mem.Allocator.Error!?Annotation.Idx {
+    if (annotation_expr_kind == .derived_traversal and self.env.store.typeAnnoKind(type_anno_idx) == .underscore) return null;
+    return try self.env.addAnnotation(.{ .anno = type_anno_idx, .where = where_clauses }, region);
 }
 
 fn canonicalizeStmtDecl(

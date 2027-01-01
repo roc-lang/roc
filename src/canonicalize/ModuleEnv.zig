@@ -3827,6 +3827,66 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        .derived_traversal_ambiguous => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Ambiguous Derived Method", "", .runtime_error, .source);
+            const type_name = try report.addOwnedString(self.getIdent(data.type_name));
+            const method_name = try report.addOwnedString(self.getIdent(data.method_name));
+
+            try report.headline.addReflowingText("I can't tell which type parameter of ");
+            try report.headline.addInlineCode(type_name);
+            try report.headline.addReflowingText(" this derived ");
+            try report.headline.addInlineCode(method_name);
+            try report.headline.addReflowingText(" should go over.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+
+            try report.document.addInlineCode(type_name);
+            try report.document.addReflowingText(" has more than one type parameter that holds values. Instead of ");
+            try report.document.addInlineCode("_");
+            try report.document.addReflowingText(", write out the type of ");
+            try report.document.addInlineCode(method_name);
+            try report.document.addReflowingText(", so its function argument says which parameter's values it takes.");
+
+            break :blk report;
+        },
+        .derived_traversal_unsupported => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Cannot Derive Method", "", .runtime_error, .source);
+            const type_name = try report.addOwnedString(self.getIdent(data.type_name));
+            const method_name = try report.addOwnedString(self.getIdent(data.method_name));
+
+            try report.headline.addReflowingText("I can't derive ");
+            try report.headline.addInlineCode(method_name);
+            try report.headline.addReflowingText(" for ");
+            try report.headline.addInlineCode(type_name);
+            try report.headline.addReflowingText(".");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+
+            try report.document.addReflowingText("A derived ");
+            try report.document.addInlineCode(method_name);
+            try report.document.addReflowingText(" goes over the values of one type parameter of ");
+            try report.document.addInlineCode(type_name);
+            try report.document.addReflowingText(". That works when:");
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("- the type has a type parameter that some value inside it has");
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("- that parameter appears in only one type argument of each named type it is inside, like ");
+            try report.document.addInlineCode("List(a)");
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("- it is not inside a function type, a type alias, an optional or defaulted record field, or an open record or tag union");
+            try report.document.addLineBreaks(2);
+            try report.document.addReflowingText("Hint: You can always write the implementation of ");
+            try report.document.addInlineCode(method_name);
+            try report.document.addReflowingText(" yourself instead.");
+
+            break :blk report;
+        },
         .too_many_exports => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
 

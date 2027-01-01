@@ -7,8 +7,8 @@ import HoEffect
 import ListHoProbe
 import OraclePolicy
 
-## List.fold, fold_with_index, fold_until, fold_with_index_until, fold_rev
-## and for_each!.
+## List.fold, fold!, fold_with_index, fold_until, fold_with_index_until,
+## fold_rev and for_each!.
 ##
 ## The reference folds the keys in an explicit loop. A positional hash state
 ## makes every step's order, index and count observable: a skipped, repeated
@@ -121,8 +121,27 @@ hashes! = |{ keys, rule }, shape, make, pad, key, heap, family| {
 		"fold_with_index_until",
 		|xs| xs.fold_with_index_until(17, |s, x, i| if (stops(rule, key(x))) Break(broke(s, key(x) * 7 + i)) else Continue(mix(s, key(x) * 7 + i))),
 	)
-	call = "for_each! ${family} call"
 	n = keys.len()
+	fold_call = "fold! ${family} call"
+	_ = HoEffect.run!({
+		label: "fold! ${family}",
+		keys,
+		shape,
+		make,
+		pad,
+		heap,
+		op!: |xs| xs.fold!(17, |s, x| {
+			Star.mark!(fold_call)
+			mix(s, key(x))
+		}),
+		expected: hash_ref(keys, make, key, rule, Fold),
+		storage: ListHoProbe.borrowed,
+		owned: 0,
+		limit: 0,
+		rules: if (n == 0) [Forbidden(fold_call)] else [Count(fold_call, n)],
+		hold: [fold_call],
+	})
+	call = "for_each! ${family} call"
 	_ = HoEffect.run!({
 		label: "for_each! ${family}",
 		keys,
