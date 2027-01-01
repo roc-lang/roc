@@ -41,6 +41,7 @@ kw_var="var"
 kw_where="where"
 kw_while="while"
 kw_break="break"
+kw_continue="continue"
 
 # Operators, punctuation and delimiters
 plus="+"

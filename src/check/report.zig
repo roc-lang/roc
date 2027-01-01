@@ -3782,6 +3782,7 @@ pub const ReportBuilder = struct {
                 .e_binop,
                 .e_block,
                 .e_break,
+                .e_continue,
                 .e_bytes_literal,
                 .e_call,
                 .e_closure,

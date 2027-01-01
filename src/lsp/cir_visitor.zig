@@ -325,6 +325,7 @@ pub fn CirVisitor(comptime Context: type) type {
                 .e_anno_only,
                 .e_derived_method,
                 .e_break,
+                .e_continue,
                 .e_bytes_literal,
                 => {},
                 // A runtime error written in source keeps the operands it
@@ -418,6 +419,7 @@ pub fn CirVisitor(comptime Context: type) type {
                 // Leaf statements - no children to traverse
                 .s_crash,
                 .s_break,
+                .s_continue,
                 .s_import,
                 .s_type_var_alias,
                 .s_runtime_error,

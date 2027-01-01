@@ -651,6 +651,9 @@ pub const Expr = union(enum) {
     /// Break expression that exits the enclosing loop.
     e_break: struct {},
 
+    /// Continue expression that starts the next iteration of the enclosing loop.
+    e_continue: struct {},
+
     /// For expression that iterates over a list and executes a body for each element.
     /// The for expression evaluates to the empty record `{}`.
     /// This is the expression form of a for loop, allowing it to be used in expression contexts.
@@ -1629,6 +1632,10 @@ pub const Expr = union(enum) {
             },
             .e_break => {
                 const begin = try ir.beginSExprNodeAt(tree, "e-break", expr_idx);
+                try tree.endNodeWithoutChildren(begin);
+            },
+            .e_continue => {
+                const begin = try ir.beginSExprNodeAt(tree, "e-continue", expr_idx);
                 try tree.endNodeWithoutChildren(begin);
             },
             .e_for => |for_expr| {

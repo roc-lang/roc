@@ -118,6 +118,18 @@ countdown = |start| Iter.custom(start, Ok(start), |n| {
 })
 ```
 
+If you want to limit how many times the function runs, [`Iter.bounded`](../Iter#bounded)
+takes a `U64` instead of a length hint:
+
+```roc
+first_five : List(U64)
+first_five = Iter.bounded(1, 5, |n| Ok((n, n * 2))).collect() # [1, 2, 4, 8, 16]
+```
+
+The iterator counts down separately from your state, so even returning the same state every
+time can't reset the limit. At zero, the iterator ends without calling your function. You can
+still return `Err(NoMore)` to stop earlier.
+
 To make your own type work with `for` loops, give it an `iter` method which returns an `Iter`;
 see [Iteration](static-dispatch#iteration) for an example.
 
@@ -148,7 +160,9 @@ it gives you `rest`, which you use to continue the iteration.
 [effectful](functions#effectful-functions). For sequences that involve effects, there's a separate
 [`Stream`](../Stream) type, whose functions can be effectful. [`Iter.stream`](../Iter#stream) turns an
 iterator into a stream, and [`Stream.custom`](../Stream#custom) builds one from a source whose items
-come from effects.
+come from effects. [`Stream.bounded`](../Stream#bounded) works just like
+[`Iter.bounded`](../Iter#bounded), except the function you give it can run effects. For example,
+you can limit how many times a stream tries to read a line without knowing how many lines are left.
 
 Like iterators, streams are lazy. [`map`](../Stream#map), [`keep_if`](../Stream#keep_if),
 [`drop_if`](../Stream#drop_if), [`with_index`](../Stream#with_index),

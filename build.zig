@@ -2609,7 +2609,7 @@ pub fn build(b: *std.Build) void {
     // the path to `roc` after every edit to the compiler.
     const embed_builtin_unit = b.option(bool, "embed-builtin-unit", "Embed the Builtin module's Boxy unit in roc (default: on unless Debug)");
     const host_only_flag = b.option(bool, "host-only", "Build roc and test hosts without cross-compilation targets for fast local edit/rebuild/test loops") orelse false;
-    const incremental_flag = b.option(bool, "incremental", "Enable per-exe incremental compilation on roc and builtin_compiler (for use with --watch; slower on one-shot builds)") orelse false;
+    const incremental_flag = b.option(bool, "incremental", "Enable per-exe incremental compilation on roc and builtin_compiler, and on Linux the Zig module tests (for use with --watch; slower on one-shot builds)") orelse false;
     const dev_diagnostics = b.option(bool, "dev-diagnostics", "Honor the developer-diagnostic environment variables (ROC_LIR_DUMP, ROC_SPEC_CENSUS, ...) in a non-Debug compiler; Debug compilers always honor them") orelse false;
     const llvm_keep_ir = b.option([]const u8, "llvm-keep-ir", "Write statement LLVM IR to this build-time path") orelse "";
     const llvm_keep_bitcode = b.option([]const u8, "llvm-keep-bitcode", "Write merged LLVM bitcode to this build-time path") orelse "";
@@ -5063,6 +5063,10 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, module_test.test_step.name, "repl")) {
             llvm_support.add(module_test.test_step);
         }
+
+        // Zig's incremental Mach-O linker cannot load archives, which every
+        // module test links.
+        if (incremental_flag and target.result.os.tag == .linux) module_test.test_step.incremental = true;
 
         const test_exe_name = module_test.test_step.name;
 

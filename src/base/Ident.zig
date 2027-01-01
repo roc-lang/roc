@@ -43,8 +43,9 @@ pub const FROM_QUOTE_METHOD_NAME = "from_quote";
 /// The words reserved everywhere in a Roc file, none of which can be a name.
 /// The tokenizer's keyword table covers exactly these.
 pub const reserved_words = [_][]const u8{
-    "and",  "as", "break",  "crash", "dbg",   "else", "expect", "expect!", "exposing", "for",
-    "for!", "if", "import", "in",    "match", "or",   "return", "var",     "where",    "while",
+    "and",   "as",   "break", "continue", "crash", "dbg",   "else", "expect", "expect!", "exposing",
+    "for",   "for!", "if",    "import",   "in",    "match", "or",   "return", "var",     "where",
+    "while",
 };
 
 /// Whether identifier text is a word the language reserves.

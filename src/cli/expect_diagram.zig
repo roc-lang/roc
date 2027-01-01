@@ -694,6 +694,7 @@ fn tokenBreak(tag: tokenize.Token.Tag) TokenBreak {
         .KwWhere,
         .KwWhile,
         .KwBreak,
+        .KwContinue,
         .MalformedUnknownToken,
         => .{ .depth = .same, .class = null },
     };

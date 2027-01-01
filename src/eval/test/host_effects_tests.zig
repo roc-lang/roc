@@ -1381,6 +1381,48 @@ pub const tests = [_]TestCase{
         0,
     ),
     moduleTestWithLiveAllocations(
+        "Stream.bounded: no effects on construction, at zero, or after the last item",
+        \\count! : U64 => Try((U64, U64), [NoMore])
+        \\count! = |n| {
+        \\    dbg n
+        \\    if n < 4 { Ok((n, n + 1)) } else { Err(NoMore) }
+        \\}
+        \\
+        \\main : () => {}
+        \\main = || {
+        \\    empty = Stream.collect!(Stream.bounded(7, 0, count!))
+        \\    expect empty == []
+        \\    stream = Stream.bounded(1, 2, count!)
+        \\    dbg "built"
+        \\    items = Stream.collect!(stream)
+        \\    expect items == [1, 2]
+        \\    {}
+        \\}
+    ,
+        &.{ dbg("\"built\""), dbg("1"), dbg("2") },
+        .returned,
+        0,
+    ),
+    moduleTestWithLiveAllocations(
+        "Stream.bounded: NoMore ends the stream before the limit",
+        \\once! : U64 => Try((U64, U64), [NoMore])
+        \\once! = |n| {
+        \\    dbg n
+        \\    if n == 0 { Ok((n, 1)) } else { Err(NoMore) }
+        \\}
+        \\
+        \\main : () => {}
+        \\main = || {
+        \\    items = Stream.collect!(Stream.bounded(0, 5, once!))
+        \\    expect items == [0]
+        \\    {}
+        \\}
+    ,
+        &.{ dbg("0"), dbg("1") },
+        .returned,
+        0,
+    ),
+    moduleTestWithLiveAllocations(
         "for!: pulls each stream item exactly once, interleaved with the loop body",
         \\up_to_three! : U64 => Try((U64, U64), [NoMore])
         \\up_to_three! = |n| {

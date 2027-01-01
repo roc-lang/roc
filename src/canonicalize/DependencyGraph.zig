@@ -1438,7 +1438,7 @@ const DemandAnalyzer = struct {
             },
             .s_return => try walk.push(self.allocator, .{ .visit = self.cir.store.statementView(stmt_idx).s_return.get(.expr) }),
             .s_runtime_error => try self.pushExprSpanReversed(walk, self.cir.store.statementView(stmt_idx).s_runtime_error.get(.evaluated)),
-            .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break => {},
+            .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break, .s_continue => {},
         }
     }
 
@@ -1637,6 +1637,7 @@ const DemandAnalyzer = struct {
             .e_expect => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_expect.get(.body) }),
             .e_return => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_return.get(.expr) }),
             .e_break => {},
+            .e_continue => {},
             .e_for => {
                 const for_expr = self.cir.store.exprView(expr_idx).e_for.decode();
                 try self.applyForLoopDispatch(walk, current, ModuleEnv.nodeIdxFrom(expr_idx));
@@ -2455,7 +2456,7 @@ pub fn collectNameReferences(
                         },
                         .s_return => try scratch_stack.append(allocator, cir.store.statementView(stmt_idx).s_return.get(.expr)),
                         .s_runtime_error => try scratch_stack.appendSlice(allocator, cir.store.sliceExpr(cir.store.statementView(stmt_idx).s_runtime_error.get(.evaluated))),
-                        .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break => {},
+                        .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break, .s_continue => {},
                     }
                 }
                 try scratch_stack.append(allocator, block.final_expr);
@@ -2501,6 +2502,7 @@ pub fn collectNameReferences(
                 try scratch_stack.append(allocator, for_expr.body);
             },
             .e_break,
+            .e_continue,
             .e_num,
             .e_frac_f32,
             .e_frac_f64,

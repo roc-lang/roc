@@ -22,10 +22,58 @@ source = |case| Iter.custom(
 	},
 )
 
+## Iter.bounded caps calls to its producer. The cap is not a length: the
+## producer may still end the sequence first.
+bounded : PullTrace.Case, U64 -> Iter(PullTrace.Item)
+bounded = |case, limit| Iter.bounded(
+	0,
+	limit,
+	|index| match case.items.get(index) {
+		Ok(value) => Ok(({ index, value }, index + 1))
+		Err(_) => Err(NoMore)
+	},
+)
+
+bounded_len : U64, U64 -> U64
+bounded_len = |n, limit| U64.min(n, limit)
+
+check_bounded! : PullTrace.Case, U64 => {}
+check_bounded! = |case, limit| {
+	xs = case.items
+	n = xs.len()
+	iter = bounded(case, limit)
+	if Iter.len_if_known(iter) != (if (limit == 0) Ok(0) else Err(Unknown)) {
+		crash "bounded iterator with limit ${limit.to_str()} reported the wrong length"
+	}
+	got = List.from_iter(iter)
+	if got.len() != bounded_len(n, limit) {
+		crash "bounded iterator with limit ${limit.to_str()} over ${n.to_str()} items yielded ${got.len().to_str()}"
+	}
+	for i in (0.U64).until(got.len()) {
+		PullTrace.check_item!(xs, i, got.get(i) ?? crash "missing bounded result")
+	}
+	if limit < n {
+		# A producer that ran to its own end would yield every item.
+		if bounded_len(n, limit) == n {
+			crash "an ignored limit went undetected"
+		}
+		Star.mark!("mutant:ignored limit")
+		Star.mark!("bounded cut short")
+	} else if limit == n {
+		Star.mark!("bounded exact")
+	} else {
+		Star.mark!("bounded ended early")
+	}
+}
+
 check! : PullTrace.Case => {}
 check! = |case| {
 	xs = case.items
 	n = xs.len()
+	check_bounded!(case, 0)
+	check_bounded!(case, n - U64.min(n, 1))
+	check_bounded!(case, n)
+	check_bounded!(case, n + 1)
 	direct = source(case)
 	collected = Star.measure!("collect", || List.from_iter(direct))
 	PullTrace.check!(case, collected.value, collected.stats)
@@ -72,7 +120,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: Str.inspect,
-}).with_goals(PullTrace.goals.append("overestimate").append("mapped"))
+}).with_goals(PullTrace.goals.concat(["overestimate", "mapped", "bounded cut short", "bounded exact", "bounded ended early", "mutant:ignored limit"]))
 
 target = Star.suite([
 	property,

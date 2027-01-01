@@ -1,6 +1,7 @@
 Iter.append elemsIterPipeline
 Iter.collect elemsIterPipeline
 Iter.concat elemsIterPipeline
+Iter.bounded iterCustom
 Iter.custom elemsIterPipeline,iterCustom
 Iter.drop_first elemsIterPipeline
 Iter.drop_if elemsIterPipeline

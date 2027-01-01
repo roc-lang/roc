@@ -117,6 +117,7 @@ fn exprKindIsInert(kind: CIR.Expr.Kind) bool {
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -576,6 +577,7 @@ pub const ModuleIndex = struct {
                     .s_breakable_loop,
                     .s_runtime_error,
                     .s_break,
+                    .s_continue,
                     => continue,
                 };
                 if (self.node_kinds[@backingInt(statement_idx)] != .unreached) continue;
@@ -837,6 +839,7 @@ pub const ModuleIndex = struct {
                 .e_anno_only,
                 .e_derived_method,
                 .e_break,
+                .e_continue,
                 => {},
                 .e_lookup_associated_local, .e_lookup_associated => invariant("an unresolved associated lookup reached a checked body"),
                 .e_deferred_import_ref => invariant("a deferred import reference reached a checked body"),
@@ -935,6 +938,7 @@ pub const ModuleIndex = struct {
                 },
                 .s_crash,
                 .s_break,
+                .s_continue,
                 .s_import,
                 .s_alias_decl,
                 .s_nominal_decl,
@@ -1442,6 +1446,7 @@ pub fn exprDivergence(kind: ExprKind) ExprDivergence {
         .crash,
         .ellipsis,
         .break_,
+        .continue_,
         .return_,
         .runtime_error,
         .expect_err,
@@ -1553,6 +1558,7 @@ pub fn exprEvaluationHasNoEffect(kind: ExprKind) bool {
         .ellipsis,
         .anno_only,
         .break_,
+        .continue_,
         .return_,
         .for_,
         .run_low_level,
@@ -1733,6 +1739,7 @@ const DivergenceScan = struct {
             .crash,
             .ellipsis,
             .break_,
+            .continue_,
             .return_,
             .runtime_error,
             .expect_err,
@@ -1835,6 +1842,7 @@ const DivergenceScan = struct {
         return switch (self.bodies.statementData(id)) {
             .crash,
             .break_,
+            .continue_,
             .return_,
             .runtime_error,
             .infinite_loop,
@@ -1970,7 +1978,7 @@ const InspectElision = struct {
             switch (data) {
                 .lambda, .closure, .lookup_local, .lookup_external, .lookup_required => break true,
                 .field_access => {},
-                .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => break false,
+                .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => break false,
             }
             const access = data.field_access;
             if (bodies.rowCoercion(access.receiver) != null) break false;
@@ -2101,7 +2109,7 @@ const ReassignmentPublisher = struct {
                 switch (self.bodies.statementData(id)) {
                     .for_, .while_, .infinite_loop, .breakable_loop => try self.publishPlan(.{ .loop = raw }),
                     .expr => try self.publishPlan(.{ .expr_statement = id }),
-                    .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+                    .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
                 }
             },
             .pattern => {},
@@ -2137,7 +2145,7 @@ const ReassignmentPublisher = struct {
             .statement => switch (self.bodies.statementData(@fromBackingInt(@intCast(raw)))) {
                 .for_ => |for_| .{ .cond = null, .body = for_.body, .iterable = for_.expr },
                 .while_, .infinite_loop, .breakable_loop => |loop| .{ .cond = loop.cond, .body = loop.body, .iterable = null },
-                .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("loop mutations referenced a statement that is not a loop"),
+                .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("loop mutations referenced a statement that is not a loop"),
             },
             .pattern, .unreached => invariant("loop mutations referenced a node that is not a loop"),
         };
@@ -2146,7 +2154,7 @@ const ReassignmentPublisher = struct {
     fn statementExpr(self: *ReassignmentPublisher, id: StatementId) ExprId {
         return switch (self.bodies.statementData(id)) {
             .expr => |expr| expr,
-            .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a state merge referenced a statement that is not an expression statement"),
+            .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a state merge referenced a statement that is not an expression statement"),
         };
     }
 
@@ -2385,6 +2393,7 @@ const ReassignmentPublisher = struct {
             .ellipsis,
             .anno_only,
             .break_,
+            .continue_,
             => {},
             .dispatch_call, .method_eq, .type_dispatch_call => try appendDispatchOperands(bodies, @backingInt(id), self),
         }
@@ -2403,7 +2412,7 @@ const ReassignmentPublisher = struct {
             .expect => {},
             .for_, .while_, .infinite_loop, .breakable_loop => try self.push(.{ .nested = .{ .loop = @backingInt(id) } }),
             .return_ => |ret| try self.pushExpr(ret.expr),
-            .promoted_proc, .var_uninitialized, .crash, .break_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+            .promoted_proc, .var_uninitialized, .crash, .break_, .continue_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
         }
     }
 };
@@ -2660,6 +2669,7 @@ const DiagnosticScan = struct {
             .ellipsis,
             .anno_only,
             .break_,
+            .continue_,
             => {},
         }
     }
@@ -2720,6 +2730,7 @@ const DiagnosticScan = struct {
             .return_ => |ret| try self.pushExpr(ret.expr),
             .crash,
             .break_,
+            .continue_,
             .rejected_method_decl,
             .import_,
             .alias_decl,
@@ -2906,7 +2917,7 @@ const SourceCallShapes = struct {
                             if (bodies.patternDataKind(decl.pattern) != .assign) continue;
                             try shapes.bound_by.put(@backingInt(decl.expr), @backingInt(decl.pattern));
                         },
-                        .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+                        .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
                     }
                 },
                 .pattern, .unreached => {},
