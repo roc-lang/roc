@@ -2256,10 +2256,8 @@ pub const PatternRecordField = struct {
 
     /// In `var $x` the label and binder share a token; in `$x: var $x` they don't.
     pub fn isVarShorthand(field: PatternRecordField, store: *const NodeStore) bool {
-        return switch (store.getPattern(field.value orelse return false)) {
-            .var_ident => |binder| binder.ident_tok == field.name,
-            else => false,
-        };
+        const binder = store.getPattern(field.value orelse return false);
+        return binder == .var_ident and binder.var_ident.ident_tok == field.name;
     }
 };
 
