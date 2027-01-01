@@ -654,6 +654,7 @@ const EmbeddedTargetObjects = struct {
     /// whose backend emits no calls to it.
     boxy_runtime: ?[]const u8 = null,
     boxy_runtime_digest: ?[32]u8 = null,
+    boxy_runtime_size: ?[]const u8 = null,
     /// The default platform's runtime library object.
     default_runtime: ?[]const u8 = null,
     /// The default platform's executable object.
@@ -681,6 +682,7 @@ const EmbeddedTargetObjects = struct {
     /// they recurse (`builtins.stack_guard`).
     builtins_extern_stack_checked: ?[]const u8 = null,
     boxy_runtime_stack_checked: ?[]const u8 = null,
+    boxy_runtime_size_stack_checked: ?[]const u8 = null,
     /// The builtins and the Boxy runtime as one unit image
     /// (`backend.dev.UnitImage`, converted by src/build/support_image.zig),
     /// for the targets a fast dev link serves.
@@ -716,6 +718,7 @@ const EmbeddedTargetObjects = struct {
             .builtins_extern_digest = embeddedBlake3("builtins_extern_" ++ name),
         };
         objects.boxy_runtime = embedded(dir ++ "roc_boxy_runtime" ++ ext);
+        objects.boxy_runtime_size = embedded(dir ++ "roc_boxy_runtime_size" ++ ext);
         objects.boxy_runtime_digest = embeddedBlake3("boxy_runtime_" ++ name);
         if (fastDevLinkFormat(target) != null) {
             objects.support_image = embedded(dir ++ "roc_support.rbxu");
@@ -723,6 +726,7 @@ const EmbeddedTargetObjects = struct {
         if (target.toCpuArch() == .wasm32) {
             objects.builtins_extern_stack_checked = embedded(dir ++ "roc_builtins_extern_stack_checked.o");
             objects.boxy_runtime_stack_checked = embedded(dir ++ "roc_boxy_runtime_stack_checked.o");
+            objects.boxy_runtime_size_stack_checked = embedded(dir ++ "roc_boxy_runtime_size_stack_checked.o");
         }
         switch (default_platform) {
             .none => {},
@@ -826,6 +830,11 @@ const EmbeddedTargetObjects = struct {
             .x64v1elf => hostOnlyElfAlias(.x64v1musl, .runtime_and_compiler_rt),
             .arm32linux, .arm32musl => native,
         };
+    }
+
+    fn boxyRuntime(self: EmbeddedTargetObjects, opt: cli_args.OptLevel, stack_checks: bool) ?[]const u8 {
+        if (opt == .size) return if (stack_checks) self.boxy_runtime_size_stack_checked else self.boxy_runtime_size;
+        return if (stack_checks) self.boxy_runtime_stack_checked else self.boxy_runtime;
     }
 
     /// The scratch-directory filename to write an embedded object under.
@@ -3675,7 +3684,7 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
 
         var object_files: std.ArrayList([]const u8) = .empty;
         try object_files.appendSlice(ctx.arena, &.{ platform_shim_path, shim_path, runtime_path, compiler_rt_path });
-        if (boxy_runtime) try object_files.append(ctx.arena, try writeBoxyRuntimeObject(ctx, temp_dir, selected_target));
+        if (boxy_runtime) try object_files.append(ctx.arena, try writeBoxyRuntimeObject(ctx, temp_dir, selected_target, .dev));
         const link_config = linker.LinkConfig{
             .target_format = linker.TargetFormat.detectFromOs(selected_target.toOsTag()),
             .target_abi = buildLinkAbi(selected_target, true),
@@ -9137,8 +9146,8 @@ fn writeDefaultPlatformRuntimeObject(ctx: *CliCtx, artifact_dir: []const u8, tar
 
 /// Write the Boxy runtime object a `.boxy` program links next to its app
 /// object.
-fn writeBoxyRuntimeObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTarget) CliMainError![]const u8 {
-    const bytes = EmbeddedTargetObjects.forTarget(target).boxy_runtime orelse return error.UnsupportedTarget;
+fn writeBoxyRuntimeObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTarget, opt: cli_args.OptLevel) CliMainError![]const u8 {
+    const bytes = EmbeddedTargetObjects.forTarget(target).boxyRuntime(opt, false) orelse return error.UnsupportedTarget;
     const filename = if (target.toOsTag() == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o";
     const object_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, filename });
     backend.writeFileWindowsAvSafe(ctx.io.std_io, object_path, bytes) catch |err| {
@@ -10254,6 +10263,23 @@ test "LLVM builds link the SHA-256 rounds each target's CPU features select" {
 }
 
 // https://github.com/roc-lang/roc/issues/13028
+test "issue 14481: only size builds link the small Boxy runtime, including stack-checked wasm" {
+    const objects: EmbeddedTargetObjects = .{
+        .builtins_extern = &.{},
+        .builtins_extern_digest = @splat(0),
+        .boxy_runtime = "fast",
+        .boxy_runtime_stack_checked = "fast checked",
+        .boxy_runtime_size = "small",
+        .boxy_runtime_size_stack_checked = "small checked",
+    };
+    try std.testing.expectEqualStrings("small", objects.boxyRuntime(.size, false).?);
+    try std.testing.expectEqualStrings("small checked", objects.boxyRuntime(.size, true).?);
+    for ([_]cli_args.OptLevel{ .speed, .dev }) |opt| {
+        try std.testing.expectEqualStrings("fast", objects.boxyRuntime(opt, false).?);
+        try std.testing.expectEqualStrings("fast checked", objects.boxyRuntime(opt, true).?);
+    }
+}
+
 // Only a size build for a WebAssembly target with bulk memory expands memory
 // intrinsics into at most one store; speed builds, native targets and
 // `wasm32v1`, which has no bulk memory, keep LLVM's own limits.
@@ -10349,6 +10375,7 @@ fn compileLlvmAppObject(
             .speed => .speed,
         };
         codegen.stack_checks = stack_checks;
+        codegen.boxy_calls = lowered.lir_result.boxy_calls;
         codegen.debug_producer = "roc " ++ @import("compiler_version").compiler_version;
         defer codegen.deinit();
 
@@ -10536,7 +10563,7 @@ fn writeCombinedLlvmWasmObject(
     // `roc_desc_*` entry points, which this object then defines.
     if (lir_result.store.runtime_contract == .boxy) {
         const target_objects = EmbeddedTargetObjects.forTarget(target);
-        const runtime_bytes = (if (stack_checks) target_objects.boxy_runtime_stack_checked else target_objects.boxy_runtime) orelse return error.UnsupportedTarget;
+        const runtime_bytes = target_objects.boxyRuntime(opt, stack_checks) orelse return error.UnsupportedTarget;
         var runtime_module = backend.wasm.WasmModule.preload(ctx.gpa, runtime_bytes, .relocatable_for_merge) catch |err| {
             std.log.err("Failed to preload the wasm Boxy runtime: {}", .{err});
             return err;
@@ -11890,7 +11917,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         // A `.boxy` program's code calls the Boxy runtime's `roc_desc_*`
         // entry points; a specialized program neither links nor references it.
         if (lowered.lir_result.store.runtime_contract == .boxy) {
-            try object_files.append(try writeBoxyRuntimeObject(ctx, app_object.artifact_dir, target));
+            try object_files.append(try writeBoxyRuntimeObject(ctx, app_object.artifact_dir, target, args.opt));
         }
         if (enable_default_platform_runtime) {
             try appendDefaultPlatformLinkInputs(ctx, &object_files, app_object.artifact_dir, target);

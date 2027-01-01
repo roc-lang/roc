@@ -4699,6 +4699,46 @@ test "a spelled Str.concat keeps str_concat beside a generated rendering" {
     try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_append_count") > 0);
 }
 
+test "issue 15255: boxy descriptor sharing preserves labels, tag names and distinct overrides" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Left := [Wrap(U64)].{
+        \\    to_inspect : Left -> Str
+        \\    to_inspect = |_| "left"
+        \\}
+        \\Right := [Wrap(U64)].{
+        \\    to_inspect : Right -> Str
+        \\    to_inspect = |_| "right"
+        \\}
+        \\render : a -> Str
+        \\render = |value| Str.inspect(value)
+        \\main = [
+        \\    render({ alpha: First(1.U64) }),
+        \\    render({ beta: Second(1.U64) }),
+        \\    render([Left.Wrap(1)]),
+        \\    render([Right.Wrap(1)]),
+        \\]
+    ;
+    var compiled = try helpers.compileInspectedProgramForTargetWithBuiltin(
+        allocator,
+        std.testing.io,
+        .module,
+        source,
+        &.{},
+        .native,
+        try sharedPrePublishedBuiltin(),
+        null,
+        .boxy,
+    );
+    defer compiled.deinit(allocator);
+
+    const output = try helpers.lirInterpreterInspectedStr(allocator, &compiled.lowered);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings(
+        \\["{ alpha: First(1) }", "{ beta: Second(1) }", "[left]", "[right]"]
+    , output);
+}
+
 test "issue 11170 boxy generic inspect preserves SIMD descriptor methods" {
     const allocator = std.testing.allocator;
     const source =
