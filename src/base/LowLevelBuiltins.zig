@@ -12,6 +12,7 @@
 //! atomicity, element kind) are keyed by those facts directly.
 
 const LowLevel = @import("LowLevel.zig").LowLevel;
+const numeric_conversion = @import("numeric_conversion.zig");
 const builtins = @import("builtins");
 const invariant = @import("invariant.zig").invariant;
 
@@ -135,7 +136,7 @@ pub fn scalarModBy(bits: u16, is_signed: bool) BuiltinFn {
     };
 }
 
-/// The numeric class a to_str / from_str op operates on.
+/// The numeric class a to_str op operates on.
 pub const NumericClass = enum { int, float, dec };
 
 /// Numeric-to-string formatting.
@@ -147,31 +148,31 @@ pub fn numToStr(class: NumericClass) BuiltinFn {
     };
 }
 
+/// Keep the destination type in the symbol, not a runtime width argument.
+const parsers = blk: {
+    const types = @import("std").meta.tags(numeric_conversion.NumType);
+    var result: [types.len]struct { whole: BuiltinFn, str: BuiltinFn, utf8: BuiltinFn } = undefined;
+    for (types) |num| {
+        result[@backingInt(num)] = .{
+            .whole = @field(BuiltinFn, @tagName(num) ++ "_from_str"),
+            .str = @field(BuiltinFn, @tagName(num) ++ "_from_str_prefix"),
+            .utf8 = @field(BuiltinFn, @tagName(num) ++ "_from_utf8_prefix"),
+        };
+    }
+    break :blk result;
+};
+
 /// Numeric parsing from a string.
-pub fn numFromStr(class: NumericClass) BuiltinFn {
-    return switch (class) {
-        .int => .int_from_str,
-        .float => .float_from_str,
-        .dec => .dec_from_str,
-    };
+pub fn numFromStr(num: numeric_conversion.NumType) BuiltinFn {
+    return parsers[@backingInt(num)].whole;
 }
 
-/// Where a prefix-parsing op reads its text from.
-pub const PrefixParseSource = @import("numeric_conversion.zig").PrefixParseSource;
-
 /// Numeric parsing of the longest numeric prefix of a `Str` or UTF-8 list.
-pub fn numFromStrPrefix(class: NumericClass, source: PrefixParseSource) BuiltinFn {
-    return switch (source) {
-        .str => switch (class) {
-            .int => .int_from_str_prefix,
-            .float => .float_from_str_prefix,
-            .dec => .dec_from_str_prefix,
-        },
-        .utf8 => switch (class) {
-            .int => .int_from_utf8_prefix,
-            .float => .float_from_utf8_prefix,
-            .dec => .dec_from_utf8_prefix,
-        },
+pub fn numFromStrPrefix(spec: numeric_conversion.NumericPrefixParseSpec) BuiltinFn {
+    const parser = parsers[@backingInt(spec.num)];
+    return switch (spec.source) {
+        .str => parser.str,
+        .utf8 => parser.utf8,
     };
 }
 

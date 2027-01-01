@@ -110,73 +110,43 @@ pub fn parseIntFromStr(comptime T: type, buf: RocStr) NumParseResult(T) {
 /// Whole-input integer parse (`from_str` semantics): the input must be exactly
 /// one integer token, and the token must denote a value of `T`.
 pub fn parseIntSlice(comptime T: type, bytes: []const u8) ?T {
-    const prefix = scanIntPrefix(T, bytes);
+    const prefix = scanIntPrefix(bytes);
     if (prefix.consumed == 0 or prefix.consumed != bytes.len) return null;
-    return prefix.value;
+    return prefix.value(T);
 }
 
 /// Parse an integer from the longest integer token at the start of `bytes`.
 pub fn parseIntPrefix(comptime T: type, bytes: []const u8) NumPrefixParseResult(T) {
-    const prefix = scanIntPrefix(T, bytes);
-    return prefixParseResult(T, prefix.consumed, prefix.value);
+    const prefix = scanIntPrefix(bytes);
+    return prefixParseResult(T, prefix.consumed, prefix.value(T));
 }
 
 /// The longest integer token at the start of `bytes` (the token `intPrefixLen`
-/// measures) and the value it denotes in `T`, found in one scan of the token.
-fn scanIntPrefix(comptime T: type, bytes: []const u8) decimal_parse.IntPrefix(T) {
-    if (hasExplicitRadix(bytes)) {
-        if (scanRadixIntPrefix(T, bytes)) |prefix| return prefix;
+/// measures) and its magnitude, found in one scan for every destination width.
+fn scanIntPrefix(bytes: []const u8) decimal_parse.IntPrefix {
+    if (bytes.len >= 3) {
+        const negative = bytes[0] == '-';
+        const start: usize = @intFromBool(negative or bytes[0] == '+');
+        if (bytes[start] == '0') {
+            switch (bytes[start + 1] | 0x20) {
+                'b' => return scanRadixDigits(2, negative, bytes, start + 2),
+                'o' => return scanRadixDigits(8, negative, bytes, start + 2),
+                'x' => return scanRadixDigits(16, negative, bytes, start + 2),
+                else => {},
+            }
+        }
     }
-    return decimal_parse.parseIntPrefix(T, bytes);
+    return decimal_parse.parseIntPrefix(bytes);
 }
 
-/// The explicit-radix token at the start of `bytes`, or null when the radix
-/// prefix is followed by no digit of its radix.
-fn scanRadixIntPrefix(comptime T: type, bytes: []const u8) ?decimal_parse.IntPrefix(T) {
-    const negative = bytes[0] == '-';
-    const digits_start: usize = @as(usize, @intFromBool(negative or bytes[0] == '+')) + 2;
-    return switch (bytes[digits_start - 1]) {
-        'b', 'B' => scanRadixDigits(T, 2, negative, bytes, digits_start),
-        'o', 'O' => scanRadixDigits(T, 8, negative, bytes, digits_start),
-        'x', 'X' => scanRadixDigits(T, 16, negative, bytes, digits_start),
-        else => unreachable, // scanIntPrefix calls this only when hasExplicitRadix saw a b, o, or x radix marker
-    };
-}
-
-fn scanRadixDigits(comptime T: type, comptime radix: u8, negative: bool, bytes: []const u8, digits_start: usize) ?decimal_parse.IntPrefix(T) {
-    const signed = @typeInfo(T).int.signedness == .signed;
-    const positive_limit: u128 = @intCast(std.math.maxInt(T));
-    const run = if (signed and negative)
-        radixDigitRun(radix, positive_limit + 1, bytes, digits_start)
-    else
-        radixDigitRun(radix, positive_limit, bytes, digits_start);
-    if (run.end == digits_start) return null;
-
-    const magnitude = run.magnitude orelse return .{ .consumed = run.end, .value = null };
-    const value: ?T = if (!signed)
-        (if (negative and magnitude != 0) null else @intCast(magnitude))
-    else if (!negative)
-        @intCast(magnitude)
-    else if (magnitude == positive_limit + 1)
-        std.math.minInt(T)
-    else
-        -@as(T, @intCast(magnitude));
-    return .{ .consumed = run.end, .value = value };
-}
-
-const RadixDigitRun = struct {
-    /// End of the longest run of radix digits (with `_` only between digits).
-    end: usize,
-    /// The run's value, or null when it exceeds the limit.
-    magnitude: ?u128,
-};
-
-fn radixDigitRun(comptime radix: u8, comptime limit: u128, bytes: []const u8, digits_start: usize) RadixDigitRun {
-    const max_before_mul = limit / radix;
-    const max_digit = limit % radix;
-
-    var magnitude: ?u128 = 0;
-    var end = digits_start;
+/// A radix marker without a following digit belongs to the rest, not the token.
+fn scanRadixDigits(comptime radix: u8, negative: bool, bytes: []const u8, digits_start: usize) decimal_parse.IntPrefix {
+    // Each radix digit shifts in a fixed number of bits. Accumulate the
+    // bits present before each shift so we can check for lost high bits
+    // once, after scanning the entire token (even on overflow).
+    var before_shift: u128 = 0;
+    var magnitude: u128 = 0;
+    var end = digits_start - 1; // The leading decimal zero already matched.
     var index = digits_start;
     while (index < bytes.len) : (index += 1) {
         const byte = bytes[index];
@@ -184,17 +154,14 @@ fn radixDigitRun(comptime radix: u8, comptime limit: u128, bytes: []const u8, di
             if (index == digits_start or index + 1 == bytes.len or !isRadixDigit(bytes[index + 1], radix)) break;
             continue;
         }
-        if (!isRadixDigit(byte, radix)) break;
-        const digit = digitValue(byte) orelse unreachable; // isRadixDigit accepted this byte just above, so it has a digit value
-        if (magnitude) |value| {
-            magnitude = if (value > max_before_mul or (value == max_before_mul and digit > max_digit))
-                null
-            else
-                value * radix + digit;
-        }
+        const digit = digitValue(byte);
+        if (digit >= radix) break;
+        before_shift |= magnitude;
+        magnitude = (magnitude << std.math.log2_int(u8, radix)) | digit;
         end = index + 1;
     }
-    return .{ .end = end, .magnitude = magnitude };
+    const max_before_shift = @as(u128, std.math.maxInt(u128)) / radix;
+    return .{ .consumed = end, .negative = negative, .magnitude = if (before_shift > max_before_shift) null else magnitude };
 }
 
 /// Length of the longest integer token at the start of `bytes`, or 0.
@@ -234,8 +201,7 @@ fn radixIntPrefixLen(bytes: []const u8) usize {
 }
 
 fn isRadixDigit(byte: u8, radix: u8) bool {
-    const digit = digitValue(byte) orelse return false;
-    return digit < radix;
+    return digitValue(byte) < radix;
 }
 
 fn hasExplicitRadix(bytes: []const u8) bool {
@@ -248,13 +214,12 @@ fn hasExplicitRadix(bytes: []const u8) bool {
     };
 }
 
-fn digitValue(byte: u8) ?u8 {
-    return switch (byte) {
-        '0'...'9' => byte - '0',
-        'a'...'z' => byte - 'a' + 10,
-        'A'...'Z' => byte - 'A' + 10,
-        else => null,
-    };
+/// Non-digits compare above every supported radix.
+fn digitValue(byte: u8) u8 {
+    const decimal = byte -% '0';
+    if (decimal < 10) return decimal;
+    const letter = (byte | 0x20) -% 'a';
+    return if (letter < 6) letter + 10 else 0xff;
 }
 
 /// Parses a floating-point number from a RocStr.
@@ -1153,6 +1118,25 @@ test "parseIntPrefix width boundaries and overflow by one digit" {
     try expectPrefixErr(u8, parseIntPrefix(u8, "1e99,"), prefix_parse_out_of_range, 4);
 }
 
+test "radix magnitude stays exact at every signed and unsigned boundary" {
+    inline for (.{ u8, u16, u32, u64, u128, i8, i16, i32, i64, i128 }) |T| {
+        const bits = @bitSizeOf(T) - @as(usize, @intFromBool(@typeInfo(T).int.signedness == .signed));
+        const max = "+0b" ++ @as([bits]u8, @splat('1'));
+        const beyond = "0b1" ++ @as([bits]u8, @splat('0'));
+        try expectPrefixOk(T, parseIntPrefix(T, max ++ "!"), std.math.maxInt(T), max.len);
+        try expectPrefixErr(T, parseIntPrefix(T, beyond ++ "_1!"), prefix_parse_out_of_range, beyond.len + 2);
+        try std.testing.expectEqual(@as(?T, null), parseIntSlice(T, beyond));
+        if (@typeInfo(T).int.signedness == .signed) {
+            const below = "-" ++ beyond[0 .. beyond.len - 1] ++ "1";
+            try expectPrefixOk(T, parseIntPrefix(T, "-" ++ beyond ++ "!"), std.math.minInt(T), beyond.len + 1);
+            try expectPrefixErr(T, parseIntPrefix(T, below ++ "!"), prefix_parse_out_of_range, below.len);
+        } else {
+            try expectPrefixOk(T, parseIntPrefix(T, "-0x0_0!"), 0, 6);
+            try expectPrefixErr(T, parseIntPrefix(T, "-0x1!"), prefix_parse_out_of_range, 4);
+        }
+    }
+}
+
 test "parseIntPrefix never ends a token on a dangling sign, underscore, or exponent" {
     inline for (.{ u8, i8, u64, i128 }) |T| {
         try expectPrefixErr(T, parseIntPrefix(T, ""), prefix_parse_not_a_number, 0);
@@ -1367,7 +1351,7 @@ test "radix integer tokens convert to their exact value when it fits" {
             len += 1;
         }
         const text = buf[0..len];
-        inline for (.{ u8, i8, u16, i32, u64, i64, u128, i128 }) |T| {
+        inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u128, i128 }) |T| {
             const value = radixTokenValue(text).?;
             const expected: ?T = if (value >= std.math.minInt(T) and value <= std.math.maxInt(T)) @as(T, @intCast(value)) else null;
             try std.testing.expectEqual(expected, parseIntSlice(T, text));

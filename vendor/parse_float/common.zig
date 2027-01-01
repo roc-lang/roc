@@ -60,9 +60,14 @@ pub fn floatFromUnsigned(comptime T: type, comptime MantissaT: type, v: Mantissa
 
 /// Represents a parsed floating point value as its components.
 pub fn Number(comptime T: type) type {
+    return NumberWithMantissa(mantissaType(T));
+}
+
+/// F32 and F64 share the same unrounded representation and digit scanner.
+pub fn NumberWithMantissa(comptime Mantissa: type) type {
     return struct {
         exponent: i64,
-        mantissa: mantissaType(T),
+        mantissa: Mantissa,
         negative: bool,
         /// A nonzero digit did not fit in `mantissa`, so the true magnitude exceeds it
         truncated_nonzero: bool,

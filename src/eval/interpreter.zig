@@ -77,7 +77,6 @@ const Layout = layout_mod.Layout;
 const Value = lir_value.Value;
 const LayoutHelper = lir_value.LayoutHelper;
 const RocDec = builtins.dec.RocDec;
-const dev_wrappers = builtins.dev_wrappers;
 const i128h = builtins.compiler_rt_128;
 
 // Builtin types for direct dispatch
@@ -6492,32 +6491,16 @@ pub const Interpreter = struct {
                 const result = try self.alloc(ll.ret_layout);
                 const roc_str = valueToRocStr(args[0]);
 
-                switch (parse_spec) {
-                    .dec => dev_wrappers.roc_builtins_dec_from_str(
-                        result.ptr,
-                        roc_str.bytes,
-                        roc_str.length,
-                        roc_str.capacity_or_alloc_ptr,
-                        tu_data.discriminant_offset.get(self.layout_store.targetUsize()),
-                    ),
-                    .float => |float| dev_wrappers.roc_builtins_float_from_str(
-                        result.ptr,
-                        roc_str.bytes,
-                        roc_str.length,
-                        roc_str.capacity_or_alloc_ptr,
-                        float.width_bytes,
-                        tu_data.discriminant_offset.get(self.layout_store.targetUsize()),
-                    ),
-                    .int => |int| dev_wrappers.roc_builtins_int_from_str(
-                        result.ptr,
-                        roc_str.bytes,
-                        roc_str.length,
-                        roc_str.capacity_or_alloc_ptr,
-                        int.width_bytes,
-                        int.signed,
-                        tu_data.discriminant_offset.get(self.layout_store.targetUsize()),
-                    ),
-                }
+                const parse = switch (parse_spec) {
+                    inline .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => |num| comptime base.LowLevelBuiltins.numFromStr(num).wrapper(),
+                };
+                parse(
+                    result.ptr,
+                    roc_str.bytes,
+                    roc_str.length,
+                    roc_str.capacity_or_alloc_ptr,
+                    tu_data.discriminant_offset.get(self.layout_store.targetUsize()),
+                );
                 break :blk result;
             },
 
@@ -6578,21 +6561,13 @@ pub const Interpreter = struct {
                     .rest = val.offset(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 1)).ptr,
                     .value = val.offset(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 2)).ptr,
                 };
-                switch (spec.parse) {
-                    .int => |int| switch (int.width_bytes) {
-                        1 => if (int.signed) self.writePrefixParse(i8, out, source, builtins.num.parseIntPrefix(i8, bytes)) else self.writePrefixParse(u8, out, source, builtins.num.parseIntPrefix(u8, bytes)),
-                        2 => if (int.signed) self.writePrefixParse(i16, out, source, builtins.num.parseIntPrefix(i16, bytes)) else self.writePrefixParse(u16, out, source, builtins.num.parseIntPrefix(u16, bytes)),
-                        4 => if (int.signed) self.writePrefixParse(i32, out, source, builtins.num.parseIntPrefix(i32, bytes)) else self.writePrefixParse(u32, out, source, builtins.num.parseIntPrefix(u32, bytes)),
-                        8 => if (int.signed) self.writePrefixParse(i64, out, source, builtins.num.parseIntPrefix(i64, bytes)) else self.writePrefixParse(u64, out, source, builtins.num.parseIntPrefix(u64, bytes)),
-                        16 => if (int.signed) self.writePrefixParse(i128, out, source, builtins.num.parseIntPrefix(i128, bytes)) else self.writePrefixParse(u128, out, source, builtins.num.parseIntPrefix(u128, bytes)),
-                        else => return self.runtimeError("prefix parse: unexpected integer width"),
-                    },
-                    .float => |float| switch (float.width_bytes) {
-                        4 => self.writePrefixParse(f32, out, source, builtins.num.parseFloatPrefix(f32, bytes)),
-                        8 => self.writePrefixParse(f64, out, source, builtins.num.parseFloatPrefix(f64, bytes)),
-                        else => return self.runtimeError("prefix parse: unexpected float width"),
-                    },
+                switch (spec.num) {
                     .dec => self.writePrefixParse(i128, out, source, builtins.dec.parsePrefix(bytes)),
+                    inline .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64 => |num| {
+                        const T = comptime num.ZigType();
+                        const parse = if (@typeInfo(T) == .int) builtins.num.parseIntPrefix else builtins.num.parseFloatPrefix;
+                        self.writePrefixParse(T, out, source, parse(T, bytes));
+                    },
                 }
                 break :blk val;
             },

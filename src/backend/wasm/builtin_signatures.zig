@@ -31,11 +31,10 @@ pub const BuiltinKind = blk: {
     break :blk @Enum(Tag, .exhaustive, &frozen, &std.simd.iota(Tag, count));
 };
 
-/// The BuiltinKind for a registry member selected by the shared
-/// LowLevel-to-builtin table; a member wasm codegen has no signature for
-/// is a compile error.
-pub fn kindOf(comptime f: builtin_registry.BuiltinFn) BuiltinKind {
-    return @field(BuiltinKind, @tagName(f));
+/// BuiltinKind is generated in registry order, including for members selected
+/// at code generation time rather than at comptime.
+pub fn kindOf(f: builtin_registry.BuiltinFn) BuiltinKind {
+    return std.enums.values(BuiltinKind)[@backingInt(f)];
 }
 
 /// Wasm call signature and symbol name for a builtin wrapper.
