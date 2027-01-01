@@ -6420,7 +6420,7 @@ fn typeAnnoVarName(self: *const Self, anno_idx: TypeAnno.Idx) ?Ident.Idx {
         .rigid_var => |rigid| rigid.name,
         .rigid_var_lookup => |lookup| self.typeAnnoVarName(lookup.ref),
         .parens => |parens| self.typeAnnoVarName(parens.anno),
-        else => null,
+        .apply, .underscore, .lookup, .tag_union, .tag, .tuple, .record, .@"fn", .malformed => null,
     };
 }
 
@@ -6464,7 +6464,7 @@ fn traversalParamFromAnnotation(
             if (ret_args.len != 1) return null;
             break :blk ret_args[0];
         },
-        else => blk: {
+        .fold, .fold_effectful, .for_each_effectful, .map, .map_effectful, .map_with_index, .map_with_index_effectful => blk: {
             const callback = self.typeAnnoInsideParens(args[args.len - 1]);
             if (callback != .@"fn") return null;
             const callback_args = store.sliceTypeAnnos(callback.@"fn".args);
