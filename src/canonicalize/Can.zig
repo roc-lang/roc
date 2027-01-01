@@ -337,9 +337,8 @@ is_entry_module: bool = false,
 pending_provides_entries: std.ArrayListUnmanaged(PendingProvidesEntry) = .empty,
 /// Tracks which pattern indices have been used/referenced
 used_patterns: collections.DenseMap(Pattern.Idx, void),
-/// Binders introduced by shorthand record fields, like `x` in `{ x, y }`.
-/// Their name is also the field's label, so an unused one is reported with
-/// advice to write the field as `x: _x`.
+/// Binders introduced by shorthand record fields, like `x` and `var $y` in
+/// `{ x, var $y }`. Unused binder suggestions must preserve the field label.
 shorthand_record_field_binders: collections.DenseMap(Pattern.Idx, void),
 /// Patterns no closure captures: those of values that resolve from
 /// module-global storage, and those of declarations with no implementation in a
@@ -6727,7 +6726,10 @@ fn canonicalizeDestructuredLiteralDef(
         break :blk switch (item.part) {
             .pattern => |sub_pattern| try self.canonicalizePatternInGroup(sub_pattern) orelse
                 try self.pushPatternNotCanonicalized(sub_pattern),
-            .name => |name| try self.bindPatternName(name.ident, name.region),
+            .name => |name| if (nameIsVarSpelling(self.env.getIdent(name.ident)))
+                try self.canonicalizeVarSpelledPunnedField(name.ident, name.region)
+            else
+                try self.bindPatternName(name.ident, name.region),
         };
     };
     if (self.currentScopeIdx() == 0) {
@@ -19550,62 +19552,7 @@ fn canonicalizePatternInGroup(
                             last_pattern = placeholder;
                             continue :patternkernel_loop .dispatch;
                         }
-                        // Create a Pattern node for our identifier
-                        const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{
-                            .ident = ident_idx,
-                        } }, region);
-
-                        // Introduce the identifier into scope mapping to this pattern node
-                        // Use is_declaration=false so scopeIntroduceInternal can detect var reassignments
-                        switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, false)) {
-                            .success => try self.warnAboutBindingName(ident_idx, region, .immutable),
-                            .shadowing_warning => |original_region| {
-                                try self.warnAboutBindingName(ident_idx, region, .immutable);
-                                try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
-                                    .ident = ident_idx,
-                                    .region = region,
-                                    .original_region = original_region,
-                                } });
-                            },
-                            .top_level_var_error => {
-                                last_pattern = try self.env.pushMalformed(Pattern.Idx, Diagnostic{
-                                    .invalid_top_level_statement = .{
-                                        .stmt = try self.env.insertString("var"),
-                                        .region = region,
-                                    },
-                                });
-                                continue :patternkernel_loop .dispatch;
-                            },
-                            .var_across_function_boundary => {
-                                last_pattern = try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .var_across_function_boundary = .{
-                                    .region = region,
-                                } });
-                                continue :patternkernel_loop .dispatch;
-                            },
-                            .var_reassigned_in_expect => |existing_pattern_idx| {
-                                last_pattern = try self.env.pushMalformed(Pattern.Idx, self.varReassignedInExpectDiagnostic(ident_idx, existing_pattern_idx, region));
-                                continue :patternkernel_loop .dispatch;
-                            },
-                            .var_reassignment_ok => |existing_pattern_idx| {
-                                try self.env.store.recordWriteOccurrence(existing_pattern_idx, region);
-                                self.pattern_reused_existing_var = true;
-                                // Only record the reassignment target while inside a block
-                                // declaration's pattern (where `allow_pattern_var_reuse` is set):
-                                // that is the only window where `beginDefiningBoundVars` reads and
-                                // clears these targets to exclude them from the self-reference set.
-                                // Recording elsewhere would never be consumed or cleared, leaking
-                                // onto the buffer.
-                                if (self.allow_pattern_var_reuse) {
-                                    try self.scratch_reassign_targets.append(existing_pattern_idx);
-                                }
-                                // This is a var reassignment - return the existing pattern
-                                // so the interpreter's upsertBinding will update the existing binding
-                                last_pattern = existing_pattern_idx;
-                                continue :patternkernel_loop .dispatch;
-                            },
-                        }
-
-                        last_pattern = pattern_idx;
+                        last_pattern = try self.introduceIdentPatternBinder(ident_idx, region);
                     } else {
                         const feature = try self.env.insertString("report an error when unable to resolve identifier");
                         last_pattern = try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .not_implemented = .{
@@ -19932,19 +19879,15 @@ fn canonicalizePatternInGroup(
                 });
                 try stacks.push(.parse, frame_allocator, sub_pattern_idx);
             } else {
-                // Simple case: Create the RecordDestruct for this field.
-                // A label spelled like a `var` already has a parse error, and
-                // renaming the binder alone would change which field it reads,
-                // so it gets no further naming diagnostics.
-                const label_is_var_spelled = nameIsVarSpelling(self.env.getIdent(field_name_ident));
-                const duplicate_binder = if (label_is_var_spelled)
-                    try self.claimPatternBinderName(field_name_ident, field_region)
+                // A reassignment or a rejected binder introduces no new name.
+                const resolved = if (!field.rest and nameIsVarSpelling(self.env.getIdent(field_name_ident)))
+                    try self.canonicalizeVarSpelledPunnedField(field_name_ident, field_region)
                 else
                     try self.claimPatternBinder(field_name_ident, field_region);
-                const adopted_binder = if (duplicate_binder == null) try self.adoptForwardBinder(field_name_ident, field_region) else null;
-                const assign_pattern_idx = duplicate_binder orelse adopted_binder orelse
+                const adopted_binder = if (resolved == null) try self.adoptForwardBinder(field_name_ident, field_region) else null;
+                const assign_pattern_idx = resolved orelse adopted_binder orelse
                     try self.env.addPattern(Pattern{ .assign = .{ .ident = field_name_ident } }, field_region);
-                if (adopted_binder != null and !label_is_var_spelled) {
+                if (adopted_binder != null) {
                     try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
                 }
 
@@ -19960,21 +19903,15 @@ fn canonicalizePatternInGroup(
                 const destruct_idx = try self.env.addRecordDestruct(record_destruct, field_region);
                 try self.env.store.addScratchRecordDestruct(destruct_idx);
 
-                if (!field.rest and duplicate_binder == null) {
+                if (!field.rest and resolved == null) {
                     try self.shorthand_record_field_binders.put(assign_pattern_idx, {});
                 }
 
-                // Introduce the identifier into scope (an adopted binder is
-                // already there, and a duplicate binder binds nothing)
-                if (duplicate_binder == null and adopted_binder == null) {
+                if (resolved == null and adopted_binder == null) {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, field_name_ident, assign_pattern_idx, true)) {
-                        .success => if (!label_is_var_spelled) {
-                            try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
-                        },
+                        .success => try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable),
                         .shadowing_warning => |original_region| {
-                            if (!label_is_var_spelled) {
-                                try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
-                            }
+                            try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = field_name_ident,
                                 .region = field_region,
@@ -20021,6 +19958,16 @@ fn canonicalizePatternInGroup(
                 } });
                 break :blk malformed_idx;
             };
+
+            if (self.isVarPattern(canonicalized_sub_pattern)) {
+                const field = self.parse_ir.store.getPatternRecordField(state.field_idx);
+                // A reassignment keeps the declaration's binder and its original spelling.
+                if (field.isVarShorthand(&self.parse_ir.store) and
+                    self.env.store.getPatternRegion(canonicalized_sub_pattern).eq(self.parse_ir.tokens.resolve(field.name.?)))
+                {
+                    try self.shorthand_record_field_binders.put(canonicalized_sub_pattern, {});
+                }
+            }
 
             // Create the RecordDestruct with sub-pattern
             const record_destruct = CIR.Pattern.RecordDestruct{
@@ -20302,6 +20249,81 @@ fn canonicalizePatternInGroup(
     }
 
     return last_pattern;
+}
+
+/// Introduces the binder of an identifier pattern. An identifier naming a
+/// `var` in scope assigns that `var` and returns its declaring pattern;
+/// otherwise the identifier declares a new immutable binder.
+fn introduceIdentPatternBinder(self: *Self, ident_idx: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
+    const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{
+        .ident = ident_idx,
+    } }, region);
+
+    // is_declaration=false lets scopeIntroduceInternal detect var reassignments
+    switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, false)) {
+        .success => try self.warnAboutBindingName(ident_idx, region, .immutable),
+        .shadowing_warning => |original_region| {
+            try self.warnAboutBindingName(ident_idx, region, .immutable);
+            try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
+                .ident = ident_idx,
+                .region = region,
+                .original_region = original_region,
+            } });
+        },
+        .top_level_var_error => {
+            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{
+                .invalid_top_level_statement = .{
+                    .stmt = try self.env.insertString("var"),
+                    .region = region,
+                },
+            });
+        },
+        .var_across_function_boundary => {
+            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .var_across_function_boundary = .{
+                .region = region,
+            } });
+        },
+        .var_reassigned_in_expect => |existing_pattern_idx| {
+            return try self.env.pushMalformed(Pattern.Idx, self.varReassignedInExpectDiagnostic(ident_idx, existing_pattern_idx, region));
+        },
+        .var_reassignment_ok => |existing_pattern_idx| {
+            try self.env.store.recordWriteOccurrence(existing_pattern_idx, region);
+            self.pattern_reused_existing_var = true;
+            // Only record the reassignment target while inside a block
+            // declaration's pattern (where `allow_pattern_var_reuse` is set):
+            // that is the only window where `beginDefiningBoundVars` reads and
+            // clears these targets to exclude them from the self-reference set.
+            // Recording elsewhere would never be consumed or cleared, leaking
+            // onto the buffer.
+            if (self.allow_pattern_var_reuse) {
+                try self.scratch_reassign_targets.append(existing_pattern_idx);
+            }
+            // Return the existing pattern so the assignment updates the
+            // existing binding.
+            return existing_pattern_idx;
+        },
+    }
+    return pattern_idx;
+}
+
+/// Canonicalizes the binder of a punned record pattern field whose label is
+/// spelled like a `var`, as in `{ $count } = record`. The binder shares the
+/// label's name, so it must name a `var` already in scope, exactly as the
+/// explicit `{ $count: $count }` would; binding a new immutable name spelled
+/// like a `var` is rejected in favor of `var $count` or a rename.
+fn canonicalizeVarSpelledPunnedField(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
+    if (try self.claimPatternBinder(ident, region)) |rejected| return rejected;
+    const names_var_in_scope = if (self.scopeFindBinding(.ident, ident)) |existing|
+        self.isVarPattern(existing.pattern_idx)
+    else
+        false;
+    if (!names_var_in_scope) {
+        return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .punned_field_needs_var = .{
+            .ident = ident,
+            .region = region,
+        } });
+    }
+    return try self.introduceIdentPatternBinder(ident, region);
 }
 
 const PatternBinder = struct {
@@ -22796,14 +22818,6 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
 
         // Skip if this is an ignored variable (starts with _)
         if (identIsIgnored(ident_idx)) {
-            continue;
-        }
-
-        // A shorthand record field spelled like a `var` already has a parse
-        // error on its label, and no rename of the binder alone is valid.
-        if (self.shorthand_record_field_binders.contains(pattern_idx) and
-            nameIsVarSpelling(self.env.getIdent(ident_idx)))
-        {
             continue;
         }
 

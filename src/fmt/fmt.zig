@@ -3662,6 +3662,10 @@ const Formatter = struct {
         } else {
             const name_tok = field.name orelse
                 base.invariant("fmt invariant violated: a non-rest record pattern field has no name", .{});
+            if (field.isVarShorthand(&fmt.ast.store)) {
+                f.phase = 1;
+                return call(patternFrame(field.value.?));
+            }
             try fmt.pushTokenText(name_tok);
             if (field.value) |v| {
                 if (multiline and try fmt.flushCommentsAfter(name_tok)) {

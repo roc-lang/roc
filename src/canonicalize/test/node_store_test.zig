@@ -1497,6 +1497,12 @@ test "NodeStore round trip - Diagnostics" {
             .region = rand_region(),
         },
     });
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .punned_field_needs_var = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
 
     // Test the round-trip for all diagnostics
     for (diagnostics.items) |diagnostic| {

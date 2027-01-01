@@ -858,27 +858,16 @@ test "deep mixed field access chains stay flat and source-ordered" {
     try std.testing.expectEqual(.ident, std.meta.activeTag(ast.store.getExpr(path.receiver)));
     try std.testing.expectEqual(@as(usize, 3), ast.store.nodeCount());
 }
-test "dollar-prefixed record field and dot names are rejected with a single diagnostic" {
+test "dollar-prefixed package and dot names are rejected with a single diagnostic" {
     const gpa = std.testing.allocator;
 
     const Case = struct {
         source: []const u8,
         parse: *const fn (Allocator, *CommonEnv) Allocator.Error!*AST,
-        tag: AST.Diagnostic.Tag = .record_field_name_cannot_be_var,
+        tag: AST.Diagnostic.Tag = .package_name_cannot_be_var,
     };
 
     for ([_]Case{
-        .{ .source = "{ $field : \"value\" }", .parse = expr },
-        .{ .source = "{ _$field : \"value\" }", .parse = expr },
-        .{ .source = "{ $field, other }", .parse = expr },
-        .{ .source = "{ ..base, $field: 1 }", .parse = expr },
-        .{ .source = "value : { $field : Str }", .parse = statement },
-        .{ .source = "value : { _$field : Str }", .parse = statement },
-        .{ .source = "match value { { $field } => \"matched\" }", .parse = expr },
-        .{ .source = "match value { { _$field: x } => x }", .parse = expr },
-        .{ .source = "record.$field", .parse = expr },
-        .{ .source = "record._$field", .parse = expr },
-        .{ .source = "record.?$field", .parse = expr },
         .{ .source = "app [main!] { $pf: platform \"./platform/main.roc\" }", .parse = header },
         .{ .source = "package [Foo] { $dep: \"../dep/main.roc\" }", .parse = header },
         .{ .source = "package [Foo] { _$dep: \"../dep/main.roc\" }", .parse = header },
@@ -898,6 +887,84 @@ test "dollar-prefixed record field and dot names are rejected with a single diag
         try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
         try std.testing.expectEqual(case.tag, ast.parse_diagnostics.items[0].tag);
     }
+}
+
+test "dollar-prefixed record field names parse without diagnostics" {
+    const gpa = std.testing.allocator;
+
+    const Case = struct {
+        source: []const u8,
+        parse: *const fn (Allocator, *CommonEnv) Allocator.Error!*AST,
+    };
+
+    for ([_]Case{
+        .{ .source = "{ $field : \"value\" }", .parse = expr },
+        .{ .source = "{ _$field : \"value\" }", .parse = expr },
+        .{ .source = "{ $field, other }", .parse = expr },
+        .{ .source = "{ ..base, $field: 1 }", .parse = expr },
+        .{ .source = "{ ..base, $field: _ }", .parse = expr },
+        .{ .source = "value : { $field : Str }", .parse = statement },
+        .{ .source = "value : { _$field : Str }", .parse = statement },
+        .{ .source = "value : { $field ?: Str }", .parse = statement },
+        .{ .source = "match value { { $field } => \"matched\" }", .parse = expr },
+        .{ .source = "match value { { _$field: x } => x }", .parse = expr },
+        .{ .source = "{ var $foo, var $bar } = { $foo: 1, $bar: 2 }", .parse = statement },
+        .{ .source = "|{ var $foo, bar: var $bar }| $foo", .parse = expr },
+        .{ .source = "record.$field", .parse = expr },
+        .{ .source = "record._$field", .parse = expr },
+        .{ .source = "record.?$field", .parse = expr },
+    }) |case| {
+        var env = try CommonEnv.init(gpa, case.source);
+        defer env.deinit(gpa);
+
+        const ast = try case.parse(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+    }
+}
+
+test "var record pattern field shorthand shares its label token with its binder" {
+    const gpa = std.testing.allocator;
+    const source = "|{ var $foo, $bar: var $baz }| $foo";
+
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+
+    const ast = try expr(gpa, &env);
+    defer ast.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+    const lambda = ast.store.getExpr(@fromBackingInt(@intCast(ast.root_node_idx))).lambda;
+    const params = ast.store.patternSlice(lambda.args);
+    try std.testing.expectEqual(@as(usize, 1), params.len);
+    const fields = ast.store.patternRecordFieldSlice(ast.store.getPattern(params[0]).record.fields);
+    try std.testing.expectEqual(@as(usize, 2), fields.len);
+
+    const shorthand = ast.store.getPatternRecordField(fields[0]);
+    try std.testing.expectEqualStrings("$foo", ast.resolve(shorthand.name.?));
+    const shorthand_binder = ast.store.getPattern(shorthand.value.?).var_ident;
+    try std.testing.expectEqual(shorthand.name.?, shorthand_binder.ident_tok);
+
+    const explicit = ast.store.getPatternRecordField(fields[1]);
+    try std.testing.expectEqualStrings("$bar", ast.resolve(explicit.name.?));
+    const explicit_binder = ast.store.getPattern(explicit.value.?).var_ident;
+    try std.testing.expectEqualStrings("$baz", ast.resolve(explicit_binder.ident_tok));
+}
+
+test "var record pattern field shorthand followed by a pattern is a single diagnostic" {
+    const gpa = std.testing.allocator;
+    const source = "|{ var $foo: x }| x";
+
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+
+    const ast = try expr(gpa, &env);
+    defer ast.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+    try std.testing.expectEqual(AST.Diagnostic.Tag.pattern_var_field_shorthand_has_value, ast.parse_diagnostics.items[0].tag);
 }
 
 test "abandoned inner record leaves no phantom fields on the outer record" {

@@ -11,17 +11,17 @@ Lowercase names, used by [patterns](pattern-matching) (which include [assignment
 - The name is a combination of ASCII letters, numbers, and underscores.
     - Consecutive underscores are allowed, but discouraged stylistically.
 - It must begin with either `_`, `$`, `_$`, or a lowercase ASCII letter.
-  - The `$` prefix is only for [reassignment with `var`](statements#reassignment), and must be followed by an ASCII lowercase letter.
+  - The `$` prefix is for [variables](statements#reassignment) and [record fields](records#fields-named-with-dollar). It must be followed by an ASCII lowercase letter.
   - The `_` prefix is only for naming things that don't actually get used, and must be followed by an ASCII lowercase letter.
     - The compiler will give a warning if a name begins with `_` and is referenced in the same scope.
     - Note that [the `_` pattern](pattern-matching#underscore) is not a name and doesn't actually name anything.
-  - The `_$` prefix combines the two: it's only for a `var` that doesn't actually get used, and must be followed by an ASCII lowercase letter.
+  - The `_$` prefix combines the two: it's for an intentionally unused `var` or a record field. It must be followed by an ASCII lowercase letter.
 - It can optionally end with `!` if it's naming an [effectful function](functions#effectful-functions).
 - It can't be a reserved word. These are the reserved words: `and`, `as`, `break`, `continue`, `crash`, `dbg`, `else`, `expect`, `expect!`, `exposing`, `for`, `for!`, `if`, `import`, `in`, `match`, `or`, `return`, `var`, `where`, and `while`. There are no other reserved words in the language.
 
 Words that only have a special meaning in a [module header](modules), like `app`, `module`, `package`, `platform`, `provides`, and `targets`, aren't reserved. Outside the header they're ordinary names, so `platform = "windows"` and `rec.package` are fine. That's because a header always comes first in the file and has a fixed shape, so there's never any doubt about whether one of these words is part of the header, and reserving them everywhere would rule out common names for no benefit.
 
-[Type variables](#type-variables), [record fields](records#fields), and [package shorthands](packages#shorthands) not only follow these rules, but also have the additional restriction that they may not include `$` or `!` anywhere. (All of them may still begin with an underscore to indicate that they are unused.)
+[Type variables](#type-variables) and [package shorthands](packages#shorthands) can't include `$` or `!` anywhere. [Record fields](records#fields) can't include `!`.
 
 ### Uppercase Names
 
@@ -46,7 +46,7 @@ total = |price, _quantity| price * 2 # No warning
 
 In a [record pattern](pattern-matching#destructuring), a shorthand field like
 `quantity` in `{ price, quantity }` is both the field's name and the name of its
-value, and a field's name can't begin with an underscore. So instead, you write the
+value. Writing `_quantity` would match a different field. Instead, you write the
 field out with `:` and give its value the underscore name:
 
 ```roc
@@ -241,6 +241,10 @@ var count = 0 # Warning: should be named $count
 
 $total = 0 # Warning: $total is not declared with var
 ```
+
+A [record field](records#fields-named-with-dollar) can also begin with `$`. That way, a
+`var` and the field that holds its value can have the same name, as in `{ $count, step }`
+and `{ var $count, step } = record`.
 
 ## Type Variables
 

@@ -42284,6 +42284,7 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_shadowing_warning,
             .diag_binding_name_does_not_match_mutability,
             .diag_var_in_binder_pattern,
+            .diag_punned_field_needs_var,
             .diag_type_redeclared,
             .diag_undeclared_type,
             .diag_undeclared_type_var,

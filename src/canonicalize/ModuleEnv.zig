@@ -2802,7 +2802,10 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                 },
                 .shorthand_record_field => {
                     try report.document.addReflowingText("If this field's value is intentionally unused, write the field as ");
-                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, owned_ident });
+                    const field_with_underscore = if (std.mem.startsWith(u8, owned_ident, "$"))
+                        try std.fmt.allocPrint(allocator, "{s}: _", .{owned_ident})
+                    else
+                        try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, owned_ident });
                     defer allocator.free(field_with_underscore);
                     try report.document.addInlineCode(field_with_underscore);
                 },
@@ -3323,6 +3326,45 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.document.addReflowingText(" with ");
             try report.document.addInlineCode("=");
             try report.document.addReflowingText(" if it should change.");
+
+            break :blk report;
+        },
+        .punned_field_needs_var => |data| blk: {
+            const ident_name = self.getIdent(data.ident);
+            const region_info = self.calcRegionInfo(data.region);
+            var report = try Report.init(allocator, "Field Shorthand Needs `var`", "", .runtime_error, .source);
+            const owned_ident = try report.addOwnedString(ident_name);
+
+            // Drop the `$`, keeping the leading `_` of an intentionally unused name.
+            const renamed = if (std.mem.startsWith(u8, ident_name, "_$"))
+                try std.fmt.allocPrint(allocator, "_{s}", .{ident_name[2..]})
+            else
+                try allocator.dupe(u8, ident_name[1..]);
+            defer allocator.free(renamed);
+            const var_field = try std.fmt.allocPrint(allocator, "var {s}", .{ident_name});
+            defer allocator.free(var_field);
+            const renamed_field = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ ident_name, renamed });
+            defer allocator.free(renamed_field);
+            const owned_var_field = try report.addOwnedString(var_field);
+            const owned_renamed_field = try report.addOwnedString(renamed_field);
+
+            try report.headline.addReflowingText("This record field shorthand binds ");
+            try report.headline.addUnqualifiedSymbol(owned_ident);
+            try report.headline.addReflowingText(" without declaring it with ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(".");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("Write ");
+            try report.document.addInlineCode(owned_var_field);
+            try report.document.addReflowingText(" to bind the field to a new ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(", or ");
+            try report.document.addInlineCode(owned_renamed_field);
+            try report.document.addReflowingText(" to bind it to a name without ");
+            try report.document.addInlineCode("$");
+            try report.document.addReflowingText(".");
 
             break :blk report;
         },

@@ -297,6 +297,13 @@ pub const Diagnostic = union(enum) {
         position: VarBinderPosition,
         region: Region,
     },
+    /// A punned record pattern field whose label is spelled like a `var`
+    /// (`{ $count }`) would bind a new immutable name spelled like a `var`.
+    /// The field must be written `var $count`, or bound to another name.
+    punned_field_needs_var: struct {
+        ident: Ident.Idx,
+        region: Region,
+    },
     type_redeclared: struct {
         name: Ident.Idx,
         original_region: Region,
@@ -647,6 +654,7 @@ pub const Diagnostic = union(enum) {
             .shadowing_warning => |d| d.region,
             .binding_name_does_not_match_mutability => |d| d.region,
             .var_in_binder_pattern => |d| d.region,
+            .punned_field_needs_var => |d| d.region,
             .type_redeclared => |d| d.redeclared_region,
             .file_import_not_found => |d| d.region,
             .file_import_io_error => |d| d.region,

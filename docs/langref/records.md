@@ -57,6 +57,38 @@ trailing comma: `{ name, }`.
 > shorthand are rare. Making the common case the convenient one seemed like the
 > better tradeoff.
 
+### Fields Named with `$` {#fields-named-with-dollar}
+
+A field's name can begin with `$` (or `_$`), just like the name of a
+[`var`](naming#variables-with-var). The `$` is part of the field's name, so `$count` and `count`
+are different fields, and one record can have both:
+
+```roc
+counts = { $count: 1, count: 2 }
+
+total = counts.$count + counts.count # 3
+```
+
+This lets you write `{ $count, $total }` to make a record with the current values of
+two variables. Going the other way, you can put each field's value into a new `var`
+of the same name by writing `var` before the field's name:
+
+```roc
+tally = |start| {
+    { var $count, var $total } = start
+    $count = $count + 1
+    $total = $total + 10
+    { $count, $total }
+}
+
+result = tally({ $count: 0, $total: 0 }) # { $count: 1, $total: 10 }
+```
+
+Fields named with `$` work everywhere other fields do, including [record types](#record-types),
+[updates](#updating-records), and [optional fields](#optional-fields). The `$` doesn't make a field
+mutable, though. Like every other field, it only ever has the value the record was created with.
+(See [destructuring](pattern-matching#records) for how record patterns treat these fields.)
+
 ### Accessing Fields
 
 You can access a field with `.` followed by the field's name:

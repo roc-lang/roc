@@ -4767,12 +4767,23 @@ convention. For binders it is enforced only as a declaration-site warning.
 Canonicalization reports a mutable binder whose name lacks `$`, or an immutable
 binder whose name starts with `$` or `_$`, when it identifies the source
 construct as a declaration. Identifier references do not report this warning.
-Record field labels and package shorthands may never be spelled with `$` or
-`_$`; the parser reports `record_field_name_cannot_be_var` for such a label and
-parses on as if it were spelled normally, so each one gives exactly one error.
-A method or module member name after `.` is never declared with `var` either,
-so the parser reports `dot_name_cannot_be_var` for one spelled that way and
-parses on the same way.
+Record field labels may be spelled with `$` or `_$`, so a `var` and the field
+holding its value can share a name; the label is an ordinary label whose
+identity includes the `$`, and field access `.name` accepts it while method
+calls `.name(...)` do not. In a record pattern, `var name` is shorthand for
+`name: var name`: the parser stores the field with a `var_ident` value whose
+token is the label token itself, which is how formatting tells it from the
+explicit form. A punned pattern field whose label is spelled like a `var`
+declares no new binder: it names a `var` in scope to reassign, exactly as the
+explicit `name: name` would, or canonicalization rejects it with
+`punned_field_needs_var` (the parser's declaration index likewise records no
+name for it). `match` and `for` patterns keep rejecting it with
+`var_in_binder_pattern`. Package shorthands may never be spelled with `$` or
+`_$`; the parser reports `package_name_cannot_be_var` for one and parses on as
+if it were spelled normally, so each one gives exactly one error. A method or
+module member name after `.` is never declared with `var` either, so the parser
+reports `dot_name_cannot_be_var` for one spelled that way and parses on the
+same way.
 Neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
