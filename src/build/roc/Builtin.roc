@@ -5047,6 +5047,42 @@ Builtin :: [].{
 			}
 		}
 
+		## Like [List.map], but the conversion function is effectful. It runs on
+		## each item in order, from first to last.
+		## ```roc
+		## rows = ids.map!(|id| Database.fetch_row!(id))
+		## ```
+		map! : List(a), (a => b) => List(b)
+		map! = |list, transform!| {
+			prepared_list = list_map_prepare_reuse(list)
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared_list, output) {
+				1 => {
+					length = prepared_list.len()
+					var $out = list_map_cast_unsafe(prepared_list, output)
+					var $index = 0
+					while $index < length {
+						item = list_map_extract_unsafe($out, $index, prepared_list)
+						$out = list_map_write_unsafe($out, $index, transform!(item))
+						$index = $index + 1
+					}
+					$out
+				}
+				_ => {
+					length = prepared_list.len()
+					var $new_list = List.with_capacity(length)
+					var $index = 0
+					while $index < length {
+						$new_list = list_append_unsafe($new_list, transform!(list_get_unsafe(prepared_list, $index)))
+						$index = $index + 1
+					}
+					$new_list
+				}
+			}
+		}
+
 		## This works like [List.map], except it also passes the index
 		## of the item to the conversion function.
 		## ```roc
@@ -5653,6 +5689,25 @@ Builtin :: [].{
 
 			while $index < length {
 				$state = step($state, list_get_unsafe(list, $index))
+				$index = $index + 1
+			}
+
+			$state
+		}
+
+		## Like [List.fold], but the step function is effectful. It runs on each
+		## item in order, from first to last.
+		## ```roc
+		## total = files.fold!(0, |bytes, file| bytes + File.size!(file))
+		## ```
+		fold! : List(item), state, (state, item => state) => state
+		fold! = |list, init, step!| {
+			length = List.len(list)
+			var $state = init
+			var $index = 0
+
+			while $index < length {
+				$state = step!($state, list_get_unsafe(list, $index))
 				$index = $index + 1
 			}
 

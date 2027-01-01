@@ -13,11 +13,11 @@ OpaqueMaybe(a) :: [OpaqueJust(a), OpaqueNothing].{
 	map : _
 }
 
-ConcreteMaybe := [ConcreteJust(U64), ConcreteNothing].{
-	map : _
+MyResult(ok, err) := [MyOk(ok), MyErr(err)].{
+	map : MyResult(ok, err), (ok -> b) -> MyResult(b, err)
 }
 
-MyResult(ok, err) := [MyOk(ok), MyErr(err)].{
+RepeatedParameter(a) := [RepeatedLeft(a), RepeatedRight(a)].{
 	map : _
 }
 
@@ -77,7 +77,7 @@ expect {
 	value : NestedParameterMaybe(U64)
 	value = NestedParameter({ value: 41 })
 
-	match value.map(|record| { value: record.value + 1 }) {
+	match value.map(|number| number + 1) {
 		NestedParameter({ value: 42 }) => True
 		_ => False
 	}
@@ -174,11 +174,11 @@ expect {
 }
 
 expect {
-	value : ConcreteMaybe
-	value = ConcreteJust(41)
+	value : RepeatedParameter(U64)
+	value = RepeatedRight(41)
 
 	match value.map(|number| number + 1) {
-		ConcreteJust(42) => True
+		RepeatedRight(42) => True
 		_ => False
 	}
 }

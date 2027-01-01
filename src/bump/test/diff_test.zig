@@ -370,13 +370,10 @@ fn derivedMagnitude(old: PackageApi.Derived, new: PackageApi.Derived) std.mem.Al
 
 test "a derived method's changes follow what it needs of callers" {
     const Need = PackageApi.Need;
-    const Text = PackageApi.TypeText;
     const param = Need{ .method = "(var 0) encoder_for", .signature = "(fn a)", .rendered = "" };
     const param_changed = Need{ .method = "(var 0) encoder_for", .signature = "(fn b)", .rendered = "" };
     const format = Need{ .method = "(var 1) encode_str", .signature = null, .rendered = "" };
     const format_typed = Need{ .method = "(var 1) encode_str", .signature = "(fn str)", .rendered = "" };
-    const str = Text{ .canonical = "Str", .rendered = "Str" };
-    const variable = Text{ .canonical = "(var 0)", .rendered = "a" };
 
     const cases = [_]struct { PackageApi.Derived, PackageApi.Derived, Magnitude }{
         .{ .{ .needs = &.{ param, format } }, .{ .needs = &.{ param, format } }, .patch },
@@ -392,11 +389,6 @@ test "a derived method's changes follow what it needs of callers" {
         .{ .{ .needs = &.{} }, .unavailable, .major },
         .{ .unavailable, .{ .needs = &.{param} }, .minor },
         .{ .unavailable, .unavailable, .patch },
-        .{ .{ .payloads = &.{variable} }, .{ .payloads = &.{variable} }, .patch },
-        .{ .{ .payloads = &.{variable} }, .{ .payloads = &.{ variable, str } }, .major },
-        .{ .{ .payloads = &.{variable} }, .{ .payloads = &.{str} }, .major },
-        .{ .{ .payloads = &.{variable} }, .unavailable, .major },
-        .{ .unavailable, .{ .payloads = &.{variable} }, .minor },
     };
     for (cases) |case| {
         const old, const new, const expected = case;

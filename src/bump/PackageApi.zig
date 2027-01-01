@@ -80,10 +80,6 @@ pub const Derived = union(enum) {
     unavailable,
     /// Sorted by `Need.lessThan`, without repeats.
     needs: []const Need,
-    /// The payload types a derived `map` chooses the mapped one from, sorted
-    /// by `TypeText.lessThan`. Which one it maps follows from all of them at
-    /// each use's arguments.
-    payloads: []const TypeText,
 };
 
 /// One method that a type a derived method's caller chooses must have.
@@ -119,11 +115,6 @@ pub const Need = struct {
 pub const TypeText = struct {
     canonical: []const u8,
     rendered: []const u8,
-
-    /// Orders by canonical text.
-    pub fn lessThan(_: void, a: TypeText, b: TypeText) bool {
-        return std.mem.order(u8, a.canonical, b.canonical) == .lt;
-    }
 };
 
 /// The first index of the variables that stand for types no caller chooses,
@@ -516,9 +507,6 @@ pub fn writeItemSExpr(self: *const PackageApi, gpa: std.mem.Allocator, item: Ite
                 .needs => |needs| for (needs) |need| {
                     try writer.print(" (need {s} {s})", .{ need.method, need.signature orelse "(protocol)" });
                 },
-                .payloads => |payloads| for (payloads) |payload| {
-                    try writer.print(" (payload {s})", .{payload.canonical});
-                },
             }
             try writer.writeAll(")");
         },
@@ -556,18 +544,6 @@ fn compareDerived(old: Derived, new: Derived) ItemChange {
                 if (!coversAll(old_needs, new_needs)) return .breaking;
                 return if (coversAll(new_needs, old_needs)) .none else .compatible;
             },
-            .payloads => unreachable, // the item's name decides which method is derived
-        },
-        .payloads => |old_payloads| switch (new) {
-            .unavailable => return .breaking,
-            .payloads => |new_payloads| {
-                if (old_payloads.len != new_payloads.len) return .breaking;
-                for (old_payloads, new_payloads) |old_payload, new_payload| {
-                    if (!std.mem.eql(u8, old_payload.canonical, new_payload.canonical)) return .breaking;
-                }
-                return .none;
-            },
-            .needs => unreachable, // the item's name decides which method is derived
         },
     }
 }
@@ -835,10 +811,6 @@ pub fn renderItemSignature(self: *const PackageApi, gpa: std.mem.Allocator, item
                 .unavailable => try writer.writeAll(" (cannot be derived)"),
                 .needs => |needs| for (needs, 0..) |need, i| {
                     try writer.print("{s}{s}", .{ if (i == 0) " where " else ", ", need.rendered });
-                },
-                .payloads => |payloads| for (payloads, 0..) |payload, i| {
-                    try writer.print("{s}{s}", .{ if (i == 0) " (from payloads " else ", ", payload.rendered });
-                    if (i + 1 == payloads.len) try writer.writeAll(")");
                 },
             }
             return;

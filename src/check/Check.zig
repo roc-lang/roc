@@ -19580,7 +19580,7 @@ fn findDerivedMethodNeeds(
             .hash => try self.deriveComparisonOpen(.hash, run, owner_var, nominal, env, region),
             .encoder => try self.deriveCodecOpen(.encode, run, owner_var, env, region),
             .parser => try self.deriveCodecOpen(.parse, run, owner_var, env, region),
-            .map, .map_effectful => try self.collectDerivedMapNeeds(run, nominal, env, region),
+            .map, .map_effectful => unreachable, // canonicalization marks no declaration with a derived map; only an anonymous tag union derives one
         }
         run.dispatchers_start = @max(run.dispatchers_start, probing.lists.instantiation_dispatchers_len);
         try self.collectOpenVariableNeeds(run);
@@ -19852,35 +19852,6 @@ fn appendVariableNeeds(
         });
         try roots.appendSlice(self.gpa, &.{ subject, constraint.fn_var });
     }
-}
-
-/// The payload types a derived `map` chooses the mapped value from. Which one
-/// it maps, and whether it can, follows from what a use puts in them.
-fn collectDerivedMapNeeds(
-    self: *Self,
-    run: *DerivedNeedsRun,
-    nominal: types_mod.NominalType,
-    env: *Env,
-    region: Region,
-) Allocator.Error!void {
-    const backing_var = (try self.openNominalBackingForApp(nominal, env, region)) orelse {
-        run.unavailable = true;
-        return;
-    };
-    var tags: std.ArrayList(types_mod.Tag) = .empty;
-    defer tags.deinit(self.gpa);
-    var visited = collections.DenseMap(Var, void).init(self.gpa);
-    defer visited.deinit();
-    var open_ext: ?Var = null;
-    if (!try self.collectDerivedMapTags(backing_var, &tags, &open_ext, &visited)) {
-        run.unavailable = true;
-        return;
-    }
-    for (tags.items) |tag| {
-        for (self.types.sliceVars(tag.args)) |payload| try run.needs.append(self.gpa, .{ .kind = .payload, .subject = payload });
-    }
-    if (open_ext) |ext| try run.needs.append(self.gpa, .{ .kind = .payload_row, .subject = ext });
-    if (run.needs.items.len == 0) run.unavailable = true;
 }
 
 /// Publish the interface before any body that cannot decide it is checked.
@@ -72707,9 +72678,7 @@ fn declaredMapArgsAreEligible(self: *Self, args: DeclaredMapArgs, env: *Env, reg
     return true;
 }
 
-/// Find the payload a derived `map` maps. What this reads of a declaration is
-/// recorded for each derived `map` (`collectDerivedMapNeeds`), so a change to
-/// what it reads changes that too.
+/// Find the payload a derived `map` maps.
 fn analyzeDerivedMap(
     self: *Self,
     dispatcher_var: Var,

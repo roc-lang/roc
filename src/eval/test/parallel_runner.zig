@@ -1739,6 +1739,8 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .internal_builtin_type,
         .nested_value_not_found,
         .record_builder_map2_not_found,
+        .derived_traversal_ambiguous,
+        .derived_traversal_unsupported,
         .too_many_exports,
         .undeclared_type,
         .undeclared_type_var,

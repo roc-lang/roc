@@ -3,10 +3,11 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import HoEffect
 import ListHoProbe
 import OraclePolicy
 
-## List.map, map_with_index, map2, map3 and map4.
+## List.map, map!, map_with_index, map2, map3 and map4.
 ##
 ## The reference applies the same transform in an explicit loop over freshly
 ## built items. List.map writes into a uniquely owned, non-slice input when
@@ -196,6 +197,47 @@ map_shape! = |keys, shape| {
 	if ListHoProbe.owned(shape) and n > 0 and text.allocs == grown_heap {
 		Star.mark!("reused Str")
 	}
+	# map! runs its transform once per item and reuses storage as map does.
+	_ = HoEffect.run!({
+		label: "map! U64 to U64",
+		keys,
+		shape,
+		make: ListHoProbe.u64,
+		pad: 0,
+		heap: ListHoProbe.heap_none,
+		op!: |xs| xs.map!(
+			|x| {
+				Star.mark!("map! U64 call")
+				triple(x)
+			},
+		),
+		expected: table(keys, |k, _| triple(k.to_u64())),
+		storage: ListHoProbe.own,
+		owned: 0,
+		limit: reuse_limit(shape, n),
+		rules: if (n == 0) [Forbidden("map! U64 call")] else [Count("map! U64 call", n)],
+		hold: [],
+	})
+	_ = HoEffect.run!({
+		label: "map! Str to Str",
+		keys,
+		shape,
+		make: ListHoProbe.text,
+		pad: "",
+		heap: ListHoProbe.heap_text,
+		op!: |xs| xs.map!(
+			|s| {
+				Star.mark!("map! Str call")
+				grow(s)
+			},
+		),
+		expected: grown,
+		storage: ListHoProbe.own,
+		owned: grown_heap,
+		limit: grown_heap + reuse_limit(shape, n),
+		rules: if (n == 0) [Forbidden("map! Str call")] else [Count("map! Str call", n)],
+		hold: [],
+	})
 	_ = ListHoProbe.run!({
 		label: "map Str to U64",
 		keys,

@@ -6111,15 +6111,12 @@ its own. They come out as follows.
   backing's needs when the method is derived, and what the signature's
   `where` clauses require when it is written out. A declared signature can
   also fix a parameter or the format to one type, which is itself a need.
-- `map` and `map!` record the payload types, since which payload they map
-  follows from all of them at each use's arguments.
 - A backing that no caller can satisfy, such as one holding a function under
   `is_eq`, makes the method unavailable.
 
 A derived method is a dispatch and never a value, so needing less breaks no
 caller. Needing the same is no change, needing strictly less is minor, and
-any new need is major, as is becoming unavailable. For `map`, any difference
-in the payload types is major. A method that was unavailable had no callers,
+any new need is major, as is becoming unavailable. A method that was unavailable had no callers,
 so whatever it becomes is at most minor. Replacing a derived method with a
 written one, or the reverse, is major. The rules are pinned in
 `src/bump/test/diff_test.zig` and the CLI specs on `test/bump/*derived*`.
@@ -12137,9 +12134,13 @@ so its specialization does not inherit the enclosing generated-codec contract.
 Calls from that method to ordinary helpers share specializations with calls
 from scalar format methods at the same type and evidence.
 
-Canonicalization records each recognized associated underscore opt-in as an
+Canonicalization records each associated underscore opt-in for `is_eq`,
+`to_hash`, `parser_for` or `encoder_for` as an
 `e_derived_method` CIR expression carrying its exact derived-method kind and the
-type declaration that owns it. An ordinary annotation without a body remains
+type declaration that owns it. The traversal methods are derived differently:
+canonicalization writes their bodies (Derived Traversal Methods), so nothing
+after it knows they were derived. `map` and `map!` are derived by the checker
+only for an anonymous tag union, which no declaration marks. An ordinary annotation without a body remains
 `e_anno_only`; in a platform package, only that ordinary form may be rewritten
 into a hosted declaration. Checking and insertion into the checked method
 registry consume the explicit derived-method kind and must not recover compiler
@@ -12283,6 +12284,82 @@ as every conversion requirement's does ("Literal Arguments"). The checked
 item type is the parts' type, so the caller's descriptor for the parts is
 the item descriptor that dictionary receives, and the iterator is
 constructed at `Iter`'s backing instantiated at that item type.
+
+### Derived Traversal Methods
+
+A nominal type's associated block derives `fold`, `fold!`, `for_each!`, `map`,
+`map!`, `map_with_index`, `map_with_index!` and `iter` by listing the method
+without a body. Canonicalization writes the body as ordinary CIR
+(`Can.derivedTraversalExpr`, `TraversalBuilder`), the way it desugars record
+builders, so checking, both lowering strategies, ARC and `roc bump` see a
+method a user could have written. There is no marker, no checked evidence and
+no lowering of its own for these methods, and their types are inferred or
+checked like any other definition's.
+
+**What asks for one.** The declaration is a derive request
+(`Can.derivedTraversalRequest`) when its owner is a nominal declaration, its
+name is one of the eight, and its type is either `_` or a signature of the
+method's own form over one of the owner's parameters
+(`traversalParamFromAnnotation`): the owner applied to its parameters in
+order, then the method's other arguments, with the item position naming a
+parameter. Any other bodyless signature stays an ordinary annotation-only
+declaration, which is what a platform package's hosted functions and the
+builtins' own bodyless methods are. With `_` the definition carries no
+annotation and its type is inferred from the written body; with a signature
+the signature is the definition's annotation.
+
+**Which parameter.** A signature names the item parameter. With `_` it is
+the one parameter the backing annotation mentions; none is
+`derived_traversal_unsupported` and more than one is
+`derived_traversal_ambiguous`, which tells the user to write the signature.
+Nothing about the choice is guessed from how the method is used.
+
+**Which values are items.** `traversalShape` reads the owner's backing
+annotation, never a solved type, into a shape: an item, the owner applied to
+its own parameters (`self`), a named type applied to arguments of which
+exactly one mentions the item (`apply`), a tuple, a record, a closed tag
+union, or nothing. The rest is rejected with `derived_traversal_unsupported`:
+an item under a function type, under more than one argument of a named
+type, behind a local alias, in an open record or tag union, and a
+non-exhaustive owner. Items are visited in declaration order: a tag's
+payloads left to right, a record's fields as written, a tuple's items in
+order, and tags in the order the union lists them (only one is ever present).
+
+**Nested types.** An `apply` shape is traversed by a method call on the field
+(`e_method_call`), so static dispatch finds the inner type's method whether it
+is a builtin, derived or hand-written, and a missing one is the ordinary
+missing-method error at the derive request. `fold` calls the inner `fold`,
+`map` the inner `map`, `iter` the inner `iter`, and so on for the effectful
+ones. `map_with_index` numbers items across the whole value, so for an
+inner container of items it calls the inner `map_with_index` with the
+running offset and the inner `fold` to count what it passed; for an inner
+container of containers it folds the inner container once to map every item
+in order into a `List`, then puts the results back with the inner pure
+`map_with_index`. A `self` shape is a call of the definition's own pattern.
+
+**Generated shape and stack use.** The body is one `match` on the value that
+binds every leaf. No generated code allocates to hold pending work except
+`iter`.
+
+- `fold`, `fold!`, `for_each!`: each leaf's step is a statement threading the
+  state, and the last leaf is the block's final expression. When that leaf is
+  `self` it is a self tail call, so a cons list is a loop; any earlier `self`
+  leaf is an ordinary call.
+- `map`, `map!`: each tag is rebuilt from its mapped leaves in order. A
+  trailing `self` leaf sits directly in the rebuilt tag, which is the tail
+  call modulo cons form.
+- `map_with_index(!)`: two local workers take the value and the next index.
+  One returns the mapped value and the index after it, for a position
+  something follows; the other returns only the mapped value, for the last
+  position, so a trailing `self` leaf keeps the modulo-cons form.
+- `iter`: `Iter.custom` over an explicit work list of an item tag,
+  `Self(value)` and one `Inner` tag per nested container shape holding that
+  container's own iterator. Advancing pops the list, pushes a value's leaves
+  in reverse, and is a self tail call until it yields, so no shape recurses.
+  The iterator's length is unknown.
+
+Binders the builder introduces are named with a `#`, which source cannot
+write, and carry a `!` where the generated function is effectful.
 
 ### Recursive Dispatch Evidence
 

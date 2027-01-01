@@ -380,6 +380,19 @@ pub const Diagnostic = union(enum) {
         type_name: Ident.Idx,
         region: Region,
     },
+    /// A derived traversal method whose type is `_`, on a type with more than
+    /// one type parameter the method could range over.
+    derived_traversal_ambiguous: struct {
+        type_name: Ident.Idx,
+        method_name: Ident.Idx,
+        region: Region,
+    },
+    /// A derived traversal method the compiler cannot write for its type.
+    derived_traversal_unsupported: struct {
+        type_name: Ident.Idx,
+        method_name: Ident.Idx,
+        region: Region,
+    },
     too_many_exports: struct {
         count: u32,
         region: Region,
@@ -664,6 +677,8 @@ pub const Diagnostic = union(enum) {
             .internal_builtin_type => |d| d.region,
             .nested_value_not_found => |d| d.region,
             .record_builder_map2_not_found => |d| d.region,
+            .derived_traversal_ambiguous => |d| d.region,
+            .derived_traversal_unsupported => |d| d.region,
             .too_many_exports => |d| d.region,
             .undeclared_type => |d| d.region,
             .undeclared_type_var => |d| d.region,

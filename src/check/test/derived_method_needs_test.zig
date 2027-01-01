@@ -31,7 +31,6 @@ fn expectNeeds(source: []const u8, expected: []const u8) TestEnv.TestEnvError!vo
             try out.print(testing.allocator, " {s}", .{@tagName(need.kind())});
             switch (need.kind()) {
                 .method, .dict_key, .format => try out.print(testing.allocator, ".{s}", .{idents.getText(need.method())}),
-                .payload, .payload_row => {},
             }
         }
         try env.type_writer.write(entry.rootVar(), .one_line);
@@ -249,19 +248,6 @@ test "a derived codec no caller can satisfy is unavailable" {
     ,
         \\Test.Pair.encoder_for: unavailable
         \\Test.Job.encoder_for: unavailable
-        \\
-    );
-}
-
-test "a derived map records the payloads it chooses among" {
-    try expectNeeds(
-        \\Test :: [].{
-        \\    Slot(a) :: [Full(a), Named(Str), Empty].{
-        \\        map : _
-        \\    }
-        \\}
-    ,
-        \\Test.Slot.map 1 payload payload: a, a, Str -> {}
         \\
     );
 }
