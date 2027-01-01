@@ -521,11 +521,20 @@ pub const BoxyScopeTemplate = struct {
     template: u32,
 };
 
+/// Entry points for a linked Boxy program, selected by lowering from its
+/// descriptor demands. Separately compiled workers have an open set of
+/// callers and use the general ABI.
+pub const BoxyCalls = struct {
+    list: enum { general, plain } = .general,
+    inspect: enum { roc_desc_inspect, roc_desc_inspect_basic, roc_desc_inspect_float, roc_desc_inspect_dec } = .roc_desc_inspect,
+};
+
 /// Everything one lowering produced: the procedure store, its layouts, the
 /// root and specialization tables, and the static data the program carries.
 pub const Result = struct {
     store: LirStore,
     layouts: layout.Store,
+    boxy_calls: BoxyCalls = .{},
     root_procs: std.ArrayList(LIR.LirProcSpecId) = .empty,
     /// The procedures this program defines for other objects of its link
     /// (`LIR.LirProcSpec.exported`), roots of reachability and ARC beside

@@ -1315,7 +1315,7 @@ test "issue 12889: the dev backend writes a list item without a list operation r
         defer codegen.deinit();
         try codegen.emitProcFragment(worker);
         for (codegen.getSymbolNames()) |symbol| {
-            try std.testing.expect(!std.mem.eql(u8, symbol, "roc_desc_list_op"));
+            try std.testing.expect(!std.mem.startsWith(u8, symbol, "roc_desc_list_"));
         }
     }
 }

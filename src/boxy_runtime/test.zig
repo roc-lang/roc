@@ -648,6 +648,14 @@ test "list element callbacks and C entry points reach the entered host" {
     var byte: u8 = 7;
     exports.roc_desc_inspect(&rendered, desc_mod.scalarDesc(.u8), null, @ptrCast(&byte));
     try testing.expectEqualStrings("7", rendered.asSlice());
+    exports.roc_desc_inspect_basic(&rendered, desc_mod.scalarDesc(.u8), null, @ptrCast(&byte));
+    try testing.expectEqualStrings("7", rendered.asSlice());
+    var dec = RocDec.fromU64(3);
+    exports.roc_desc_inspect_dec(&rendered, desc_mod.scalarDesc(.dec), null, @ptrCast(&dec));
+    try testing.expectEqualStrings("3.0", rendered.asSlice());
+    var float: f64 = 1.5;
+    exports.roc_desc_inspect_float(&rendered, desc_mod.scalarDesc(.f64), null, @ptrCast(&float));
+    try testing.expectEqualStrings("1.5", rendered.asSlice());
 }
 
 test "tag construction by discriminant reaches every variant of structural and nominal descriptors" {
@@ -1242,7 +1250,7 @@ test "list reads, writes, and sets through a descriptor copy each item size exac
             var expected: Slot = .{ .bytes = @splat(0xa5) };
             @memcpy(expected.bytes[0..elem.size], list.bytes.?[index * elem.size ..][0..elem.size]);
             inline for (.{ compiled.ListOp.get_unsafe, compiled.ListOp.map_extract_unsafe }) |op| {
-                compiled.listOp(&.{ .op = op, .unique_args = 0, .elem = elem, .out = out.ptr(), .out_value = null, .ret_desc = null, .list = &list, .list2 = null, .element = null, .n = .{ index, 0, 0 } }, ops);
+                compiled.listOp(op, .general, &.{ .unique_args = 0, .elem = elem, .out = out.ptr(), .out_value = null, .ret_desc = null, .list = &list, .list2 = null, .element = null, .n = .{ index, 0, 0 } }, ops);
                 try testing.expectEqualSlices(u8, &expected.bytes, &out.bytes);
             }
         }
@@ -1254,7 +1262,7 @@ test "list reads, writes, and sets through a descriptor copy each item size exac
                 defer expected.decref(elem.alignment, elem.size, false, null, &builtins.list.rcNone, ops);
                 @memcpy(expected.bytes.?[index * elem.size ..][0..elem.size], element.bytes[0..elem.size]);
                 var out: RocList = undefined;
-                compiled.listOp(&.{ .op = op, .unique_args = 1, .elem = elem, .out = @ptrCast(&out), .out_value = null, .ret_desc = null, .list = &list, .list2 = null, .element = element.ptr(), .n = .{ index, 0, 0 } }, ops);
+                compiled.listOp(op, .plain, &.{ .unique_args = 1, .elem = elem, .out = @ptrCast(&out), .out_value = null, .ret_desc = null, .list = &list, .list2 = null, .element = element.ptr(), .n = .{ index, 0, 0 } }, ops);
                 defer out.decref(elem.alignment, elem.size, false, null, &builtins.list.rcNone, ops);
                 try testing.expectEqual(list.bytes, out.bytes);
                 try testing.expectEqualSlices(u8, expected.bytes.?[0 .. count * elem.size], out.bytes.?[0 .. count * elem.size]);
@@ -1289,7 +1297,7 @@ test "a list map reuses a unique list only between interchangeable item descript
             if (shared) list.incref(1, false, ops);
             defer if (shared) list.decref(case.in.alignment, case.in.size, false, null, &builtins.list.rcNone, ops);
             var out: u8 = 0xa5;
-            compiled.listOp(&.{ .op = .map_can_reuse, .unique_args = 0, .elem = case.in, .out = @ptrCast(&out), .out_value = null, .ret_desc = case.out, .list = &list, .list2 = null, .element = null, .n = .{ 0, 0, 0 } }, ops);
+            compiled.listOp(.map_can_reuse, .general, &.{ .unique_args = 0, .elem = case.in, .out = @ptrCast(&out), .out_value = null, .ret_desc = case.out, .list = &list, .list2 = null, .element = null, .n = .{ 0, 0, 0 } }, ops);
             try testing.expectEqual(@intFromBool(case.reuse and !shared), out);
         }
     }
@@ -1306,7 +1314,7 @@ test "an unsafe read of a zero-sized item or an empty list writes nothing" {
         .{ .elem = desc_mod.scalarDesc(.u64), .list = &empty },
     }) |case| {
         var out: Slot = .{ .bytes = @splat(0xa5) };
-        compiled.listOp(&.{ .op = .get_unsafe, .unique_args = 0, .elem = case.elem, .out = out.ptr(), .out_value = null, .ret_desc = null, .list = case.list, .list2 = null, .element = null, .n = .{ 0, 0, 0 } }, ops);
+        compiled.listOp(.get_unsafe, .general, &.{ .unique_args = 0, .elem = case.elem, .out = out.ptr(), .out_value = null, .ret_desc = null, .list = case.list, .list2 = null, .element = null, .n = .{ 0, 0, 0 } }, ops);
         try testing.expectEqualSlices(u8, &@as([256]u8, @splat(0xa5)), &out.bytes);
     }
 }
@@ -1333,7 +1341,7 @@ test "setting a list item releases the displaced refcounted item exactly once" {
         var element = bigStr("the replacement item string, long enough for the heap", ops);
         const before = env.allocations();
         var out: RocList = undefined;
-        compiled.listOp(&.{ .op = .set, .unique_args = unique_args, .elem = str_desc, .out = @ptrCast(&out), .out_value = null, .ret_desc = null, .list = &list, .list2 = null, .element = @ptrCast(&element), .n = .{ 1, 0, 0 } }, ops);
+        compiled.listOp(.set, .general, &.{ .unique_args = unique_args, .elem = str_desc, .out = @ptrCast(&out), .out_value = null, .ret_desc = null, .list = &list, .list2 = null, .element = @ptrCast(&element), .n = .{ 1, 0, 0 } }, ops);
         const out_items: [*]RocStr = @ptrCast(@alignCast(out.bytes.?));
         try testing.expectEqualStrings(element.asSlice(), out_items[1].asSlice());
         try testing.expectEqualStrings(items[0].asSlice(), out_items[0].asSlice());

@@ -10418,8 +10418,6 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
     const request_slot = try self.allocStackMemory(comptime wasm32StructSize(BoxyListOpRequest), 8);
     const request = try self.emitFpOffsetToNewLocal(request_slot);
     try self.emitZeroInit(request, comptime wasm32StructSize(BoxyListOpRequest));
-    try self.emitI32Const(@intCast(@backingInt(list_op)));
-    try self.emitRequestStore(request, "op", .i32, 0);
     try self.emitI32Const(@intCast(extra.unique_args & 3));
     try self.emitRequestStore(request, "unique_args", .i32, 0);
     try self.emitProcLocal(elem_desc);
@@ -10505,7 +10503,7 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
     }
 
     try self.emitLocalGet(request);
-    try self.emitBoxyRuntimeCall(.list_op);
+    try self.emitBoxyRuntimeCall(BoxyRuntimeSignatures.list_entries.get(list_op));
 
     if (!direct and dynamic_target) {
         // A list result of a dynamic target: move the list's words into its

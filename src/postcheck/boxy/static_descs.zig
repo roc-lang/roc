@@ -143,6 +143,10 @@ pub const StaticDescs = struct {
     demanded: std.AutoHashMapUnmanaged(Key, OpSet) = .empty,
     /// The demands whose consequences `drainDemand` has not followed yet.
     demand_queue: std.ArrayList(Demanded) = .empty,
+    /// Union over all instantiations, not over all emitted descriptors.
+    list_callbacks: bool = false,
+    inspect_float: bool = false,
+    inspect_dec: bool = false,
     /// The override callable of each demanded operation of a nominal or
     /// SIMD vector descriptor that has one, in the order first demanded:
     /// the slots of its `Methods` node (`writeMethods`).
@@ -168,10 +172,19 @@ pub const StaticDescs = struct {
     /// `nominal`, in `Methods` order; null where it has none.
     pub const ScopedMethods = struct { nominal: TypeId, methods: [3]?CaptureWord };
 
-    /// A descriptor-guided operation a runtime walker performs on a value
-    /// (`roc_desc_eq`, `roc_desc_hash`, `roc_desc_inspect`), in `Methods`
-    /// order: the override slot it reads.
-    pub const DescOp = enum(u2) { eq = 0, hash = 1, inspect = 2 };
+    /// The first three operations are in `Methods` order. List operations
+    /// use the item layout directly and never demand a method.
+    pub const DescOp = enum(u2) { eq = 0, hash = 1, inspect = 2, list_item = 3 };
+
+    pub fn linkedCalls(self: *const StaticDescs) LirProgram.BoxyCalls {
+        return .{
+            .list = if (self.list_callbacks) .general else .plain,
+            .inspect = if (self.inspect_float)
+                (if (self.inspect_dec) .roc_desc_inspect else .roc_desc_inspect_float)
+            else
+                (if (self.inspect_dec) .roc_desc_inspect_dec else .roc_desc_inspect_basic),
+        };
+    }
 
     /// A set of descriptor-guided operations.
     pub const OpSet = std.EnumSet(DescOp);
@@ -756,13 +769,21 @@ pub const StaticDescs = struct {
     /// through its `to_inspect`.
     fn followDemand(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!void {
         const ty = key.ty;
+        if (op == .list_item) {
+            const layouts = self.layouts.layouts;
+            self.list_callbacks = self.list_callbacks or key.recursive_box or
+                layouts.layoutContainsRefcounted(layouts.getLayout(try self.layouts.layoutOf(ty)));
+            return;
+        }
         if (!key.recursive_box) {
             switch (self.store.get(ty)) {
                 .primitive => |primitive| return switch (primitive) {
                     .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => if (op == .inspect) {
                         _ = try self.overrideCallable(key, op) orelse types.invariant("a SIMD vector type has no to_inspect");
                     },
-                    .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => {},
+                    .f32, .f64 => self.inspect_float = self.inspect_float or op == .inspect,
+                    .dec => self.inspect_dec = self.inspect_dec or op == .inspect,
+                    .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 => {},
                 },
                 .empty_record, .function => return,
                 .box => |payload| if (self.store.isErasedBoxPayload(payload)) return,
@@ -2600,6 +2621,36 @@ const TestFixture = struct {
         return self.descs.exports.items[node].bytes[desc_layout.of(field)];
     }
 };
+
+test "issue 14481: linked entry points follow descriptor demand, not descriptor presence" {
+    var fixture: TestFixture = undefined;
+    try fixture.init(.u32);
+    defer fixture.deinit();
+    const store = &fixture.store;
+    const descs = &fixture.descs;
+    const number = try store.primitive(.u64);
+    const decimal = try store.primitive(.dec);
+    const floats = try store.intern(.{ .list = try store.primitive(.f32) });
+    const strings = try store.intern(.{ .tuple = &.{ number, try store.primitive(.str) } });
+    for ([_]TypeId{ number, decimal, floats, strings }) |ty| _ = try descs.descriptorSlot(ty);
+    try descs.demandWord(.{ .desc = floats }, .eq);
+    try descs.demandWord(.{ .desc = decimal }, .hash);
+    try descs.demandWord(.{ .desc = strings }, .inspect);
+    try descs.demandWord(.{ .desc = number }, .list_item);
+    _ = try descs.drainDemand();
+    try std.testing.expect(descs.linkedCalls().list == .plain);
+    try std.testing.expect(descs.linkedCalls().inspect == .roc_desc_inspect_basic);
+
+    try descs.demandWord(.{ .desc = decimal }, .inspect);
+    _ = try descs.drainDemand();
+    try std.testing.expect(descs.linkedCalls().inspect == .roc_desc_inspect_dec);
+
+    try descs.demandWord(.{ .desc = strings }, .list_item);
+    try descs.demandWord(.{ .desc = floats }, .inspect);
+    _ = try descs.drainDemand();
+    try std.testing.expect(descs.linkedCalls().list == .general);
+    try std.testing.expect(descs.linkedCalls().inspect == .roc_desc_inspect);
+}
 
 test "capture record descriptors retain producer records, and only a storing program's data names them" {
     const Keeps = enum { nothing, unit, storing_program };
