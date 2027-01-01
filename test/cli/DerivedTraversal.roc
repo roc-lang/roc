@@ -68,7 +68,7 @@ Opaque(a) :: [Hidden(a, Opaque(a)), End].{
 }
 
 count_down : U64, ConsList(U64) -> ConsList(U64)
-count_down = |n, rest| if n == 0 rest else count_down(n - 1, ConsList.Cons(n, rest))
+count_down = |n, rest| if (n == 0) rest else count_down(n - 1, ConsList.Cons(n, rest))
 
 cons : ConsList(U64)
 cons = count_down(4, ConsList.Nil)

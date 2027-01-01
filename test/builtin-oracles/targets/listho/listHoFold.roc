@@ -130,10 +130,13 @@ hashes! = |{ keys, rule }, shape, make, pad, key, heap, family| {
 		make,
 		pad,
 		heap,
-		op!: |xs| xs.fold!(17, |s, x| {
-			Star.mark!(fold_call)
-			mix(s, key(x))
-		}),
+		op!: |xs| xs.fold!(
+			17,
+			|s, x| {
+				Star.mark!(fold_call)
+				mix(s, key(x))
+			},
+		),
 		expected: hash_ref(keys, make, key, rule, Fold),
 		storage: ListHoProbe.borrowed,
 		owned: 0,

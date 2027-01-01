@@ -205,10 +205,12 @@ map_shape! = |keys, shape| {
 		make: ListHoProbe.u64,
 		pad: 0,
 		heap: ListHoProbe.heap_none,
-		op!: |xs| xs.map!(|x| {
-			Star.mark!("map! U64 call")
-			triple(x)
-		}),
+		op!: |xs| xs.map!(
+			|x| {
+				Star.mark!("map! U64 call")
+				triple(x)
+			},
+		),
 		expected: table(keys, |k, _| triple(k.to_u64())),
 		storage: ListHoProbe.own,
 		owned: 0,
@@ -223,10 +225,12 @@ map_shape! = |keys, shape| {
 		make: ListHoProbe.text,
 		pad: "",
 		heap: ListHoProbe.heap_text,
-		op!: |xs| xs.map!(|s| {
-			Star.mark!("map! Str call")
-			grow(s)
-		}),
+		op!: |xs| xs.map!(
+			|s| {
+				Star.mark!("map! Str call")
+				grow(s)
+			},
+		),
 		expected: grown,
 		storage: ListHoProbe.own,
 		owned: grown_heap,

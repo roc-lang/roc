@@ -7,7 +7,7 @@ ConsList(a) := [Nil, Cons(a, ConsList(a))].{
 }
 
 count_down : U64, ConsList(U64) -> ConsList(U64)
-count_down = |n, rest| if n == 0 rest else count_down(n - 1, ConsList.Cons(n, rest))
+count_down = |n, rest| if (n == 0) rest else count_down(n - 1, ConsList.Cons(n, rest))
 
 # The recursive call of a derived `map` is a tail call modulo cons, so a
 # million-element list maps without a million stack frames.
