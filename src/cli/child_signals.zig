@@ -1,18 +1,28 @@
-//! Ends the processes Roc starts when Roc itself is told to end.
+//! Ends the processes Roc starts when Roc itself is told to end, and reports
+//! what was still running when a build or test run is interrupted.
 //!
 //! A signal sent to Roc's process ID reaches only Roc, so every child process
 //! is registered here for as long as it runs. A signal that asks Roc to end is
 //! then handled on behalf of the registered children: see `Kind`.
+//!
+//! While a command builds or runs tests (`beginReporting`), such a signal also
+//! makes Roc print the work in progress (`base.in_progress`) before it ends.
+//! The work that hangs is usually compiled Roc code running on a thread of
+//! this process, which cannot be asked to stop, so nothing waits for the
+//! threads at work: the handler wakes a thread of its own that prints the
+//! report, ends the children, and ends Roc by the signal.
 //!
 //! The registry is a list guarded by a spin lock, because the signal handler
 //! reads it. A thread that takes the lock blocks the handled signals first, so
 //! the handler never waits for the thread it interrupted.
 //!
 //! Windows has none of these signals, so there the registry only serves to end
-//! the children that Roc itself wants ended.
+//! the children that Roc itself wants ended, and the report is printed from a
+//! console control handler.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
 
 const posix = std.posix;
 const is_windows = builtin.os.tag == .windows;
@@ -39,10 +49,26 @@ pub const Kind = enum {
             .repl_input => signal == .INT,
         };
     }
+
+    /// Whether the child is a program Roc built and now runs for the user,
+    /// which makes Roc's own work in progress beside the point.
+    fn isBuiltProgram(self: Kind) bool {
+        return switch (self) {
+            .app, .repl_input => true,
+            .compiler, .test_program => false,
+        };
+    }
 };
 
 /// The signals that ask a process to end and that a process can handle.
 const handled_signals = if (is_windows) [_]posix.SIG{} else [_]posix.SIG{ .INT, .TERM, .HUP, .QUIT };
+
+/// The signal that asks for the report and nothing else (Ctrl+T on the
+/// terminals of macOS and the BSDs), where the system has one.
+const info_signal: ?posix.SIG = switch (builtin.os.tag) {
+    .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .netbsd, .openbsd, .dragonfly => .INFO,
+    else => null,
+};
 
 /// A child process, registered from the start of its spawn until `release`.
 /// The registry points to it, so it must not move in between.
@@ -59,9 +85,10 @@ pub const Child = struct {
         while (true) : (std.Thread.yield() catch {}) {
             const mask = lock();
             defer unlock(mask);
-            // Let the spawns that a held back signal waits for finish first.
-            if (anyHeldBack()) continue;
-            if (state.first == null) claimSignals();
+            // Let the spawns that a held back signal waits for finish first,
+            // and start nothing once Roc is ending.
+            if (anyHeldBack() or state.report != null) continue;
+            claimSignals();
             self.next = state.first;
             state.first = self;
             state.spawning += 1;
@@ -85,7 +112,7 @@ pub const Child = struct {
         // this kind of child.
         finishSpawn();
         self.unlink();
-        if (state.first == null) unclaimSignals();
+        if (!wantsSignals()) unclaimSignals();
     }
 
     /// Wait for the process to exit, then collect its status. The process is
@@ -97,6 +124,10 @@ pub const Child = struct {
         {
             const mask = lock();
             defer unlock(mask);
+            // A child that ended while Roc reports and ends was most likely
+            // ended by the same signal: the thread waiting for it goes no
+            // further, so the report shows what the thread was doing.
+            if (state.report != null) parkWhileEnding(mask);
             self.id = null;
         }
         return process.wait(io);
@@ -128,7 +159,7 @@ pub const Child = struct {
         const mask = lock();
         defer unlock(mask);
         self.unlink();
-        if (state.first == null) unclaimSignals();
+        if (!wantsSignals()) unclaimSignals();
     }
 
     fn unlink(self: *Child) void {
@@ -194,6 +225,293 @@ pub fn endBySignal(signal: posix.SIG) noreturn {
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(signal))));
 }
 
+/// Something that draws on the terminal the report is written to: the live
+/// phase display (`progress.zig`). The report pauses it, so the two do not
+/// write over each other.
+pub const Display = struct {
+    context: *anyopaque,
+    /// Stop drawing and leave the cursor at the start of an empty line, until
+    /// `resumeDrawing`. A report that ends Roc never resumes it.
+    pause: *const fn (context: *anyopaque) void,
+    resumeDrawing: *const fn (context: *anyopaque) void,
+};
+
+/// A command's time of building or running tests, during which a signal that
+/// asks Roc to end first reports the work in progress. See `beginReporting`.
+pub const ReportScope = struct {
+    open: bool,
+
+    /// End the scope. When a report is being printed, this waits for it to
+    /// end Roc.
+    pub fn end(self: ReportScope) void {
+        if (!self.open) return;
+        if (comptime is_windows) return windows_report.end();
+        const mask = lock();
+        if (state.report != null) parkWhileEnding(mask);
+        defer unlock(mask);
+        state.scopes -= 1;
+        if (state.scopes == 0) unclaimInfoSignal();
+        if (!wantsSignals()) unclaimSignals();
+    }
+};
+
+/// Report the work in progress (`base.in_progress`) when Roc is asked to end,
+/// until the scope's `end`. A command opens a scope for as long as it builds
+/// or runs tests. The report is left out while a program Roc built runs for
+/// the user, which decides what such a signal means, and when nothing is in
+/// progress.
+pub fn beginReporting() ReportScope {
+    if (comptime !base.in_progress.enabled) return .{ .open = false };
+    if (comptime is_windows) {
+        windows_report.begin();
+        return .{ .open = true };
+    }
+    if (!startReporter()) return .{ .open = false };
+    const mask = lock();
+    defer unlock(mask);
+    claimSignals();
+    state.scopes += 1;
+    if (state.scopes == 1) claimInfoSignal();
+    return .{ .open = true };
+}
+
+/// Pause `display` around reports, until `clearDisplay`.
+pub fn setDisplay(display: Display) void {
+    if (comptime !base.in_progress.enabled) return;
+    const mask = lock();
+    defer unlock(mask);
+    state.display = display;
+}
+
+/// Stop pausing the display `setDisplay` set, before it goes away.
+pub fn clearDisplay() void {
+    if (comptime !base.in_progress.enabled) return;
+    while (true) : (std.Thread.yield() catch {}) {
+        const mask = lock();
+        defer unlock(mask);
+        if (state.display_in_use) continue;
+        state.display = null;
+        return;
+    }
+}
+
+/// Write reports to `fd` instead of stderr. A `--watch` compiler child writes
+/// its reports to the watching `roc`'s stderr: the watching `roc` captures the
+/// child's own stderr, and has ended without reading it by the time the
+/// report is written.
+pub fn setReportDestination(fd: posix.fd_t) void {
+    if (comptime is_windows) return;
+    report_fd.store(fd, .release);
+}
+
+var report_fd = std.atomic.Value(if (is_windows) c_int else posix.fd_t).init(if (is_windows) 2 else posix.STDERR_FILENO);
+
+/// The pipe the handler wakes the reporting thread through, one byte per
+/// signal to report.
+var wake_pipe: [2]if (is_windows) c_int else posix.fd_t = .{ -1, -1 };
+/// Set once the reporting thread runs, which is for the rest of the process.
+var reporter_started = std.atomic.Value(bool).init(false);
+var reporter_mutex: std.atomic.Mutex = .unlocked;
+
+/// Start the reporting thread the first time a scope begins. Returns whether
+/// it runs; without one (no pipe or thread could be made) no scope opens.
+fn startReporter() bool {
+    if (reporter_started.load(.acquire)) return true;
+    while (!reporter_mutex.tryLock()) std.Thread.yield() catch {};
+    defer reporter_mutex.unlock();
+    if (reporter_started.load(.acquire)) return true;
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return false;
+    for (fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    wake_pipe = fds;
+    const thread = std.Thread.spawn(.{}, reporterMain, .{fds[0]}) catch {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return false;
+    };
+    thread.detach();
+    reporter_started.store(true, .release);
+    return true;
+}
+
+/// Ask the reporting thread to report `signal`. Called by a handler.
+fn wakeReporter(signal: posix.SIG) void {
+    const byte: u8 = @intCast(@backingInt(signal));
+    // A full pipe already holds a wake the thread has yet to take.
+    _ = std.c.write(wake_pipe[1], @ptrCast(&byte), 1);
+}
+
+/// Release the lock and wait for the reporting thread to end Roc.
+fn parkWhileEnding(mask: Mask) noreturn {
+    unlock(mask);
+    while (true) _ = pause();
+}
+
+extern "c" fn pause() c_int;
+
+fn reporterMain(wake_fd: posix.fd_t) void {
+    while (true) {
+        var byte: u8 = undefined;
+        const read = std.c.read(wake_fd, @ptrCast(&byte), 1);
+        if (read != 1) {
+            if (posix.errno(read) == .INTR) continue;
+            return;
+        }
+        const signal: posix.SIG = @fromBackingInt(@as(@typeInfo(posix.SIG).@"enum".tag_type, byte));
+        const ending = signal != info_signal;
+        var heading_buf: [96]u8 = undefined;
+        const heading = if (ending)
+            std.fmt.bufPrint(&heading_buf, "roc received SIG{s} while running this, longest-running first:", .{@tagName(signal)}) catch unreachable // every signal name fits
+        else
+            "roc is running this, longest-running first:";
+        const text = formatReport(heading);
+        defer if (text) |bytes| std.heap.page_allocator.free(bytes);
+        if (text) |bytes| {
+            const display = takeDisplay();
+            if (display) |d| d.pause(d.context);
+            writeAllTo(report_fd.load(.acquire), bytes);
+            if (!ending) if (display) |d| {
+                d.resumeDrawing(d.context);
+                releaseDisplay();
+            };
+        }
+        if (ending) {
+            _ = lock();
+            endChildrenAndRoc(signal);
+        }
+    }
+}
+
+/// The report of what is in progress, under `heading`, or null when nothing
+/// is (or there is no memory to write it in).
+fn formatReport(heading: []const u8) ?[]u8 {
+    const allocator = std.heap.page_allocator;
+    const entries = base.in_progress.snapshot(allocator) catch return null;
+    defer allocator.free(entries);
+    if (entries.len == 0) return null;
+    const now = base.in_progress.nowNs();
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd: ?[]const u8 = if (std.process.currentPath(std.Options.debug_io, &cwd_buf)) |len| cwd_buf[0..len] else |_| null;
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    errdefer text.deinit();
+    // On a line of its own, after whatever the terminal echoed.
+    text.writer.writeByte('\n') catch return null;
+    base.in_progress.writeReport(&text.writer, heading, entries, now, cwd) catch return null;
+    text.writer.writeByte('\n') catch return null;
+    return text.toOwnedSlice() catch null;
+}
+
+fn takeDisplay() ?Display {
+    const mask = lock();
+    defer unlock(mask);
+    const display = state.display orelse return null;
+    state.display_in_use = true;
+    return display;
+}
+
+fn releaseDisplay() void {
+    const mask = lock();
+    defer unlock(mask);
+    state.display_in_use = false;
+}
+
+fn writeAllTo(fd: posix.fd_t, bytes: []const u8) void {
+    var rest = bytes;
+    while (rest.len != 0) {
+        const written = std.c.write(fd, rest.ptr, rest.len);
+        if (written < 0) {
+            if (posix.errno(written) == .INTR) continue;
+            return;
+        }
+        rest = rest[@intCast(written)..];
+    }
+}
+
+fn claimInfoSignal() void {
+    const signal = info_signal orelse return;
+    state.owner = std.c.getpid();
+    if (dispositionOf(signal) == posix.SIG.IGN) return;
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(signal, &.{
+        .handler = .{ .sigaction = &handleInfoSignal },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.RESTART | posix.SA.SIGINFO,
+    }, &previous);
+    state.replaced_info = previous;
+}
+
+fn unclaimInfoSignal() void {
+    const signal = info_signal orelse return;
+    if (state.replaced_info) |*previous| posix.sigaction(signal, previous, null);
+    state.replaced_info = null;
+}
+
+/// Windows reports from a console control handler, which the system runs on
+/// a thread of its own when Ctrl+C or Ctrl+Break is typed or the console is
+/// closed. The handler prints the report and declines the event, so the next
+/// handler, in the end the system's default one, ends Roc as it would have
+/// without the report. Processes Roc started in the same console get the
+/// event themselves.
+const windows_report = struct {
+    const win = std.os.windows;
+    const HandlerRoutine = *const fn (ctrl_type: win.DWORD) callconv(.winapi) win.BOOL;
+
+    extern "kernel32" fn SetConsoleCtrlHandler(handler: ?HandlerRoutine, add: win.BOOL) callconv(.winapi) win.BOOL;
+    extern "kernel32" fn GetStdHandle(std_handle: win.DWORD) callconv(.winapi) ?win.HANDLE;
+    extern "kernel32" fn WriteFile(file: win.HANDLE, buffer: [*]const u8, count: win.DWORD, written: ?*win.DWORD, overlapped: ?*anyopaque) callconv(.winapi) win.BOOL;
+
+    const ctrl_c_event: win.DWORD = 0;
+    const ctrl_break_event: win.DWORD = 1;
+    const ctrl_close_event: win.DWORD = 2;
+    const std_error_handle: win.DWORD = @bitCast(@as(i32, -12));
+
+    /// Whether a report was printed, so a second event prints none.
+    var reported = false;
+
+    fn begin() void {
+        const mask = lock();
+        defer unlock(mask);
+        if (state.scopes == 0) _ = SetConsoleCtrlHandler(&handle, .TRUE);
+        state.scopes += 1;
+    }
+
+    fn end() void {
+        const mask = lock();
+        defer unlock(mask);
+        state.scopes -= 1;
+        if (state.scopes == 0) _ = SetConsoleCtrlHandler(&handle, .FALSE);
+    }
+
+    fn handle(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
+        const heading = switch (ctrl_type) {
+            ctrl_c_event => "roc was interrupted by Ctrl+C while running this, longest-running first:",
+            ctrl_break_event => "roc was interrupted by Ctrl+Break while running this, longest-running first:",
+            ctrl_close_event => "roc's console was closed while it was running this, longest-running first:",
+            else => return .FALSE,
+        };
+        {
+            const mask = lock();
+            defer unlock(mask);
+            if (state.scopes == 0 or reported or builtProgramRunning()) return .FALSE;
+            reported = true;
+        }
+        const text = formatReport(heading) orelse return .FALSE;
+        defer std.heap.page_allocator.free(text);
+        const display = takeDisplay();
+        if (display) |d| d.pause(d.context);
+        const stderr = GetStdHandle(std_error_handle) orelse return .FALSE;
+        var rest = text;
+        while (rest.len != 0) {
+            var written: win.DWORD = 0;
+            const chunk: win.DWORD = @intCast(@min(rest.len, std.math.maxInt(win.DWORD)));
+            if (WriteFile(stderr, rest.ptr, chunk, &written, null) == .FALSE or written == 0) break;
+            rest = rest[written..];
+        }
+        return .FALSE;
+    }
+};
+
 const State = struct {
     first: ?*Child = null,
     /// How many registered children have a spawn in progress.
@@ -205,8 +523,21 @@ const State = struct {
     inherited_ignored: [handled_signals.len]bool = @splat(false),
     /// What each signal did before children were registered, unless unchanged.
     replaced: [handled_signals.len]?posix.Sigaction = @splat(null),
+    /// What `info_signal` did before the first report scope began, unless
+    /// unchanged.
+    replaced_info: ?posix.Sigaction = null,
     /// The process the registry belongs to.
     owner: if (is_windows) void else posix.pid_t = if (is_windows) {} else 0,
+    /// How many report scopes are open (`beginReporting`).
+    scopes: usize = 0,
+    /// The signal Roc is reporting and then ending by, once one arrived in a
+    /// report scope.
+    report: ?posix.SIG = null,
+    /// What draws on the terminal the report is written to, if anything.
+    display: ?Display = null,
+    /// Whether the reporting thread is between a display's `pause` and
+    /// `resumeDrawing`.
+    display_in_use: bool = false,
 };
 
 var state: State = .{};
@@ -226,6 +557,7 @@ fn lock() Mask {
     if (comptime is_windows) return acquire();
     var set = posix.sigemptyset();
     for (handled_signals) |signal| posix.sigaddset(&set, signal);
+    if (info_signal) |signal| posix.sigaddset(&set, signal);
     var previous: posix.sigset_t = undefined;
     posix.sigprocmask(posix.SIG.BLOCK, &set, &previous);
     acquire();
@@ -236,6 +568,21 @@ fn unlock(previous: Mask) void {
     locked.store(false, .release);
     if (comptime is_windows) return;
     posix.sigprocmask(posix.SIG.SETMASK, &previous, null);
+}
+
+/// Whether the signals must be handled: a child is registered, or a report
+/// scope is open.
+fn wantsSignals() bool {
+    return state.first != null or state.scopes > 0;
+}
+
+/// Whether a program Roc built runs for the user now.
+fn builtProgramRunning() bool {
+    var next = state.first;
+    while (next) |child| : (next = child.next) {
+        if (child.kind.isBuiltProgram()) return true;
+    }
+    return false;
 }
 
 fn anyHeldBack() bool {
@@ -265,14 +612,23 @@ fn dispositionOf(signal: posix.SIG) ?posix.Sigaction.handler_fn {
 /// (e.g. by `nohup`), which is ignored in Roc and in its children. Starting a
 /// program resets a handled signal to its default action.
 ///
-/// LLVM may have installed handlers of its own, which delete the files it has
-/// not finished writing. Roc never runs LLVM while a child is registered, so
-/// there are none to delete.
+/// Called whenever a child is registered or a report scope begins, so that a
+/// signal another handler took over since (the REPL's handler for an
+/// effectful input, say) is claimed again.
+///
+/// LLVM may have installed handlers of its own, before or while a report
+/// scope is open, which delete the files it has not finished writing. Its
+/// handler puts back the one it replaced, if that was this one, and raises
+/// the signal again, so the report still follows. Roc never runs LLVM while a
+/// child is registered.
 fn claimSignals() void {
     if (comptime is_windows) return;
     state.owner = std.c.getpid();
     for (handled_signals, state.inherited_ignored, &state.replaced) |signal, inherited_ignored, *replaced| {
-        if (dispositionOf(signal) == posix.SIG.IGN) continue;
+        const current = dispositionOf(signal);
+        if (replaced.* != null and current == installedHandler(inherited_ignored)) continue;
+        replaced.* = null;
+        if (current == posix.SIG.IGN) continue;
         const action: posix.Sigaction = if (inherited_ignored) .{
             .handler = .{ .handler = posix.SIG.IGN },
             .mask = posix.sigemptyset(),
@@ -288,12 +644,22 @@ fn claimSignals() void {
     }
 }
 
+/// Put back what each claimed signal did before, unless another handler
+/// took it over since, which then stays.
 fn unclaimSignals() void {
     if (comptime is_windows) return;
-    for (handled_signals, &state.replaced) |signal, *replaced| {
-        if (replaced.*) |*previous| posix.sigaction(signal, previous, null);
+    for (handled_signals, state.inherited_ignored, &state.replaced) |signal, inherited_ignored, *replaced| {
+        if (replaced.*) |*previous| {
+            if (dispositionOf(signal) == installedHandler(inherited_ignored)) posix.sigaction(signal, previous, null);
+        }
         replaced.* = null;
     }
+}
+
+/// The disposition `claimSignals` installs for a signal.
+fn installedHandler(inherited_ignored: bool) ?posix.Sigaction.handler_fn {
+    if (inherited_ignored) return posix.SIG.IGN;
+    return @ptrCast(&handleSignal);
 }
 
 const Recipient = enum { only_roc, process_group };
@@ -337,6 +703,19 @@ fn inForeground() bool {
     return tcgetpgrp(terminal) == getpgrp();
 }
 
+fn handleInfoSignal(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+    // A child between fork and exec has no report to print.
+    if (std.c.getpid() != state.owner) return;
+
+    const errno = std.c._errno().*;
+    defer std.c._errno().* = errno;
+
+    const mask = lock();
+    defer unlock(mask);
+    if (state.scopes == 0 or state.report != null or builtProgramRunning()) return;
+    wakeReporter(info_signal.?);
+}
+
 fn handleSignal(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     // Between fork and exec, a child runs this handler with a copy of the
     // registry that no thread will ever unlock.
@@ -359,6 +738,8 @@ fn handleSignal(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque)
 /// stays held, so no other thread gets to report how its child ended.
 fn act(signal: posix.SIG, recipient: Recipient) void {
     state.received[indexOf(signal).?] = true;
+    // The reporting thread ends Roc once it has printed the report.
+    if (state.report != null) return;
 
     var child_decides = false;
     var next = state.first;
@@ -369,7 +750,18 @@ fn act(signal: posix.SIG, recipient: Recipient) void {
     }
     if (child_decides) return;
 
-    next = state.first;
+    if (state.scopes > 0 and !builtProgramRunning()) {
+        state.report = signal;
+        wakeReporter(signal);
+        return;
+    }
+    endChildrenAndRoc(signal);
+}
+
+/// End every registered child, then Roc. Requires the lock, which stays
+/// held, so no other thread gets to report how its child ended.
+fn endChildrenAndRoc(signal: posix.SIG) noreturn {
+    var next = state.first;
     while (next) |child| : (next = child.next) child.send(child.endingSignal());
     endBySignal(signal);
 }
@@ -491,7 +883,6 @@ const Terminal = struct {
     extern "c" fn posix_openpt(flags: c_int) c_int;
     extern "c" fn grantpt(fd: c_int) c_int;
     extern "c" fn unlockpt(fd: c_int) c_int;
-    extern "c" fn pause() c_int;
     extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 
     /// `TIOCSCTTY`, whose Darwin value the standard library does not declare.

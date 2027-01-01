@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const base = @import("base");
 const ansi = @import("ansi_term.zig");
+const child_signals = @import("child_signals.zig");
 
 /// Whether the current target can spawn the background animation thread.
 const supports_threads = builtin.target.cpu.arch != .wasm32 and !builtin.single_threaded;
@@ -187,6 +188,8 @@ pub const Reporter = struct {
     /// wait returns at once instead of running its tick out.
     stop_event: std.Io.Event = .unset,
     finished: bool = false,
+    /// Whether the report of an interrupted build pauses this display.
+    display_registered: bool = false,
 
     /// Initialize a reporter and begin the wall clock. Call `deinit` when done.
     /// `start` must be called to begin the animation thread.
@@ -211,7 +214,32 @@ pub const Reporter = struct {
         if (comptime supports_threads) {
             if (!self.animate and !self.always) return;
             self.thread = std.Thread.spawn(.{}, bgLoop, .{self}) catch null;
+            // The report of an interrupted build is written to the same
+            // terminal, between two frames.
+            if (self.animate and self.thread != null) {
+                child_signals.setDisplay(.{ .context = self, .pause = pauseForReport, .resumeDrawing = resumeAfterReport });
+                self.display_registered = true;
+            }
         }
+    }
+
+    /// Stop drawing for the report of an interrupted build, leaving the
+    /// cursor at the start of the cleared active line. Holds the mutex until
+    /// `resumeAfterReport`.
+    fn pauseForReport(context: *anyopaque) void {
+        const self: *Reporter = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.std_io);
+        if (self.pending_partial) {
+            self.clearLine();
+            self.pending_partial = false;
+        }
+        self.writer.flush() catch {};
+    }
+
+    fn resumeAfterReport(context: *anyopaque) void {
+        const self: *Reporter = @ptrCast(@alignCast(context));
+        defer self.mutex.unlock(self.std_io);
+        if (self.displaying and !self.finished and self.active != null) self.drawActiveLine();
     }
 
     /// Mark the beginning of a named phase. The previously active phase, if any,
@@ -449,6 +477,10 @@ pub const Reporter = struct {
 
     fn stopThread(self: *Reporter) void {
         if (comptime !supports_threads) return;
+        if (self.display_registered) {
+            child_signals.clearDisplay();
+            self.display_registered = false;
+        }
         const thread = self.thread orelse return;
         self.mutex.lockUncancelable(self.std_io);
         self.stop = true;

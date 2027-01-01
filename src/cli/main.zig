@@ -1341,6 +1341,15 @@ const storage_work_exit = struct {
     }
 };
 
+/// Whether a command builds or runs tests, so that interrupting it reports the
+/// work in progress.
+fn reportsWorkInProgress(command: cli_args.CliArgs) bool {
+    return switch (command) {
+        .run, .check, .build, .test_cmd, .glue, .docs, .repl, .install => true,
+        .fmt, .bundle, .unbundle, .bump, .deps, .loc, .experimental_lsp, .version, .help, .licenses, .problem => false,
+    };
+}
+
 fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: std.Io) CliMainError!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -1385,6 +1394,11 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
         try ctx.renderProblemsTo(ctx.io.stderr());
         return err;
     };
+
+    // A signal that ends a command while it builds or runs tests reports what
+    // was still running (design.md "Signals And Child Processes").
+    const report_scope: child_signals.ReportScope = if (reportsWorkInProgress(parsed_args)) child_signals.beginReporting() else .{ .open = false };
+    defer report_scope.end();
 
     (switch (parsed_args) {
         .run => |run_args| run_blk: {
