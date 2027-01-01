@@ -1397,6 +1397,7 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
 
     // A signal that ends a command while it builds or runs tests reports what
     // was still running (design.md "Signals And Child Processes").
+    if (parsed_args.watchReportFd()) |fd| if (comptime !is_windows) child_signals.setReportDestination(@intCast(fd));
     const report_scope: child_signals.ReportScope = if (reportsWorkInProgress(parsed_args)) child_signals.beginReporting() else .{ .open = false };
     defer report_scope.end();
 
@@ -18040,6 +18041,27 @@ fn appendHotReloadReplaceDepArgs(
     }
 }
 
+/// A copy of this process's stderr that the compiler children of `--watch`
+/// inherit, so that the report of an interrupted run reaches the terminal:
+/// the children's own stderr goes to this process, which replays only what
+/// completed runs wrote. Made on first use, and open for the rest of the
+/// process. Null on Windows, whose children get no such descriptor, and when
+/// none can be made.
+fn watchReportFd() ?std.posix.fd_t {
+    if (comptime is_windows) return null;
+    const State = struct {
+        var fd: ?std.posix.fd_t = null;
+        var tried = false;
+    };
+    if (!State.tried) {
+        State.tried = true;
+        // `dup` leaves close-on-exec clear, so children inherit the copy.
+        const copy = std.c.dup(std.posix.STDERR_FILENO);
+        if (copy >= 0) State.fd = copy;
+    }
+    return State.fd;
+}
+
 fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, inputs_path: []const u8) Allocator.Error!WatchChildArgv {
     var argv = std.ArrayList([]const u8).empty;
     errdefer argv.deinit(ctx.gpa);
@@ -18094,6 +18116,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
             try appendReplaceDepArgs(ctx.gpa, &argv, &args.resolve_limits.replace_deps);
         },
     }
+    if (watchReportFd()) |fd| try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-report-fd={d}", .{fd});
     if (ctx.streamSupportsAnsi(.stdout)) try argv.append(ctx.gpa, "--watch-ansi-stdout");
     if (ctx.streamSupportsAnsi(.stderr)) try argv.append(ctx.gpa, "--watch-ansi-stderr");
     try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});

@@ -47,6 +47,15 @@ pub const CliArgs = union(enum) {
     licenses,
     problem: ArgProblem,
 
+    /// The descriptor a `--watch` child writes the report of an interrupted
+    /// run to, for commands the watcher runs.
+    pub fn watchReportFd(self: CliArgs) ?usize {
+        return switch (self) {
+            inline .check, .test_cmd, .build => |args| args.watch_report_fd,
+            .run, .docs, .deps, .help, .problem, .fmt, .bundle, .unbundle, .repl, .glue, .version, .bump, .install, .loc, .experimental_lsp, .licenses => null,
+        };
+    }
+
     /// Ordinary commands detect their own destinations; watch children use the parent's.
     pub fn watchReplayAnsi(self: CliArgs) ?AnsiStreams {
         return switch (self) {
@@ -199,6 +208,7 @@ pub const CheckArgs = struct {
     verbose: bool = false, // enable verbose output
     watch: bool = false, // rerun check when source inputs change
     watch_inputs_file: ?[]const u8 = null, // internal: write watch input paths and byte states here
+    watch_report_fd: ?usize = null, // internal: write the report of an interrupted run to this descriptor
     watch_ansi: AnsiStreams = .{},
     max_threads: ?usize = null, // max worker threads (null = auto, 1 = single-threaded)
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
@@ -230,6 +240,7 @@ pub const BuildArgs = struct {
     no_cache: bool = false, // disable compilation caching
     watch: bool = false, // rebuild when source inputs change
     watch_inputs_file: ?[]const u8 = null, // internal: write watch input paths and byte states here
+    watch_report_fd: ?usize = null, // internal: write the report of an interrupted run to this descriptor
     watch_ansi: AnsiStreams = .{},
     max_threads: ?usize = null, // max worker threads (null = auto, 1 = single-threaded)
     wasm_memory: ?u64 = null, // initial memory size for WASM targets (default: sized from data segments plus the stack)
@@ -286,6 +297,7 @@ pub const TestArgs = struct {
     no_cache: bool = false, // disable compilation caching, force re-run all tests
     watch: bool = false, // rerun tests when source inputs change
     watch_inputs_file: ?[]const u8 = null, // internal: write watch input paths and byte states here
+    watch_report_fd: ?usize = null, // internal: write the report of an interrupted run to this descriptor
     watch_ansi: AnsiStreams = .{},
     max_threads: ?usize = null, // max worker threads (null = auto, 1 = single-threaded)
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
@@ -890,6 +902,7 @@ const target_flag: Flag = .{
 /// Internal protocol for commands whose output the watcher captures and replays.
 const watch_child_flags = [_]Flag{
     .{ .name = "--watch-inputs-file", .form = .attached, .field = "watch_inputs_file" },
+    .{ .name = "--watch-report-fd", .form = .attached, .field = "watch_report_fd", .int = .{ .min = 0 } },
     .{ .name = "--watch-ansi-stdout", .field = "watch_ansi.stdout" },
     .{ .name = "--watch-ansi-stderr", .field = "watch_ansi.stderr" },
 };
