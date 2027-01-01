@@ -3698,7 +3698,7 @@ fn parserDeclAuthorizesDerivedMethod(self: *const Self, decl_idx: AST.DeclIndex.
     const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
     if (decl.kind != .value_anno or decl.paired_decl != .none) return false;
     const name = decl.nameIdent() orelse return false;
-    if (self.derivedMethodKind(name) == null) return false;
+    if (self.derivedMethodKind(name) == null and self.derivedTraversalKind(name) == null) return false;
     const statement = self.parse_ir.store.getStatement(@fromBackingInt(@intCast(decl.statement)));
     if (statement != .type_anno) return false;
     return self.parse_ir.store.getTypeAnno(statement.type_anno.anno) == .underscore;
@@ -6179,8 +6179,6 @@ fn derivedMethodKind(self: *const Self, ident: Ident.Idx) ?CIR.DerivedMethodKind
     if (ident.eql(common.to_hash)) return .hash;
     if (ident.eql(common.parser_for)) return .parser;
     if (ident.eql(common.encoder_for)) return .encoder;
-    if (ident.eql(common.map)) return .map;
-    if (ident.eql(common.map_bang)) return .map_effectful;
     return null;
 }
 

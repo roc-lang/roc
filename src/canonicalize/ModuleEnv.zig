@@ -945,7 +945,7 @@ pub const DerivedMethodNeeds = extern struct {
 /// (`Kind.hasCallable`), the method's type.
 pub const DerivedMethodNeed = extern struct {
     kind_raw: u32,
-    /// The method's name, unused for a payload.
+    /// The method's name.
     method_ident: u32,
 
     pub const SafeList = collections.SafeList(@This());
@@ -958,15 +958,11 @@ pub const DerivedMethodNeed = extern struct {
         /// The type, a codec's format, has the method. The codec protocol
         /// gives its type.
         format,
-        /// One of the payload types a derived `map` chooses among.
-        payload,
-        /// The rest of the open tag union a derived `map` maps.
-        payload_row,
 
         pub fn hasCallable(self: Kind) bool {
             return switch (self) {
                 .method, .dict_key => true,
-                .format, .payload, .payload_row => false,
+                .format => false,
             };
         }
     };
