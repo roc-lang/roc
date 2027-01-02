@@ -1181,19 +1181,26 @@ pub const PipelineStageScope = struct {
     started_ns: i64 = 0,
     phase: TimingPhase,
     ice: ?base.ice_context.Guard,
+    work: ?base.in_progress.Guard,
 
     pub fn begin(timing: ?*Timing, phase: TimingPhase) PipelineStageScope {
         const ice = base.ice_context.enter(.{ .phase = .post_check, .stage = @tagName(phase) });
-        const active = timing orelse return .{ .phase = phase, .ice = ice };
+        const work = base.in_progress.begin(.{ .kind = .post_check, .name = @tagName(phase) });
+        const active = timing orelse return .{ .phase = phase, .ice = ice, .work = work };
         return .{
             .timing = active,
             .started_ns = active.start(),
             .phase = phase,
             .ice = ice,
+            .work = work,
         };
     }
 
     pub fn end(self: *PipelineStageScope) void {
+        if (self.work) |work| {
+            work.end();
+            self.work = null;
+        }
         if (self.ice) |ice| {
             ice.leave();
             self.ice = null;

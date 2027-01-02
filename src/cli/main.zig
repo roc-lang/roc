@@ -1341,6 +1341,15 @@ const storage_work_exit = struct {
     }
 };
 
+/// Whether a command builds or runs tests, so that interrupting it reports the
+/// work in progress.
+fn reportsWorkInProgress(command: cli_args.CliArgs) bool {
+    return switch (command) {
+        .run, .check, .build, .test_cmd, .glue, .docs, .repl, .install => true,
+        .fmt, .bundle, .unbundle, .bump, .deps, .loc, .experimental_lsp, .version, .help, .licenses, .problem => false,
+    };
+}
+
 fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: std.Io) CliMainError!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -1385,6 +1394,13 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
         try ctx.renderProblemsTo(ctx.io.stderr());
         return err;
     };
+
+    // A signal that ends a command while it builds or runs tests reports what
+    // was still running (design.md "Signals And Child Processes").
+    if (parsed_args.watchReportFd()) |fd| if (comptime !is_windows) child_signals.setReportDestination(@intCast(fd));
+    if (parsed_args.watchReasonFd()) |fd| if (comptime !is_windows) child_signals.setReasonSource(@intCast(fd));
+    const report_scope: child_signals.ReportScope = if (reportsWorkInProgress(parsed_args)) child_signals.beginReporting() else .{ .open = false };
+    defer report_scope.end();
 
     (switch (parsed_args) {
         .run => |run_args| run_blk: {
@@ -4264,7 +4280,7 @@ fn spawnHotReloadRebuild(
     var argv = try buildHotReloadChildArgv(ctx, arg0, args, selected_target, shm_handle, expected_host_identity, generation, allocation, inputs_path, source_rewrite);
     errdefer argv.deinit(ctx.gpa);
 
-    const child = try spawnWatchChild(ctx, argv.argv);
+    const child = try spawnWatchChild(ctx, argv.argv, .none);
     errdefer {
         terminateWatchChild(child);
         joinWatchChild(child);
@@ -15069,7 +15085,30 @@ const CliTestRootRun = struct {
     fn report(self: CliTestRootRun) CliTestRootReport {
         return .{ .root = self.root, .env = self.env, .region = self.region };
     }
+
+    fn activity(self: CliTestRootRun) base.in_progress.Activity {
+        return testRootActivity(.test_root, self.env, self.path, self.region);
+    }
 };
+
+/// What the report of an interrupted `roc test` says while the test at
+/// `region` of `env`, whose source file is `path`, runs: its position, and
+/// its source text, so the test is easy to find.
+fn testRootActivity(kind: base.in_progress.Kind, env: *const ModuleEnv, path: []const u8, region: base.Region) base.in_progress.Activity {
+    const info = env.calcRegionInfo(region);
+    // A staged default app's tests are the user's code, so name the user's line.
+    const line_idx = if (env.staged_source_map) |map|
+        map.userLineIdx(info.start_line_idx, region.start.offset) orelse info.start_line_idx
+    else
+        info.start_line_idx;
+    return .{
+        .kind = kind,
+        .path = path,
+        .line = line_idx + 1,
+        .column = info.start_col_idx + 1,
+        .source = env.getSourceAll()[region.start.offset..region.end.offset],
+    };
+}
 
 /// What a test root's outcome is reported against.
 const CliTestRootReport = struct {
@@ -15444,11 +15483,16 @@ fn runInterpreterTestRoots(
         base.dev_diagnostics.countTestWork(.test_root_execution, 1);
         root_eval: {
             host_env.resetObservation();
-            const eval_result = interpreter.eval(.{
-                .proc_id = run.root_proc,
-                .arg_layouts = run.arg_layouts,
-                .ret_layout = run.ret_layout,
-            }) catch |err| {
+            const evaluated = evaluated: {
+                const work = base.in_progress.begin(run.activity());
+                defer work.end();
+                break :evaluated interpreter.eval(.{
+                    .proc_id = run.root_proc,
+                    .arg_layouts = run.arg_layouts,
+                    .ret_layout = run.ret_layout,
+                });
+            };
+            const eval_result = evaluated catch |err| {
                 var transcript: []const CliTestTranscriptEvent = try host_env.takeTranscript();
                 errdefer deinitCliTestTranscriptEvents(ctx.gpa, transcript);
                 // The expect reached code checking rejected; that problem is
@@ -15834,6 +15878,7 @@ fn runCompiledTestRoots(
             .proc = run.root_proc,
             .arg_layouts = run.arg_layouts,
             .ret_layout = run.ret_layout,
+            .activity = run.activity(),
         };
     }
 
@@ -15991,6 +16036,7 @@ fn runCompiledLoweredTestModulesOnce(
                 .proc = run.root_proc,
                 .arg_layouts = run.arg_layouts,
                 .ret_layout = run.ret_layout,
+                .activity = run.activity(),
             };
             if (live_output != null) {
                 try live_runs.append(ctx.gpa, run);
@@ -17085,9 +17131,10 @@ fn runUnitImageTestPlan(
             if (reused != .none) continue;
             const entry = program.wrappers.get(.{ .module = module, .root_index = root_index }) orelse
                 base.invariant("roc test invariant violated: no loaded test unit exports the wrapper of root {d} of module {s}", .{ root_index, planned.module.semantic.env.qualifiedModuleName() });
-            roots[cursor] = .{ .entry = entry };
+            const region = testRootRegion(planned.module.semantic.env, root.source);
+            roots[cursor] = .{ .entry = entry, .activity = testRootActivity(.test_root, planned.module.semantic.env, planned.module.path, region) };
             cursor += 1;
-            try reports.append(ctx.gpa, .{ .root = root, .env = planned.module.semantic.env, .region = testRootRegion(planned.module.semantic.env, root.source) });
+            try reports.append(ctx.gpa, .{ .root = root, .env = planned.module.semantic.env, .region = region });
         }
         try partitions.append(ctx.gpa, .{ .roots = roots });
         try partition_modules.append(ctx.gpa, planned_index);
@@ -17997,7 +18044,28 @@ fn appendHotReloadReplaceDepArgs(
     }
 }
 
-fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, inputs_path: []const u8) Allocator.Error!WatchChildArgv {
+/// A copy of this process's stderr that the compiler children of `--watch`
+/// inherit, so that the report of an interrupted run reaches the terminal:
+/// the children's own stderr goes to this process, which replays only what
+/// completed runs wrote. Made on first use, and open for the rest of the
+/// process. Null on Windows, whose children get no such descriptor, and when
+/// none can be made.
+fn watchReportFd() ?c_int {
+    if (comptime is_windows) return null;
+    const State = struct {
+        var fd: ?c_int = null;
+        var tried = false;
+    };
+    if (!State.tried) {
+        State.tried = true;
+        // `dup` leaves close-on-exec clear, so children inherit the copy.
+        const copy = std.c.dup(std.posix.STDERR_FILENO);
+        if (copy >= 0) State.fd = copy;
+    }
+    return State.fd;
+}
+
+fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, inputs_path: []const u8, reason: child_signals.ReasonPipe) Allocator.Error!WatchChildArgv {
     var argv = std.ArrayList([]const u8).empty;
     errdefer argv.deinit(ctx.gpa);
     var owned = std.ArrayList([]const u8).empty;
@@ -18051,6 +18119,8 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
             try appendReplaceDepArgs(ctx.gpa, &argv, &args.resolve_limits.replace_deps);
         },
     }
+    if (watchReportFd()) |fd| try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-report-fd={d}", .{fd});
+    if (reason.read != -1) try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-reason-fd={d}", .{reason.read});
     if (ctx.streamSupportsAnsi(.stdout)) try argv.append(ctx.gpa, "--watch-ansi-stdout");
     if (ctx.streamSupportsAnsi(.stderr)) try argv.append(ctx.gpa, "--watch-ansi-stderr");
     try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
@@ -18069,7 +18139,7 @@ test "watch check child argv preserves the compile-time strategy" {
     defer ctx.deinit();
 
     for ([_]?base.SpecializationStrategy{ null, .boxy, .lss }) |strategy| {
-        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .check = .{ .specialization_strategy = strategy } }, "watch-inputs");
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .check = .{ .specialization_strategy = strategy } }, "watch-inputs", .none);
         defer child_argv.deinit(std.testing.allocator);
         const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
         defer parsed.deinit(std.testing.allocator);
@@ -18095,7 +18165,7 @@ test "watch child argv forwards every dependency replacement" {
         .{ .test_cmd = .{ .path = "app.roc", .opt = .dev, .main = null, .resolve_limits = .{ .replace_deps = replace_deps } } },
     };
     for (commands) |command| {
-        var child_argv = try buildWatchChildArgv(&ctx, "roc", command, "watch-inputs");
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", command, "watch-inputs", .none);
         defer child_argv.deinit(std.testing.allocator);
 
         // Re-parse the child command line exactly as the child will.
@@ -18122,7 +18192,7 @@ test "watch child argv preserves the replay destinations' ANSI capabilities" {
 
     for ([_]cli_context.AnsiStreams{ .{}, .{ .stdout = true }, .{ .stderr = true }, .{ .stdout = true, .stderr = true } }) |streams| {
         ctx.replay_ansi = streams;
-        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .test_cmd = .{} }, "watch-inputs");
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .test_cmd = .{} }, "watch-inputs", .none);
         defer child_argv.deinit(std.testing.allocator);
         const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
         try std.testing.expectEqual(streams, parsed.watchReplayAnsi().?);
@@ -18141,18 +18211,26 @@ test "watch child argv propagates no-color" {
         "roc",
         .{ .check = .{ .path = "app.roc", .main = null } },
         "watch-inputs",
+        .none,
     );
     defer child_argv.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("--no-color", child_argv.argv[1]);
 }
 
-fn spawnWatchChild(ctx: *CliCtx, argv: []const []const u8) WatchSpawnChildError!*WatchChild {
-    const watched = try ctx.gpa.create(WatchChild);
+/// Start a compiler child of `--watch`, which takes `reason`: the pipe that
+/// tells a child that reports interrupted work why it is ended
+/// (`child_signals.ReasonPipe`), or none for a hot-reload rebuild, which runs
+/// while the app does.
+fn spawnWatchChild(ctx: *CliCtx, argv: []const []const u8, reason: child_signals.ReasonPipe) WatchSpawnChildError!*WatchChild {
+    const watched = ctx.gpa.create(WatchChild) catch |err| {
+        reason.close();
+        return err;
+    };
     errdefer ctx.gpa.destroy(watched);
     watched.* = .{
         .child = undefined,
-        .signals = .{ .kind = .compiler },
+        .signals = .{ .kind = .compiler, .reason = reason },
         .thread = undefined,
     };
 
@@ -18225,11 +18303,17 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
-        var child_argv = try buildWatchChildArgv(ctx, arg0, command, inputs_path);
+        // The child's report names the signal this process received, which
+        // the child learns through a pipe of its own.
+        const reason: child_signals.ReasonPipe = if (comptime is_windows) .none else try child_signals.ReasonPipe.open();
+        var child_argv = buildWatchChildArgv(ctx, arg0, command, inputs_path, reason) catch |err| {
+            reason.close();
+            return err;
+        };
         defer child_argv.deinit(ctx.gpa);
 
         {
-            const child = try spawnWatchChild(ctx, child_argv.argv);
+            const child = try spawnWatchChild(ctx, child_argv.argv, reason);
             defer destroyWatchChild(ctx, child);
 
             var restart_now = false;
@@ -19159,8 +19243,14 @@ fn runCliIsolatedTests(
     for (ordinals, 0..) |*ordinal, index| ordinal.* = @intCast(index);
     const outcomes = try ctx.gpa.alloc(isolated_run.Outcome, roots.len);
     defer ctx.gpa.free(outcomes);
+    const activities = try ctx.gpa.alloc(base.in_progress.Activity, roots.len);
+    defer ctx.gpa.free(activities);
+    for (activities, roots) |*activity, root| {
+        const env = root.module.semantic.env;
+        activity.* = testRootActivity(.effectful_test_root, env, root.module.path, testRootRegion(env, root.root.source));
+    }
     // A REPL input is interactive: its process shares the terminal.
-    try session.run(ordinals, outcomes, if (args.repl) |repl| if (repl.interactive) .interactive else .inherited else .captured);
+    try session.run(ordinals, activities, outcomes, if (args.repl) |repl| if (repl.interactive) .interactive else .inherited else .captured);
     defer for (outcomes) |*outcome| outcome.deinit(ctx.gpa);
 
     // The roots are in module order, so each module's results are a run.
@@ -22217,7 +22307,6 @@ fn compileTimeCountLabel(count: eval.CompileTimeFinalization.Timing.Count) []con
         .units_built => "Units built",
         .images_selected => "Import images selected",
         .images_loaded => "Import images loaded",
-        .progress_threads => "Slow-root progress threads",
     };
 }
 

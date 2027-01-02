@@ -382,6 +382,9 @@ pub const BoolRoot = struct {
     proc: LirProcSpecId,
     arg_layouts: []const LayoutIdx,
     ret_layout: LayoutIdx,
+    /// What the report of an interrupted run says while the root runs
+    /// (`base.in_progress`). Its strings must live until the run ends.
+    activity: ?base.in_progress.Activity = null,
 };
 
 /// Frozen value exports and slot count required by an inspected runtime.
@@ -2681,6 +2684,7 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
                     .target = .{ .dev = .{ .executable = &executable, .entry_offset = entry_offsets[i] } },
                     .expect_site_count = partition.expect_site_count,
                     .expect_site_base = expect_site_base,
+                    .activity = root.activity,
                 };
             }
             expect_site_base += partition.expect_site_count;
@@ -2710,6 +2714,7 @@ fn callBoolRoot(
     allocator: Allocator,
     shape: ?BoolRootShape,
     target: BoolRootCallTarget,
+    activity: ?base.in_progress.Activity,
     call_index: usize,
     event_callback: ?BoolRootEventCallback,
     expect_passed: []u64,
@@ -2758,7 +2763,11 @@ fn callBoolRoot(
         .ret = ret_buf.ptr,
         .args = if (arg_buffer) |buf| @ptrCast(buf.ptr) else null,
     };
-    _ = try crash_boundary.run(BoolRootEntryCall, &root_call, BoolRootEntryCall.call);
+    {
+        const work: ?base.in_progress.Guard = if (activity) |described| base.in_progress.begin(described) else null;
+        defer if (work) |guard| guard.end();
+        _ = try crash_boundary.run(BoolRootEntryCall, &root_call, BoolRootEntryCall.call);
+    }
 
     const outcome: BoolRootEvalOutcome = switch (runtime_env.crashState()) {
         .did_not_crash => .{ .passed = ret_buf[0] != 0 },
@@ -2846,6 +2855,7 @@ const BoolRootCall = struct {
     target: BoolRootCallTarget,
     expect_site_base: usize = 0,
     expect_site_count: usize = 0,
+    activity: ?base.in_progress.Activity = null,
 };
 
 /// The `(ret_ptr, args_ptr)` wrapper a test unit exports for a test root.
@@ -2854,6 +2864,8 @@ pub const UnitImageBoolRootEntryFn = *const fn ([*]u8, ?*anyopaque) callconv(.c)
 /// One test root of a loaded test unit's image.
 pub const UnitImageBoolRoot = struct {
     entry: UnitImageBoolRootEntryFn,
+    /// As `BoolRoot.activity`.
+    activity: ?base.in_progress.Activity = null,
 };
 
 /// The roots of one planned module, run from loaded test units' images.
@@ -2882,6 +2894,7 @@ pub fn runUnitImageBoolRootModules(allocator: Allocator, modules: []const UnitIm
                 .target = .{ .unit_image = root.entry },
                 .expect_site_base = expect_site_base,
                 .expect_site_count = expect_site_count,
+                .activity = root.activity,
             };
             cursor += 1;
         }
@@ -2943,6 +2956,7 @@ fn boolRootWorker(args: *BoolRootWorkerArgs) void {
             state.allocator,
             call.shape,
             call.target,
+            call.activity,
             index,
             state.event_callback,
             state.worker_expect_passed[expect_start..expect_end],
@@ -3306,6 +3320,7 @@ pub fn llvmEvalBoolRootModules(
                 .target = .{ .llvm = lib.lookup(LlvmBoolRootEntryFn, root.symbol_name) orelse return error.LlvmBackendUnavailable },
                 .expect_site_base = expect_site_base,
                 .expect_site_count = module.expect_site_count,
+                .activity = root.activity,
             };
             call_index += 1;
         }

@@ -101,6 +101,24 @@ This release fixes hundreds of reported bugs.
   Passing tests pay nothing for this: only the tests that failed are compiled a
   second time with recording turned on, and rerun.
 
+- **Interrupting a build or test run says what was still running.** When Ctrl+C
+  (or SIGTERM, SIGHUP or SIGQUIT) stops a `roc` command while it compiles or runs
+  tests, it first lists the work that was still in progress, longest-running
+  first, so a compile-time constant that never finishes or a test that hangs is
+  easy to find:
+
+  ```
+  roc received SIGINT while running this, longest-running first:
+
+    38.2s  compile-time evaluation of `table` at src/Data.roc:41:1
+           | table = build_table(0)
+  ```
+
+  Nothing is printed when nothing was in progress, and nothing once the program
+  Roc built is running, since the signal is then the program's to handle. On
+  macOS and the BSDs, Ctrl+T prints the same list and lets the command keep
+  going.
+
 - **New builtins.**
   - `List.tally` counts how many times each distinct item occurs:
     `["a", "b", "a"].tally()` is a `Dict` holding `("a", 2)` and `("b", 1)`.

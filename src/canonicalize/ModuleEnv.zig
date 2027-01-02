@@ -1446,6 +1446,14 @@ qualified_module_name: []const u8,
 /// on every environment it installs for the staged entry module. Hashed into
 /// the module's source inputs, since lowered code carries its locations.
 staged_source_map: ?base.StagedSourceMap = null,
+/// The path of the user's file this module's source was read from (for a
+/// staged default app, the user's file rather than the staged copy), for
+/// reporting the work in progress on the module (`base.in_progress`).
+/// Workspace information like `qualified_module_name`: never serialized,
+/// never hashed, and recorded by the coordinator on every environment it
+/// installs for the module. Empty for environments built outside the
+/// coordinator.
+source_path: []const u8 = "",
 /// Env-local module identity table: dense `base.ModuleIdentity.Idx` -> 32-byte
 /// deep content hash (see `base.module_identity`). Entry ids are the
 /// `origin_module` values stored on nominal/alias types in this env's type
@@ -4905,6 +4913,7 @@ pub const Serialized = extern struct {
         .owner_only_fields = &.{
             "qualified_module_name", // Workspace information, recorded by the coordinator.
             "staged_source_map", // Workspace information, recorded by the coordinator.
+            "source_path", // Workspace information, recorded by the coordinator.
             "content_identity", // The self entry of `module_identities`, read back from it.
             "loaded_entry", // The process-local mapping or buffer a loaded environment lives in.
         },
