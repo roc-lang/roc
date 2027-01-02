@@ -17,7 +17,7 @@ const StmtColumn = collections.OptionalIndexColumn(LIR.CFStmtId);
 /// Exact topology construction count for reuse tests.
 pub threadlocal var topology_builds: usize = 0;
 
-/// Memoized `usesAfter` answers keyed by `(stmt, local)`.
+/// Memoized `usesAfter` and `valueUsedAfter` answers keyed by `(stmt, local)`.
 pub const UseAnswers = struct {
     pub const Key = struct {
         stmt: LIR.CFStmtId,
@@ -26,6 +26,11 @@ pub const UseAnswers = struct {
 
     allocator: Allocator,
     answers: std.AutoArrayHashMapUnmanaged(Key, bool) = .empty,
+    /// `valueUsedAfter` answers. They differ from the `usesAfter` ones for a
+    /// join parameter whose value reaches a jump into its join, whether a
+    /// write before the jump gave it that value or the jump leaves it in
+    /// place: only these count the reads in the join's body.
+    value_answers: std.AutoArrayHashMapUnmanaged(Key, bool) = .empty,
 
     pub fn init(allocator: Allocator) UseAnswers {
         return .{ .allocator = allocator };
@@ -33,6 +38,7 @@ pub const UseAnswers = struct {
 
     pub fn deinit(self: *UseAnswers) void {
         self.answers.deinit(self.allocator);
+        self.value_answers.deinit(self.allocator);
     }
 
     pub fn get(self: *const UseAnswers, stmt: LIR.CFStmtId, local: LIR.LocalId) ?bool {
@@ -47,15 +53,43 @@ pub const UseAnswers = struct {
 
 /// Orders the uses of a local along control flow. A consuming use takes the
 /// value's single ownership unit with it, so the value is unique at that use
-/// exactly when no other use of the same local can execute afterwards
-/// before the local is redefined: a read before the consume has finished
-/// with the allocation, and two consumes on exclusive branches never both
-/// run. The query walks the procedure's successor edges from the use,
-/// following jumps through the procedure's joins and stopping at a
-/// redefinition of the local (an initializing write to it, or entering a
-/// join that declares it as a parameter), and reports whether it meets a
-/// statement that reads the local. Statement inventories are per procedure;
-/// variants sharing a body resolve its jumps to the same joins.
+/// exactly when no other use of the same value can execute afterwards: a
+/// read before the consume has finished with the allocation, and two
+/// consumes on exclusive branches never both run. A query walks the
+/// procedure's successor edges from a statement, following jumps through
+/// the procedure's joins and stopping at a statement that defines the
+/// local, and reports whether it meets a statement that reads the local.
+///
+/// A join declares its parameters and defines none of them. A jump that
+/// writes a parameter defines it with that write; a jump that leaves it in
+/// place (a tail call passing an argument along, a loop round that rebinds
+/// only some of its variables) hands the join's body the value the
+/// parameter already holds. The order answers three questions:
+///
+/// - The value queries (`valueUsedAfter`, `anyValueUsedAfterBatch`,
+///   `markHeldAmong`) follow the value the local has once the statement has
+///   run, across the edge from a jump into the body of a join that declares
+///   the local, until a statement defines the local again. A read in the
+///   body, or in a later round of a loop, is a use of that value. Whether a
+///   value is still referenced is this question, so every uniqueness
+///   decision asks it. At a statement that defines the local it is about
+///   the value the statement gives: a borrowed result is a member of its
+///   operand's ownership place, and its reads are reads of the place.
+/// - `operandUsedAfter` follows the value the local held as the statement
+///   ran. It differs at a statement that defines the local, where that
+///   value ends: a write that hands a list on to a join parameter starts
+///   the parameter's next value, and the reads of that value are not
+///   further uses of the one handed on. Loop-append promotion asks it.
+/// - `usesAfter` stays inside one binding of the local and stops at the edge
+///   into a join that declares it: entering the join binds the parameter for
+///   the body, whatever the jump wrote. A borrow handed to a join parameter
+///   is read through the parameter from there on, so the parameter's reads
+///   in the body are not reads of the lender that follow the hand-over. The
+///   borrow solver asks it, and where it misses a read the borrow takes a
+///   unit of its own.
+///
+/// Statement inventories are per procedure; variants sharing a body resolve
+/// its jumps to the same joins.
 pub const UseOrder = struct {
     allocator: Allocator,
     topology: Topology,
@@ -73,6 +107,9 @@ pub const UseOrder = struct {
     /// from its reads (rather than a caller's statement set).
     marked_local: collections.OptionalId(LIR.LocalId),
     marked_uses: bool,
+    /// Whether the marks follow the local's value into a join that declares
+    /// the local (the value queries) or stop there (`usesAfter`).
+    marked_held: bool,
     work: std.ArrayList(u32),
     mark_blocks: std.ArrayList(u32) = .empty,
     /// The current marking's initial statements and the marked local's
@@ -350,6 +387,7 @@ pub const UseOrder = struct {
             .marks = .borrow(topology.tables.mark_gen),
             .marked_local = .none,
             .marked_uses = false,
+            .marked_held = false,
             .work = .empty,
         };
     }
@@ -479,8 +517,9 @@ pub const UseOrder = struct {
     }
 
     /// The statement a straight-line block continues with after `stmt`: its
-    /// only successor, when that edge is not a jump (which can redefine a
-    /// join parameter) and no other edge reaches the successor.
+    /// only successor, when that edge is not a jump (the edge `usesAfter`
+    /// stops at for a parameter of the join, so it stays an edge between
+    /// blocks) and no other edge reaches the successor.
     fn blockContinuation(store: *const LirStore, tables: *const Scratch, preds: *const Rows, stmt: u32) ?u32 {
         if (tables.unresolved.isSet(tables.stmtIndex(stmt))) return null;
         if (store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).* == .jump) return null;
@@ -537,7 +576,8 @@ pub const UseOrder = struct {
     /// Reference-counting statements are ARC's bookkeeping, not uses of the
     /// value: the analysis runs before they exist, and the certifier
     /// re-derives it from the emitted procedure where they do. A join
-    /// declares its parameters; the jumps entering its body define them.
+    /// declares its parameters and defines none: the writes before a jump
+    /// define the ones that jump passes.
     fn rowsInclude(stmt: LIR.CFStmt, comptime kind: RowKind) bool {
         return switch (stmt) {
             .incref, .decref, .decref_if_initialized, .free => false,
@@ -857,12 +897,14 @@ pub const UseOrder = struct {
     }
 
     /// Whether another use of `local` can execute after the use at `from`
-    /// before `local` is redefined. Marks from the local's reads once and
-    /// answers every later query about the same local from those marks.
+    /// before `local` is redefined or a join that declares it is entered.
+    /// Marks from the local's reads once and answers every later query about
+    /// the same local from those marks.
     pub fn usesAfter(self: *UseOrder, from: u32, local: LIR.LocalId) Allocator.Error!bool {
         const from_stmt: LIR.CFStmtId = @fromBackingInt(@intCast(from));
         if (self.use_answers) |answers| if (answers.get(from_stmt, local)) |answer| return answer;
-        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses) {
+        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses or self.marked_held) {
+            self.marked_held = false;
             try self.markFrom(local, self.topology.reads_of.row(local));
             self.marked_local = .some(local);
             self.marked_uses = true;
@@ -872,9 +914,37 @@ pub const UseOrder = struct {
         return answer;
     }
 
-    /// Marks `out_used[i]` true iff some local in `locals` has `usesAfter(query_stmts[i], local)`.
+    /// Whether a read of the value `local` holds once `from` has run can
+    /// execute before a statement defines `local` again. A jump into a join
+    /// that declares `local` hands the join's body the value `local` holds
+    /// at the jump, so this query crosses the edge `usesAfter` stops at. When
+    /// `from` defines `local`, the value is the one `from` gives it.
+    pub fn valueUsedAfter(self: *UseOrder, from: u32, local: LIR.LocalId) Allocator.Error!bool {
+        const key: UseAnswers.Key = .{ .stmt = @fromBackingInt(@intCast(from)), .local = local };
+        if (self.use_answers) |answers| if (answers.value_answers.get(key)) |answer| return answer;
+        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses or !self.marked_held) {
+            self.marked_held = true;
+            try self.markFrom(local, self.topology.reads_of.row(local));
+            self.marked_local = .some(local);
+            self.marked_uses = true;
+        }
+        const answer = self.after(from, local);
+        if (self.use_answers) |answers| try answers.value_answers.putNoClobber(answers.allocator, key, answer);
+        return answer;
+    }
+
+    /// Whether the value `local` held as `from` ran is read afterwards,
+    /// before a statement defines `local` again. This is `valueUsedAfter`
+    /// except at a statement that defines `local`, which ends the value the
+    /// local held until then.
+    pub fn operandUsedAfter(self: *UseOrder, from: u32, local: LIR.LocalId) Allocator.Error!bool {
+        if (self.defines(from, local)) return false;
+        return self.valueUsedAfter(from, local);
+    }
+
+    /// Marks `out_used[i]` true iff some local in `locals` has `valueUsedAfter(query_stmts[i], local)`.
     /// Resolves all queries per local over block intervals without polluting `UseAnswers`.
-    pub fn anyUsedAfterBatch(
+    pub fn anyValueUsedAfterBatch(
         self: *UseOrder,
         allocator: Allocator,
         locals: []const LIR.LocalId,
@@ -973,6 +1043,7 @@ pub const UseOrder = struct {
 
         for (locals) |local| {
             if (remaining == 0) break;
+            self.marked_held = true;
             try self.markFrom(local, self.topology.reads_of.row(local));
             self.marked_local = .some(local);
             self.marked_uses = true;
@@ -1000,7 +1071,6 @@ pub const UseOrder = struct {
                 for (self.mark_blocks.items) |marked_first| {
                     if (remaining == 0) break;
                     for (self.topology.preds.rowAt(marked_first)) |pred| {
-                        if (self.cutEdge(pred, marked_first, local)) continue;
                         const pred_idx = self.topology.tables.stmtIndex(pred);
                         const pred_first: u32 = @backingInt(self.topology.block_first.get(pred_idx).?);
                         if (@backingInt(self.topology.block_last.get(self.topology.tables.stmtIndex(pred_first)).?) != pred) continue;
@@ -1016,15 +1086,20 @@ pub const UseOrder = struct {
         }
     }
 
-    /// Marks the statements from which one of `among` can execute before
-    /// `local` is redefined, for `after` queries about that local.
-    pub fn markAmong(self: *UseOrder, local: LIR.LocalId, among: []const u32) Allocator.Error!void {
+    /// Marks the statements from which one of `among` can execute while
+    /// `local` still holds the value it has there, for `after` queries about
+    /// that local. A jump into a join that declares `local` hands the join's
+    /// body the value `local` holds at the jump, so these marks cross that
+    /// edge; only a statement that defines `local` ends the value.
+    pub fn markHeldAmong(self: *UseOrder, local: LIR.LocalId, among: []const u32) Allocator.Error!void {
+        self.marked_held = true;
         try self.markFrom(local, among);
         self.marked_local = .some(local);
         self.marked_uses = false;
     }
 
-    /// Whether a marked statement can execute after `stmt`.
+    /// Whether a marked statement can execute after `stmt` while the marked
+    /// local still holds the value it has once `stmt` has run.
     pub fn after(self: *const UseOrder, stmt: u32, local: LIR.LocalId) bool {
         if (self.topology.unresolved.isSet(self.topology.tables.stmtIndex(stmt))) return true;
         const index = self.topology.tables.stmtIndex(stmt);
@@ -1151,9 +1226,18 @@ pub const UseOrder = struct {
         self.mark_blocks.appendAssumeCapacity(first);
     }
 
-    /// A jump into a join that declares `local` as a parameter redefines
-    /// it, so that edge carries no use of the previous value.
+    /// Whether the current marks stop at the edge from `from` to `to`: the
+    /// edge from a jump into the body of a join that declares `local`, for
+    /// marks that stay inside one binding of the local. Marks that follow
+    /// the local's value keep the edge.
     fn cutEdge(self: *const UseOrder, from: u32, to: u32, local: LIR.LocalId) bool {
+        if (self.marked_held) return false;
+        return self.entersJoinDeclaring(from, to, local);
+    }
+
+    /// Whether `from` is a jump, `to` the body of the join it enters, and
+    /// `local` a parameter of that join.
+    fn entersJoinDeclaring(self: *const UseOrder, from: u32, to: u32, local: LIR.LocalId) bool {
         const node = self.topology.store.getCFStmtImmediate(@fromBackingInt(@intCast(from)));
         if (node.* != .jump) return false;
         const join_stmt = self.topology.jump_join.get(self.topology.tables.stmtIndex(from)) orelse return false;
@@ -1268,6 +1352,121 @@ test "use order compact procedure domain matches dense queries and excludes unre
     try testing.checkAllAllocationFailures(allocator, Probe.run, .{ &store, proc, alias, view });
 }
 
+test "use order follows a join parameter's value into the join body and around a loop" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    // join loop(bound, written, kept) {
+    //   body: view = bound; other = written; switch input {
+    //     1: copy = kept; set written := copy; jump loop
+    //     default: last = kept; ret other } }
+    // remainder: bound = input; set written := input; kept = input; jump loop
+    const input = try store.addLocal(.{ .layout_idx = .u64 });
+    const bound = try store.addLocal(.{ .layout_idx = .u64 });
+    const written = try store.addLocal(.{ .layout_idx = .u64 });
+    const kept = try store.addLocal(.{ .layout_idx = .u64 });
+    const view = try store.addLocal(.{ .layout_idx = .u64 });
+    const other = try store.addLocal(.{ .layout_idx = .u64 });
+    const copy = try store.addLocal(.{ .layout_idx = .u64 });
+    const last = try store.addLocal(.{ .layout_idx = .u64 });
+    var join_ids = body_clone.JoinParamIndex.init(allocator);
+    defer join_ids.deinit();
+    const loop = join_ids.freshJoinPoint();
+    const done = try store.addCFStmt(.{ .ret = .{ .value = other } }, .test_fixture);
+    const read_last = try store.addCFStmt(.{ .assign_ref = .{ .target = last, .op = .local(kept), .next = done } }, .test_fixture);
+    const again = try store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const rewrite = try store.addCFStmt(.{ .set_local = .{ .target = written, .value = copy, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+    const read_kept = try store.addCFStmt(.{ .assign_ref = .{ .target = copy, .op = .local(kept), .next = rewrite } }, .test_fixture);
+    const choose = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = input,
+        .branches = try store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = read_kept }}),
+        .default_branch = read_last,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+    const read_written = try store.addCFStmt(.{ .assign_ref = .{ .target = other, .op = .local(written), .next = choose } }, .test_fixture);
+    const read_bound = try store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(bound), .next = read_written } }, .test_fixture);
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const keep = try store.addCFStmt(.{ .assign_ref = .{ .target = kept, .op = .local(input), .next = jump } }, .test_fixture);
+    const write = try store.addCFStmt(.{ .set_local = .{ .target = written, .value = input, .mode = .initialize_join_param, .next = keep } }, .test_fixture);
+    const bind = try store.addCFStmt(.{ .assign_ref = .{ .target = bound, .op = .local(input), .next = write } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = loop,
+        .params = try store.addLocalSpan(&.{ bound, written, kept }),
+        .body = read_bound,
+        .remainder = bind,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(11699),
+        .args = try store.addLocalSpan(&.{input}),
+        .body = .some(join),
+        .ret_layout = .u64,
+    }, .none);
+    var order = try UseOrder.initFromStore(allocator, &store, proc);
+    defer order.deinit();
+
+    // The value a statement gives a parameter is read in the join's body,
+    // whether the statement assigns the parameter or writes it. Inside the
+    // binding the statement belongs to, nothing reads the parameter: the
+    // jump into the join starts another.
+    try order.markHeldAmong(bound, &.{@backingInt(read_bound)});
+    try testing.expect(order.after(@backingInt(bind), bound));
+    try order.markHeldAmong(written, &.{@backingInt(read_written)});
+    try testing.expect(order.after(@backingInt(write), written));
+    // The two queries about a local's reads differ the same way, and
+    // neither answers from the other's marks.
+    try testing.expect(!try order.usesAfter(@backingInt(bind), bound));
+    try testing.expect(try order.valueUsedAfter(@backingInt(bind), bound));
+    try testing.expect(!try order.usesAfter(@backingInt(bind), bound));
+    try testing.expect(!try order.usesAfter(@backingInt(write), written));
+    try testing.expect(try order.valueUsedAfter(@backingInt(write), written));
+    // The value the parameter held before the write ends at the write.
+    try testing.expect(!try order.operandUsedAfter(@backingInt(write), written));
+    try testing.expect(!try order.operandUsedAfter(@backingInt(rewrite), written));
+    // A value query at a statement after the write and before the jump
+    // still finds the body's read of what the write gave.
+    try testing.expect(try order.valueUsedAfter(@backingInt(keep), written));
+    try testing.expect(!try order.usesAfter(@backingInt(keep), written));
+    // A read the body makes before the marked statement is not after it.
+    try order.markHeldAmong(bound, &.{});
+    try testing.expect(!order.after(@backingInt(bind), bound));
+    // A later statement that defines the local ends the value it held, and
+    // a query at the defining statement follows the value it gives.
+    try order.markHeldAmong(view, &.{@backingInt(done)});
+    try testing.expect(!order.after(@backingInt(bind), view));
+    try testing.expect(order.after(@backingInt(read_bound), view));
+    try testing.expect(!try order.valueUsedAfter(@backingInt(read_bound), other));
+    try testing.expect(try order.valueUsedAfter(@backingInt(read_written), other));
+    try testing.expect(try order.usesAfter(@backingInt(read_written), other));
+    // A jump that leaves a parameter in place hands the body the value the
+    // parameter already holds: the round that copies `kept` is followed by
+    // a round that reads it again, which only the value query crosses the
+    // jump to find. Neither finds a read after the read the loop leaves by.
+    try testing.expect(try order.valueUsedAfter(@backingInt(read_kept), kept));
+    try testing.expect(try order.operandUsedAfter(@backingInt(read_kept), kept));
+    try testing.expect(!try order.usesAfter(@backingInt(read_kept), kept));
+    try testing.expect(!try order.valueUsedAfter(@backingInt(read_last), kept));
+    try testing.expect(!try order.usesAfter(@backingInt(read_last), kept));
+    // The parameter the jump writes is not read again with its old value.
+    try testing.expect(!try order.valueUsedAfter(@backingInt(read_written), written));
+    try testing.expect(try order.usesAfter(@backingInt(bind), input));
+    // Batched queries follow the value: across the jump that leaves `kept`
+    // in place, and from a statement that defines one of the locals.
+    var used: [4]bool = undefined;
+    try order.anyValueUsedAfterBatch(
+        allocator,
+        &.{ kept, written },
+        &.{ @backingInt(read_kept), @backingInt(read_last), @backingInt(write), @backingInt(rewrite) },
+        &used,
+    );
+    try testing.expectEqualSlices(bool, &.{ true, false, true, true }, &used);
+    var defined: [2]bool = undefined;
+    try order.anyValueUsedAfterBatch(allocator, &.{other}, &.{ @backingInt(read_written), @backingInt(read_bound) }, &defined);
+    try testing.expectEqualSlices(bool, &.{ true, false }, &defined);
+}
+
 test "use order block queries agree with a statement-level search on random bodies" {
     const testing = std.testing;
     const allocator = testing.allocator;
@@ -1352,18 +1551,20 @@ test "use order block queries agree with a statement-level search on random bodi
         for (0..store.cfStmtCount()) |index| try members.append(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
         for (gen.locals) |local| {
             for (members.items) |stmt| {
-                const expected = try referenceAfter(&order, &visited, &stack, @backingInt(stmt), local, null);
+                const expected = try referenceAfter(&order, &visited, &stack, @backingInt(stmt), local, null, false);
                 try testing.expectEqual(expected, try order.usesAfter(@backingInt(stmt), local));
+                const expected_value = try referenceAfter(&order, &visited, &stack, @backingInt(stmt), local, null, true);
+                try testing.expectEqual(expected_value, try order.valueUsedAfter(@backingInt(stmt), local));
             }
             // An explicit statement set marks the same way as a local's reads.
             const among = [_]u32{ @backingInt(members.items[0]), @backingInt(members.items[members.items.len / 2]) };
-            try order.markAmong(local, &among);
+            try order.markHeldAmong(local, &among);
             for (members.items) |stmt| {
-                const expected = try referenceAfter(&order, &visited, &stack, @backingInt(stmt), local, &among);
+                const expected = try referenceAfter(&order, &visited, &stack, @backingInt(stmt), local, &among, true);
                 try testing.expectEqual(expected, order.after(@backingInt(stmt), local));
             }
         }
-        // Batch group queries agree with per-local `usesAfter` across arbitrary local subsets.
+        // Batch group queries agree with per-local `valueUsedAfter` across arbitrary local subsets.
         const query_stmts = try allocator.alloc(u32, members.items.len);
         defer allocator.free(query_stmts);
         for (members.items, 0..) |stmt, idx| query_stmts[idx] = @backingInt(stmt);
@@ -1379,12 +1580,13 @@ test "use order block queries agree with a statement-level search on random bodi
             defer use_answers.deinit();
             order.use_answers = &use_answers;
             defer order.use_answers = null;
-            try order.anyUsedAfterBatch(allocator, subset, query_stmts, batch_used);
+            try order.anyValueUsedAfterBatch(allocator, subset, query_stmts, batch_used);
             try testing.expectEqual(@as(usize, 0), use_answers.answers.count());
+            try testing.expectEqual(@as(usize, 0), use_answers.value_answers.count());
             for (query_stmts, batch_used) |stmt, actual| {
                 var expected = false;
                 for (subset) |local| {
-                    if (try order.usesAfter(stmt, local)) {
+                    if (try order.valueUsedAfter(stmt, local)) {
                         expected = true;
                         break;
                     }
@@ -1397,7 +1599,9 @@ test "use order block queries agree with a statement-level search on random bodi
 
 /// Statement-level forward search: whether a target statement (a read of
 /// `local`, or a member of `among` when given) or an unresolved statement can
-/// execute after `stmt` before `local` is redefined.
+/// execute after `stmt` before `local` is redefined. With `held` the search
+/// follows the local's value into a join that declares it; without, it stops
+/// at that edge.
 fn referenceAfter(
     order: *const UseOrder,
     visited: *std.AutoHashMap(u32, void),
@@ -1405,6 +1609,7 @@ fn referenceAfter(
     stmt: u32,
     local: LIR.LocalId,
     among: ?[]const u32,
+    held: bool,
 ) Allocator.Error!bool {
     const topology = &order.topology;
     if (topology.unresolved.isSet(topology.tables.stmtIndex(stmt))) return true;
@@ -1415,15 +1620,16 @@ fn referenceAfter(
         stack: *std.ArrayList(u32),
         from: u32,
         local: LIR.LocalId,
+        held: bool,
         failed: bool = false,
         fn note(self_push: *@This(), succ: u32) void {
-            if (self_push.order.cutEdge(self_push.from, succ, self_push.local)) return;
+            if (!self_push.held and self_push.order.entersJoinDeclaring(self_push.from, succ, self_push.local)) return;
             self_push.stack.append(std.testing.allocator, succ) catch {
                 self_push.failed = true;
             };
         }
     };
-    var push = Push{ .order = order, .stack = stack, .from = stmt, .local = local };
+    var push = Push{ .order = order, .stack = stack, .from = stmt, .local = local, .held = held };
     _ = UseOrder.forEachSuccessor(topology.store, topology.tables, stmt, &push, Push.note);
     while (stack.pop()) |current| {
         if (push.failed) return error.OutOfMemory;
