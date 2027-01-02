@@ -1293,6 +1293,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .reuse_boxes = !opts.dev_lir,
         .reads_branch_expectations = !opts.dev_lir,
         .scoped_gvn = opts.optimized_lir,
+        .prune_proc_params = opts.optimized_lir,
         .sink_pure = opts.optimized_lir,
         .tag_reachability = opts.optimized_lir,
         .thread_confined_rc = opts.optimized_lir,
