@@ -183,15 +183,47 @@ FloatOrder :: {}.{
 			actual == expected
 		}
 
-	## `max` and `min` are defined in Builtin.roc as `if a > b then a else b`
-	## and `if a < b then a else b`: on a tie (including -0 against +0) and
-	## whenever either operand is NaN, they return the second operand.
+	## `max` and `min` are defined in Builtin.roc with the strict comparisons
+	## first, the NaN branches second and a bitwise AND/OR on ties, so they are
+	## order-independent: a lone NaN operand yields the other operand, and a
+	## tie (only signed zeros differ in bits) keeps +0 for `max` and -0 for
+	## `min`.
 	##
 	## `is_eq` is the IEEE `==` used by `Dict` and `Set` keys: 0.0 and -0.0
 	## are one key, and NaN equals nothing.
 	##
 	## Floats hash equally when both are NaN, both are zero, or their bits
 	## match (Hasher.write_f32 and write_f64 collapse zeros and NaNs).
+	## The bits `max` returns under that law.
+	expected_max : Format, U64, U64 -> U64
+	expected_max = |fmt, a, b|
+		if class(fmt, a) == Nan {
+			b
+		} else if class(fmt, b) == Nan {
+			a
+		} else if order(fmt, a, b) == After {
+			a
+		} else if order(fmt, a, b) == Before {
+			b
+		} else {
+			a.bitwise_and(b)
+		}
+
+	## The bits `min` returns under that law.
+	expected_min : Format, U64, U64 -> U64
+	expected_min = |fmt, a, b|
+		if class(fmt, a) == Nan {
+			b
+		} else if class(fmt, b) == Nan {
+			a
+		} else if order(fmt, a, b) == Before {
+			a
+		} else if order(fmt, a, b) == After {
+			b
+		} else {
+			a.bitwise_or(b)
+		}
+
 	judge : Format, U64, U64, Observed, Hashes, U64 -> Failure
 	judge = |fmt, a, b, o, hashes, allocations| {
 		c = class(fmt, a)
@@ -223,9 +255,9 @@ FloatOrder :: {}.{
 			WrongLt
 		} else if o.is_lte != (ab == Before or ab == Same) {
 			WrongLte
-		} else if !stands_for(fmt, o.max, if (ab == After) a else b) {
+		} else if !stands_for(fmt, o.max, expected_max(fmt, a, b)) {
 			WrongMax
-		} else if !stands_for(fmt, o.min, if (ab == Before) a else b) {
+		} else if !stands_for(fmt, o.min, expected_min(fmt, a, b)) {
 			WrongMin
 		} else if hashes != (if (same_hash_class) Equal else Different) {
 			WrongHash
@@ -258,7 +290,7 @@ FloatOrder :: {}.{
 			Star.mark!("signed zeros")
 			mutant!("mutant:float-eq-by-bits", fmt, a, b, { ..o, is_float_eq: Bool.False }, hashes, WrongFloatEq)
 			mutant!("mutant:eq-by-bits", fmt, a, b, { ..o, is_eq: Bool.False }, hashes, WrongEq)
-			mutant!("mutant:max-returns-first-on-tie", fmt, a, b, { ..o, max: a }, hashes, WrongMax)
+			mutant!("mutant:max-returns-second-on-tie", fmt, a, b, { ..o, max: b }, hashes, WrongMax)
 			mutant!("mutant:hash-sign-of-zero", fmt, a, b, o, Different, WrongHash)
 			mutant!("mutant:gt-by-signed-bits", fmt, a, b, { ..o, is_gt: Bool.True }, hashes, WrongGt)
 		}
@@ -266,7 +298,7 @@ FloatOrder :: {}.{
 			Star.mark!("negative zero")
 			mutant!("mutant:negative-by-sign-bit", fmt, a, b, { ..o, is_negative: Bool.True }, hashes, WrongNegative)
 			mutant!("mutant:zero-by-bits", fmt, a, b, { ..o, is_zero: Bool.False }, hashes, WrongZero)
-			mutant!("mutant:min-returns-first-on-tie", fmt, a, b, { ..o, min: a }, hashes, WrongMin)
+			mutant!("mutant:min-returns-second-on-tie", fmt, a, b, { ..o, min: b }, hashes, WrongMin)
 		}
 		if class(fmt, a) == Nan and b == one {
 			Star.mark!("NaN first")
@@ -277,8 +309,8 @@ FloatOrder :: {}.{
 		}
 		if a == one and class(fmt, b) == Nan {
 			Star.mark!("NaN second")
-			mutant!("mutant:max-ignores-second-nan", fmt, a, b, { ..o, max: one }, hashes, WrongMax)
-			mutant!("mutant:min-ignores-second-nan", fmt, a, b, { ..o, min: one }, hashes, WrongMin)
+			mutant!("mutant:max-propagates-second-nan", fmt, a, b, { ..o, max: quiet }, hashes, WrongMax)
+			mutant!("mutant:min-propagates-second-nan", fmt, a, b, { ..o, min: quiet }, hashes, WrongMin)
 			mutant!("mutant:nan-lte", fmt, a, b, { ..o, is_lte: Bool.True }, hashes, WrongLte)
 		}
 		# A signalling NaN against a quiet one.
@@ -405,18 +437,18 @@ FloatOrder :: {}.{
 		"mutant:highest-is-infinity",
 		"mutant:float-eq-by-bits",
 		"mutant:eq-by-bits",
-		"mutant:max-returns-first-on-tie",
+		"mutant:max-returns-second-on-tie",
 		"mutant:hash-sign-of-zero",
 		"mutant:gt-by-signed-bits",
 		"mutant:negative-by-sign-bit",
 		"mutant:zero-by-bits",
-		"mutant:min-returns-first-on-tie",
+		"mutant:min-returns-second-on-tie",
 		"mutant:nan-equals-anything",
 		"mutant:max-propagates-first-nan",
 		"mutant:nan-is-finite",
 		"mutant:nan-is-positive",
-		"mutant:max-ignores-second-nan",
-		"mutant:min-ignores-second-nan",
+		"mutant:max-propagates-second-nan",
+		"mutant:min-propagates-second-nan",
 		"mutant:nan-lte",
 		"mutant:hash-nan-payload",
 		"mutant:nan-reflexive",
