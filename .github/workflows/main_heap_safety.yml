@@ -1,0 +1,49 @@
+on:
+  push:
+    branches: [main]
+
+name: Main Heap Safety Checks
+
+# Runs the heap-safety corpus (test/heap-safety/corpus) on a compiler whose
+# programs use the auditing allocator (src/default_platform/audit_allocator.zig),
+# where an access after free or past the end of an allocation faults. PR CI runs
+# the same corpus on an ordinary compiler. This needs a second build of the
+# compiler, so it runs on each push to main instead of on each PR.
+
+# A run that has started always finishes, so merges that land close together
+# cannot keep cancelling it. GitHub keeps only the newest waiting run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# Do not add permissions here! Configure them at the job level!
+permissions: {}
+
+jobs:
+  audited-corpus:
+    name: Audited heap-safety corpus
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+      - name: Enlarge swap (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/enlarge-linux-swap
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run the corpus on the auditing allocator
+        run: zig build run-test-heap-safety-differential -Daudit-allocator=true
