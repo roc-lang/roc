@@ -812,7 +812,12 @@ fn recordDestructuredValueNames(
                     if (field.value) |value| {
                         try pending.append(self.gpa, value);
                     } else if (field.name) |name| {
-                        try self.addDeclValueName(scope_idx, decl_idx, name);
+                        // A punned label (not a `..rest` binder) spelled like a
+                        // `var` never declares a new name: it either assigns a
+                        // `var` already in scope or is rejected.
+                        if (field.rest or !self.isVarSpelledName(name)) {
+                            try self.addDeclValueName(scope_idx, decl_idx, name);
+                        }
                     }
                 }
             },
@@ -913,11 +918,11 @@ fn tokenText(self: *const Parser, token: Token.Idx) []const u8 {
     return self.tok_buf.env.source[region.start.offset..region.end.offset];
 }
 
-/// Reports a record field or package shorthand whose name is spelled like a
-/// `var` (`$name`, or `_$name` for an unused one). This is a naming rule
-/// only: the parse continues as if the name were spelled normally.
-fn reportVarSpelledFieldName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
-    try self.reportVarSpelledName(token, .record_field_name_cannot_be_var);
+/// Reports a package shorthand whose name is spelled like a `var` (`$name`,
+/// or `_$name` for an unused one). This is a naming rule only: the parse
+/// continues as if the name were spelled normally.
+fn reportVarSpelledPackageName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
+    try self.reportVarSpelledName(token, .package_name_cannot_be_var);
 }
 
 /// Reports a method or module member name after `.` that is spelled like a
@@ -927,11 +932,17 @@ fn reportVarSpelledDotName(self: *Parser, token: Token.Idx) std.mem.Allocator.Er
 }
 
 fn reportVarSpelledName(self: *Parser, token: Token.Idx, tag: AST.Diagnostic.Tag) std.mem.Allocator.Error!void {
-    const ident = self.tok_buf.resolveIdentifier(token) orelse return;
-    const text = self.tok_buf.env.getIdent(ident);
-    if (std.mem.startsWith(u8, text, "$") or std.mem.startsWith(u8, text, "_$")) {
+    if (self.isVarSpelledName(token)) {
         try self.pushDiagnostic(tag, .{ .start = token, .end = token + 1 });
     }
+}
+
+/// Whether an identifier token is spelled like a `var`: `$name`, or `_$name`
+/// for an unused one.
+fn isVarSpelledName(self: *const Parser, token: Token.Idx) bool {
+    const ident = self.tok_buf.resolveIdentifier(token) orelse return false;
+    const text = self.tok_buf.env.getIdent(ident);
+    return std.mem.startsWith(u8, text, "$") or std.mem.startsWith(u8, text, "_$");
 }
 
 /// Intern the source module target selected by import parsing, excluding nested
@@ -1294,7 +1305,7 @@ fn parseRecordFieldTokens(self: *Parser) std.mem.Allocator.Error!AST.RecordField
     self.expect(.LowerIdent) catch {
         return try self.pushMalformed(AST.RecordField.Idx, .expected_expr_record_field_name, start);
     };
-    try self.reportVarSpelledFieldName(start);
+    try self.reportVarSpelledPackageName(start);
     const name = start;
     var value: AST.RecordField.Value = .punned;
     if (self.peek() == .OpColon) {
@@ -1782,7 +1793,7 @@ fn parseOpenedDependencyRecordTokens(
             return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_or_platform_name, header_start, self.pos) };
         }
         const name_tok = self.pos;
-        try self.reportVarSpelledFieldName(name_tok);
+        try self.reportVarSpelledPackageName(name_tok);
         self.advance();
         var is_platform = false;
         const field_value: AST.RecordField.Value = if (self.peek() != .OpColon) blk: {
@@ -4404,7 +4415,6 @@ fn runExprStatementKernel(
                         });
                         continue :expr_kernel .collection_next;
                     }
-                    try self.reportVarSpelledFieldName(s);
                     expr_finish_state.expr = try self.store.addOrExtendFieldAccess(
                         receiver,
                         .{ .field_token = s, .mode = .required },
@@ -4416,7 +4426,6 @@ fn runExprStatementKernel(
                 if (tok_int >= @backingInt(Token.Tag.DotQuestionLowerIdent) and tok_int <= @backingInt(Token.Tag.NoSpaceDotQuestionLowerIdent)) {
                     open_syntax.notePipeNonMethodPostfix();
                     const field_token = self.pos;
-                    try self.reportVarSpelledFieldName(field_token);
                     self.advance();
                     expr_finish_state.expr = try self.store.addOrExtendFieldAccess(
                         expr_finish_state.expr,
@@ -5350,7 +5359,6 @@ fn runExprStatementKernel(
                 continue :expr_kernel .record_finish;
             } else if (self.peek() == .LowerIdent) {
                 const field_start = self.pos;
-                try self.reportVarSpelledFieldName(field_start);
                 self.advance();
                 const name = field_start;
                 if (self.peek() == .OpColon or self.peek() == .OpAssign) {
@@ -6042,7 +6050,6 @@ fn runExprStatementKernel(
             else if (self.peek() == .LowerIdent or self.peek() == .Underscore or self.peek() == .NamedUnderscore) {
                 const field_start = self.pos;
                 const name_tag = self.peek();
-                try self.reportVarSpelledFieldName(field_start);
                 const name = self.pos;
                 self.advance();
                 var optional_mark: ?Token.Idx = null;
@@ -7497,9 +7504,40 @@ fn runExprStatementKernel(
                     continue :expr_kernel .pattern_record_next;
                 }
                 continue :expr_kernel .pattern_record_finish;
+            } else if (self.peek() == .KwVar and self.peekNext() == .LowerIdent) {
+                // `var name` is shorthand for `name: var name`. The field's
+                // label and its `var` binder share one token, which is how
+                // the shorthand stays distinguishable from the explicit form.
+                const field_start = self.pos;
+                self.advance();
+                const name = self.pos;
+                self.advance();
+                if (self.peek() != .Comma and self.peek() != .CloseCurly) {
+                    while (self.peek() != .EndOfFile and self.peek() != .CloseCurly) {
+                        self.advance();
+                    }
+                    self.store.clearScratchFrom(AST.PatternRecordField, pattern_record_state.scratch_top);
+                    last_pattern = try self.pushMalformed(AST.Pattern.Idx, .pattern_var_field_shorthand_has_value, field_start);
+                    continue :expr_kernel .pattern_complete;
+                }
+                const binder = try self.store.addPattern(.{ .var_ident = .{
+                    .ident_tok = name,
+                    .region = .{ .start = field_start, .end = self.pos },
+                } });
+                const field = try self.store.addPatternRecordField(.{
+                    .name = name,
+                    .value = binder,
+                    .rest = false,
+                    .region = .{ .start = field_start, .end = self.pos },
+                });
+                try self.store.addScratch(AST.PatternRecordField, field);
+                if (self.peek() == .Comma) {
+                    self.advance();
+                    continue :expr_kernel .pattern_record_next;
+                }
+                continue :expr_kernel .pattern_record_finish;
             } else if (self.peek() == .LowerIdent) {
                 const field_start = self.pos;
-                try self.reportVarSpelledFieldName(field_start);
                 const name = self.pos;
                 self.advance();
                 if (self.peek() == .Comma or self.peek() == .CloseCurly) {

@@ -125,6 +125,19 @@ $names = $names.append("Sam")
 A [var update call](#var-update-calls), `$names->append("Sam")`, is a shorter way to
 write that.
 
+A [destructuring](#assignment-patterns) assignment can declare several `var`s at once, and can
+reassign `var`s that already exist. Here, `var $foo` in the record pattern is shorthand for
+`$foo: var $foo`, and the shorthand `$foo` without `var` reassigns the existing `$foo`:
+
+```roc
+{ var $foo, var $bar } = { $foo: 1, $bar: 2 }
+$foo = $foo + $bar # $foo is now 3
+{ $foo, $bar } = { $foo: $bar, $bar: $foo } # $foo is now 2, and $bar is now 3
+```
+
+(Record fields can have [names that begin with `$`](records#fields-named-with-dollar) so that
+a `var` and the field holding its value can share a name.)
+
 An [`expect`](#expect) cannot reassign a `var` declared outside of it. (See
 [control flow and variables inside `expect`](#expect-control-flow).)
 

@@ -226,6 +226,34 @@ there. To change `name` and keep everything else, update the whole record instea
 rename = |person, suffix| { ..person, name: person.name.concat(suffix) }
 ```
 
+A field whose name begins with `$` ([like a `var`'s name](records#fields-named-with-dollar)) can be
+matched with `:` like any other field. Writing `var` before its name is shorthand for giving its value
+to a new [`var`](naming#variables-with-var) of the same name, so `{ var $count }` means
+`{ $count: var $count }`:
+
+```roc
+next_count = |{ var $count, step }| {
+    $count = $count + step
+    $count
+}
+```
+
+In an [assignment](statements#reassignment), `{ $count }` without `var` reassigns an
+existing `var` named `$count`. If there isn't one, you get an error at compile time.
+That's because the shorthand would give a constant a name that begins with `$`:
+
+```roc
+add_counts = |counts, totals| {
+    var $count = 0
+    { $count } = counts # Reassigns $count
+    { $total } = totals # ERROR! Write `var $total` or `$total: total`
+    $count + $total
+}
+```
+
+A `match` branch or `for` loop can't bind a `var` at all, so there you give the field an ordinary
+name instead, as in `{ $count: count }`.
+
 ### Tuples
 
 A tuple pattern has a pattern for each element:

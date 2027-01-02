@@ -1,47 +1,71 @@
 # META
 ~~~ini
-description=A dollar-prefixed punned record pattern field is a single parse error
-type=expr
+description=A punned dollar-prefixed record pattern field would bind a new immutable name spelled like a var, which is an error
+type=snippet
 ~~~
 # SOURCE
 ~~~roc
-|{ $name }| $name
+f = |{ $name }| $name
 ~~~
 # EXPECTED
-INVALID RECORD FIELD NAME - dollar_prefix_pattern_field.md:1:4:1:9
+FIELD SHORTHAND NEEDS `VAR` - dollar_prefix_pattern_field.md:1:8:1:13
+NAME NOT IN SCOPE - dollar_prefix_pattern_field.md:1:17:1:22
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Invalid Record Field Name")
-		(region (start 1 4) (end 1 9))
+		(title "Field Shorthand Needs `var`")
+		(region (start 1 8) (end 1 13))
 		(headline
-			(reflow "Record field names cannot start with `$` or `_$`."))
+			(reflow "This record field shorthand binds ")
+			(annotated symbol-unqualified "$name")
+			(reflow " without declaring it with ")
+			(annotated keyword "var")
+			(reflow "."))
 		(document
-			(reflow "Names that start with ")
+			(source-region (file "dollar_prefix_pattern_field.md") (start 1 8) (end 1 13) (annotation error) (line-text "f = |{ $name }| $name"))
+			(line-break)
+			(reflow "Write ")
+			(annotated code "var $name")
+			(reflow " to bind the field to a new ")
+			(annotated keyword "var")
+			(reflow ", or ")
+			(annotated code "$name: name")
+			(reflow " to bind it to a name without ")
 			(annotated code "$")
-			(reflow " or ")
-			(annotated code "_$")
-			(reflow " are for variables declared with the ")
-			(annotated code "var")
-			(reflow " keyword, so they cannot be used as record field names. Give the field a name that starts with a lowercase letter instead.")
+			(reflow ".")))
+	(report
+		(severity runtime_error)
+		(title "Name Not In Scope")
+		(region (start 1 17) (end 1 22))
+		(headline
+			(reflow "Nothing is named ")
+			(annotated symbol-unqualified "$name")
+			(reflow " in this scope."))
+		(document
+			(reflow "Is it misspelled, or is there an import missing?")
 			(line-break)
 			(line-break)
-			(source-region (file "dollar_prefix_pattern_field.md") (start 1 4) (end 1 9) (annotation error) (line-text "|{ $name }| $name")))))
+			(source-region (file "dollar_prefix_pattern_field.md") (start 1 17) (end 1 22) (annotation error) (line-text "f = |{ $name }| $name")))))
 ~~~
 # TOKENS
 ~~~zig
-OpBar,OpenCurly,LowerIdent,CloseCurly,OpBar,LowerIdent,
+LowerIdent,OpAssign,OpBar,OpenCurly,LowerIdent,CloseCurly,OpBar,LowerIdent,
 EndOfFile,
 ~~~
 # PARSE
 ~~~clojure
-(e-lambda
-	(args
-		(p-record
-			(field (name "$name") (rest false))))
-	(e-ident (raw "$name")))
+(file
+	(type-mod)
+	(statements
+		(s-decl
+			(p-ident (raw "f"))
+			(e-lambda
+				(args
+					(p-record
+						(field (name "$name") (rest false))))
+				(e-ident (raw "$name"))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -49,17 +73,16 @@ NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-lambda
-	(args
-		(p-record-destructure
-			(destructs
-				(record-destruct (label "$name") (ident "$name")
-					(required
-						(p-assign (ident "$name")))))))
-	(e-lookup-local
-		(p-assign (ident "$name"))))
+(can-ir
+	(d-let
+		(p-assign (ident "f"))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure
-(expr (type "{ $name: a } -> a"))
+(inferred-types
+	(defs
+		(patt (type "{ $name: Error } -> _ret")))
+	(expressions
+		(expr (type "{ $name: Error } -> _ret"))))
 ~~~

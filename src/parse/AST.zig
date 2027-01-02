@@ -609,8 +609,9 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .return_outside_function => reportParseProblem(ctx, "Return Outside Function", "I was parsing a statement, and `return` appeared outside a function body.", "`return` exits from the current function. Move it inside a function body, or remove it if this code is already the final expression.", .{ .example = "foo = |x| {\n    if x < 0 { return Err(Negative) }\n    Ok(x)\n}" }),
         .record_field_assignment => reportParseProblem(ctx, "Record Field Uses Assignment", "I found `=` where a record field needs `:`.", "Use a colon between a record field name and its value. Run `roc fmt` to correct this separator.", .{ .example = "{ name: \"Ada\", age: 36 }" }),
         .expected_expr_record_field_name => reportParseProblem(ctx, "Expected Record Field", "I was parsing a record expression, and I expected a lowercase field name.", "Record fields start with lowercase names. After the name, either write `: value` or omit the value to use field punning.", .{ .example = "{ name: \"Ada\", age }" }),
-        .record_field_name_cannot_be_var => reportParseProblem(ctx, "Invalid Record Field Name", "Record field names cannot start with `$` or `_$`.", "Names that start with `$` or `_$` are for variables declared with the `var` keyword, so they cannot be used as record field names. Give the field a name that starts with a lowercase letter instead.", .{ .show_token_note = false }),
-        .dot_name_cannot_be_var => reportParseProblem(ctx, "Invalid Name After Dot", "Names after a `.` cannot start with `$` or `_$`.", "Names that start with `$` or `_$` are for variables declared with the `var` keyword. A name after a `.` refers to a method or a module member, and those are never declared with `var`.", .{ .show_token_note = false }),
+        .package_name_cannot_be_var => reportParseProblem(ctx, "Invalid Package Name", "Package shorthands cannot start with `$` or `_$`.", "Give this package a shorthand that starts with a lowercase letter instead.", .{ .show_token_note = false }),
+        .pattern_var_field_shorthand_has_value => reportParseProblem(ctx, "Unexpected Pattern After Var Field", "I was parsing a record pattern field written as `var name`, and I expected `,` or `}` after it.", "A record pattern field written as `var name` binds the field to a new `var` of the same name, so it cannot be followed by a pattern. To bind the field to a different pattern, write the field name, a colon, and then the pattern.", .{ .example = "{ var $count, total: var $sum }" }),
+        .dot_name_cannot_be_var => reportParseProblem(ctx, "Invalid Name After Dot", "Method and module member names cannot start with `$` or `_$`.", "Only record fields can have these prefixes after a `.`. To call a function stored in a field, put parentheses around the field access.", .{ .example = "(record.$callback)(arg)", .show_token_note = false }),
         .optional_field_mark_after_colon => reportParseProblem(ctx, "Invalid Optional Field Syntax", "I was parsing a record type, and this optional field puts the `?` after the `:`.", "Optional fields are written with the `?` before the `:`: `?:` declares the field optional.", .{ .example = "{ name ?: Str }", .show_token_note = false }),
         .expected_ty_apply_close_round => reportParseProblem(ctx, "Expected Type Argument End", "I was parsing type arguments, and I expected `)`.", "Type applications put their arguments inside parentheses.", .{ .example = "Dict(Str, U64)" }),
         .expected_expr_apply_close_round => reportParseProblem(ctx, "Expected Call Argument End", "I was parsing function or method call arguments, and I expected `,` or `)`.", "Function call arguments go inside parentheses and are separated with commas.", .{ .example = "add(1, 2)" }),
@@ -751,8 +752,10 @@ pub const Diagnostic = struct {
         expr_unexpected_token,
         return_outside_function,
         expected_expr_record_field_name,
-        /// A record field or package shorthand named like a `var`: `$name` or `_$name`
-        record_field_name_cannot_be_var,
+        /// A package shorthand named like a `var`: `$name` or `_$name`
+        package_name_cannot_be_var,
+        /// A `var name` record pattern field followed by something other than `,` or `}`
+        pattern_var_field_shorthand_has_value,
         /// A method or module member name after `.` spelled like a `var`: `.$name` or `._$name`
         dot_name_cannot_be_var,
         record_field_assignment,
@@ -2250,6 +2253,12 @@ pub const PatternRecordField = struct {
 
     pub const Idx = enum(u32) { _ };
     pub const Span = struct { span: base.DataSpan };
+
+    /// In `var $x` the label and binder share a token; in `$x: var $x` they don't.
+    pub fn isVarShorthand(field: PatternRecordField, store: *const NodeStore) bool {
+        const binder = store.getPattern(field.value orelse return false);
+        return binder == .var_ident and binder.var_ident.ident_tok == field.name;
+    }
 };
 
 /// One field in an expression record. A field's value is exactly one of:

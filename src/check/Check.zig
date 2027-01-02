@@ -9056,12 +9056,17 @@ fn recordHoistPatternExtractionProvenanceHelp(
     try pending.append(self.gpa, root);
     while (pending.pop()) |pattern| {
         switch (self.cir.store.patternKind(pattern)) {
-            .assign, .var_assign, .as => {
+            .assign, .as => {
                 try self.recordHoistPatternExtractionProvenance(pattern, base_expr, scrutinee_pattern, promotion_dependency);
                 if (selection == .immediate) {
                     _ = try self.ensureHoistedBindingRoot(pattern);
                 }
             },
+            // A mutable binder is runtime-dependent even when the destructured
+            // value is known: later reassignments change what it holds. Like a
+            // standalone `var` statement, it records no known value, while its
+            // immutable siblings keep theirs.
+            .var_assign,
             .tuple,
             .record_destructure,
             .applied_tag,

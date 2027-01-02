@@ -1722,6 +1722,7 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .var_update_call_target_field,
         .var_update_call_target_not_binding,
         .var_in_binder_pattern,
+        .punned_field_needs_var,
         .type_redeclared,
         .file_import_not_found,
         .file_import_io_error,
