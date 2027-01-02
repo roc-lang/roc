@@ -20,6 +20,8 @@ pub const TailCallBuilder = @import("tail_call_builder.zig");
 pub const ErasedOwnerEdge = @import("erased_owner_edge.zig");
 /// Operand and ownership facts of `dyn` statements.
 pub const DynOps = @import("dyn_ops.zig");
+/// Generic structural observation adapter for LIR.
+pub const Observe = @import("observe.zig");
 
 test "lir core declarations are referenced" {
     std.testing.refAllDecls(@This());
@@ -31,6 +33,7 @@ test "lir core declarations are referenced" {
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(ErasedOwnerEdge);
     std.testing.refAllDecls(DynOps);
+    std.testing.refAllDecls(Observe);
 }
 
 /// Canonical packed product data and committed-layout copy plans.
