@@ -270,10 +270,10 @@ const nominal_program =
     \\}
     \\
     \\Outcome(ok, err) := [Good(ok), Bad(err)].{
-    \\    map : _
+    \\    map : Outcome(ok, err), (ok -> mapped) -> Outcome(mapped, err)
     \\}
     \\
-    \\Labeled := [Labeled({}, U64), Unlabeled].{
+    \\Labeled(a) := [Labeled({}, a), Unlabeled].{
     \\    map : _
     \\}
     \\
@@ -294,7 +294,7 @@ const nominal_program =
     \\        Good(s) => s
     \\        Bad(_) => "bad"
     \\    }
-    \\    labeled : Labeled
+    \\    labeled : Labeled(U64)
     \\    labeled = Labeled({}, 1)
     \\    label = match bump(labeled) {
     \\        Labeled(_, 2) => "x"

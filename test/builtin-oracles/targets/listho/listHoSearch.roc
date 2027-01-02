@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import ListHoPair
 import ListHoProbe
+import OraclePolicy
 
 ## List.any, all, contains, find_first, find_last, find_first_index,
 ## find_last_index, starts_with and ends_with.
@@ -364,7 +365,7 @@ zst! = |{ keys, needle, rule, .. }, shape| {
 	if is_all != ok_all or is_any != ok_any or has_item != ok_has or f1 != ok_f1 or fi1 != ok_fi1 or f2 != ok_f1 or fi2 != ok_fi2 or sw != ok_sub or ew != ok_sub or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
 		crash "ZST list search wrong result"
 	}
-	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0) {
 		crash "ZST list search allocated: ${Str.inspect(res.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list search")

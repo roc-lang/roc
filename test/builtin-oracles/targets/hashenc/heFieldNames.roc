@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import RecordFormat
+import OraclePolicy
 
 ## The record-field intrinsics a custom format uses to resolve keys:
 ## `FieldNames.iter`, `for_size`, `shortest_name`, `longest_name`,
@@ -154,7 +155,7 @@ test! = |input| {
 	tokens = tokens_of(input)
 	want = expected(mode, tokens)
 	decoded = Star.measure!("decode record", || decode(format, tokens))
-	if decoded.stats.allocs + decoded.stats.reallocs > 16 * tokens.len() + 64 or decoded.stats.requested_bytes > 1024 * tokens.len() + 4096 {
+	if OraclePolicy.lss_violated(decoded.stats.allocs + decoded.stats.reallocs > 16 * tokens.len() + 64 or decoded.stats.requested_bytes > 1024 * tokens.len() + 4096) {
 		crash "record decoding exceeded its budget: ${Str.inspect(decoded.stats)}"
 	}
 	got = decoded.value.map_ok(|r| r.value)

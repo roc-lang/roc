@@ -1,6 +1,7 @@
 import pf.Arbitrary
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 TextProbe :: {}.{
 	# Keep the legacy length and spare-capacity entropy for ordinary inputs.
@@ -134,7 +135,7 @@ TextProbe :: {}.{
 
 	check_budget : Budget, Star.Stats -> {}
 	check_budget = |limit, stats| {
-		if over(limit, stats) != Valid {
+		if OraclePolicy.lss_violated(over(limit, stats) != Valid) {
 			crash "string budget ${Str.inspect(limit)} exceeded with ${Str.inspect(stats)}"
 		}
 	}

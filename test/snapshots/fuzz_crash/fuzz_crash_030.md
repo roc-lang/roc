@@ -211,8 +211,7 @@ UNEXPECTED STATEMENT - fuzz_crash_030.md:16:3:16:4
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(annotated code "provides")
-			(reflow " is reserved by Roc, so it cannot be used as a name in this position.")
+			(reflow "Names that start with lowercase letters are value names or record field names, depending on the surrounding syntax.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_030.md") (start 13 2) (end 13 10) (annotation error) (line-text "\tprovides # Cd"))))
@@ -321,7 +320,7 @@ CloseSquare,
 KwPackages,
 OpenCurly,
 LowerIdent,OpColon,Int,StringStart,StringPart,StringEnd,Comma,LowerIdent,CloseCurly,
-KwProvides,
+LowerIdent,
 OpenSquare,
 LowerIdent,Comma,
 CloseSquare,

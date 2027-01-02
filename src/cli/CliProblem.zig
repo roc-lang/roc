@@ -18,6 +18,8 @@ const linker = @import("linker.zig");
 const lir = @import("lir");
 const unbundle = @import("unbundle");
 const cli_args = @import("cli_args.zig");
+const compile = @import("compile");
+const install_store = @import("install.zig");
 
 /// A symbol a wasm image needs that nothing it may resolve to defines.
 pub const WasmMissingSymbol = struct {
@@ -108,6 +110,7 @@ pub const ReportedError =
         ProcessExitCodeFailed,
         ProcessWaitFailed,
         ReadFailed,
+        RelativeXdgCacheHome,
         ResolutionFailed,
         RuntimeError,
         TempDirCreation,
@@ -123,6 +126,9 @@ pub const ReportedError =
         UnsupportedWatchMode,
         WasmOutputWriteFailed,
     };
+
+/// The setting that chose the folder a program is linked into
+pub const OutputFolderChoice = enum { output, cache, install };
 
 /// Structured CLI errors with context for helpful error messages
 pub const CliProblem = union(enum) {
@@ -183,11 +189,33 @@ pub const CliProblem = union(enum) {
         reason: []const u8,
     },
 
+    /// An XDG base directory variable holds a relative path
+    relative_xdg_dir: struct {
+        location: XdgLocation,
+        value: []const u8,
+    },
+
     // Platform Problems
 
     /// App file doesn't specify a platform
     no_platform_found: struct {
         app_path: []const u8,
+    },
+
+    /// A file has a top-level `expect!` but its platform cannot run effects
+    /// in isolation on this machine
+    isolated_effects_unsupported: struct {
+        platform_path: []const u8,
+        target: []const u8,
+    },
+
+    /// A `roc repl` input performs effects but the session's platform cannot
+    /// run effects in isolation
+    repl_effects_unsupported: struct {
+        platform_path: []const u8,
+        /// The target the platform lacks an isolated link for, or null when
+        /// it has one for no target at all.
+        target: ?[]const u8,
     },
 
     /// A platform with app requirements was built without an app
@@ -265,6 +293,13 @@ pub const CliProblem = union(enum) {
         target: []const u8,
     },
 
+    /// The linker cannot write into a folder with a `%` in its name
+    /// (`linker.percentFolder`)
+    percent_in_output_folder: struct {
+        folder: []const u8,
+        chosen_by: OutputFolderChoice,
+    },
+
     /// The link needed symbols in the compiler's own namespace that nothing
     /// defined, which only a compiler bug can cause
     undefined_compiler_symbols: struct {
@@ -303,6 +338,13 @@ pub const CliProblem = union(enum) {
 
     /// The platform's wasm `exports:` name symbols nothing defines
     wasm_exports_undefined: struct {
+        symbols: []const []const u8,
+        target: []const u8,
+    },
+
+    /// The platform's `provides` names symbols its checked module does not
+    /// define
+    provides_undefined: struct {
         symbols: []const []const u8,
         target: []const u8,
     },
@@ -481,6 +523,8 @@ pub const CliProblem = union(enum) {
             .wasm_host_parameter_limit,
             .file_not_found,
             .no_platform_found,
+            .isolated_effects_unsupported,
+            .repl_effects_unsupported,
             .platform_requires_app,
             .build_not_supported_for_headerless,
             .unsupported_opt_level,
@@ -488,12 +532,14 @@ pub const CliProblem = union(enum) {
             .compilation_failed,
             .unreported_error,
             .linker_failed,
+            .percent_in_output_folder,
             .undefined_compiler_symbols,
             .missing_host_symbols,
             .provided_value_too_large,
             .dev_program_too_large,
             .wasm_engine_limit,
             .wasm_exports_undefined,
+            .provides_undefined,
             .wasm_symbols_undefined,
             .wasm_import_conflict,
             .wasm_memory_layout,
@@ -507,6 +553,7 @@ pub const CliProblem = union(enum) {
             .directory_not_found,
             .temp_dir_failed,
             .cache_dir_unavailable,
+            .relative_xdg_dir,
             .platform_source_not_found,
             .missing_platform_module,
             .missing_type_in_module,
@@ -550,7 +597,10 @@ pub const CliProblem = union(enum) {
             .directory_not_found => |info| try createDirectoryNotFoundReport(allocator, info),
             .temp_dir_failed => |info| try createTempDirFailedReport(allocator, info),
             .cache_dir_unavailable => |info| try createCacheDirUnavailableReport(allocator, info),
+            .relative_xdg_dir => |info| try createRelativeXdgDirReport(allocator, info.location, info.value),
             .no_platform_found => |info| try createNoPlatformFoundReport(allocator, info),
+            .isolated_effects_unsupported => |info| try createIsolatedEffectsUnsupportedReport(allocator, info),
+            .repl_effects_unsupported => |info| try createReplEffectsUnsupportedReport(allocator, info),
             .platform_requires_app => |info| try createPlatformRequiresAppReport(allocator, info),
             .platform_source_not_found => |info| try createPlatformSourceNotFoundReport(allocator, info),
             .missing_platform_module => |info| try createMissingPlatformModuleReport(allocator, info),
@@ -563,12 +613,14 @@ pub const CliProblem = union(enum) {
             .compilation_failed => |info| try createCompilationFailedReport(allocator, info),
             .unreported_error => |info| try createUnreportedErrorReport(allocator, info),
             .linker_failed => |info| try createLinkerFailedReport(allocator, info),
+            .percent_in_output_folder => |info| try createPercentInOutputFolderReport(allocator, info.folder, info.chosen_by),
             .undefined_compiler_symbols => |info| try createUndefinedCompilerSymbolsReport(allocator, info),
             .missing_host_symbols => |info| try createMissingHostSymbolsReport(allocator, info),
             .provided_value_too_large => |info| try createProvidedValueTooLargeReport(allocator, info),
             .dev_program_too_large => |info| try createDevProgramTooLargeReport(allocator, info),
             .wasm_engine_limit => |info| try createWasmEngineLimitReport(allocator, info),
             .wasm_exports_undefined => |info| try createWasmExportsUndefinedReport(allocator, info),
+            .provides_undefined => |info| try createProvidesUndefinedReport(allocator, info),
             .wasm_symbols_undefined => |info| try createWasmSymbolsUndefinedReport(allocator, info),
             .wasm_import_conflict => |info| try createWasmImportConflictReport(allocator, info),
             .wasm_memory_layout => |info| try createWasmMemoryLayoutReport(allocator, info),
@@ -595,6 +647,20 @@ pub const CliProblem = union(enum) {
             .expected_platform_string => |info| try createExpectedPlatformStringReport(allocator, info),
             .module_init_failed => |info| try createModuleInitFailedReport(allocator, info),
             .no_exports_found => |info| try createNoExportsFoundReport(allocator, info),
+        };
+    }
+};
+
+/// What Roc keeps under an XDG base directory.
+pub const XdgLocation = enum {
+    cache,
+    install,
+
+    /// The environment variable that names the base directory.
+    pub fn envVar(self: XdgLocation) []const u8 {
+        return switch (self) {
+            .cache => compile.config.xdg_cache_home_env_var,
+            .install => install_store.xdg_data_home_env_var,
         };
     }
 };
@@ -897,6 +963,7 @@ fn createFileWriteFailedReport(allocator: Allocator, info: anytype) Allocator.Er
         error.LLVMCompilationFailed,
         error.LLVMNotAvailable,
         error.LinkFailed,
+        error.PercentInOutputFolder,
         error.LinkQuotaExceeded,
         error.LocalhostWasNotLoopback,
         error.LockViolation,
@@ -916,6 +983,7 @@ fn createFileWriteFailedReport(allocator: Allocator, info: anytype) Allocator.Er
         error.NoDevice,
         error.NoHashInUrl,
         error.NoHomeDirectory,
+        error.RelativeXdgCacheHome,
         error.NoPlatformSource,
         error.NoSpaceLeft,
         error.NotAnAppHeader,
@@ -1021,6 +1089,21 @@ fn createCacheDirUnavailableReport(allocator: Allocator, info: anytype) Allocato
     return report;
 }
 
+fn createRelativeXdgDirReport(allocator: Allocator, location: XdgLocation, value: []const u8) Allocator.Error!Report {
+    const title, const advice = switch (location) {
+        .cache => .{ "Relative Cache Path", "Either set it to an absolute path, or unset it to use the default cache directory." },
+        .install => .{ "Relative Install Path", "Either set it to an absolute path, or unset it to use the default install directory." },
+    };
+    const before = try std.fmt.allocPrint(allocator, "{s} must be an absolute path, but it is set to ", .{location.envVar()});
+    defer allocator.free(before);
+    var report = try Report.initWithPath(allocator, title, before, value, ".", .runtime_error, .build);
+    errdefer report.deinit();
+
+    try report.document.addText(advice);
+
+    return report;
+}
+
 fn createNoPlatformFoundReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     var report = try Report.initWithPath(allocator, "No Platform Found", "The app file ", info.app_path, " does not specify a platform.", .fatal, .build);
 
@@ -1029,6 +1112,31 @@ fn createNoPlatformFoundReport(allocator: Allocator, info: anytype) Allocator.Er
     try report.document.addCodeBlock(
         \\app [main] { pf: platform "https://..." }
     );
+
+    return report;
+}
+
+fn createIsolatedEffectsUnsupportedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Platform Cannot Run Effectful Expects", "The platform ", info.platform_path, " does not support running `expect!` on this machine.", .fatal, .build);
+
+    try report.document.addText("Running an `expect!` needs the platform to declare isolated inputs for the target ");
+    try report.document.addAnnotated(info.target, .emphasized);
+    try report.document.addText(" in the `targets` section of its header. To run only the pure `expect`s, pass `--pure=only`.");
+
+    return report;
+}
+
+fn createReplEffectsUnsupportedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Platform Cannot Run REPL Effects", "This input performs effects, which the platform ", info.platform_path, " does not support running in `roc repl`.", .fatal, .build);
+
+    try report.document.addText("`roc repl` runs effects in a process linked with a host the platform builds for that purpose. ");
+    if (info.target) |target| {
+        try report.document.addText("This platform declares no isolated inputs for the target ");
+        try report.document.addAnnotated(target, .emphasized);
+        try report.document.addText(" in the `targets` section of its header.");
+    } else {
+        try report.document.addText("This platform declares none: the `targets` section of its header has neither an `isolated` entry nor a target with `isolated_inputs`.");
+    }
 
     return report;
 }
@@ -1248,6 +1356,22 @@ fn createWasmEngineLimitReport(allocator: Allocator, info: anytype) Allocator.Er
     return report;
 }
 
+fn createProvidesUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    const headline = try std.fmt.allocPrint(allocator, "The platform provides these symbols to its host for target {s}, and the errors in their definitions leave them without a value.", .{info.target});
+    defer allocator.free(headline);
+    var report = try Report.init(allocator, "Undefined Provided Symbols", headline, .fatal, .build);
+    for (info.symbols) |symbol| {
+        try report.document.addLineBreak();
+        try report.document.addText("    ");
+        try report.document.addAnnotated(symbol, .emphasized);
+    }
+    try report.document.addLineBreaks(2);
+    try report.document.addText("The host cannot be linked without every name in the platform header's ");
+    try report.document.addAnnotated("provides", .emphasized);
+    try report.document.addText(" list.");
+    return report;
+}
+
 fn createWasmExportsUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The platform's exports for target {s} name these symbols, and neither the host nor the application defines them.", .{info.target});
     defer allocator.free(headline);
@@ -1345,6 +1469,32 @@ fn createUndefinedCompilerSymbolsReport(allocator: Allocator, info: anytype) All
 
 fn createLinkerFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     return createErrorNameReport(allocator, "Linker Failed", "The linker failed while building for target {s}.", .{info.target}, .fatal, @errorName(info.err));
+}
+
+fn createPercentInOutputFolderReport(allocator: Allocator, folder: []const u8, chosen_by: OutputFolderChoice) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Percent Sign in Folder Name", "I can't link a program into ", folder, " because the linker can't write into a folder with a % in its name.", .fatal, .build);
+    errdefer report.deinit();
+
+    switch (chosen_by) {
+        .output => {
+            try report.document.addText("Use ");
+            try report.document.addAnnotated("--output", .emphasized);
+            try report.document.addText(" to build into a folder whose path has no %. If you need this folder, run roc from inside it and give ");
+            try report.document.addAnnotated("--output", .emphasized);
+            try report.document.addText(" only a file name.");
+        },
+        .cache => {
+            try report.document.addText("Roc links programs in its cache folder. Set the ");
+            try report.document.addAnnotated("ROC_CACHE_DIR", .emphasized);
+            try report.document.addText(" environment variable to a folder whose path has no %.");
+        },
+        .install => {
+            try report.document.addText("Set the ");
+            try report.document.addAnnotated("ROC_INSTALL_DIR", .emphasized);
+            try report.document.addText(" environment variable to a folder whose path has no %.");
+        },
+    }
+    return report;
 }
 
 fn createObjectCompilationFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
@@ -1458,6 +1608,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
         error.LLVMCompilationFailed,
         error.LLVMNotAvailable,
         error.LinkFailed,
+        error.PercentInOutputFolder,
         error.LinkQuotaExceeded,
         error.LocalhostWasNotLoopback,
         error.LockViolation,
@@ -1477,6 +1628,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
         error.NoDevice,
         error.NoHashInUrl,
         error.NoHomeDirectory,
+        error.RelativeXdgCacheHome,
         error.NoPlatformSource,
         error.NoSpaceLeft,
         error.NotAnAppHeader,
@@ -1839,6 +1991,21 @@ test "severity returns correct values" {
     );
 }
 
+test "percent_in_output_folder names the setting that chose the folder" {
+    const allocator = std.testing.allocator;
+    const settings = [_]struct { OutputFolderChoice, []const u8 }{
+        .{ .output, "--output" },
+        .{ .cache, "ROC_CACHE_DIR" },
+        .{ .install, "ROC_INSTALL_DIR" },
+    };
+    for (settings) |setting| {
+        const rendered = try renderPlainForTest(.{ .percent_in_output_folder = .{ .folder = "p%c", .chosen_by = setting[0] } });
+        defer allocator.free(rendered);
+        try std.testing.expect(std.mem.find(u8, rendered, "p%c") != null);
+        try std.testing.expect(std.mem.find(u8, rendered, setting[1]) != null);
+    }
+}
+
 fn renderPlainForTest(problem: CliProblem) (Allocator.Error || error{WriteFailed})![]u8 {
     const allocator = std.testing.allocator;
     var report = try problem.toReport(allocator);
@@ -1946,4 +2113,18 @@ test "unexpected_argument names the command and points at its help" {
     defer std.testing.allocator.free(bare);
     try std.testing.expect(std.mem.find(u8, bare, "roc received an unexpected argument: `x`") != null);
     try std.testing.expect(std.mem.find(u8, bare, "Run `roc --help`") != null);
+}
+
+test "relative_xdg_dir names the variable, its value and what it must be" {
+    const allocator = std.testing.allocator;
+
+    const cache = try renderPlainForTest(.{ .relative_xdg_dir = .{ .location = .cache, .value = "relcache" } });
+    defer allocator.free(cache);
+    try std.testing.expect(std.mem.find(u8, cache, "relative cache path") != null);
+    try std.testing.expect(std.mem.find(u8, cache, "XDG_CACHE_HOME must be an absolute path, but it is set to relcache.") != null);
+
+    const install = try renderPlainForTest(.{ .relative_xdg_dir = .{ .location = .install, .value = "reldata" } });
+    defer allocator.free(install);
+    try std.testing.expect(std.mem.find(u8, install, "relative install path") != null);
+    try std.testing.expect(std.mem.find(u8, install, "XDG_DATA_HOME must be an absolute path, but it is set to reldata.") != null);
 }

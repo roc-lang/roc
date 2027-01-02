@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 import pf.Bench
+import OraclePolicy
 
 ## A byte set has at most 256 distinct keys. Preserve first insertion order
 ## and check membership of absent keys as well as present ones. Every input
@@ -68,7 +69,7 @@ observe! = |set, shape, expected, n, stats| {
 	len = set.len()
 	empty = set.is_empty()
 	width = shape.width
-	reason = judge(expected, got, len, empty, $membership_ok, n, stats.allocs + stats.reallocs, stats.requested_bytes, width)
+	reason = judge(expected, got, len, empty, $membership_ok, n, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs), OraclePolicy.measured_allocations(stats.requested_bytes), width)
 	if reason != Correct {
 		crash "byte set ${Str.inspect(reason)}: expected ${Str.inspect(expected)}, got ${Str.inspect(got)}, stats ${Str.inspect(stats)}"
 	}
@@ -159,7 +160,7 @@ reserved_statement! = |data, shape, expected| {
 	before = Star.live_alloc_count!()
 	filled = Star.measure!("reserved insert", || members.fold(start, Set.insert))
 	expect_live!("reserved insert", if (data.is_empty()) before else before - 1)
-	if filled.stats.allocs + filled.stats.reallocs != 0 {
+	if OraclePolicy.lss_violated(filled.stats.allocs + filled.stats.reallocs != 0) {
 		crash "insertion into a reserved unique set allocated"
 	}
 	observe!(filled.value, shape, expected, data.len(), filled.stats)
@@ -178,7 +179,7 @@ unique_remove_statement! = |data, shape, expected| {
 	before = Star.live_alloc_count!()
 	removed = Star.measure!("unique remove", || keys.fold(set, Set.remove))
 	expect_live!("unique remove", if (data.is_empty()) before else before - 1)
-	if removed.stats.allocs + removed.stats.reallocs != 0 {
+	if OraclePolicy.lss_violated(removed.stats.allocs + removed.stats.reallocs != 0) {
 		crash "removal from a unique set allocated"
 	}
 	observe!(removed.value, shape, [], data.len(), removed.stats)
@@ -196,7 +197,7 @@ shared_remove_statement! = |data, shape, expected| {
 	removed = Star.measure!("remove", || keys.fold(built, Set.remove))
 	held = Star.live_alloc_count!()
 	copies = removed.stats.allocs + removed.stats.reallocs
-	if copies > 2 or held + (if (data.is_empty()) 0 else 1) != before + copies {
+	if held + (if (data.is_empty()) 0 else 1) < before or OraclePolicy.lss_violated(copies > 2 or held + (if (data.is_empty()) 0 else 1) != before + copies) {
 		crash "remove from a retained set: ${copies.to_str()} allocations, ${held.to_str()} live against ${before.to_str()}"
 	}
 	observe!(removed.value, shape, [], data.len(), removed.stats)

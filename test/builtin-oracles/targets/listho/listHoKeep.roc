@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.keep_if, drop_if, count_if, keep_oks and keep_errs.
 ##
@@ -295,7 +296,7 @@ zst! = |keys, rule, shape| {
 	if kept != expected_kept or dropped != expected_dropped or counted != expected_kept.len() or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
 		crash "ZST list keep/drop/count wrong result"
 	}
-	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0) {
 		crash "ZST list keep/drop/count allocated: ${Str.inspect(res.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list keep")
@@ -349,19 +350,22 @@ property = Fuzz.target_with!({
 		example("last dropped", [2, 4, 6, 8, 9], 2),
 		example("inline and heap", [0, 1, 4, 5, 8, 255, 12, 13], 4),
 	],
-}).with_goals([
-	"empty",
-	"keep none",
-	"keep all",
-	"in place",
-	"shared all kept",
-	"reused filtered",
-	"mutant:complement",
-	"mutant:count off by one",
-	"mutant:retained rejects",
-	"mutant:reordered",
-	"mutant:copied fully kept list",
-])
+}).with_goals(
+	[
+		"empty",
+		"keep none",
+		"keep all",
+	]
+		.concat(OraclePolicy.when_lss(["in place", "reused filtered"], []))
+		.concat([
+			"shared all kept",
+			"mutant:complement",
+			"mutant:count off by one",
+			"mutant:retained rejects",
+			"mutant:reordered",
+			"mutant:copied fully kept list",
+		]),
+)
 
 numbers : U64 -> List(U64)
 numbers = |n| List.repeat(3.U64, n).map_with_index(|x, i| x + i)

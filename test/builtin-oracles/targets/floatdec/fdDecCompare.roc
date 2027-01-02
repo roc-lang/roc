@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import DecModel
 import HashProbe
+import OraclePolicy
 
 ## Two composed values tied together by `DecModel.related` (equal, negated,
 ## a few attos apart, ...) and a salt for the hash trials.
@@ -237,7 +238,7 @@ test! = |input| {
 	{ value: _, stats: hash_stats } = Star.measure!("to_hash", || table.contains(probe))
 	hashes = HashProbe.classify(HashProbe.agreements(Dec.to_hash, a, Dec.to_hash, b, input.salt))
 
-	allocations = stats.allocs + stats.reallocs + stats.requested_bytes + hash_stats.allocs + hash_stats.reallocs + hash_stats.requested_bytes
+	allocations = OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes + hash_stats.allocs + hash_stats.reallocs + hash_stats.requested_bytes)
 	failure = judge(x, y, o, hashes, allocations)
 	if failure != Correct {
 		crash "Dec comparison ${Str.inspect(failure)} for ${Str.inspect((a, b))}: ${Str.inspect(o)}, hashes ${Str.inspect(hashes)}"

@@ -478,10 +478,18 @@ pub fn roc_builtins_str_join_with(out: *RocStr, list_bytes: ?[*]u8, list_len: us
     out.* = strJoinWithC(l, sep, roc_ops);
 }
 
-/// Wrapper: strFromParts([]const RocStr, *RocOps) -> RocStr: an interpolated
-/// literal's `count` parts at `parts`, written once. Every part is borrowed.
-pub fn roc_builtins_str_from_parts(out: *RocStr, parts: [*]const RocStr, count: usize) callconv(.c) void {
-    out.* = str.strFromParts(parts[0..count], in_process_host.ops());
+/// Wrapper: strFromParts([]const RocStr, UpdateMode, *RocOps) -> RocStr: an
+/// interpolated literal's `count` parts at `parts`, written once. The first
+/// part is consumed and the others are borrowed. The update mode is forwarded
+/// to the builtin's uniqueness check of the first part; `.InPlace` skips it.
+pub fn roc_builtins_str_from_parts(out: *RocStr, parts: [*]const RocStr, count: usize, update_mode: utils.UpdateMode) callconv(.c) void {
+    out.* = str.strFromParts(parts[0..count], update_mode, in_process_host.ops());
+}
+
+/// Wrapper: strFromPartsBorrowed([]const RocStr, *RocOps) -> RocStr: as
+/// `roc_builtins_str_from_parts`, borrowing every part.
+pub fn roc_builtins_str_from_parts_borrowed(out: *RocStr, parts: [*]const RocStr, count: usize) callconv(.c) void {
+    out.* = str.strFromPartsBorrowed(parts[0..count], in_process_host.ops());
 }
 
 /// Wrapper: reserveC(RocStr, u64, UpdateMode, *RocOps) -> RocStr. The update
@@ -997,13 +1005,14 @@ pub fn roc_builtins_list_set(out: *RocList, list_bytes: ?[*]u8, list_len: usize,
 pub fn roc_builtins_list_swap(out: *RocList, list_bytes: ?[*]u8, list_len: usize, list_cap: usize, alignment: u32, element_width: usize, index_1: u64, index_2: u64, elements_refcounted: bool, element_incref: ?RcIncFn, element_decref: ?RcDropFn, update_mode: utils.UpdateMode) callconv(.c) void {
     const roc_ops = in_process_host.ops();
     const l = RocList{ .bytes = list_bytes, .length = list_len, .capacity_or_alloc_ptr = list_cap };
-    if (elements_refcounted) {
-        const inc_ctx = elementIncrefContext(requireElementIncref(element_incref, roc_ops));
-        const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
-        out.* = listSwap(l, alignment, element_width, index_1, index_2, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops);
-    } else {
-        out.* = listSwap(l, alignment, element_width, index_1, index_2, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), update_mode, &copy_fallback, roc_ops);
-    }
+    // One call, whatever the item type, so that LLVM folds `listSwap` into its
+    // only caller here: a speed build inlines this wrapper at every call
+    // (`BuiltinFn.inlinePin`), and that must inline the swap with it.
+    const inc_ctx = if (elements_refcounted) elementIncrefContext(requireElementIncref(element_incref, roc_ops)) else null;
+    const dec_ctx = if (elements_refcounted) elementDecrefContext(requireElementDecref(element_decref, roc_ops)) else null;
+    const inc_item: list.Inc = if (elements_refcounted) &callbackListElementIncref else &rcNone;
+    const dec_item: list.Dec = if (elements_refcounted) &callbackListElementDecref else &rcNone;
+    out.* = listSwap(l, alignment, element_width, index_1, index_2, elements_refcounted, inc_ctx, inc_item, dec_ctx, dec_item, update_mode, &copy_fallback, roc_ops);
 }
 
 /// Wrapper: listReserve. The update mode is forwarded to the builtin's
@@ -1435,6 +1444,13 @@ pub fn roc_builtins_erased_callable_decref(payload_ptr: ?[*]u8) callconv(.c) voi
 /// stay atomic (atomic is always sound).
 pub fn roc_builtins_erased_callable_decref_single_thread(payload_ptr: ?[*]u8) callconv(.c) void {
     erased_callable.decrefWithAtomicity(payload_ptr, .single_thread, in_process_host.ops());
+}
+
+/// Make the frame storage at `data_ptr` an empty loop step slot with room
+/// for `capacity` capture bytes, hot-reload header included (design.md
+/// "Loop Step Slots").
+pub fn roc_builtins_erased_callable_slot_init(data_ptr: [*]u8, capacity: usize) callconv(.c) void {
+    erased_callable.initSlot(data_ptr, capacity);
 }
 
 /// Repack a consumed boxed erased callable allocation for a same-layout

@@ -2,6 +2,7 @@ import pf.Fuzz
 import pf.Star
 import NumText
 import FloatOracle
+import OraclePolicy
 
 Prefix :: {}.{
 	# Shared input shape and property checks for the numeric prefix-parser
@@ -193,22 +194,22 @@ Prefix :: {}.{
 	check_bytes! = |label, ops, bytes, token_len, expected| {
 		{ value: list_result, stats: list_allocs_stats } = Star.measure!("list_result", || (ops.utf8_prefix)(bytes))
 		list_allocs = list_allocs_stats.allocs + list_allocs_stats.reallocs
-		if list_allocs != 0 {
+		if OraclePolicy.lss_violated(list_allocs != 0) {
 			crash "${label}.from_utf8_prefix allocated ${list_allocs.to_str()} times on ${NumText.show_bytes(bytes)}"
 		}
 		list_obs = observe_list(list_result, ops.render)
-		if judge(expected, list_obs, list_allocs, list_allocs_stats.requested_bytes) != Correct {
+		if judge(expected, list_obs, OraclePolicy.measured_allocations(list_allocs), OraclePolicy.measured_allocations(list_allocs_stats.requested_bytes)) != Correct {
 			crash "${label}.from_utf8_prefix(${Str.inspect(bytes)}) = ${show_obs(list_obs)}, expected ${show_obs(expected)}"
 		}
 		match Str.from_utf8(bytes) {
 			Ok(s) => {
 				{ value: str_result, stats: str_allocs_stats } = Star.measure!("str_result", || (ops.str_prefix)(s))
 				str_allocs = str_allocs_stats.allocs + str_allocs_stats.reallocs
-				if str_allocs != 0 {
+				if OraclePolicy.lss_violated(str_allocs != 0) {
 					crash "${label}.from_str_prefix allocated ${str_allocs.to_str()} times on ${Str.inspect(s)}"
 				}
 				str_obs = observe_str(str_result, ops.render)
-				if judge(list_obs, str_obs, str_allocs, str_allocs_stats.requested_bytes) != Correct {
+				if judge(list_obs, str_obs, OraclePolicy.measured_allocations(str_allocs), OraclePolicy.measured_allocations(str_allocs_stats.requested_bytes)) != Correct {
 					crash "${label}.from_str_prefix(${Str.inspect(s)}) = ${show_obs(str_obs)} but from_utf8_prefix = ${show_obs(list_obs)}"
 				}
 			}

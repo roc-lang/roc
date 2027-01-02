@@ -582,9 +582,9 @@ const ProcUnionFind = struct {
         const target = dyn_stmt.target orelse return;
         switch (store.stmtRow(dyn_stmt.data)) {
             .frame_alloc,
+            .erased_slot,
             .table_entry,
             .tag_discriminant,
-            .slot_alloc,
             .eq,
             .hash,
             .inspect,
@@ -612,10 +612,6 @@ const ProcUnionFind = struct {
                 for (0..GuardedList.borrowLen(elems)) |i| try self.uniteLocals(GuardedList.at(elems, i), target);
             },
             .box => |op| try self.uniteLocals(op.payload, target),
-            .slot_store => |op| {
-                try self.uniteLocals(op.slot, target);
-                try self.uniteLocals(op.value, target);
-            },
             .call_erased => |op| {
                 try self.uniteLocals(op.closure, target);
                 if (op.args) |args| try self.uniteLocals(args, target);

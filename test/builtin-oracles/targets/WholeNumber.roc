@@ -2,6 +2,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import pf.Target
+import OraclePolicy
 import numFromStrPrefix/NumText as NumText
 
 ## Whole-string parsing must consume every byte. The reference scanner
@@ -106,7 +107,7 @@ WholeNumber :: {}.{
 
 	check! : Str, Result, Observation, Star.Stats, List(Witness) => {}
 	check! = |text, expected, actual, stats, witnesses| {
-		failure = judge(expected, actual, stats.allocs + stats.reallocs, stats.requested_bytes)
+		failure = judge(expected, actual, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs), OraclePolicy.measured_allocations(stats.requested_bytes))
 		if failure != Correct {
 			crash "parse ${Str.inspect(text)}: ${Str.inspect(failure)}, expected ${Str.inspect(expected)}, got ${Str.inspect(actual)}, allocs ${stats.allocs.to_str()}, bytes ${stats.requested_bytes.to_str()}"
 		}
@@ -225,7 +226,7 @@ WholeNumber :: {}.{
 					Ok(v) => Parsed(render(v))
 					Err(BadNumStr) => Rejected
 				}
-				if judge(expected, observed, cost.allocs + cost.reallocs, cost.requested_bytes) != Correct {
+				if judge(expected, observed, OraclePolicy.measured_allocations(cost.allocs + cost.reallocs), OraclePolicy.measured_allocations(cost.requested_bytes)) != Correct {
 					crash "fresh buffer: expected ${Str.inspect(expected)}, got ${Str.inspect(observed)}"
 				}
 				if text == padded(256) {

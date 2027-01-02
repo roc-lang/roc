@@ -3,6 +3,7 @@ import pf.Star
 import BigNat
 import HighFloat
 import TrigRef
+import OraclePolicy
 
 ## The shared property of the F32 and F64 trigonometric targets. Floats
 ## travel as their bits widened to U64, so one checker serves both widths.
@@ -191,7 +192,7 @@ TrigCheck :: {}.{
 		}
 		Star.mark!("machin pi")
 		e = expected(k, format, x)
-		failure = judge(format, width.slack, e, o, stats.allocs + stats.reallocs + stats.requested_bytes)
+		failure = judge(format, width.slack, e, o, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 		if failure != Correct {
 			crash "${width.name} trig ${Str.inspect(failure)} at bits ${x.to_str()}: ${Str.inspect(o)}"
 		}

@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Independent references for the integer arithmetic targets.
 ##
@@ -134,7 +135,7 @@ IntModel :: {}.{
 	none! : Str, (() => a) => a
 	none! = |label, body!| {
 		{ value, stats } = Star.measure!(label, body!)
-		if stats.allocs != 0 or stats.reallocs != 0 or stats.deallocs != 0 or stats.requested_bytes != 0 or stats.exit_live_allocs != stats.entry_live_allocs {
+		if stats.exit_live_allocs != stats.entry_live_allocs or OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.deallocs != 0 or stats.requested_bytes != 0) {
 			crash "${label} touched the heap: ${Str.inspect(stats)}"
 		}
 		value

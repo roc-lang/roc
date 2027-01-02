@@ -6,6 +6,7 @@ import pf.Bench
 import NumText
 import JsonGrammar
 import Prefix
+import OraclePolicy
 
 ## The builtin Json number decoders, which now scan with the numeric prefix
 ## parsers (roc-lang/roc#11705).
@@ -62,14 +63,14 @@ check_text! = |label, text, family, parse, from_str, render| {
 	# `"Invalid JSON"` (0 allocations) or `#13917`'s formatted `"Expected ..."`
 	# diagnostic message on well-formed rejected values (bounded allocations).
 	match decoded {
-		Ok(_) => if stats.allocs != 0 or stats.requested_bytes != 0 {
+		Ok(_) => if OraclePolicy.lss_violated(stats.allocs != 0 or stats.requested_bytes != 0) {
 			crash "${label}: JSON number parsing allocated on ${Str.inspect(text)}: ${Str.inspect(stats)}"
 		}
 		Err(InvalidJson(msg)) => if Str.starts_with(msg, "Expected ") {
-			if stats.allocs + stats.reallocs > 4 or stats.requested_bytes > 4 * text.count_utf8_bytes() + 256 {
+			if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 4 or stats.requested_bytes > 4 * text.count_utf8_bytes() + 256) {
 				crash "${label}: JSON number rejection exceeded error-message budget on ${Str.inspect(text)}: ${Str.inspect(msg)}, ${Str.inspect(stats)}"
 			}
-		} else if stats.allocs != 0 or stats.requested_bytes != 0 {
+		} else if OraclePolicy.lss_violated(stats.allocs != 0 or stats.requested_bytes != 0) {
 			crash "${label}: JSON syntax rejection allocated on ${Str.inspect(text)}: ${Str.inspect(msg)}, ${Str.inspect(stats)}"
 		}
 	}

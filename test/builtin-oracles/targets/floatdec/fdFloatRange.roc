@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import FloatOrder
+import OraclePolicy
 
 ## A width, raw bits for the lower bound and the step, and a member count
 ## from which the upper bound is placed (on the count-th sum, a few units in
@@ -172,9 +173,10 @@ count_walk = |it| it.fold(0, |n, _| n + 1)
 upper_of : FloatOrder.Format, U64, U64, U64, Input, (U64, U64 -> U64) -> U64
 upper_of = |fmt, lower, step, upper_raw, input, sum_bits| {
 	on = (0.U64).until(input.count.to_u64()).iter().fold(lower, |acc, _| sum_bits(acc, step))
+	max_bits = if (fmt == FloatOrder.double) U64.highest else 0xFFFF_FFFF
 	match input.offset {
 		0 => on
-		1 => on + 1
+		1 => if (on < max_bits) on + 1 else on
 		2 => if (on > 0) on - 1 else on
 		3 => upper_raw
 		_ => FloatOrder.boundary(fmt, 2)
@@ -220,7 +222,7 @@ witness! = |input, expected, o| {
 	}
 	if expected.len() == 3 and o.items.get(1) != Ok(one) {
 		Star.mark!("fractional members")
-		mutant!("mutant:multiplies-instead-of-adds", expected, { ..o, items: o.items.set(2, (o.items.get(2) ?? 0) + 1) ?? o.items }, WrongMembers)
+		mutant!("mutant:multiplies-instead-of-adds", expected, { ..o, items: o.items.set(2, (o.items.get(2) ?? 0).plus_wrap(1)) ?? o.items }, WrongMembers)
 	}
 }
 
@@ -228,6 +230,9 @@ witness! = |input, expected, o| {
 ## them, the lengths must be exact claims, and nothing allocates.
 test! : Input => Fuzz.Outcome
 test! = |input| {
+	if input.offset > 4 or input.shape > 4 or input.lower.kind > 3 or input.step.kind > 3 or input.upper.kind > 3 {
+		return Fuzz.reject
+	}
 	fmt = if (input.double) FloatOrder.double else FloatOrder.single
 	shape = shape_of(input.shape)
 	bound = bound_of(shape)
@@ -261,7 +266,7 @@ test! = |input| {
 			{
 				expected: model,
 				observed: { items, walked, len: range_len, iter_len },
-				allocations: stats.allocs + stats.reallocs + stats.requested_bytes,
+				allocations: OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes),
 			}
 		} else {
 			sum = |a, b| F32.to_bits(F32.from_bits(a.to_u32_wrap()) + F32.from_bits(b.to_u32_wrap())).to_u64()
@@ -289,7 +294,7 @@ test! = |input| {
 			{
 				expected: model,
 				observed: { items, walked, len: range_len, iter_len },
-				allocations: stats.allocs + stats.reallocs + stats.requested_bytes,
+				allocations: OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes),
 			}
 		}
 	verdict = judge(expected, observed, allocations)

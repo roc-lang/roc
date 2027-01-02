@@ -135,6 +135,7 @@ test "NodeStore round trip - Statements" {
     try statements.append(gpa, CIR.Statement{
         .s_expect = .{
             .body = rand_idx(CIR.Expr.Idx),
+            .kind = .effectful,
         },
     });
 
@@ -204,6 +205,7 @@ test "NodeStore round trip - Statements" {
             .header = rand_idx(CIR.TypeHeader.Idx),
             .anno = rand_idx(CIR.TypeAnno.Idx),
             .is_opaque = false,
+            .is_non_exhaustive = true,
         },
     });
 
@@ -235,6 +237,8 @@ test "NodeStore round trip - Statements" {
     } });
 
     try statements.append(gpa, CIR.Statement{ .s_break = .{} });
+
+    try statements.append(gpa, CIR.Statement{ .s_continue = .{} });
 
     for (statements.items, 0..) |stmt, i| {
         const region = from_raw_offsets(@intCast(i * 100), @intCast(i * 100 + 50));
@@ -628,6 +632,9 @@ test "NodeStore round trip - Expressions" {
         .e_break = .{},
     });
     try expressions.append(gpa, CIR.Expr{
+        .e_continue = .{},
+    });
+    try expressions.append(gpa, CIR.Expr{
         .e_for = .{
             .kind = .iter,
             .patt = rand_idx(CIR.Pattern.Idx),
@@ -789,6 +796,14 @@ test "NodeStore round trip - Diagnostics" {
     });
 
     try diagnostics.append(gpa, CIR.Diagnostic{
+        .recursive_value = .{
+            .ident = rand_ident_idx(),
+            .pattern = rand_idx(CIR.Pattern.Idx),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
         .circular_value_definition = .{
             .ident = rand_ident_idx(),
             .region = rand_region(),
@@ -876,6 +891,40 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .if_expr_without_else = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_immutable = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_captured_by_function = .{
+            .ident = rand_ident_idx(),
+            .constant = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_captured_by_method = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_field = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_not_binding = .{
             .region = rand_region(),
         },
     });
@@ -1297,6 +1346,22 @@ test "NodeStore round trip - Diagnostics" {
     });
 
     try diagnostics.append(gpa, CIR.Diagnostic{
+        .derived_traversal_ambiguous = .{
+            .type_name = rand_ident_idx(),
+            .method_name = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .derived_traversal_unsupported = .{
+            .type_name = rand_ident_idx(),
+            .method_name = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
         .too_many_exports = .{
             .count = rand.random().int(u32),
             .region = rand_region(),
@@ -1313,6 +1378,18 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .break_outside_loop = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .continue_outside_loop = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .effectful_expect_not_top_level = .{
             .region = rand_region(),
         },
     });

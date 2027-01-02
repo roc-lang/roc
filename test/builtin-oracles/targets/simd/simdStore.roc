@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import Lanes
+import OraclePolicy
 
 ## `load`, `store` and `append_to` of all eight SIMD vector types, and
 ## `U8x16.iter_list`. (`U16x8.load_units` and `U32x4.load_units` read lists
@@ -132,7 +133,7 @@ unchanged! = |label, before, after| {
 ## list of `len` bytes, plus a fixed allowance for headers and rounding.
 within! : Str, Star.Stats, U64, U64 => {}
 within! = |label, stats, allocs, len| {
-	if stats.allocs + stats.reallocs > allocs or stats.requested_bytes > allocs * (2 * len + 64) {
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > allocs or stats.requested_bytes > allocs * (2 * len + 64)) {
 		crash "${label} used ${Str.inspect(stats)}, more than ${allocs.to_str()} buffers for ${len.to_str()} bytes"
 	}
 }

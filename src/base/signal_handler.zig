@@ -129,9 +129,37 @@ var install_mutex: if (supports_posix_signals or supports_windows_exceptions) st
 // they are re-asserted on every install (see installPosixProcessHandlers).
 var process_handlers_installed = false;
 
+// Written under `install_mutex` and read by the fault handlers, which can run
+// on any thread at any moment, so every access is atomic.
 var stack_overflow_callback: ?StackOverflowCallback = null;
 var access_violation_callback: ?AccessViolationCallback = null;
 var arithmetic_error_callback: ?ArithmeticErrorCallback = null;
+
+fn storeCallbacks(callbacks: Callbacks) void {
+    @atomicStore(?StackOverflowCallback, &stack_overflow_callback, callbacks.stack_overflow, .release);
+    @atomicStore(?AccessViolationCallback, &access_violation_callback, callbacks.access_violation, .release);
+    @atomicStore(?ArithmeticErrorCallback, &arithmetic_error_callback, callbacks.arithmetic_error, .release);
+}
+
+fn stackOverflowCallback() ?StackOverflowCallback {
+    return @atomicLoad(?StackOverflowCallback, &stack_overflow_callback, .acquire);
+}
+
+fn accessViolationCallback() ?AccessViolationCallback {
+    return @atomicLoad(?AccessViolationCallback, &access_violation_callback, .acquire);
+}
+
+fn arithmeticErrorCallback() ?ArithmeticErrorCallback {
+    return @atomicLoad(?ArithmeticErrorCallback, &arithmetic_error_callback, .acquire);
+}
+
+/// End the process from a POSIX fault handler. Uses `_exit`, never libc
+/// `exit`: the fault may have interrupted code holding the locks that
+/// exit-time cleanup (atexit handlers, stdio flushing, C++ static
+/// destructors such as LLVM's) takes, and none of that is async-signal-safe.
+pub fn exitFromFaultHandler(code: u8) noreturn {
+    std.c._exit(code);
+}
 
 /// The longjmp value a stack-overflow escape delivers to a crash boundary's
 /// setjmp, distinguishing a caught overflow from an ordinary Roc `crash`
@@ -258,7 +286,7 @@ const DarwinUcontext = extern struct {
 threadlocal var pending_escape_recovery: ?*const StackOverflowRecovery = null;
 
 fn escapeTrampoline() callconv(.c) noreturn {
-    const recovery = pending_escape_recovery orelse std.process.exit(134);
+    const recovery = pending_escape_recovery orelse exitFromFaultHandler(134);
     pending_escape_recovery = null;
     recovery.escape(recovery.context);
 }
@@ -306,7 +334,7 @@ var crash_reporter: std.atomic.Value(std.Thread.Id) = .init(0);
 fn claimCrashReport(exit_code: u8) void {
     const me = std.Thread.getCurrentId();
     const reporter = crash_reporter.cmpxchgStrong(0, me, .acq_rel, .acquire) orelse return;
-    if (reporter == me) std.process.exit(exit_code);
+    if (reporter == me) exitFromFaultHandler(exit_code);
     while (true) {
         const forever: std.c.timespec = .{ .sec = std.math.maxInt(i32), .nsec = 0 };
         _ = std.c.nanosleep(&forever, null);
@@ -520,9 +548,7 @@ fn installPosixProcessHandlers(callbacks: Callbacks) bool {
     while (!install_mutex.tryLock()) {}
     defer install_mutex.unlock();
 
-    stack_overflow_callback = callbacks.stack_overflow;
-    access_violation_callback = callbacks.access_violation;
-    arithmetic_error_callback = callbacks.arithmetic_error;
+    storeCallbacks(callbacks);
 
     // Reassert the actions on every call instead of installing them once.
     // Signal dispositions are process-wide, and LLVM claims SIGSEGV/SIGBUS for
@@ -567,9 +593,7 @@ fn installWindows(callbacks: Callbacks) bool {
     while (!install_mutex.tryLock()) {}
     defer install_mutex.unlock();
 
-    stack_overflow_callback = callbacks.stack_overflow;
-    access_violation_callback = callbacks.access_violation;
-    arithmetic_error_callback = callbacks.arithmetic_error;
+    storeCallbacks(callbacks);
 
     if (!process_handlers_installed) {
         // Vectored handlers get first-chance dispatch and run even when
@@ -608,17 +632,17 @@ fn handleExceptionWindows(exception_info: *EXCEPTION_POINTERS) callconv(.winapi)
             };
             recovery.escape(recovery.context);
         }
-        if (stack_overflow_callback) |callback| callback();
+        if (stackOverflowCallback()) |callback| callback();
         _ = TerminateProcess(GetCurrentProcess(), 134);
         @trap();
     }
 
     if (is_arithmetic_error) {
-        if (arithmetic_error_callback) |callback| callback();
+        if (arithmeticErrorCallback()) |callback| callback();
         ExitProcess(136);
     }
 
-    if (access_violation_callback) |callback| {
+    if (accessViolationCallback()) |callback| {
         const fault_addr = exception_info.ExceptionRecord.ExceptionInformation[1];
         if (comptime AccessViolationContext == void) {
             callback(fault_addr, {});
@@ -650,12 +674,12 @@ fn handleSegvSignal(_: posix.SIG, info: *const posix.siginfo_t, context: ?*anyop
                 recovery.escape(recovery.context);
             }
             claimCrashReport(134);
-            if (stack_overflow_callback) |callback| callback();
-            std.process.exit(134);
+            if (stackOverflowCallback()) |callback| callback();
+            exitFromFaultHandler(134);
         },
         .access_violation => {
             claimCrashReport(139);
-            if (access_violation_callback) |callback| {
+            if (accessViolationCallback()) |callback| {
                 if (comptime AccessViolationContext == void) {
                     callback(fault_addr, {});
                 } else {
@@ -663,15 +687,15 @@ fn handleSegvSignal(_: posix.SIG, info: *const posix.siginfo_t, context: ?*anyop
                     callback(fault_addr, if (cpu_context) |*ctx| ctx else null);
                 }
             }
-            std.process.exit(139);
+            exitFromFaultHandler(139);
         },
     }
 }
 
 fn handleFpeSignal(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     claimCrashReport(136);
-    if (arithmetic_error_callback) |callback| callback();
-    std.process.exit(136);
+    if (arithmeticErrorCallback()) |callback| callback();
+    exitFromFaultHandler(136);
 }
 
 fn getFaultAddress(info: *const posix.siginfo_t) usize {

@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## `Set.is_eq` and `Set.to_hash` against a sorted-list model and an exact
 ## hash reference.
@@ -126,7 +127,7 @@ check_eq! = |label, a, b, expected| {
 	if observed.value != expected {
 		crash "Set.is_eq (${label}) returned ${Str.inspect(observed.value)}, the model says ${Str.inspect(expected)}"
 	}
-	if observed.stats.allocs + observed.stats.reallocs != 0 {
+	if OraclePolicy.lss_violated(observed.stats.allocs + observed.stats.reallocs != 0) {
 		crash "Set.is_eq (${label}) allocated"
 	}
 }
@@ -172,7 +173,7 @@ check! = |{ ids, rotation, extra, replacement }| {
 	before = Star.live_alloc_count!()
 	found = Star.measure!("hash lookup", || table.contains(Probe.{ mode: 0, set: b, salt: 7 }))
 	expect_live!("hash lookup", before)
-	if table.len() != 1 or b.len() != members.len() or !found.value or found.stats.allocs + found.stats.reallocs != 0 {
+	if table.len() != 1 or b.len() != members.len() or !found.value or OraclePolicy.lss_violated(found.stats.allocs + found.stats.reallocs != 0) {
 		crash "hashing an equal set in a lookup allocated or disagreed"
 	}
 

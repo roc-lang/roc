@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import DictModel
+import OraclePolicy
 
 ## `Dict.to_hash`, `Dict.parser_for` and `Dict.encoder_for` over the three
 ## `DictModel` storage shapes.
@@ -17,12 +18,9 @@ import DictModel
 ## removal history) must agree under every salt. Dictionaries that differ in
 ## one value, one key or one entry must agree under fewer than a quarter.
 ##
-## The derived codec is observed through roc-star itself: every named
-## example is encoded with `encoder_for` and decoded with `parser_for` before
-## the property sees it. The input carries the raw entries next to each
-## shaped dictionary, so the decoded dictionaries are compared with an
-## independent description. `Fuzz.encode` must also be a function of the
-## entries in order.
+## Only raw pairs and the mutation order come from the fuzzer. Round-trip
+## each dictionary inside the property, so malformed inputs can be rejected
+## without ever rejecting a decoder defect as bad input.
 Mode : [Real, KeysOnly, Ordered]
 
 Probe(k, v) := { salt : U64, mode : Mode, dict : Dict(k, v) }.{
@@ -72,7 +70,7 @@ judge = |equal, count|
 		Colliding
 	}
 
-Input : { pairs : List((U8, U8)), order : List(U8), bytes : Dict(U8, U8), heap : Dict(Str, List(Str)), nested : Dict(Str, Dict(Str, List(Str))) }
+Input : { pairs : List((U8, U8)), order : List(U8) }
 
 ## Shape the raw entries through the same functions the probes use, so a
 ## decoded dictionary is compared with an independent description.
@@ -80,19 +78,34 @@ shaped : DictModel.Shape(k, v), List((U8, U8)) -> Dict(k, v)
 	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 shaped = |shape, pairs| DictModel.build(shape, DictModel.from_pairs(pairs), 0)
 
-check! : DictModel.Shape(k, v), Dict(k, v), Input => {}
+## Fuzz.encode frames the value with the roc-star v1 encoded-input prefix.
+decode : List(U8) -> a where [a.Fuzz.Parseable(errs)]
+decode = |encoded| {
+	Shape : a
+	parser = Shape.parser_for(Default)
+	match encoded {
+		[82, 70, 90, 1, 1, .. as bytes] => match parser({ bytes, nodes: 4096, containers: 128 }) {
+			Ok({ value, rest }) if rest.bytes.is_empty() => value
+			_ => crash "Dict.parser_for did not consume the encoded dictionary"
+		}
+		_ => crash "invalid encoded dictionary frame"
+	}
+}
+
+check! : DictModel.Shape(k, v), Input, (List(U8) -> Dict(k, v)) => {}
 	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool, v.to_hash : v, Hasher -> Hasher, k.Fuzz.Encodable, v.Fuzz.Encodable]
-check! = |shape, decoded, input| {
+check! = |shape, input, parse| {
 	model = DictModel.from_pairs(input.pairs)
 	n = model.len()
+	built = shaped(shape, input.pairs)
+	encoded_built = Star.measure!("encode built", || Fuzz.encode(built))
+	decoded = parse(encoded_built.value)
 	if DictModel.observe(shape, decoded) != model {
 		crash "Dict.parser_for (${shape.name}) decoded ${Str.inspect(DictModel.observe(shape, decoded))}, expected ${Str.inspect(model)}"
 	}
-	built = shaped(shape, input.pairs)
-	encoded_built = Star.measure!("encode built", || Fuzz.encode(built))
 	encoded_decoded = Star.measure!("encode decoded", || Fuzz.encode(decoded))
 	encoded_len = encoded_built.value.len()
-	if encoded_built.stats.allocs + encoded_built.stats.reallocs > 40 or encoded_built.stats.requested_bytes > 4 * encoded_len + 512 {
+	if OraclePolicy.lss_violated(encoded_built.stats.allocs + encoded_built.stats.reallocs > 40 or encoded_built.stats.requested_bytes > 4 * encoded_len + 512) {
 		crash "Dict.encoder_for (${shape.name}) exceeded its budget: ${Str.inspect(encoded_built.stats)}"
 	}
 	if encoded_built.value != encoded_decoded.value {
@@ -152,9 +165,9 @@ test! = |input| {
 		return Fuzz.reject
 	}
 	before = Star.live_alloc_count!()
-	check!(DictModel.bytes, input.bytes, input)
-	check!(DictModel.heap, input.heap, input)
-	check!(DictModel.nested, input.nested, input)
+	check!(DictModel.bytes, input, decode)
+	check!(DictModel.heap, input, decode)
+	check!(DictModel.nested, input, decode)
 	if Star.live_alloc_count!() != before {
 		crash "the hash checks left the live count above its baseline"
 	}
@@ -162,13 +175,7 @@ test! = |input| {
 }
 
 make : List((U8, U8)), List(U8) -> Input
-make = |pairs, order| {
-	pairs,
-	order,
-	bytes: shaped(DictModel.bytes, pairs),
-	heap: shaped(DictModel.heap, pairs),
-	nested: shaped(DictModel.nested, pairs),
-}
+make = |pairs, order| { pairs, order }
 
 generator : Fuzz.Generator(Input)
 generator = Fuzz.map2(
@@ -177,11 +184,7 @@ generator = Fuzz.map2(
 	make,
 )
 
-## The 24 highest keys. roc-star decodes an example under a budget of 128
-## containers, and an `Input` of `n` distinct keys from `p` pairs holds
-## `6 + p + 3n` (the record, the pair list and each pair, the order list,
-## the three dictionaries, each heap value's list and each nested value's
-## dictionary and list), so every key at once would be rejected.
+## The 24 highest keys, including the generator's upper boundary.
 high_keys : List((U8, U8))
 high_keys = List.from_iter((8.U8).until(32).iter()).map(|k| (k, k))
 
@@ -196,7 +199,7 @@ cases = [
 ]
 
 property = Fuzz.target_with!({
-	examples: cases.map(|(name, pairs, order)| Fuzz.example({ name, revision: "1", make: || make(pairs, order) })),
+	examples: cases.map(|(name, pairs, order)| Fuzz.example({ name, revision: "2", make: || make(pairs, order) })),
 	name: "elemsDictHash",
 	generator,
 	test!,

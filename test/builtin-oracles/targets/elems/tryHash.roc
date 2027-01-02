@@ -151,7 +151,7 @@ check! = |c| {
 			before = Star.live_alloc_count!()
 			found = Star.measure!("to_hash", || set.contains(probe))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("to_hash", found.value, { before, after, stats: found.stats }, 0, 0)
+			TryProbe.verify!("to_hash", found.value, { before, after, stats: found.stats }, 0, 0)
 			# The set and the probe stay alive past the statement, so nothing may be released.
 			if !set.contains(probe) {
 				crash "the lookup set lost its key"

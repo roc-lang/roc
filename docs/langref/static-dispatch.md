@@ -82,8 +82,8 @@ Here are all the method names that the language or the builtins use:
 | `next` | Each step of a `for` loop | Usually only `Iter` needs this; collections define `iter` instead. |
 | `parser_for : encoding -> (state -> Try({ value : T, rest : state }, err))` | Parsers, such as JSON parsing | You want the type to be parseable from formats like JSON. |
 | `encoder_for : encoding -> (T, state -> Try(state, err))` | Encoders, such as JSON encoding | You want the type to be encodable into formats like JSON. |
-| `map` | Transforming a tag union's payload | You want to transform a payload with a pure function. |
-| `map!` | Transforming a tag union's payload | You want to transform a payload with an effectful function. |
+| `fold`, `fold!`, `for_each!` | Walking a collection's elements | The type holds elements that can be visited in order. |
+| `map`, `map!`, `map_with_index`, `map_with_index!` | Transforming a collection's elements | The type holds elements that can each be replaced with a new value. |
 
 These aren't interfaces or traits that a type "implements." A type just has a method with the
 right name and type, and then code that calls that method works with it. Packages can use any
@@ -92,10 +92,12 @@ method names they like in the same way, using [`where` clauses](#where-clauses).
 ### Compiler-Derived Methods
 
 For some of these methods, the compiler can write the implementation for you, based on the shape
-of the type: `is_eq`, `to_hash`, `parser_for`, `encoder_for`, `map`, and `map!`.
+of the type: `is_eq`, `to_hash`, `parser_for`, and `encoder_for`, plus the
+[traversal methods](#derived-traversal-methods) `fold`, `map`, `map_with_index`, `iter`, `fold!`,
+`map!`, `map_with_index!`, and `for_each!`.
 
-[Structural types](types#structural-types) (records, tuples, and structural tag unions) get these
-automatically, whenever all the types inside them support the method too. That's why you can
+[Structural types](types#structural-types) (records, tuples, and structural tag unions) get the
+first four automatically, whenever all the types inside them support the method too. That's why you can
 compare two records with `==`, or use a tuple as a dictionary key, without doing anything.
 
 Nominal types don't get them automatically, because for a nominal type, the right answer isn't
@@ -112,7 +114,7 @@ Model := { value : Str }.{
 }
 ```
 
-This only works for those six method names. Writing a method with `_` and no implementation is a
+This only works for the method names listed above. Writing a method with `_` and no implementation is a
 compile-time error for any other name (except in platform modules, where it declares a
 host-provided function).
 
@@ -133,15 +135,116 @@ Without the `where` clause, someone could call `is_nope` with a value whose othe
 that can't be compared (like functions), so leaving it out is a compile-time error. (If you leave
 off the annotation entirely, the compiler infers the `where` clause for you.)
 
-The derived `map` and `map!` methods work on tag unions that have one type parameter appearing
-directly in a payload. `map` takes a pure function, while `map!` takes an effectful one:
+A structural tag union also gets `map` and `map!` automatically when exactly one of its payloads
+could be the thing to transform. `map` takes a pure function, while `map!` takes an effectful one:
 
 ```roc
-Maybe(a) := [Just(a), Nothing].{
+bump : [Just(U64), Nothing] -> [Just(U64), Nothing]
+bump = |maybe| maybe.map(|number| number + 1)
+```
+
+### Derived Traversal Methods
+
+A nominal type with a type parameter is often a collection of _elements_: the values of that
+parameter's type stored inside it. The compiler can derive the methods that walk over those
+elements or transform them:
+
+```roc
+ConsList(a) := [Nil, Cons(a, ConsList(a))].{
+    fold : _
     map : _
+    map_with_index : _
+    iter : _
+    fold! : _
     map! : _
+    map_with_index! : _
+    for_each! : _
 }
 ```
+
+Each of these works like the `List` function with the same name:
+
+| Method | Type when derived for `ConsList(a)` |
+| --- | --- |
+| `fold` | `ConsList(a), state, (state, a -> state) -> state` |
+| `map` | `ConsList(a), (a -> b) -> ConsList(b)` |
+| `map_with_index` | `ConsList(a), (a, U64 -> b) -> ConsList(b)` |
+| `iter` | `ConsList(a) -> Iter(a)` |
+| `fold!` | `ConsList(a), state, (state, a => state) => state` |
+| `map!` | `ConsList(a), (a => b) => ConsList(b)` |
+| `map_with_index!` | `ConsList(a), (a, U64 => b) => ConsList(b)` |
+| `for_each!` | `ConsList(a), (a => {}) => {}` |
+
+Since a derived `iter` is an ordinary `iter` method, a [`for` loop](loops#for-loops) works on the
+type too.
+
+The elements are every value of the parameter's type that the type stores, whether directly in a
+tag payload, a record field, or a tuple, or inside another type it stores, like the `List` here:
+
+```roc
+Rose(a) := [Rose(a, List(Rose(a)))].{
+    fold : _
+    map : _
+}
+```
+
+They're visited in the order the type's declaration lists them: a tag's payloads from left to
+right, and a record's fields in the order they're written. So `fold` on this `Rose` visits a
+node's own element before its children, and it would visit the children first if the declaration
+said `Rose(List(Rose(a)), a)` instead. The index that `map_with_index` passes is an element's
+position in that same order, starting from 0.
+
+When the elements are inside another type, the derived method calls that type's method with the
+same name. (A derived `map_with_index` also calls its `fold`, to count the elements it skips
+over, and a derived `iter` calls its `iter`.) It doesn't matter whether that method is a builtin
+like `List.map`, another derived method, or one you wrote yourself. If the other type doesn't have
+the method, that's a compile-time error, just as if you'd written the call by hand.
+
+#### Choosing the Element Type
+
+With `_`, the type has to have exactly one type parameter that it stores values of. When there's
+more than one, the compiler can't tell which one you mean, so you have to write the method's type
+out (still with no implementation):
+
+```roc
+Pair(a, b) := { first : a, second : b }.{
+    map : _ # ERROR! Both `a` and `b` could be the elements.
+}
+```
+
+```roc
+Pair(a, b) := { first : a, second : b }.{
+    map : Pair(a, b), (b -> c) -> Pair(a, c)
+    fold : Pair(a, b), state, (state, a -> state) -> state
+}
+```
+
+Here `map` transforms the `second` field and leaves `first` alone, while `fold` only visits
+`first`. Each method's type chooses separately.
+
+Some types can't have these methods derived, which is a compile-time error where the method is
+listed:
+
+- A type with no type parameter, or one that doesn't store any values of its parameter.
+- A type that stores the elements inside a function, like `{ make : {} -> a }`.
+- A type that stores them inside another type with more than one type argument mentioning them,
+  like `Dict(a, a)`.
+- A type whose definition goes through a type alias or an [open](types#structural-types) record or
+  tag union to reach the elements.
+
+You can always write the method yourself in those cases.
+
+#### How Derived Traversals Perform
+
+A derived method does what a carefully hand-written one would. In particular, when a type refers
+to itself in the last position of a tag (like the `ConsList(a)` in `Cons(a, ConsList(a))`),
+`fold`, `fold!`, and `for_each!` walk that chain as a loop rather than with one function call per
+element, so they can't overflow the stack no matter how long the chain is. `iter` never recurses
+at all; its iterator keeps a list of what it still has to visit.
+
+`map` and the other transforming methods rebuild the value, so for a chain like a cons list they
+rely on [tail calls modulo cons](functions#tail-calls). Other self-references, like the two
+subtrees of a binary tree's node, use ordinary recursion, whose depth is the depth of the tree.
 
 ### `to_inspect`
 
@@ -536,7 +639,7 @@ method's result as part of a bigger tag union of its own:
 
 ```roc
 parse_or_skip : a, Bool -> [BadNum, Fine, Skipped] where [a.parse : a -> [BadNum, Fine]]
-parse_or_skip = |x, skip| if skip Skipped else x.parse()
+parse_or_skip = |x, skip| if (skip) Skipped else x.parse()
 ```
 
 That works when the tag union is the method's whole return type. When it's inside another type,

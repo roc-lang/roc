@@ -356,6 +356,7 @@ const copied_statement_shapes = [_]CopiedShape{
     .{ .cir = "s_infinite_loop", .tag = .statement_infinite_loop, .payload = "statement_while" },
     .{ .cir = "s_breakable_loop", .tag = .statement_breakable_loop, .payload = "statement_while" },
     .{ .cir = "s_break", .tag = .statement_break, .payload = null },
+    .{ .cir = "s_continue", .tag = .statement_continue, .payload = null },
     .{ .cir = "s_return", .tag = .statement_return, .payload = "statement_return" },
     .{ .cir = "s_alias_decl", .tag = .statement_alias_decl, .payload = "statement_alias_decl" },
     .{ .cir = "s_nominal_decl", .tag = .statement_nominal_decl, .payload = "statement_nominal_decl" },
@@ -390,6 +391,7 @@ const copied_expr_shapes = [_]CopiedShape{
     .{ .cir = "e_derived_method", .tag = .expr_derived_method, .payload = "expr_derived_method" },
     .{ .cir = "e_return", .tag = .expr_return, .payload = "expr_return" },
     .{ .cir = "e_break", .tag = .expr_break, .payload = null },
+    .{ .cir = "e_continue", .tag = .expr_continue, .payload = null },
     .{ .cir = "e_expect", .tag = .expr_expect, .payload = "expr_expect" },
     .{ .cir = "e_for", .tag = .expr_for, .payload = "expr_for" },
     .{ .cir = "e_empty_record", .tag = .expr_empty_record, .payload = null },
@@ -448,9 +450,16 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_captured_by_function", .tag = .diag_var_captured_by_function, .payload = "diag_two_idents", .names = &.{ "ident", "constant" } },
+    .{ .cir = "var_captured_by_method", .tag = .diag_var_captured_by_method, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "continue_outside_loop", .tag = .diag_continue_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "effectful_expect_not_top_level", .tag = .diag_effectful_expect_not_top_level, .payload = null, .names = &.{} },
     .{ .cir = "infinite_loop_never_exits", .tag = .diag_infinite_loop_never_exits, .payload = null, .names = &.{} },
     .{ .cir = "trailing_try_suffix", .tag = .diag_trailing_try_suffix, .payload = null, .names = &.{} },
     .{ .cir = "redundant_return", .tag = .diag_redundant_return, .payload = null, .names = &.{} },
@@ -461,6 +470,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "recursive_value", .tag = .diag_recursive_value, .payload = "diag_two_idents", .names = &.{ "ident", "pattern" } },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
@@ -507,6 +517,8 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "internal_builtin_type", .tag = .diag_internal_builtin_type, .payload = "diag_internal_builtin_type", .names = &.{ "parent_name", "nested_name", "kind" } },
     .{ .cir = "nested_value_not_found", .tag = .diag_nested_value_not_found, .payload = "diag_two_idents", .names = &.{ "parent_name", "nested_name" } },
     .{ .cir = "record_builder_map2_not_found", .tag = .diag_record_builder_map2_not_found, .payload = "diag_single_ident", .names = &.{"type_name"} },
+    .{ .cir = "derived_traversal_ambiguous", .tag = .diag_derived_traversal_ambiguous, .payload = "diag_two_idents", .names = &.{ "type_name", "method_name" } },
+    .{ .cir = "derived_traversal_unsupported", .tag = .diag_derived_traversal_unsupported, .payload = "diag_two_idents", .names = &.{ "type_name", "method_name" } },
     .{ .cir = "too_many_exports", .tag = .diag_too_many_exports, .payload = "diag_single_value", .names = &.{"count"} },
     .{ .cir = "nominal_type_redeclared", .tag = .diag_nominal_type_redeclared, .payload = "diag_ident_with_region", .names = &.{ "name", "original_region" } },
     .{ .cir = "type_shadowed_warning", .tag = .diag_type_shadowed_warning, .payload = "diag_ident_with_region", .names = &.{ "name", "original_region" } },
@@ -555,6 +567,7 @@ const StatementNodeTag = enum {
     statement_infinite_loop,
     statement_breakable_loop,
     statement_break,
+    statement_continue,
     statement_return,
     statement_import,
     statement_alias_decl,
@@ -611,6 +624,7 @@ const ExprNodeTag = enum {
     expr_derived_method,
     expr_return,
     expr_break,
+    expr_continue,
     expr_hosted_lambda,
     expr_run_low_level,
     expr_expect,
@@ -966,6 +980,49 @@ pub fn patternKind(store: *const NodeStore, pattern: CIR.Pattern.Idx) CIR.Patter
     return PatternNodes.kindAt(store, @fromBackingInt(@intCast(@backingInt(pattern)))) orelse .underscore;
 }
 
+/// The form of the tree a traversal reads: as checking left it, where a
+/// rejected node is a runtime error, or as written in source, reading through
+/// each runtime error to the node it replaced.
+pub const TreeForm = enum { checked, source };
+
+/// The kind of a statement in the tree's `form`.
+pub fn statementKindIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx) CIR.Statement.Kind {
+    if (form == .checked) return store.statementKind(statement);
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(statement)))).tag;
+    return StatementNodes.kindOf(tag) orelse
+        base.invariant("unreachable, node is not a statement tag: {}", .{tag});
+}
+
+/// The kind of an expression in the tree's `form`.
+pub fn exprKindIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx) CIR.Expr.Kind {
+    if (form == .checked) return store.exprKind(expr);
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(expr)))).tag;
+    return ExprNodes.kindOf(tag) orelse
+        base.invariant("unreachable, node is not an expression tag: {}", .{tag});
+}
+
+/// The fields of a statement whose kind in the tree's `form` is `kind`.
+pub inline fn statementFieldsIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx, comptime kind: CIR.Statement.Kind) @FieldType(CIR.Statement, @tagName(kind)) {
+    return fieldsIn(StatementNodes, statementVariant, store, form, @fromBackingInt(@intCast(@backingInt(statement))), kind);
+}
+
+/// The fields of an expression whose kind in the tree's `form` is `kind`.
+pub inline fn exprFieldsIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx, comptime kind: CIR.Expr.Kind) @FieldType(CIR.Expr, @tagName(kind)) {
+    return fieldsIn(ExprNodes, exprVariant, store, form, @fromBackingInt(@intCast(@backingInt(expr))), kind);
+}
+
+inline fn fieldsIn(comptime Family: type, comptime decodeVariant: anytype, store: *const NodeStore, comptime form: TreeForm, node_idx: Node.Idx, comptime kind: Family.Kind) @FieldType(Family.Union, @tagName(kind)) {
+    if (form == .checked) {
+        const view: NodeView(Family, decodeVariant, kind) = .{ .store = store, .node_idx = node_idx };
+        return view.decode();
+    }
+    const node = store.sourceNode(node_idx);
+    inline for (comptime Family.tagsOf(kind)) |tag| {
+        if (node.tag == @field(Node.Tag, @tagName(tag))) return decodeVariant(store, node_idx, tag, node.payload);
+    }
+    unreachable; // the caller read `kind` from this node, and `tagsOf` lists every tag of that kind
+}
+
 /// The kind of a type annotation, read from its node's tag alone.
 pub fn typeAnnoKind(store: *const NodeStore, type_anno: CIR.TypeAnno.Idx) CIR.TypeAnno.Kind {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(type_anno)));
@@ -1036,6 +1093,7 @@ const DiagnosticNodeTag = enum {
     diag_ident_not_in_scope,
     diag_read_uninitialized_var,
     diag_self_referential_definition,
+    diag_recursive_value,
     diag_circular_value_definition,
     diag_local_reference_before_definition,
     diag_mutually_recursive_local_definitions,
@@ -1051,6 +1109,11 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_captured_by_function,
+    diag_var_captured_by_method,
+    diag_var_update_call_target_immutable,
+    diag_var_update_call_target_field,
+    diag_var_update_call_target_not_binding,
     diag_shadowing_warning,
     diag_binding_name_does_not_match_mutability,
     diag_var_in_binder_pattern,
@@ -1073,6 +1136,8 @@ const DiagnosticNodeTag = enum {
     diag_internal_builtin_type,
     diag_nested_value_not_found,
     diag_record_builder_map2_not_found,
+    diag_derived_traversal_ambiguous,
+    diag_derived_traversal_unsupported,
     diag_too_many_exports,
     diag_undeclared_type_var,
     diag_malformed_type_annotation,
@@ -1110,6 +1175,8 @@ const DiagnosticNodeTag = enum {
     diag_type_var_starting_with_dollar,
     diag_underscore_in_type_declaration,
     diag_break_outside_loop,
+    diag_continue_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -1622,11 +1689,11 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 97;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 107;
 /// Count of the expression nodes in the ModuleEnv
-pub const MODULEENV_EXPR_NODE_COUNT = 59;
+pub const MODULEENV_EXPR_NODE_COUNT = 60;
 /// Count of the statement nodes in the ModuleEnv
-pub const MODULEENV_STATEMENT_NODE_COUNT = 21;
+pub const MODULEENV_STATEMENT_NODE_COUNT = 22;
 /// Count of the type annotation nodes in the ModuleEnv
 pub const MODULEENV_TYPE_ANNO_NODE_COUNT = 12;
 /// Count of the pattern nodes in the ModuleEnv
@@ -2095,9 +2162,10 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
             };
         },
         .statement_expect => {
-            const p = payload.statement_single_expr;
+            const p = payload.statement_expect;
             return .{
-                .body = @fromBackingInt(@intCast(p.expr)),
+                .body = @fromBackingInt(@intCast(p.body)),
+                .kind = @fromBackingInt(@intCast(p.kind)),
             };
         },
         .statement_import => {
@@ -2145,6 +2213,7 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
         .statement_infinite_loop,
         .statement_breakable_loop,
         .statement_break,
+        .statement_continue,
         .statement_return,
         .statement_alias_decl,
         .statement_nominal_decl,
@@ -2256,6 +2325,7 @@ fn childrenMakeLiteralOnly(store: *const NodeStore, expr: CIR.Expr) bool {
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -2596,6 +2666,7 @@ inline fn exprVariant(store: *const NodeStore, node_idx: Node.Idx, comptime tag:
         .expr_derived_method,
         .expr_return,
         .expr_break,
+        .expr_continue,
         .expr_expect,
         .expr_for,
         .expr_structural_eq,
@@ -2949,6 +3020,17 @@ pub fn replaceTypeAnnoWithRuntimeError(
         .diagnostic = @backingInt(diagnostic_idx),
     } });
     store.nodes.set(node_idx, node);
+}
+
+/// The tag of an expression that constructs one without a payload.
+pub fn payloadFreeTag(store: *const NodeStore, expr_idx: CIR.Expr.Idx) ?base.Ident.Idx {
+    const kind = store.exprKind(expr_idx);
+    if (kind == .e_zero_argument_tag) return store.exprView(expr_idx).e_zero_argument_tag.get(.name);
+    if (kind == .e_tag) {
+        const tag = store.exprView(expr_idx).e_tag.decode();
+        if (tag.args.span.len == 0) return tag.name;
+    }
+    return null;
 }
 
 /// Replaces an existing expression with an explicit structural equality node.
@@ -3371,6 +3453,15 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     if (node.tag != .malformed) return node;
     const source_node = node.getPayload().malformed.source_node.get() orelse return node;
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
+}
+
+/// Keep only the first `len` captures of closure expression `closure_idx`.
+pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
 }
 
 /// Updates the body of an e_lambda expression.
@@ -3881,8 +3972,9 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         },
         .s_expect => |s| {
             node.tag = .statement_expect;
-            node.setPayload(.{ .statement_single_expr = .{
-                .expr = @backingInt(s.body),
+            node.setPayload(.{ .statement_expect = .{
+                .body = @backingInt(s.body),
+                .kind = @backingInt(s.kind),
             } });
         },
         .s_import => |s| {
@@ -3939,6 +4031,7 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         .s_infinite_loop,
         .s_breakable_loop,
         .s_break,
+        .s_continue,
         .s_return,
         .s_alias_decl,
         .s_nominal_decl,
@@ -4289,6 +4382,7 @@ pub fn addExpr(store: *NodeStore, expr: CIR.Expr, region: base.Region) Allocator
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         => |e, cir_tag| node = copiedNode(&copied_expr_shapes, cir_tag, e),
     }
@@ -5721,6 +5815,31 @@ pub fn sliceCaptures(store: *const NodeStore, span: CIR.Expr.Capture.Span) []CIR
     return store.sliceFromSpan(CIR.Expr.Capture.Idx, span.span);
 }
 
+/// Removes from every closure's captures each capture whose binder
+/// `context.retiresCapture(binder)` names, keeping the others in order. Checking
+/// calls this when it retires every use of such a binder: the closure's body no
+/// longer reads the binder, so constructing the closure reads nothing for it.
+/// A closure that changes gets a fresh capture span, so a span another closure
+/// shares is never rewritten.
+pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
+    try store.ensureScratch();
+    for (store.closure_data.items()) |*entry| {
+        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
+        const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
+        } else false;
+        if (!retires_any) continue;
+        const scratch_start = store.scratchTop("captures");
+        for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) continue;
+            try store.addScratchCapture(capture_idx);
+        }
+        const kept = try store.capturesSpanFrom(scratch_start);
+        entry.captures_start = kept.span.start;
+        entry.captures_len = kept.span.len;
+    }
+}
+
 /// Returns a slice of statements from the store.
 pub fn sliceStatements(store: *const NodeStore, span: CIR.Statement.Span) []CIR.Statement.Idx {
     return store.sliceFromSpan(CIR.Statement.Idx, span.span);
@@ -5915,6 +6034,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .ident_not_in_scope,
         .read_uninitialized_var,
         .self_referential_definition,
+        .recursive_value,
         .circular_value_definition,
         .local_reference_before_definition,
         .mutually_recursive_local_definitions,
@@ -5942,6 +6062,11 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
+        .var_captured_by_method,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .shadowing_warning,
         .binding_name_does_not_match_mutability,
         .var_in_binder_pattern,
@@ -5962,6 +6087,8 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .internal_builtin_type,
         .nested_value_not_found,
         .record_builder_map2_not_found,
+        .derived_traversal_ambiguous,
+        .derived_traversal_unsupported,
         .too_many_exports,
         .undeclared_type,
         .undeclared_type_var,
@@ -5992,6 +6119,8 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .underscore_in_type_declaration,
         .type_var_starting_with_dollar,
         .break_outside_loop,
+        .continue_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .trailing_try_suffix,
         .redundant_return,
@@ -6107,6 +6236,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_ident_not_in_scope,
         .diag_read_uninitialized_var,
         .diag_self_referential_definition,
+        .diag_recursive_value,
         .diag_circular_value_definition,
         .diag_local_reference_before_definition,
         .diag_mutually_recursive_local_definitions,
@@ -6122,6 +6252,11 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_captured_by_function,
+        .diag_var_captured_by_method,
+        .diag_var_update_call_target_immutable,
+        .diag_var_update_call_target_field,
+        .diag_var_update_call_target_not_binding,
         .diag_shadowing_warning,
         .diag_binding_name_does_not_match_mutability,
         .diag_var_in_binder_pattern,
@@ -6144,6 +6279,8 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_internal_builtin_type,
         .diag_nested_value_not_found,
         .diag_record_builder_map2_not_found,
+        .diag_derived_traversal_ambiguous,
+        .diag_derived_traversal_unsupported,
         .diag_too_many_exports,
         .diag_undeclared_type_var,
         .diag_malformed_type_annotation,
@@ -6180,6 +6317,8 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_type_var_starting_with_dollar,
         .diag_underscore_in_type_declaration,
         .diag_break_outside_loop,
+        .diag_continue_outside_loop,
+        .diag_effectful_expect_not_top_level,
         .diag_infinite_loop_never_exits,
         .diag_trailing_try_suffix,
         .diag_return_outside_fn,

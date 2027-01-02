@@ -21,10 +21,13 @@ const Outcome = struct {
     try_suffix: usize = 0,
     return_keyword: usize = 0,
     break_keyword: usize = 0,
+    continue_keyword: usize = 0,
     return_outside_fn: usize = 0,
     break_outside_loop: usize = 0,
+    continue_outside_loop: usize = 0,
     var_reassigned_in_expect: usize = 0,
     var_across_function_boundary: usize = 0,
+    var_captured_by_function: usize = 0,
     var_in_binder_pattern: usize = 0,
     expect_err_nodes: usize = 0,
 };
@@ -59,6 +62,7 @@ fn canonicalizeModule(source: []const u8) ExpectTestError!Outcome {
                 .try_suffix => outcome.try_suffix += 1,
                 .return_keyword => outcome.return_keyword += 1,
                 .break_keyword => outcome.break_keyword += 1,
+                .continue_keyword => outcome.continue_keyword += 1,
             }
         } else if (diag == .return_outside_fn) {
             outcome.return_outside_fn += 1;
@@ -66,10 +70,14 @@ fn canonicalizeModule(source: []const u8) ExpectTestError!Outcome {
             outcome.var_reassigned_in_expect += 1;
         } else if (diag == .var_across_function_boundary) {
             outcome.var_across_function_boundary += 1;
+        } else if (diag == .var_captured_by_function) {
+            outcome.var_captured_by_function += 1;
         } else if (diag == .var_in_binder_pattern) {
             outcome.var_in_binder_pattern += 1;
         } else if (diag == .break_outside_loop) {
             outcome.break_outside_loop += 1;
+        } else if (diag == .continue_outside_loop) {
+            outcome.continue_outside_loop += 1;
         }
     }
 
@@ -77,11 +85,6 @@ fn canonicalizeModule(source: []const u8) ExpectTestError!Outcome {
     while (raw_node_idx < env.store.nodes.len()) : (raw_node_idx += 1) {
         const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(raw_node_idx));
         if (env.store.nodes.get(node_idx).tag == .expr_expect_err) outcome.expect_err_nodes += 1;
-    }
-    // A diagrammed top-level expect reports its own failure through an
-    // `e_expect_err` too; only the ones a `?` made are counted.
-    for (env.expect_captures.items()) |capture| {
-        if (capture.kindOf() == .root_site) outcome.expect_err_nodes -= 1;
     }
 
     return outcome;
@@ -227,6 +230,71 @@ test "break in a loop inside an expect is allowed" {
         \\}
     );
     try testing.expectEqual(Outcome{}, outcome);
+}
+
+test "continue in an expect cannot skip an enclosing loop's iteration" {
+    const outcome = try canonicalizeModule(
+        \\f = |xs| {
+        \\    var $count = 0
+        \\    for x in xs {
+        \\        expect {
+        \\            if x == 1 {
+        \\                continue
+        \\            }
+        \\            x != 2
+        \\        }
+        \\        $count = $count + 1
+        \\    }
+        \\    $count
+        \\}
+    );
+    try testing.expectEqual(Outcome{ .continue_keyword = 1 }, outcome);
+}
+
+test "continue in a loop inside an expect is allowed" {
+    const outcome = try canonicalizeModule(
+        \\f = |xs| {
+        \\    expect {
+        \\        var $count = 0
+        \\        for x in xs {
+        \\            if x == 1 {
+        \\                continue
+        \\            }
+        \\            $count = $count + 1
+        \\        }
+        \\        $count < 10
+        \\    }
+        \\    xs
+        \\}
+    );
+    try testing.expectEqual(Outcome{}, outcome);
+}
+
+test "continue outside a loop is a compile error" {
+    const outcome = try canonicalizeModule(
+        \\f = |x| {
+        \\    continue
+        \\    x
+        \\}
+    );
+    try testing.expectEqual(Outcome{ .continue_outside_loop = 1 }, outcome);
+}
+
+test "continue in a function inside a loop is outside that loop" {
+    const outcome = try canonicalizeModule(
+        \\f = |xs| {
+        \\    var $count = 0
+        \\    for x in xs {
+        \\        g = |y| {
+        \\            continue
+        \\            y
+        \\        }
+        \\        $count = $count + g(x)
+        \\    }
+        \\    $count
+        \\}
+    );
+    try testing.expectEqual(Outcome{ .continue_outside_loop = 1 }, outcome);
 }
 
 test "try suffix in an expect nested inside a lambda inside a top-level expect is a compile error" {
@@ -447,7 +515,7 @@ test "lambda inside an expect reports the function boundary, not the expect" {
         \\    $count
         \\}
     );
-    try testing.expectEqual(Outcome{ .var_across_function_boundary = 1 }, outcome);
+    try testing.expectEqual(Outcome{ .var_across_function_boundary = 1, .var_captured_by_function = 1 }, outcome);
 }
 
 test "lambda inside an expect can reassign its own var" {
@@ -522,8 +590,8 @@ test "expect in a local associated block cannot reassign a var of the enclosing 
 }
 
 test "control flow in expect diagnostics have reports" {
-    const kinds = [_]ControlFlowKind{ .try_suffix, .return_keyword, .break_keyword };
-    const titles = [_][]const u8{ "Try Operator In Expect", "Return In Expect", "Break In Expect" };
+    const kinds = [_]ControlFlowKind{ .try_suffix, .return_keyword, .break_keyword, .continue_keyword };
+    const titles = [_][]const u8{ "Try Operator In Expect", "Return In Expect", "Break In Expect", "Continue In Expect" };
     var env = try ModuleEnv.init(testing.allocator, "x = 1");
     defer env.deinit();
     try env.initCIRFields("Test");

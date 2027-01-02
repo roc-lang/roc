@@ -400,7 +400,7 @@ test "Monotype generated-private selection cannot become ordinary or reopen fini
     const dispatch_instantiation = sourceSliceBetween(
         lower_source,
         "fn instantiateCallableDispatchPlanCallNodeFromCallerAtNode(",
-        "fn instantiateTargetFromPlanNode(",
+        "fn instantiateTargetCallTypeFromMonoArgs(",
     );
     try expectContains(dispatch_instantiation, "callable_plan: CallableDispatchPlan");
     const dispatch_instantiation_step = sourceSliceBetween(
@@ -667,7 +667,7 @@ test "Monotype structural equality result probes remain graph-native" {
     const dispatch_equality = sourceSliceBetween(
         lower_source,
         "fn beginStructuralEqualityAtNode(",
-        "const StructuralBinaryOperands = struct",
+        "fn beginStructuralHashAtNode(",
     );
     try expectContains(dispatch_equality, "self.graph.functionNodes(callable_node)");
     try expectContains(dispatch_equality, "self.structuralDerivationOperandFromNode(fn_nodes.args[0])");
@@ -690,6 +690,20 @@ test "Monotype structural equality result probes remain graph-native" {
     try expectContains(direct_hash, "self.structuralHashOperandType(h)");
     try expectContains(direct_hash, "deferStructuralDerivationOperandsAtNode");
     try expectNotContains(direct_hash, "lowerExprType(");
+}
+
+test "Monotype derived map match remains graph-native" {
+    const lower_source = @embedFile("monotype/lower.zig");
+    const map_source = sourceSliceBetween(
+        lower_source,
+        "fn lowerStructuralMapAtNode(",
+        "fn lowerStructuralParser(",
+    );
+    try expectContains(map_source, "self.graph.functionNodes(callable_node)");
+    try expectContains(map_source, "self.graph.tagRowNodes(input_node)");
+    try expectContains(map_source, "self.addConstructorPatAtNode(input_node");
+    try expectNotContains(map_source, "resolvedTypeViewForNode");
+    try expectNotContains(map_source, "activeTypeFromNode");
 }
 
 test "Monotype loop carries remain graph-native through headers and backedges" {
@@ -1127,7 +1141,7 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
     try expectContains(seal_source, "try graph.freezeRelations()");
     try expectContains(seal_source, "try self.emitDraftDeferredInspects(body_draft, graph, &sealer)");
     try expectContains(lower_source, "try self.prepareDraftInspectMethods(body_draft, graph, boundary)");
-    try expectContains(lower_source, "try self.methodTargetCalleeAtNode(lookup, request_node, null)");
+    try expectContains(lower_source, "try self.inspectOverrideCalleeAtNode(lookup, request_node)");
     try expectContains(lower_source, "ctx.frozen_inspect_method_calls = &prepared_methods");
     const freeze = std.mem.find(u8, seal_source, "try graph.freezeRelations()").?;
     const emit = std.mem.find(u8, seal_source, "try self.emitDraftDeferredInspects").?;
@@ -1263,7 +1277,7 @@ test "Monotype materialized list patterns retain graph element provenance" {
     try expectContains(materialized, "self.appendPendingMaterializeSteps(");
     try expectContains(materialized, "sequence_index == rest_index");
     try expectContains(materialized, "self.preRegisterPatternBindersAtNode(request.pattern, value_node)");
-    try expectContains(materialized, "self.relateRecordRestNodeToSource(value_node, rest_node)");
+    try expectContains(materialized, "self.graph.unify(field.ty, source_field_node)");
     try expectContains(materialized, "fn recordRestNodeForPattern(");
     try expectNotContains(materialized, "activeTypeFromCell");
     try expectNotContains(materialized, "activeTypeFromNode");
@@ -1353,7 +1367,12 @@ test "Monotype returns consume the active specialization return cell" {
     );
     try expectContains(lower_source, "self.current_return_target = .{ .lambda = lambda_id, .cell = body_ret_cell, .output = return_output }");
     try expectContains(lower_return, "task.lambda != target.lambda");
-    try expectContains(lower_return, "requestLowerChild(self, task.expr, target.cell)");
+    // An ordinary return lowers at the active return cell unless its checked
+    // type is one the composed result only includes. The body, in both of its
+    // lowering paths, and the return decide that by the same rule.
+    try expectContains(lower_return, "try self.returnedValueOwnCell(task.expr, task.lambda, target.cell) orelse target.cell");
+    try expectContains(lower_source, "self.returnedValueOwnCell(ExprSite.read(checked_body), lambda_id, body_ret_cell)");
+    try expectContains(lower_source, "self.returnedValueOwnCell(checked_body, lambda_id, ret_cell)");
     // A return names its lambda's result, which the lambda settles once its
     // body has selected an output witness.
     try expectContains(lower_return, "task.target = target.output");

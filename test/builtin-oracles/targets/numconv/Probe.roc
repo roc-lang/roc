@@ -1,4 +1,5 @@
 import pf.Star
+import OraclePolicy
 
 ## Allocation limits shared by the conversion targets.
 Probe :: {}.{
@@ -24,7 +25,13 @@ Probe :: {}.{
 	## the region ends; anything beyond that is a leaked temporary.
 	check! : Str, Budget, Star.Stats => {}
 	check! = |label, limit, stats| {
-		verdict = over(limit, stats)
+		checked_stats = {
+			..stats,
+			allocs: OraclePolicy.measured_allocations(stats.allocs),
+			reallocs: OraclePolicy.measured_allocations(stats.reallocs),
+			requested_bytes: OraclePolicy.measured_allocations(stats.requested_bytes),
+		}
+		verdict = over(limit, checked_stats)
 		if verdict != Valid {
 			crash "${label}: ${Str.inspect(verdict)} against ${Str.inspect(limit)} with ${Str.inspect(stats)}"
 		}

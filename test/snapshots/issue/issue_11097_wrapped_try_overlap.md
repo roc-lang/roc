@@ -29,10 +29,7 @@ CONFLICTING TAG - issue_11097_wrapped_try_overlap.md:7:1:7:4
 			(reflow " ")
 			(reflow "tag")
 			(reflow " ")
-			(reflow "comes from two places with different")
-			(reflow " ")
-			(reflow "payloads")
-			(reflow "."))
+			(reflow "comes from two places with different payloads."))
 		(document
 			(source-region (file "issue_11097_wrapped_try_overlap.md") (start 7 1) (end 7 4) (annotation error) (line-text "use = run(|_| Err(PersistFailed(Foo)))"))
 			(line-break)
@@ -132,7 +129,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 268)
+								(e-call (constraint-fn-var 265)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-empty_record)))
@@ -163,7 +160,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 283)
+								(e-call (constraint-fn-var 271)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-empty_record)))
@@ -196,9 +193,7 @@ NO CHANGE
 						(e-empty_record))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-call (constraint-fn-var 316)
-			(e-lookup-local
-				(p-assign (ident "run")))
+		(e-runtime-error (tag "erroneous_value_expr")
 			(e-lambda
 				(args
 					(p-underscore))

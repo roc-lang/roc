@@ -65,6 +65,9 @@ const RuntimeValueAddress = struct {
     plan: u32,
     layout: u32,
     storage: LirProgram.CaptureSlotStorage,
+    /// The plan the value is stored by where it is not `plan`: one evaluated
+    /// allocation read at one type can be stored at two.
+    stored_plan: ?u32,
 };
 
 /// Runtime erased-callable identity decoded into the LIR proc and capture data.
@@ -257,11 +260,11 @@ pub const Writer = struct {
             .compile_time_constant, .repl_expr => if (try self.planFunctionStrategy(root.plan) == null)
                 .{ .const_node = try self.storeImage(root, try self.storeRootType(root), value) }
             else
-                .{ .const_node = try self.storeValue(root.plan, root.ret_layout, .{ .stored = root.ret_type }, value) },
+                .{ .const_node = try self.storeValue(root.plan, root.ret_layout, .{ .stored = .{ .ty = root.ret_type, .shape = root.stored } }, value) },
             .compile_time_callable => switch (plan) {
                 .fn_value => |set| .{ .fn_value = try self.storeFnValue(set, root.ret_layout, value) },
                 .erased_fn => |set| .{ .fn_value = try self.storeErasedFn(set, value) },
-                .boxy_fn => .{ .const_node = try self.storeValue(root.plan, root.ret_layout, .{ .stored = root.ret_type }, value) },
+                .boxy_fn => .{ .const_node = try self.storeValue(root.plan, root.ret_layout, .{ .stored = .{ .ty = root.ret_type, .shape = root.stored } }, value) },
                 .pending,
                 .layout_only,
                 .zst,
@@ -280,6 +283,7 @@ pub const Writer = struct {
             .platform_required_binding,
             .hosted_export,
             .test_expect,
+            .test_expect_effectful,
             .dev_expr,
             => writerInvariant("non compile-time root reached ConstStore writer"),
         };
@@ -389,8 +393,17 @@ pub const Writer = struct {
     /// polymorphic function's capture may hold variables of in the types of
     /// the functions it holds.
     const PartType = union(enum) {
-        stored: const_store.ConstTypeId,
+        stored: StoredPartType,
         boxy: BoxyTypeId,
+    };
+
+    const StoredPartType = struct {
+        ty: const_store.ConstTypeId,
+        /// The shape of `ty` where the part was evaluated at another one,
+        /// its program's joins having widened or lifted the type
+        /// (`ConstRootPlan.stored`, `CaptureSlot.stored`). Null where the part's own plan and
+        /// layout are `ty`'s.
+        shape: ?LirProgram.RootShape = null,
     };
 
     const BoxyTypeId = lir.CheckedPipeline.BoxyStoredFunctions.PartTypeId;
@@ -519,7 +532,7 @@ pub const Writer = struct {
     /// A part already stored for the root (the same runtime allocation) is
     /// that node.
     fn startStore(self: *Writer, request: ValueRequest) Error!checked.ConstNodeId {
-        if (self.memoAddress(request.plan, request.layout_idx, request.value, request.storage)) |address| {
+        if (self.memoAddress(request)) |address| {
             if (self.stored_values.get(address)) |existing| return existing;
             const node = try self.store.reserve();
             try self.stored_values.put(address, node);
@@ -549,7 +562,11 @@ pub const Writer = struct {
         // function type alone, as an empty list of functions does).
         const functions = try self.planFunctions(request.plan);
         const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsVariableFree(request.ty);
-        if (imaged) return self.fillPartImage(node, request.plan, layout_idx, request.ty, part);
+        if (imaged) {
+            const unboxed = self.recursionPayload(request.plan, layout_idx, part);
+            return self.fillPartImage(node, request.plan, unboxed.layout_idx, request.ty, unboxed.value);
+        }
+        if (self.liftedPart(request)) |bare| return self.beginFresh(node, bare);
         const requests_start = self.store_requests.items.len;
         const children = &self.store_requests;
         const finish: StoreFinish = switch (self.constPlan(request.plan).*) {
@@ -576,7 +593,7 @@ pub const Writer = struct {
                 const tag_base = self.resolveTagBase(layout_idx, part);
                 const selected = self.selectTagVariant(variants, tag_base.layout_idx, tag_base.value);
                 const payload_layout = self.tagPayloadLayout(tag_base.layout_idx, selected.discriminant);
-                try self.appendTagPayloadRequests(children, selected.payloads, payload_layout, tag_base.value, request.ty, selected.discriminant);
+                try self.appendTagPayloadRequests(children, selected.payloads, payload_layout, tag_base.value, request.ty, self.storedVariant(request.ty, selected));
                 break :blk .{ .tag = .{ .node = node, .name = selected.name } };
             },
             .named => |named| blk: {
@@ -588,6 +605,43 @@ pub const Writer = struct {
             .boxy_fn => return self.pushBoxyFn(node, part),
         };
         try self.pushStoreFrame(finish, requests_start, &.{});
+    }
+
+    /// `request` read as its named type's backing, when the part's
+    /// declaration holds it bare and a join lifted it into the named type
+    /// (`ConstRootPlan.stored`); null for every other part.
+    fn liftedPart(self: *Writer, request: ValueRequest) ?ValueRequest {
+        const named = switch (self.constPlan(request.plan).*) {
+            .named => |named| named,
+            .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tuple, .record, .tag_union, .fn_value, .erased_fn, .boxy_fn => return null,
+        };
+        const shape = switch (request.ty) {
+            .stored => |stored| stored.shape orelse return null,
+            .boxy => return null,
+        };
+        if (self.constPlan(shape.plan).* == .named) return null;
+        var bare = request;
+        bare.plan = named.backing;
+        return bare;
+    }
+
+    /// The position in its stored type's row of the variant `evaluated` a
+    /// part of type `ty` holds. A program's joins can add variants to the
+    /// row, or a second variant of one label, while the stored row holds each
+    /// of its labels once.
+    fn storedVariant(self: *Writer, ty: PartType, evaluated: LirProgram.ConstTagVariant) u32 {
+        const shape = switch (ty) {
+            .stored => |stored| stored.shape orelse return evaluated.discriminant,
+            .boxy => return evaluated.discriminant,
+        };
+        const variants = switch (self.constPlan(shape.plan).*) {
+            .tag_union => |variants| variants,
+            .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tuple, .record, .named, .fn_value, .erased_fn, .boxy_fn => writerInvariant("an evaluated tag's stored type is not a tag union"),
+        };
+        for (variants) |variant| {
+            if (variant.checked_name == evaluated.checked_name) return variant.discriminant;
+        }
+        writerInvariant("an evaluated tag has no variant of its name in the type it is stored at");
     }
 
     /// Where `request`'s value is: a recursive capture slot holds a box of
@@ -605,23 +659,59 @@ pub const Writer = struct {
         }
     }
 
+    /// The value a part of plan `plan` at `layout_idx` is: where a recursive
+    /// type closes its recursion, its layout holds the part behind a box the
+    /// plan does not name, and the part is that box's payload. An image is
+    /// of the part itself, at the layout its type alone decides (design.md
+    /// "Stored Images").
+    fn recursionPayload(self: *Writer, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, value: Value) struct { layout_idx: layout.Idx, value: Value } {
+        const payload_layout = self.recursionPayloadLayout(plan, layout_idx) orelse return .{ .layout_idx = layout_idx, .value = value };
+        const payload = self.readBoxDataPointer(value) orelse writerInvariant("a recursive type's box held a null payload pointer");
+        return .{ .layout_idx = payload_layout, .value = .{ .ptr = payload } };
+    }
+
+    /// The layout of the payload of the box `layout_idx` holds a part of
+    /// plan `plan` behind, or null where it holds the part itself.
+    fn recursionPayloadLayout(self: *Writer, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx) ?layout.Idx {
+        const boxed = self.program.layouts.getLayout(layout_idx);
+        if (boxed.tag != .box) return null;
+        var structural = plan;
+        while (true) switch (self.constPlan(structural).*) {
+            .named => |named| structural = named.backing,
+            .box => return null,
+            .pending, .layout_only, .zst, .scalar, .str, .list, .tuple, .record, .tag_union, .fn_value, .erased_fn, .boxy_fn => return boxed.getIdx(),
+        };
+    }
+
     /// Store `value` of `plan` at `layout_idx`, of the program's stored type
-    /// `ty`, as the image node `node` holds.
+    /// `ty`, as the image node `node` holds, at the layout of `ty`.
     fn fillPartImage(self: *Writer, node: checked.ConstNodeId, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, ty: PartType, value: Value) Error!void {
         var graph = NativeRootExport.ImageGraph{ .allocator = self.allocator, .program = self.program };
         defer graph.deinit();
-        const image = try NativeRootExport.imageRoot(&graph, .{ .ret_layout = layout_idx, .plan = plan }, value);
+        const evaluated: LirProgram.RootShape = .{ .ret_layout = layout_idx, .plan = plan };
+        const stored_shape: ?LirProgram.RootShape = switch (ty) {
+            .stored => |stored| if (stored.shape) |shape| .{
+                .plan = shape.plan,
+                .ret_layout = self.recursionPayloadLayout(shape.plan, shape.ret_layout) orelse shape.ret_layout,
+            } else null,
+            .boxy => null,
+        };
+        const image = if (stored_shape) |shape|
+            try NativeRootExport.imageRootAt(&graph, evaluated, shape, value)
+        else
+            try NativeRootExport.imageRoot(&graph, evaluated, value);
+        const image_layout = if (stored_shape) |shape| shape.ret_layout else layout_idx;
         const root_type = try self.storeType(switch (ty) {
-            .stored => |stored| stored,
+            .stored => |stored| stored.ty,
             .boxy => |boxy| try self.boxyFunctions().retained.storedType(self.boxyFunctions().result, boxy),
         });
         try self.store.fillImage(node, .{
             .bytes = image.bytes,
             .pointers = image.pointers,
             .alignment = image.alignment,
-            .root_size = @intCast(graph.size(layout_idx)),
+            .root_size = @intCast(graph.size(image_layout)),
             .root_type = root_type,
-            .layout_digest = try self.layoutDigest(layout_idx),
+            .layout_digest = try self.layoutDigest(image_layout),
             .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
         });
     }
@@ -649,6 +739,10 @@ pub const Writer = struct {
         try pending.append(self.allocator, start);
         while (pending.pop()) |request| {
             if (!try self.planHoldsFunction(request.plan)) continue;
+            if (self.liftedPart(request)) |bare| {
+                try pending.append(self.allocator, bare);
+                continue;
+            }
             const located = self.locate(request);
             switch (self.constPlan(request.plan).*) {
                 .pending => writerInvariant("pending const plan reached ConstStore writer"),
@@ -662,7 +756,7 @@ pub const Writer = struct {
                     const tag_base = self.resolveTagBase(located.layout_idx, located.value);
                     const selected = self.selectTagVariant(variants, tag_base.layout_idx, tag_base.value);
                     const payload_layout = self.tagPayloadLayout(tag_base.layout_idx, selected.discriminant);
-                    try self.appendTagPayloadRequests(pending, selected.payloads, payload_layout, tag_base.value, request.ty, selected.discriminant);
+                    try self.appendTagPayloadRequests(pending, selected.payloads, payload_layout, tag_base.value, request.ty, self.storedVariant(request.ty, selected));
                 },
                 .named => |named| try pending.append(self.allocator, .{ .plan = named.backing, .layout_idx = located.layout_idx, .ty = try self.partTypeOf(request.ty, .nominal_backing), .value = located.value }),
             }
@@ -688,8 +782,66 @@ pub const Writer = struct {
     /// value's plan reaches the part's plan.
     fn partTypeOf(self: *const Writer, ty: PartType, step: PartStep) Allocator.Error!PartType {
         return switch (ty) {
-            .stored => |stored| .{ .stored = self.storedPartType(stored, step) },
+            .stored => |stored| .{ .stored = .{
+                .ty = self.storedPartType(stored.ty, step),
+                .shape = if (stored.shape) |shape| self.storedPartShape(shape, step) else null,
+            } },
             .boxy => |boxy| .{ .boxy = try self.boxyFunctions().retained.partType(self.boxyFunctions().result, boxy, step) },
+        };
+    }
+
+    /// The shape of the part `step` reaches of a value stored at `shape`.
+    fn storedPartShape(self: *const Writer, shape: LirProgram.RootShape, step: PartStep) LirProgram.RootShape {
+        const layouts = &self.program.layouts;
+        const plan = self.program.const_plans.items[@backingInt(shape.plan)];
+        // The layout itself, or the payload of a box around an aggregate or
+        // union, which is representation alone.
+        const physical = layouts.getLayout(shape.ret_layout);
+        const inner = if (physical.tag == .box) physical.getIdx() else shape.ret_layout;
+        return switch (step) {
+            .nominal_backing => switch (plan) {
+                .named => |named| .{ .plan = named.backing, .ret_layout = shape.ret_layout },
+                .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tuple, .record, .tag_union, .fn_value, .erased_fn, .boxy_fn => writerInvariant("a nominal plan's value is stored by a plan that is not named"),
+            },
+            .list_item => switch (plan) {
+                .list => |item| .{ .plan = item, .ret_layout = if (physical.tag == .list_of_zst) .zst else physical.getIdx() },
+                .pending, .layout_only, .zst, .scalar, .str, .box, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => writerInvariant("a list plan's value is stored by a plan that is not a list"),
+            },
+            .box_payload => switch (plan) {
+                .box => |payload| .{ .plan = payload, .ret_layout = switch (physical.tag) {
+                    .box => physical.getIdx(),
+                    .box_of_zst => .zst,
+                    .erased_callable => shape.ret_layout,
+                    .hole, .dynamic, .scalar, .list, .list_of_zst, .struct_, .closure, .zst, .tag_union, .ptr => writerInvariant("a box plan's value is stored at a layout that is not a box"),
+                } },
+                .pending, .layout_only, .zst, .scalar, .str, .list, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => writerInvariant("a box plan's value is stored by a plan that is not a box"),
+            },
+            .component => |index| switch (plan) {
+                .tuple, .record => |components| .{ .plan = components[index], .ret_layout = self.structFieldLayout(inner, index) },
+                .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => writerInvariant("a product plan's value is stored by a plan that is not a product"),
+            },
+            .tag_payload => |payload| switch (plan) {
+                .tag_union => |variants| blk: {
+                    const payloads = variants[payload.variant].payloads;
+                    const payload_layout = self.tagPayloadLayout(inner, payload.variant);
+                    break :blk .{
+                        .plan = payloads[payload.index],
+                        .ret_layout = if (payloads.len == 1) payload_layout else self.structFieldLayout(payload_layout, payload.index),
+                    };
+                },
+                .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tuple, .record, .named, .fn_value, .erased_fn, .boxy_fn => writerInvariant("a tag union plan's value is stored by a plan that is not a tag union"),
+            },
+        };
+    }
+
+    /// The layout of component `index` of the struct `struct_layout` lays
+    /// out, zero-sized where the whole struct is.
+    fn structFieldLayout(self: *const Writer, struct_layout: layout.Idx, index: u32) layout.Idx {
+        const struct_value = self.program.layouts.getLayout(struct_layout);
+        return switch (struct_value.tag) {
+            .zst => .zst,
+            .struct_ => self.program.layouts.getStructFieldLayoutByOriginalIndex(struct_value.getStruct().idx, index),
+            .hole, .dynamic, .scalar, .box, .box_of_zst, .list, .list_of_zst, .closure, .erased_callable, .tag_union, .ptr => writerInvariant("a product's components are not laid out as a struct"),
         };
     }
 
@@ -811,25 +963,25 @@ pub const Writer = struct {
         const nodes = self.store_nodes.items[frame.nodes_start..][0..frame.requests_len];
         const capture_types = self.store_capture_types.items[frame.capture_types_start..][0..frame.slots.len];
         switch (frame.finish) {
-            .list => |list| self.store.fill(list.node, .{ .list = .{ .items = nodes, .capacity = list.capacity } }),
-            .box => |node| self.store.fill(node, .{ .box = nodes[0] }),
-            .tuple => |node| self.store.fill(node, .{ .tuple = nodes }),
-            .record => |node| self.store.fill(node, .{ .record = nodes }),
-            .nominal => |nominal| self.store.fill(nominal.node, .{ .nominal = .{
+            .list => |list| try self.store.fill(list.node, .{ .list = .{ .items = nodes, .capacity = list.capacity } }),
+            .box => |node| try self.store.fill(node, .{ .box = nodes[0] }),
+            .tuple => |node| try self.store.fill(node, .{ .tuple = nodes }),
+            .record => |node| try self.store.fill(node, .{ .record = nodes }),
+            .nominal => |nominal| try self.store.fill(nominal.node, .{ .nominal = .{
                 .named_type = self.constPlan(nominal.plan).named.named_type,
                 .backing = nodes[0],
             } }),
             .tag => |tag| {
                 const tag_name = try self.store.allocator.dupe(u8, tag.name);
                 defer self.store.allocator.free(tag_name);
-                self.store.fill(tag.node, .{ .tag = .{
+                try self.store.fill(tag.node, .{ .tag = .{
                     .tag_name = tag_name,
                     .payloads = nodes,
                 } });
             },
             .boxy_fn => |function| {
                 defer self.allocator.free(function.recipe);
-                self.store.fill(function.node, .{ .boxy_fn = .{ .recipe = try self.storeBytes(function.recipe), .captures = nodes } });
+                try self.store.fill(function.node, .{ .boxy_fn = .{ .recipe = try self.storeBytes(function.recipe), .captures = nodes } });
             },
             .fn_value => |fn_value| {
                 const captures = try self.store.allocator.alloc(const_store.ConstCapture, frame.slots.len);
@@ -849,7 +1001,7 @@ pub const Writer = struct {
                     .evidence_frame_head = template.evidence_frame_head.get(),
                 });
                 if (fn_value.node) |node| {
-                    self.store.fill(node, .{ .fn_value = fn_id });
+                    try self.store.fill(node, .{ .fn_value = fn_id });
                     return null;
                 }
                 return fn_id;
@@ -1000,15 +1152,15 @@ pub const Writer = struct {
         try out.ensureUnusedCapacity(self.allocator, slots.len);
         const layout_value = self.program.layouts.getLayout(payload_layout);
         if (layout_value.tag == .zst) {
-            for (slots) |slot| out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = .zst, .ty = .{ .stored = slot.ty }, .value = Value.zst, .storage = slot.storage });
+            for (slots) |slot| out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = .zst, .ty = .{ .stored = .{ .ty = slot.ty, .shape = slot.stored } }, .value = Value.zst, .storage = slot.storage });
         } else if (layout_value.tag == .struct_) {
             for (slots) |slot| {
                 const field_layout = self.program.layouts.getStructFieldLayoutByOriginalIndex(layout_value.getStruct().idx, slot.slot);
                 const offset = self.program.layouts.getStructFieldOffsetByOriginalIndex(layout_value.getStruct().idx, slot.slot);
-                out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = field_layout, .ty = .{ .stored = slot.ty }, .value = payload_value.offset(offset), .storage = slot.storage });
+                out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = field_layout, .ty = .{ .stored = .{ .ty = slot.ty, .shape = slot.stored } }, .value = payload_value.offset(offset), .storage = slot.storage });
             }
         } else if (slots.len == 1) {
-            out.appendAssumeCapacity(.{ .plan = slots[0].plan, .layout_idx = payload_layout, .ty = .{ .stored = slots[0].ty }, .value = payload_value, .storage = slots[0].storage });
+            out.appendAssumeCapacity(.{ .plan = slots[0].plan, .layout_idx = payload_layout, .ty = .{ .stored = .{ .ty = slots[0].ty, .shape = slots[0].stored } }, .value = payload_value, .storage = slots[0].storage });
         } else {
             writerInvariant("multi-capture function did not use a struct capture layout");
         }
@@ -1138,7 +1290,7 @@ pub const Writer = struct {
         const value_expr = checked.valueFormValueExpr(&values.bodies, expr);
         switch (values.bodies.exprDataKind(value_expr)) {
             .lookup_local, .lookup_external => {},
-            .numeral, .str, .str_segment, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return part,
+            .numeral, .str, .str_segment, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return part,
         }
         const const_ref = values.bodies.constLookupRef(value_expr) orelse writerInvariant("a value-form root reads a lookup that names no constant");
         return .{ .stored = self.storedConst(const_ref) };
@@ -1220,7 +1372,7 @@ pub const Writer = struct {
         };
     }
 
-    fn tagPayloadLayout(self: *Writer, layout_idx: layout.Idx, discriminant: u32) layout.Idx {
+    fn tagPayloadLayout(self: *const Writer, layout_idx: layout.Idx, discriminant: u32) layout.Idx {
         const layout_value = self.program.layouts.getLayout(layout_idx);
         if (layout_value.tag == .zst) return .zst;
         if (layout_value.tag != .tag_union) writerInvariant("tag payload read had non-tag-union layout");
@@ -1277,14 +1429,9 @@ pub const Writer = struct {
             @as(usize, value.read(u32));
     }
 
-    fn memoAddress(
-        self: *Writer,
-        plan_id: LirProgram.ConstPlanId,
-        layout_idx: layout.Idx,
-        value: Value,
-        storage: LirProgram.CaptureSlotStorage,
-    ) ?RuntimeValueAddress {
-        const layout_value = self.program.layouts.getLayout(layout_idx);
+    fn memoAddress(self: *Writer, request: ValueRequest) ?RuntimeValueAddress {
+        const value = request.value;
+        const layout_value = self.program.layouts.getLayout(request.layout_idx);
         const ptr: ?usize = switch (layout_value.tag) {
             .box => if (self.readBoxDataPointer(value)) |payload| @intFromPtr(payload) else null,
             .list => blk: {
@@ -1295,13 +1442,16 @@ pub const Writer = struct {
                 const roc_str: *const RocStr = @ptrCast(@alignCast(value.ptr));
                 break :blk @intFromPtr(roc_str.asSlice().ptr);
             } else null,
+            // Functions that capture one function share its allocation, so a
+            // value holding many paths to it stores it, and everything it
+            // captures, once.
+            .erased_callable => @intFromPtr(self.readErasedCallablePointer(value)),
             .hole => writerInvariant("a demand hole reached a compile-time value"),
             .dynamic => writerInvariant("a dynamic value reached a compile-time value"),
             .box_of_zst,
             .list_of_zst,
             .struct_,
             .closure,
-            .erased_callable,
             .zst,
             .tag_union,
             .ptr,
@@ -1336,9 +1486,13 @@ pub const Writer = struct {
                 .ptr,
                 => 0,
             },
-            .plan = @backingInt(plan_id),
-            .layout = @backingInt(layout_idx),
-            .storage = storage,
+            .plan = @backingInt(request.plan),
+            .layout = @backingInt(request.layout_idx),
+            .storage = request.storage,
+            .stored_plan = switch (request.ty) {
+                .stored => |stored| if (stored.shape) |shape| @backingInt(shape.plan) else null,
+                .boxy => null,
+            },
         } else null;
     }
 
@@ -1398,7 +1552,7 @@ const ValueFormImage = struct {
     /// points at.
     fn allocation(self: *ValueFormImage, dest: frozen_graph.Destination, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, size: usize, alignment: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!frozen_graph.Destination {
         self.allocations += 1;
-        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .count = element_count orelse 1, .kind = .value }, size, alignment, contains_refcounted, element_count);
+        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .extent = .of(.value, element_count orelse 1) }, size, alignment, contains_refcounted, element_count);
         try self.graph.relocate(dest, reserved.dest);
         return reserved.dest;
     }

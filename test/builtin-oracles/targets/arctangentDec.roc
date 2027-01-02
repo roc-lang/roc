@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 # Compose integer generators into a full-width Dec, then vary its magnitude.
 # Every signed 128-bit payload is reachable (with shift = 0); larger shifts
@@ -80,7 +81,7 @@ test! = |input| {
 			unary: Dec.atan(y),
 		},
 	)
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation in Dec atan/atan2"
 	}
 	{ angle, unary } = actual

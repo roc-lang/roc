@@ -24,6 +24,10 @@ const Anchor = struct { kind: ModuleEnv.ExpectCapture.Kind, text: []const u8 };
 const CaptureTestError = std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult };
 
 fn expectCaptures(source: []const u8, expected: Captures, expected_anchors: []const Anchor) CaptureTestError!void {
+    return expectCapturesWhen(.every, source, expected, expected_anchors);
+}
+
+fn expectCapturesWhen(expect_diagrams: ModuleEnv.ExpectDiagrams, source: []const u8, expected: Captures, expected_anchors: []const Anchor) CaptureTestError!void {
     const allocator = testing.allocator;
 
     var builtin_ctx = try BuiltinTestContext.init(allocator);
@@ -38,7 +42,9 @@ fn expectCaptures(source: []const u8, expected: Captures, expected_anchors: []co
     try testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
 
     const roc_ctx = CoreCtx.testing(allocator, allocator);
-    var can = try Can.initModule(roc_ctx, &env, ast, builtin_ctx.canInitContext());
+    var context = builtin_ctx.canInitContext();
+    context.expect_diagrams = expect_diagrams;
+    var can = try Can.initModule(roc_ctx, &env, ast, context);
     defer can.deinit();
     try can.canonicalizeFile();
 
@@ -178,4 +184,24 @@ test "an inline expect has no captures" {
         \\    x
         \\}
     , .{}, &.{});
+}
+
+test "a module that diagrams only effectful expects leaves a pure expect as written" {
+    try expectCapturesWhen(.effectful,
+        \\foo = 1
+        \\
+        \\expect foo == 1
+    , .{}, &.{});
+}
+
+test "a module that diagrams only effectful expects captures the values of an effectful one" {
+    try expectCapturesWhen(.effectful,
+        \\foo = 1
+        \\
+        \\expect! foo == 1
+    , .{ .value = 2, .root_site = 1 }, &.{
+        .{ .kind = .value, .text = "foo" },
+        .{ .kind = .value, .text = "==" },
+        .{ .kind = .root_site, .text = "foo == 1" },
+    });
 }

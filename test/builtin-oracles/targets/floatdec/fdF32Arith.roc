@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import SoftFloat
 import FloatArith
+import OraclePolicy
 
 ## Two composed binary32 values; `relation` usually ties `b` to `a` so
 ## rounding ties, cancellation, subnormals and overflow thresholds recur.
@@ -74,7 +75,7 @@ test! = |input| {
 			Err(SqrtOfNegative) => Err(SqrtOfNegative)
 		},
 	}
-	FloatArith.verify!(format, a_bits, b_bits, observed, stats.allocs + stats.reallocs + stats.requested_bytes)
+	FloatArith.verify!(format, a_bits, b_bits, observed, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 	Fuzz.keep
 }
 

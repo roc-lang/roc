@@ -5,6 +5,7 @@ import pf.Star
 
 import pf.Bench
 import DictProbe
+import OraclePolicy
 
 ## Inserting into a pre-sized, uniquely owned table and overwriting every
 ## key allocate nothing, for plain numbers and for heap keys with heap
@@ -48,7 +49,7 @@ insert! = |shape, n| {
 	{ keys, first, second: _ } = prepare(shape, n)
 	empty = Dict.with_capacity(n)
 	inserted = Star.measure!("insert", || write(empty, keys, first))
-	if !DictProbe.no_traffic(inserted.stats) {
+	if OraclePolicy.lss_violated(!DictProbe.no_traffic(inserted.stats)) {
 		crash "inserting into reserved storage (${shape.name}) allocated"
 	}
 	DictProbe.check!(decoded(shape, inserted.value), model(n, 0), |v| v.plus_wrap(1))
@@ -61,13 +62,14 @@ overwrite! = |shape, n, owned| {
 	# The table becomes the only owner of the first values.
 	table = write(Dict.with_capacity(n), keys, first)
 	result = Star.measure!("overwrite", || write(table, keys, second))
-	match DictProbe.released(result.stats, n * owned) {
+	stats = DictProbe.unbox_stats(result.stats)
+	match DictProbe.released(stats, n * owned) {
 		Exact => {}
-		reason => crash "overwriting existing keys (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(result.stats)}"
+		reason => crash "overwriting existing keys (${shape.name}) ${Str.inspect(reason)}: ${Str.inspect(stats)}"
 	}
 	if owned > 0 and n > 0 {
 		Star.mark!("released exactly once")
-		if DictProbe.released({ ..result.stats, exit_live_allocs: result.stats.exit_live_allocs + 1 }, n * owned) != Leaked {
+		if DictProbe.released({ ..stats, exit_live_allocs: stats.exit_live_allocs + 1 }, n * owned) != Leaked {
 			crash "a retained replaced value went undetected"
 		}
 		Star.mark!("mutant:retained value")

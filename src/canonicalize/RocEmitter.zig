@@ -438,6 +438,7 @@ fn fieldAccessPathReceiverNeedsParens(self: *Self, receiver_idx: Expr.Idx) bool 
             .e_anno_only,
             .e_derived_method,
             .e_break,
+            .e_continue,
             .e_hosted_lambda,
             .e_run_low_level,
             => return false,
@@ -897,6 +898,7 @@ fn emitExprFrame(
             try frames.append(allocator, .{ .write = "return " });
         },
         .e_break => try self.write("break"),
+        .e_continue => try self.write("continue"),
         .e_match => {
             const match = self.module_env.store.exprView(expr_idx).e_match.decode();
             try self.write("match ");

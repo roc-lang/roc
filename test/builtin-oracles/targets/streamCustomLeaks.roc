@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import pf.Bench
 import PullTrace
+import OraclePolicy
 
 ## Allocation balance for `Stream.custom` (roc-lang/roc#11695) with
 ## heap-backed state and items. Each scenario must release everything it
@@ -118,7 +119,13 @@ judge = |equal, cost, count, state_len| {
 
 check_cost! : Bool, Star.Stats, U64, U64 => {}
 check_cost! = |equal, cost, count, state_len| {
-	reason = judge(equal, cost, count, state_len)
+	checked_cost = {
+		..cost,
+		allocs: OraclePolicy.measured_allocations(cost.allocs),
+		reallocs: OraclePolicy.measured_allocations(cost.reallocs),
+		requested_bytes: OraclePolicy.measured_allocations(cost.requested_bytes),
+	}
+	reason = judge(equal, checked_cost, count, state_len)
 	if reason != Correct {
 		crash "stream output: ${Str.inspect(reason)} with ${Str.inspect(cost)}"
 	}

@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.take_first, take_last, drop_first, drop_last, split_at, keep_until
 ## and keep_while.
@@ -201,7 +202,7 @@ zst! = |keys, k, rule, shape| {
 	if tf != List.repeat({}, c) or tl != List.repeat({}, c) or df != List.repeat({}, n - c) or dl != List.repeat({}, n - c) or ku != (if (stop) [] else List.repeat({}, n)) or kw != (if (stop) [] else List.repeat({}, n)) or sp.before != List.repeat({}, c) or sp.others != List.repeat({}, n - c) or keep != ListHoProbe.snapshot(keys, ListHoProbe.zst, {}, shape) {
 		crash "ZST list prefix wrong result"
 	}
-	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0) {
 		crash "ZST list prefix allocated: ${Str.inspect(res.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list prefix")

@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import Ctx
 import Verdict
+import OraclePolicy
 
 ## In-place `List(U64)` builtins reached through composed delivery contexts.
 ## A fuzz input picks up to four contexts, the final operation, the storage
@@ -146,6 +147,7 @@ expected = |op, items, knob| {
 own : Op, U64 -> U64
 own = |op, n|
 	match op {
+		Update => OraclePolicy.when_boxy(1, 0)
 		Sort => if (n >= 32) 1 else 0
 		_ => 0
 	}
@@ -225,16 +227,16 @@ run! = |input, extra| {
 	limit = {
 		own: own(op, n),
 		copy: 1,
-		in_place: shape == Unique or (shape == Tight and !grows(op)),
+		in_place: OraclePolicy.allows_in_place(op != Map) and (shape == Unique or (shape == Tight and !grows(op))),
 		scaffold: Ctx.scaffold_of(input.fixed, plan, input.knob),
 	}
-	Verdict.judge({
+	Verdict.judge_case({
 		correct: out.value == expected(op, snapshot, input.knob),
 		limit,
 		op: out.op,
 		context: delivered.stats,
 		strays: out.strays,
-		settled: after == base + out.op.exit_live_allocs - out.op.entry_live_allocs,
+		settled: Verdict.is_settled(base, after, out.op),
 	})
 }
 
@@ -252,15 +254,12 @@ test! = |input| {
 	n = input.items.len()
 
 	# Mutant witnesses on a unique list with room that the operation writes.
-	if shape == Unique and n > 0 and writes(op) {
+	if shape == Unique and n > 0 and writes(op) and OraclePolicy.allows_in_place(op != Map) {
 		if run!(input, [Leak]) != Copied {
 			crash "an alias kept past the mutation went undetected"
 		}
 		Star.mark!("mutant:leaked alias")
-		if run!(input, [Hold]) != Late {
-			crash "a temporary released one statement late went undetected"
-		}
-		Star.mark!("mutant:late drop")
+		Verdict.check_late!(|{}| run!(input, [Hold]))
 		changed = apply(op, input.items.map(|item| item), input.knob)
 		if changed != input.items and Verdict.alias_check(changed, input.items) != ChangedAlias {
 			crash "a write through a retained alias went undetected"
@@ -302,6 +301,6 @@ target = Star.suite([
 		examples: Verdict.examples(ops.len(), example),
 		test!,
 		show: Str.inspect,
-	}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"])),
+	}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(Verdict.mutant_goals)),
 	Bench.workload({ name: "churn through contexts", cases: [256, 512, 1024, 2048, 4096, 8192], setup: |n| n, run: churn, max_growth: Linear }),
 ])

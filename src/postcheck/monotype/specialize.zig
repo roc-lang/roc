@@ -68,6 +68,9 @@ pub const Counters = struct {
     interface_summary_unchanged_hits: u64 = 0,
     /// Relation requests whose settled parametric instantiations were captured as holes.
     interface_parametric_requests: u64 = 0,
+    /// Requests captured again because the callee's signature decided a slot
+    /// captured as a hole.
+    interface_signature_decided_requests: u64 = 0,
     interface_summary_expansions: u64 = 0,
     interface_relation_requests: u64 = 0,
     interface_replay_hits: u64 = 0,
@@ -397,6 +400,14 @@ pub const SpecBuilder = struct {
             .target = .{ .local = fn_id },
             .created = true,
         };
+    }
+
+    /// Whether any specialization is filed in the lookup bucket of
+    /// `identity`'s callable, dispatch context, and type digest. Exact type and
+    /// evidence equality are not checked, so a hit only says a lookup at
+    /// `identity` may succeed.
+    pub fn bucketOccupied(self: *SpecBuilder, identity: Ast.SpecIdentity) bool {
+        return !self.lookup.get(SpecLookupAddress.fromIdentity(identity)).isEmpty();
     }
 
     /// Find the specialization a request at `identity` should reuse.

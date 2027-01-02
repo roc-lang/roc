@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## `Encoding.HttpHeader.parse` and `Encoding.HttpHeader.parser_for` into a
 ## record, a `Str` and a `U64`, against an independent header model:
@@ -304,7 +305,7 @@ limit : U64 -> { calls : U64, bytes : U64 }
 limit = |n| { calls: 2 * n + 16, bytes: 6 * n + 512 }
 
 over : { calls : U64, bytes : U64 }, Star.Stats -> Bool
-over = |l, stats| stats.allocs + stats.reallocs > l.calls or stats.requested_bytes > l.bytes
+over = |l, stats| OraclePolicy.lss_violated(stats.allocs + stats.reallocs > l.calls or stats.requested_bytes > l.bytes)
 
 test! : Input => Fuzz.Outcome
 test! = |input| {

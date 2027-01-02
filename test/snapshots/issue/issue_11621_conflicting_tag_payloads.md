@@ -34,10 +34,7 @@ CONFLICTING TAG - issue_11621_conflicting_tag_payloads.md:12:1:12:4
 			(reflow " ")
 			(reflow "tag")
 			(reflow " ")
-			(reflow "comes from two places with different")
-			(reflow " ")
-			(reflow "payloads")
-			(reflow "."))
+			(reflow "comes from two places with different payloads."))
 		(document
 			(source-region (file "issue_11621_conflicting_tag_payloads.md") (start 12 1) (end 12 4) (annotation error) (line-text "use = |n| apply(describe, n)"))
 			(line-break)
@@ -210,7 +207,7 @@ use = |n| apply(describe, n)
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 320)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 300)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -241,7 +238,7 @@ use = |n| apply(describe, n)
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 320)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 300)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -280,7 +277,7 @@ use = |n| apply(describe, n)
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 338)
+								(e-call (constraint-fn-var 306)
 									(e-lookup-local
 										(p-assign (ident "step")))
 									(e-lookup-local
@@ -307,10 +304,10 @@ use = |n| apply(describe, n)
 													(args
 														(e-lookup-local
 															(p-assign (ident "#err")))))))))))))
-				(e-call (constraint-fn-var 354)
+				(e-call (constraint-fn-var 316)
 					(e-lookup-local
 						(p-assign (ident "f")))
-					(e-dispatch-call (method "plus") (constraint-fn-var 352)
+					(e-dispatch-call (method "plus") (constraint-fn-var 314)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))
@@ -318,16 +315,7 @@ use = |n| apply(describe, n)
 							(e-num (value "1"))))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-lambda
-			(args
-				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 366)
-				(e-lookup-local
-					(p-assign (ident "apply")))
-				(e-lookup-local
-					(p-assign (ident "describe")))
-				(e-lookup-local
-					(p-assign (ident "n")))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

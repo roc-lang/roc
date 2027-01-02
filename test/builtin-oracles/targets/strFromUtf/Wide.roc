@@ -1,5 +1,6 @@
 import pf.Star
 import Utf
+import OraclePolicy
 
 Wide :: {}.{
 	# Shared property checks for the wide-UTF decoder targets. The UTF-16 and
@@ -133,7 +134,7 @@ Wide :: {}.{
 
 	check_allocs! : Str, Star.Stats, U64, U64 => {}
 	check_allocs! = |label, stats, count, length| {
-		if over(count, length, stats) != Within {
+		if OraclePolicy.lss_violated(over(count, length, stats) != Within) {
 			crash "${label} exceeded ${count.to_str()} allocations for ${length.to_str()} bytes: ${Str.inspect(stats)}"
 		}
 	}

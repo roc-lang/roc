@@ -71,7 +71,7 @@ NO CHANGE
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
 			(e-block
-				(e-dispatch-call (method "plus") (constraint-fn-var 223)
+				(e-dispatch-call (method "plus") (constraint-fn-var 224)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "a"))))
@@ -83,7 +83,7 @@ NO CHANGE
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
 			(e-block
-				(e-dispatch-call (method "minus") (constraint-fn-var 228)
+				(e-dispatch-call (method "minus") (constraint-fn-var 229)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "a"))))
@@ -93,5 +93,5 @@ NO CHANGE
 ~~~
 # TYPES
 ~~~clojure
-(expr (type "(c, c -> c, d, d -> d) where [c.plus : c, c -> c, d.minus : d, d -> d]"))
+(expr (type "((c, c -> c), (d, d -> d)) where [c.plus : c, c -> c, d.minus : d, d -> d]"))
 ~~~

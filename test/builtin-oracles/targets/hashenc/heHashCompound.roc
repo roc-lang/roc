@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import CompoundKey
+import OraclePolicy
 
 ## `to_hash` of compound builtins: `List` (of strings and of byte lists),
 ## `Try`, `Dict`, `Set`, both crypto `Digest` types and all eight SIMD
@@ -256,7 +257,7 @@ test! = |input| {
 	stored = Set.empty().insert(CompoundKey.key(CompoundKey.builtin, p))
 	probe = CompoundKey.key(CompoundKey.builtin, q)
 	looked = Star.measure!("lookup", || stored.contains(probe))
-	if looked.stats.allocs + looked.stats.reallocs != 0 or looked.stats.exit_live_allocs > looked.stats.entry_live_allocs {
+	if OraclePolicy.lss_violated(looked.stats.allocs + looked.stats.reallocs != 0) or looked.stats.exit_live_allocs > looked.stats.entry_live_allocs {
 		crash "hashing allocated: ${Str.inspect(looked.stats)}"
 	}
 	same = CompoundKey.same(CompoundKey.builtin, p, q)

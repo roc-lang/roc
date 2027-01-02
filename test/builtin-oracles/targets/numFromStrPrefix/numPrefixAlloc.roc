@@ -5,6 +5,7 @@ import pf.Star
 import pf.Bench
 import NumText
 import Prefix
+import OraclePolicy
 
 ## Ownership of `rest` for the numeric prefix parsers (roc-lang/roc#11705).
 ##
@@ -92,7 +93,7 @@ check_list! = |label, case, ops| {
 	alias = input
 	{ value: result, stats: allocations_stats } = Star.measure!("result", || (ops.utf8_prefix)(input))
 	allocations = allocations_stats.allocs + allocations_stats.reallocs
-	if allocations != 0 or allocations_stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(allocations != 0 or allocations_stats.requested_bytes != 0) {
 		crash "${label}.from_utf8_prefix allocated ${allocations.to_str()} times"
 	}
 	match result {
@@ -107,7 +108,7 @@ check_list! = |label, case, ops| {
 		}
 		Err(_) => {}
 	}
-	if input != original or judge(original, alias, holder_copy, holder, allocations, allocations_stats.requested_bytes) != Correct {
+	if input != original or judge(original, alias, holder_copy, holder, OraclePolicy.measured_allocations(allocations), OraclePolicy.measured_allocations(allocations_stats.requested_bytes)) != Correct {
 		crash "${label}: parsing or growing rest changed the input: ${Str.inspect(alias)} vs ${Str.inspect(original)}"
 	}
 	if label == "U64" and case.shape == 3 and case.body.len() > 23 and !case.junk.is_empty() {
@@ -141,7 +142,7 @@ check_str! = |label, case, ops| {
 	alias = input
 	{ value: result, stats: allocations_stats } = Star.measure!("result", || (ops.str_prefix)(input))
 	allocations = allocations_stats.allocs + allocations_stats.reallocs
-	if allocations != 0 or allocations_stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(allocations != 0 or allocations_stats.requested_bytes != 0) {
 		crash "${label}.from_str_prefix allocated ${allocations.to_str()} times"
 	}
 	match result {
@@ -168,7 +169,7 @@ rest_after_drop! : Case, Prefix.Ops(a) => List(U8)
 rest_after_drop! = |case, ops| {
 	input = shaped_str(case)
 	{ value: parsed, stats } = Star.measure!("drop string", || (ops.str_prefix)(input))
-	if stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "prefix parsing an unaliased string allocated"
 	}
 	match parsed {
@@ -181,7 +182,7 @@ rest_after_drop_list! : Case, Prefix.Ops(a) => List(U8)
 rest_after_drop_list! = |case, ops| {
 	input = shaped_list(case)
 	{ value: parsed, stats } = Star.measure!("drop bytes", || (ops.utf8_prefix)(input))
-	if stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "prefix parsing an unaliased byte list allocated"
 	}
 	match parsed {

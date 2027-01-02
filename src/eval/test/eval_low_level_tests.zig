@@ -895,6 +895,26 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        .name = "low_level - Dec.abs_diff of Dec.lowest and zero crashes on overflow",
+        .source = "Dec.abs_diff(Dec.lowest, 0)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.abs_diff of Dec.highest and negative one crashes on overflow",
+        .source = "Dec.abs_diff(-1, Dec.highest)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.abs_diff of Dec.highest and zero is exact",
+        .source = "Dec.abs_diff(0, Dec.highest) == Dec.highest",
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
+        .name = "low_level - Dec.abs_diff just above lowest is exact",
+        .source = "Dec.abs_diff(Dec.from_attos(I128.lowest + 1), 0) == Dec.highest",
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
         .name = "low_level - Dec.lowest divided by negative one crashes on overflow",
         .source = "Dec.lowest / -1.0",
         .expected = .{ .crash = {} },
@@ -1555,7 +1575,7 @@ pub const tests = [_]TestCase{
         \\    while $d <= n // 2 {
         \\        if n % $d == 0 {
         \\            slice = s.sublist({ start: 0, len: $d })
-        \\            repeated = slice->repeat(n // $d)
+        \\            repeated = slice |> repeat(n // $d)
         \\            if repeated == s { return True }
         \\        }
         \\        $d = $d + 1
@@ -1750,7 +1770,7 @@ pub const tests = [_]TestCase{
         \\    while $d <= n // 2 {
         \\        if n % $d == 0 {
         \\            slice = s.sublist({ start: 0, len: $d })
-        \\            repeated = slice->repeat(n // $d)
+        \\            repeated = slice |> repeat(n // $d)
         \\            if repeated == s { return True }
         \\        }
         \\        $d = $d + 1
@@ -7444,7 +7464,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3]
-        \\len = xs->debug()->List.len()
+        \\len = xs |> debug() |> List.len()
         \\len
         \\}
         ,
@@ -7459,7 +7479,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [10, 20, 30]
-        \\first = xs->debug()->List.first()
+        \\first = xs |> debug() |> List.first()
         \\first
         \\}
         ,
@@ -7474,7 +7494,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3, 4, 5]
-        \\result = xs->debug()->debug()->List.len()
+        \\result = xs |> debug() |> debug() |> List.len()
         \\result
         \\}
         ,
@@ -7489,7 +7509,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3]
-        \\sum = xs->debug()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> debug() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7501,7 +7521,7 @@ pub const tests = [_]TestCase{
         \\{
         \\identity = |v| v
         \\xs = [1, 2, 3]
-        \\sum = xs->identity()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> identity() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7512,7 +7532,7 @@ pub const tests = [_]TestCase{
         .source =
         \\{
         \\xs = [1, 2, 3]
-        \\sum = xs->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7524,7 +7544,7 @@ pub const tests = [_]TestCase{
         \\{
         \\wrap = |v| { v }
         \\xs = [1, 2, 3]
-        \\sum = xs->wrap()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> wrap() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,
@@ -7539,7 +7559,7 @@ pub const tests = [_]TestCase{
         \\    v
         \\}
         \\xs = [1, 2, 3]
-        \\sum = xs->debug()->List.fold(0, |acc, x| acc + x)
+        \\sum = xs |> debug() |> List.fold(0, |acc, x| acc + x)
         \\sum
         \\}
         ,

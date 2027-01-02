@@ -39,8 +39,6 @@ pub const Layouts = struct {
     component_targets: std.ArrayList([]const TypeId) = .empty,
     /// The type variables of each recursive member asked about.
     member_vars: collections.DenseMapUnmanaged(TypeId, []const TypeId) = .empty,
-    /// `onSizeCycle`'s answer for each type asked about.
-    size_cycles: collections.DenseMapUnmanaged(TypeId, bool) = .empty,
     /// Whether all inline paths end before a cycle or a substitution.
     bounded_inline: collections.DenseMapUnmanaged(TypeId, bool) = .empty,
 
@@ -76,7 +74,6 @@ pub const Layouts = struct {
         var vars = self.member_vars.valueIterator();
         while (vars.next()) |slice| self.allocator.free(slice.*);
         self.member_vars.deinit(self.allocator);
-        self.size_cycles.deinit(self.allocator);
         self.bounded_inline.deinit(self.allocator);
     }
 
@@ -134,35 +131,6 @@ pub const Layouts = struct {
         if (try self.converter.representationClosed(ty)) return null;
         try self.placeComponents(ty, .size);
         return self.size_components.get(ty).?.get();
-    }
-
-    /// Whether the closed type `ty` stores itself inline, through its
-    /// components: the cycles a committed layout breaks with recursion boxes.
-    pub fn onSizeCycle(self: *Layouts, ty: TypeId) Allocator.Error!bool {
-        if (self.size_cycles.get(ty)) |answer| return answer;
-        const answer = try self.findSizeCycle(ty);
-        try self.size_cycles.put(self.allocator, ty, answer);
-        return answer;
-    }
-
-    fn findSizeCycle(self: *Layouts, ty: TypeId) Allocator.Error!bool {
-        var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
-        defer seen.deinit(self.allocator);
-        var pending: std.ArrayList(TypeId) = .empty;
-        defer pending.deinit(self.allocator);
-        var edges: std.ArrayList(InlineEdge) = .empty;
-        defer edges.deinit(self.allocator);
-        try pending.append(self.allocator, ty);
-        while (pending.pop()) |current| {
-            edges.clearRetainingCapacity();
-            try self.inlineEdges(current, &edges);
-            for (edges.items) |edge| {
-                if (!edge.placesInline()) continue;
-                if (edge.child == ty) return true;
-                if (!(try seen.getOrPut(self.allocator, edge.child)).found_existing) try pending.append(self.allocator, edge.child);
-            }
-        }
-        return false;
     }
 
     /// Whether the type's inline size is bounded independently of all

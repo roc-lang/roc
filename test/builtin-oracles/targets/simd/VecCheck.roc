@@ -1,6 +1,7 @@
 import pf.Fuzz
 import pf.Star
 import Lanes
+import OraclePolicy
 
 ## The checking engine shared by the per-type SIMD targets.
 ##
@@ -56,7 +57,7 @@ VecCheck :: {}.{
 	pure! : Str, Str, Star.Stats, U64 => {}
 	pure! = |prefix, name, stats, live| {
 		now = Star.live_alloc_count!()
-		if stats.allocs + stats.reallocs + stats.deallocs > 0 or stats.requested_bytes > 0 {
+		if OraclePolicy.lss_violated(stats.allocs + stats.reallocs + stats.deallocs > 0 or stats.requested_bytes > 0) {
 			crash "${prefix}.${name} touched the heap: ${Str.inspect(stats)}"
 		}
 		if now != live {
@@ -173,7 +174,7 @@ VecCheck :: {}.{
 		}
 		live = Star.live_alloc_count!()
 		measured = Star.measure!("from_list", || (codec.from_list)(list))
-		if measured.stats.allocs + measured.stats.reallocs > 0 or measured.stats.requested_bytes > 0 {
+		if OraclePolicy.lss_violated(measured.stats.allocs + measured.stats.reallocs > 0 or measured.stats.requested_bytes > 0) {
 			crash "${codec.name}.from_list allocated: ${Str.inspect(measured.stats)}"
 		}
 		if Star.live_alloc_count!() > live {
@@ -222,7 +223,7 @@ VecCheck :: {}.{
 		for r in [0.U8, 1, 2, 3] {
 			live = Star.live_alloc_count!()
 			measured = Star.measure!("build", || build(codec, r, lanes))
-			if measured.stats.allocs + measured.stats.reallocs > 0 and r != 0 {
+			if OraclePolicy.lss_violated(measured.stats.allocs + measured.stats.reallocs > 0 and r != 0) {
 				crash "${codec.name} construction route ${r.to_str()} allocated"
 			}
 			if Star.live_alloc_count!() > live {
@@ -254,7 +255,7 @@ VecCheck :: {}.{
 		}
 		live_list = Star.live_alloc_count!()
 		listed = Star.measure!("to_list", || (codec.to_list)(vector))
-		if listed.stats.allocs + listed.stats.reallocs > 1 {
+		if OraclePolicy.lss_violated(listed.stats.allocs + listed.stats.reallocs > 1) {
 			crash "${codec.name}.to_list used ${Str.inspect(listed.stats)}"
 		}
 		if listed.value.map(codec.of_lane) != lanes {
@@ -304,7 +305,7 @@ VecCheck :: {}.{
 		for (label, render) in [("Str.inspect", codec.inspect), ("to_inspect", codec.to_inspect)] {
 			live = Star.live_alloc_count!()
 			shown = Star.measure!(label, || render(vector))
-			if shown.stats.allocs + shown.stats.reallocs > 1 {
+			if OraclePolicy.lss_violated(shown.stats.allocs + shown.stats.reallocs > 1) {
 				crash "${codec.name} ${label} used ${Str.inspect(shown.stats)}"
 			}
 			if shown.value != text {

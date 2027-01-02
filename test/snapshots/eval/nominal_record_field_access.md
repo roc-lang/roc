@@ -166,154 +166,36 @@ expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"
 					(field (field "name")
 						(ty-lookup (name "Str") (builtin)))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_1"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 370)
-													(e-lookup-local
-														(p-assign (ident "getName")))
-													(e-nominal (nominal "Wrapper")
-														(e-tag (name "Simple")
-															(args
-																(e-string
-																	(e-literal (string "foo"))))))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_0"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(rhs
-										(e-string
-											(e-literal (string "foo"))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_1"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_1"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect getName(Wrapper.Simple("foo")) == "foo"")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 391)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 395)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1")))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-call (constraint-fn-var 270)
+					(e-lookup-local
+						(p-assign (ident "getName")))
+					(e-nominal (nominal "Wrapper")
+						(e-tag (name "Simple")
+							(args
+								(e-string
+									(e-literal (string "foo"))))))))
+			(rhs
+				(e-string
+					(e-literal (string "foo"))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_3"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_1"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 406)
-													(e-lookup-local
-														(p-assign (ident "getName")))
-													(e-nominal (nominal "Wrapper")
-														(e-tag (name "WithRecord")
-															(args
-																(e-record
-																	(fields
-																		(field (name "name")
-																			(e-string
-																				(e-literal (string "hello")))))))))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_2"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(rhs
-										(e-string
-											(e-literal (string "hello"))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_3"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_1"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect getName(Wrapper.WithRecord({ name: "hello" })) == "hello"")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 420)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 424)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_3"))))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-call (constraint-fn-var 278)
+					(e-lookup-local
+						(p-assign (ident "getName")))
+					(e-nominal (nominal "Wrapper")
+						(e-tag (name "WithRecord")
+							(args
+								(e-record
+									(fields
+										(field (name "name")
+											(e-string
+												(e-literal (string "hello")))))))))))
+			(rhs
+				(e-string
+					(e-literal (string "hello")))))))
 ~~~
 # TYPES
 ~~~clojure

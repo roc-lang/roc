@@ -1066,6 +1066,8 @@ fn materializedComptimeFloatBitsMatch(
         import_views[index] = check.CheckedArtifact.importedView(artifact);
     }
 
+    const runtime_requests = try resources.checked_artifact.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
         allocator,
         .{
@@ -1073,7 +1075,7 @@ fn materializedComptimeFloatBitsMatch(
             .imports = import_views,
         },
         .{
-            .requests = resources.checked_artifact.root_requests.runtime_requests.items(),
+            .requests = runtime_requests,
             .static_data_requests = &.{static_request},
             .include_internal_static_data = true,
         },
@@ -1686,6 +1688,7 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .ident_not_in_scope,
         .read_uninitialized_var,
         .self_referential_definition,
+        .recursive_value,
         .circular_value_definition,
         .local_reference_before_definition,
         .mutually_recursive_local_definitions,
@@ -1713,6 +1716,11 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
+        .var_captured_by_method,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .var_in_binder_pattern,
         .type_redeclared,
         .file_import_not_found,
@@ -1731,6 +1739,8 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .internal_builtin_type,
         .nested_value_not_found,
         .record_builder_map2_not_found,
+        .derived_traversal_ambiguous,
+        .derived_traversal_unsupported,
         .too_many_exports,
         .undeclared_type,
         .undeclared_type_var,
@@ -1754,6 +1764,8 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .duplicate_tag,
         .f64_pattern_literal,
         .break_outside_loop,
+        .continue_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .return_outside_fn,
         .control_flow_in_expect,

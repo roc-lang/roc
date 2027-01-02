@@ -98,6 +98,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
         .{ .name = "fuzz_input.roc", .source = input },
     };
     const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, &generated_files) catch return;
+    defer FuzzHarness.cleanGeneratedDirs(fuzz_io, tmp_root);
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     // Process the input through BuildEnv

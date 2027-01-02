@@ -39,6 +39,11 @@ pub const CanonicalizedCacheKeyInput = struct {
     module_role: can.ModuleEnv.ModuleRole,
     /// The post-canonicalization validation this module receives.
     validation: can.Can.Validation,
+    /// Which top-level `expect`s record their intermediate values.
+    expect_diagrams: can.ModuleEnv.ExpectDiagrams,
+    /// Whether checking records what this module's derived methods need, which
+    /// the canonicalized module carries.
+    derived_needs_recording: can.ModuleEnv.DerivedNeedsRecording,
     /// The compiler that produced the entry.
     compiler_version: []const u8,
     /// The cache entry format's version hash: the serialized `ModuleEnv`
@@ -49,7 +54,7 @@ pub const CanonicalizedCacheKeyInput = struct {
 /// Compute the canonicalized-module cache key for one module.
 pub fn canonicalizedModuleCacheKey(input: CanonicalizedCacheKeyInput) CanonicalizedModuleCacheKey {
     var hasher = Sha256.init(.{});
-    hasher.update("roc-canonicalized-module-key-v3");
+    hasher.update("roc-canonicalized-module-key-v5");
     hasher.update(&@import("compiler_identity").compiler_compatibility_hash);
     hasher.update(&input.entry_version_hash);
     hashLengthPrefixed(&hasher, input.compiler_version);
@@ -57,6 +62,8 @@ pub fn canonicalizedModuleCacheKey(input: CanonicalizedCacheKeyInput) Canonicali
     hasher.update(&input.source_digest.bytes);
     hasher.update(&[_]u8{@intFromBool(input.is_entry_module)});
     hasher.update(&[_]u8{@backingInt(input.validation)});
+    hasher.update(&[_]u8{@backingInt(input.expect_diagrams)});
+    hasher.update(&[_]u8{@backingInt(input.derived_needs_recording)});
     hasher.update(&[_]u8{@backingInt(input.module_role)});
 
     var key = CanonicalizedModuleCacheKey{};
@@ -102,6 +109,8 @@ fn canonicalizedTestInput() CanonicalizedCacheKeyInput {
         .is_entry_module = true,
         .module_role = .user,
         .validation = .checking,
+        .expect_diagrams = .effectful,
+        .derived_needs_recording = .unrecorded,
         .compiler_version = "roc-test-version",
         .entry_version_hash = hashWithByte(7),
     };
@@ -133,6 +142,14 @@ test "canonicalized module cache key is a function of exactly its declared input
     changed_validation.validation = .explicit_roots;
     try std.testing.expect(!canonicalizedKeyEql(baseline, canonicalizedModuleCacheKey(changed_validation)));
 
+    var changed_diagrams = canonicalizedTestInput();
+    changed_diagrams.expect_diagrams = .every;
+    try std.testing.expect(!canonicalizedKeyEql(baseline, canonicalizedModuleCacheKey(changed_diagrams)));
+
+    var changed_needs = canonicalizedTestInput();
+    changed_needs.derived_needs_recording = .recorded;
+    try std.testing.expect(!canonicalizedKeyEql(baseline, canonicalizedModuleCacheKey(changed_needs)));
+
     var changed_compiler = canonicalizedTestInput();
     changed_compiler.compiler_version = "roc-other-version";
     try std.testing.expect(!canonicalizedKeyEql(baseline, canonicalizedModuleCacheKey(changed_compiler)));
@@ -162,7 +179,7 @@ test "canonicalized module cache key reads the source through its digest alone" 
     const input = canonicalizedTestInput();
 
     var expected = Sha256.init(.{});
-    expected.update("roc-canonicalized-module-key-v3");
+    expected.update("roc-canonicalized-module-key-v5");
     expected.update(&@import("compiler_identity").compiler_compatibility_hash);
     expected.update(&input.entry_version_hash);
     hashLengthPrefixed(&expected, input.compiler_version);
@@ -170,6 +187,8 @@ test "canonicalized module cache key reads the source through its digest alone" 
     expected.update(&SourceDigest.of("main = 42").bytes);
     expected.update(&[_]u8{@intFromBool(input.is_entry_module)});
     expected.update(&[_]u8{@backingInt(input.validation)});
+    expected.update(&[_]u8{@backingInt(input.expect_diagrams)});
+    expected.update(&[_]u8{@backingInt(input.derived_needs_recording)});
     expected.update(&[_]u8{@backingInt(input.module_role)});
 
     try std.testing.expectEqualSlices(u8, &expected.finalResult(), &canonicalizedModuleCacheKey(input).bytes);
@@ -187,5 +206,5 @@ test "canonicalized module cache key input names nothing outside the module" {
         try std.testing.expect(!std.mem.eql(u8, field_name, "root_module"));
     }
 
-    try std.testing.expectEqual(@as(usize, 7), field_names.len);
+    try std.testing.expectEqual(@as(usize, 9), field_names.len);
 }

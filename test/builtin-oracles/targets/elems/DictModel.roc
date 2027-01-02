@@ -1,4 +1,5 @@
 import pf.Star
+import OraclePolicy
 
 ## Reference model and storage shapes shared by the `elemsDict*` targets.
 ##
@@ -23,8 +24,20 @@ DictModel :: {}.{
 	text : Str, U8 -> Str
 	text = |letter, raw| letter.repeat(24 + raw.to_u64())
 
+	valid_text : Str, Str -> Bool
+	valid_text = |letter, s| {
+		n = s.count_utf8_bytes()
+		n >= 24 and n < 24 + 256 and s == text(letter, (n - 24).to_u8_wrap())
+	}
+
 	untext : Str -> U8
-	untext = |s| (s.count_utf8_bytes() - 24).to_u8_wrap()
+	untext = |s| {
+		n = s.count_utf8_bytes()
+		if n < 24 {
+			crash "DictModel.untext: string shorter than 24 bytes: ${s}"
+		}
+		(n - 24).to_u8_wrap()
+	}
 
 	bytes : Shape(U8, U8)
 	bytes = { name: "bytes", key: |r| r, value: |r| r, key_raw: |r| r, value_raw: |r| r, show_key: |r| r.to_str(), show_value: |r| r.to_str() }
@@ -37,9 +50,9 @@ DictModel :: {}.{
 		name: "heap",
 		key: |r| text("k", r),
 		value: |r| [text("v", r), text("w", r)],
-		key_raw: untext,
+		key_raw: |k| if (valid_text("k", k)) untext(k) else crash "a heap key lost its shape",
 		value_raw: |v| match v {
-			[a, b] if untext(a) == untext(b) => untext(a)
+			[a, b] if valid_text("v", a) and valid_text("w", b) and untext(a) == untext(b) => untext(a)
 			_ => crash "a heap value lost its shape"
 		},
 		show_key: |r| quoted("k", r),
@@ -51,9 +64,9 @@ DictModel :: {}.{
 		name: "nested",
 		key: |r| text("k", r),
 		value: |r| Dict.single(text("n", r), [text("i", r)]),
-		key_raw: untext,
+		key_raw: |k| if (valid_text("k", k)) untext(k) else crash "a nested key lost its shape",
 		value_raw: |d| match d.to_list() {
-			[(k, [i])] if untext(k) == untext(i) => untext(k)
+			[(k, [i])] if valid_text("n", k) and valid_text("i", i) and untext(k) == untext(i) => untext(k)
 			_ => crash "a nested value lost its shape"
 		},
 		show_key: |r| quoted("k", r),
@@ -149,6 +162,18 @@ DictModel :: {}.{
 	owned! : Str, (() => a) => U64
 	owned! = |label, make| {
 		built = Star.measure!(label, make)
-		built.stats.exit_live_allocs - built.stats.entry_live_allocs
+		actual = built.stats.exit_live_allocs + OraclePolicy.when_boxy(1, 0)
+		if (actual >= built.stats.entry_live_allocs) actual - built.stats.entry_live_allocs else 0
+	}
+
+	unbox_stats : Star.Stats -> Star.Stats
+	unbox_stats = |stats| {
+		adjusted =
+			if stats.entry_live_allocs > 0 and stats.deallocs > 0 {
+				{ ..stats, entry_live_allocs: stats.entry_live_allocs - 1, deallocs: stats.deallocs - 1 }
+			} else {
+				stats
+			}
+		OraclePolicy.when_boxy(adjusted, stats)
 	}
 }

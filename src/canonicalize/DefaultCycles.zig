@@ -380,6 +380,7 @@ const Pass = struct {
                     .e_derived_method,
                     .e_return,
                     .e_break,
+                    .e_continue,
                     .e_for,
                     .e_hosted_lambda,
                     .e_run_low_level,
@@ -547,6 +548,7 @@ const Pass = struct {
                 .e_lookup_associated,
                 .e_lookup_associated_resolved,
                 .e_break,
+                .e_continue,
                 .e_num,
                 .e_frac_f32,
                 .e_frac_f64,
@@ -622,6 +624,7 @@ const Pass = struct {
             .s_crash,
             .s_runtime_error,
             .s_break,
+            .s_continue,
             => {},
         }
     }

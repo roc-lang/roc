@@ -25,12 +25,10 @@ pub const Context = struct {
     allocator: Allocator,
     key: CheckedArtifact.CheckedModuleArtifactKey,
     scope: check.CheckingDependencies.Scope,
-    owner_envs: []const *const ModuleEnv,
     cached: ?CacheData = null,
     pub fn deinit(self: *Context) void {
         if (self.cached) |data| data.deinit(self.allocator);
         self.scope.deinit();
-        self.allocator.free(self.owner_envs);
         self.allocator.destroy(self);
     }
 };
@@ -270,6 +268,7 @@ pub fn restoreTyping(context: *Context, env: *ModuleEnv) Allocator.Error!?check.
     try check.CheckingDependencies.bindOwners(&cached, &context.scope);
     cached.qualified_module_name = env.qualified_module_name;
     cached.staged_source_map = env.staged_source_map;
+    cached.source_path = env.source_path;
     // The metadata returned below also reads the entry, which lives as
     // long as the environment.
     cached.loaded_entry = data.intoLoadedEntry();

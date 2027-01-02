@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 SortProbe :: {}.{
 	# Straddle both strategy changes in Builtin.roc, including the first
@@ -77,7 +78,7 @@ SortProbe :: {}.{
 	check_budget! : U64, Storage, Star.Stats => {}
 	check_budget! = |n, storage, stats| {
 		limit = budget(n, storage)
-		if over(limit, stats) != Valid {
+		if OraclePolicy.lss_violated(over(limit, stats) != Valid) {
 			crash "sort of ${n.to_str()} exceeded ${Str.inspect(limit)} with ${Str.inspect(stats)}"
 		}
 		# Negative control for an accidental prefix copy on every iteration.

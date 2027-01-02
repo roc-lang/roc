@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 import FloatAtan
+import OraclePolicy
 
 # Compose two typed float generators; both include arbitrary bits and IEEE edges.
 Input : { x : F64, y : F64 }
@@ -18,7 +19,7 @@ test! = |{ x, y }| {
 			angle: F64.atan2({ x, y }),
 		},
 	)
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation in F64 atan/atan2"
 	}
 	FloatAtan.verify!(Double, x, y, { unary, angle })

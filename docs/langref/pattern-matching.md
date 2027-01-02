@@ -96,6 +96,8 @@ identity = |value|
 `_ignored`, does give the value a name, but tells the compiler (and anyone reading the code) that
 you don't plan to use it, so you don't get an [unused name](naming#unused-names) warning.
 
+Each name in a pattern has to be different, so `(a, a)` and `("${a}.txt", a)` are both errors.
+
 ### Literals
 
 Number and string literals match values that are equal to them:
@@ -210,6 +212,20 @@ remove_name = |person|
 answer = remove_name({ name: "Sam", age: 32 }) # Pair("Sam", { age: 32 })
 ```
 
+"The other fields" always means the ones the pattern doesn't list. Here, `rest` never has a
+`name` field, so trying to use one gives an error at compile time:
+
+```roc
+rename = |{ name, ..rest }, suffix| { ..rest, name: name.concat(suffix) } # ERROR! rest has no name field
+```
+
+This is because a [record update](records#updating-records) can only replace a field that's already
+there. To change `name` and keep everything else, update the whole record instead:
+
+```roc
+rename = |person, suffix| { ..person, name: person.name.concat(suffix) }
+```
+
 ### Tuples
 
 A tuple pattern has a pattern for each element:
@@ -221,8 +237,8 @@ swap = |pair| {
 }
 ```
 
-Like tuples themselves, tuple patterns have at least two elements. See
-[Destructuring Tuples](tuples#destructuring-tuples).
+Like tuples themselves, tuple patterns have at least two elements. A single pattern in parentheses
+is just that pattern. See [Destructuring Tuples](tuples#destructuring-tuples).
 
 ### Lists {#list-patterns}
 
@@ -332,6 +348,11 @@ is_ok = |result|
 The one exception is a `match` on a value that's [computed at compile time](compile-time#patterns-on-compile-time-values).
 The compiler already knows that value, so the `match` only has to handle it.
 
+A [non-exhaustive tag union](tag-unions#non-exhaustive-tag-unions) (a nominal tag union whose tags
+end with `..`) always needs a branch for tags it doesn't list yet, such as `_`, even when the
+`match` has a branch for every tag it lists today, and even when its value is computed at compile
+time. That way, when the type gains a tag later, every `match` on it already has a branch for it.
+
 The compiler also tells you about branches that can never match, because every value they'd
 match was already handled by earlier branches. Here, the `Ok(_)` branch can never be reached:
 
@@ -368,8 +389,9 @@ coordinates = |point| {
 }
 ```
 
-This is useful for records, tuples, nominal types, and tag unions that only have one tag. It
-doesn't work with patterns that might not match. For example, `Ok(value) = result` gives an error
+This is useful for records, tuples, nominal types, and tag unions that only have one tag (unless
+the tag union is [non-exhaustive](tag-unions#non-exhaustive-tag-unions), since it might gain more
+tags later). It doesn't work with patterns that might not match. For example, `Ok(value) = result` gives an error
 if `result` could be an `Err`; use a `match` instead, so you can say what to do in that case.
 
 (If the error type is the [empty tag union](tag-unions#void), as in `Try(U64, [])`, then `result`

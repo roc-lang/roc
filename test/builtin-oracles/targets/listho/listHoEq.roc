@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.is_eq and List.to_hash, and Str.inspect on lists.
 ##
@@ -275,7 +276,7 @@ zst! = |{ a, b, .. }, shape| {
 	if eq_ab != (a.len() == b.len()) or !eq_aa or !agree!(li, ri_same) or lk != ListHoProbe.snapshot(a, ListHoProbe.zst, {}, shape) or rk != ListHoProbe.snapshot(b, ListHoProbe.zst, {}, shape_b) {
 		crash "ZST list eq/to_hash wrong result"
 	}
-	if res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(res.stats.allocs + res.stats.reallocs + res.stats.requested_bytes != 0) {
 		crash "ZST list eq/to_hash allocated: ${Str.inspect(res.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list eq")

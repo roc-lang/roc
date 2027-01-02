@@ -52,7 +52,7 @@ check_box! = |c, shape|
 			before = Star.live_alloc_count!()
 			b = Star.measure!("box", || Box.box(x))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("box ${shape.name}", (shape.flat)(Box.unbox(b.value)) == (shape.ref)(c.spec), { before, after, stats: b.stats }, 1, 0)
+			TryProbe.verify!("box ${shape.name}", (shape.flat)(Box.unbox(b.value)) == (shape.ref)(c.spec), { before, after, stats: b.stats }, 1, 0)
 			match held {
 				Ok(alias) => TryProbe.held!("box ${shape.name}", (shape.flat)(alias), (shape.ref)(c.spec))
 				Err(_) => Star.mark!("unique")
@@ -71,7 +71,7 @@ check_unbox! = |c, shape|
 			u = Star.measure!("unbox", || Box.unbox(boxed))
 			after = Star.live_alloc_count!()
 			matches = (shape.flat)(u.value) == (shape.ref)(c.spec)
-			TryProbe.expect!("unbox ${shape.name}", matches, { before, after, stats: u.stats }, 0, own(c, 1))
+			TryProbe.verify!("unbox ${shape.name}", matches, { before, after, stats: u.stats }, 0, own(c, 1))
 			match held {
 				Ok(alias) => TryProbe.held!("unbox ${shape.name}", (shape.flat)(Box.unbox(alias)), (shape.ref)(c.spec))
 				Err(_) => Star.mark!("unique")
@@ -93,18 +93,18 @@ check_nested! = |c, shape|
 			before_box = Star.live_alloc_count!()
 			outer = Star.measure!("box box", || Box.box(Box.box(x)))
 			after_box = Star.live_alloc_count!()
-			TryProbe.expect!("box box ${shape.name}", Bool.True, { before: before_box, after: after_box, stats: outer.stats }, 2, 0)
+			TryProbe.verify!("box box ${shape.name}", Bool.True, { before: before_box, after: after_box, stats: outer.stats }, 2, 0)
 			boxed = outer.value
 			held = if (c.shared) Ok(boxed) else Err({})
 			before = Star.live_alloc_count!()
 			inner = Star.measure!("unbox outer", || Box.unbox(boxed))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("unbox outer ${shape.name}", Bool.True, { before, after, stats: inner.stats }, 0, own(c, 1))
+			TryProbe.verify!("unbox outer ${shape.name}", Bool.True, { before, after, stats: inner.stats }, 0, own(c, 1))
 			middle = inner.value
 			before_inner = Star.live_alloc_count!()
 			v = Star.measure!("unbox inner", || Box.unbox(middle))
 			after_inner = Star.live_alloc_count!()
-			TryProbe.expect!("unbox inner ${shape.name}", (shape.flat)(v.value) == (shape.ref)(c.spec), { before: before_inner, after: after_inner, stats: v.stats }, 0, own(c, 1))
+			TryProbe.verify!("unbox inner ${shape.name}", (shape.flat)(v.value) == (shape.ref)(c.spec), { before: before_inner, after: after_inner, stats: v.stats }, 0, own(c, 1))
 			match held {
 				Ok(alias) => TryProbe.held!("nested box ${shape.name}", (shape.flat)(Box.unbox(Box.unbox(alias))), (shape.ref)(c.spec))
 				Err(_) => Star.mark!("unique")
@@ -122,12 +122,12 @@ check_scalar! = |c|
 			before = Star.live_alloc_count!()
 			b = Star.measure!("box U64", || Box.box(n))
 			after = Star.live_alloc_count!()
-			TryProbe.expect!("box U64", Bool.True, { before, after, stats: b.stats }, 1, 0)
+			TryProbe.verify!("box U64", Bool.True, { before, after, stats: b.stats }, 1, 0)
 			boxed = b.value
 			before_unbox = Star.live_alloc_count!()
 			u = Star.measure!("unbox U64", || Box.unbox(boxed))
 			after_unbox = Star.live_alloc_count!()
-			TryProbe.expect!("unbox U64", u.value == n, { before: before_unbox, after: after_unbox, stats: u.stats }, 0, 1)
+			TryProbe.verify!("unbox U64", u.value == n, { before: before_unbox, after: after_unbox, stats: u.stats }, 0, 1)
 			TryProbe.defect!("mutant:off-by-one payload", u.value.plus_wrap(1) == n)
 		},
 	)
@@ -146,12 +146,12 @@ check_empty! = |_c|
 			if blocks > 1 or b.stats.reallocs != 0 {
 				crash "Box.box({}) allocated ${blocks.to_str()} blocks (at most one)"
 			}
-			TryProbe.expect!("box {}", Bool.True, { before, after, stats: b.stats }, blocks, 0)
+			TryProbe.verify!("box {}", Bool.True, { before, after, stats: b.stats }, blocks, 0)
 			boxed = b.value
 			before_unbox = Star.live_alloc_count!()
 			u = Star.measure!("unbox {}", || Box.unbox(boxed))
 			after_unbox = Star.live_alloc_count!()
-			TryProbe.expect!("unbox {}", u.value == {}, { before: before_unbox, after: after_unbox, stats: u.stats }, 0, blocks)
+			TryProbe.verify!("unbox {}", u.value == {}, { before: before_unbox, after: after_unbox, stats: u.stats }, 0, blocks)
 			# Shared Box({}) keeps the alias valid and leaves its block (if any) alive.
 			shared_b = TryProbe.fence!(Box.box({}))
 			alias = shared_b

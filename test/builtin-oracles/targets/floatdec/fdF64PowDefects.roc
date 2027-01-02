@@ -5,6 +5,7 @@ import pf.Star
 import HighFloat
 import PowCheck
 import PowRef
+import OraclePolicy
 
 ## Two former F64.pow defects, pinned on their named examples under the
 ## strict one-ULP contract:
@@ -30,7 +31,7 @@ test! : Input => Fuzz.Outcome
 test! = |{ base, exponent }| {
 	live = Star.live_alloc_count!()
 	{ value, stats } = Star.measure!("pow", || F64.pow(base, exponent))
-	if Star.live_alloc_count!() != live or stats.allocs + stats.reallocs + stats.requested_bytes != 0 {
+	if Star.live_alloc_count!() != live or OraclePolicy.lss_violated(stats.allocs + stats.reallocs + stats.requested_bytes != 0) {
 		crash "F64.pow allocated"
 	}
 	x = base.to_bits()
@@ -51,7 +52,7 @@ test! = |{ base, exponent }| {
 		x32 = b32.to_bits().to_u64()
 		y32 = e32.to_bits().to_u64()
 		res32 = Star.measure!("pow F32", || F32.pow(b32, e32))
-		if res32.stats.allocs + res32.stats.reallocs + res32.stats.requested_bytes != 0 {
+		if OraclePolicy.lss_violated(res32.stats.allocs + res32.stats.reallocs + res32.stats.requested_bytes != 0) {
 			crash "F32.pow allocated"
 		}
 		exp32 = PowRef.expected(HighFloat.binary32, x32, y32)

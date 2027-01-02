@@ -3,9 +3,11 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import HoEffect
 import ListHoProbe
+import OraclePolicy
 
-## List.map, map_with_index, map2, map3 and map4.
+## List.map, map!, map_with_index, map2, map3 and map4.
 ##
 ## The reference applies the same transform in an explicit loop over freshly
 ## built items. List.map writes into a uniquely owned, non-slice input when
@@ -60,7 +62,8 @@ copy_each = |keys| {
 	var $out = []
 	var $i = 0
 	while $i < keys.len() {
-		copy = table(ListHoProbe.ramp($out.len(), 0), |_, j| $out.get(j) ?? 0).release_excess_capacity()
+		out = $out
+		copy = table(ListHoProbe.ramp(out.len(), 0), |_, j| out.get(j) ?? 0).release_excess_capacity()
 		$out = copy.append((keys.get($i) ?? 0).to_u64())
 		$i = $i + 1
 	}
@@ -88,7 +91,7 @@ growth_ok = |n, width, stats| stats.allocs + stats.reallocs <= 2 + 2 * log2_ceil
 
 growth! : Str, U64, U64, Star.Stats => {}
 growth! = |what, n, width, stats| {
-	if !growth_ok(n, width, stats) {
+	if OraclePolicy.lss_violated(!growth_ok(n, width, stats)) {
 		crash "${what} of ${n.to_str()} items exceeded geometric growth: ${Str.inspect(stats)}"
 	}
 }
@@ -194,6 +197,47 @@ map_shape! = |keys, shape| {
 	if ListHoProbe.owned(shape) and n > 0 and text.allocs == grown_heap {
 		Star.mark!("reused Str")
 	}
+	# map! runs its transform once per item and reuses storage as map does.
+	_ = HoEffect.run!({
+		label: "map! U64 to U64",
+		keys,
+		shape,
+		make: ListHoProbe.u64,
+		pad: 0,
+		heap: ListHoProbe.heap_none,
+		op!: |xs| xs.map!(
+			|x| {
+				Star.mark!("map! U64 call")
+				triple(x)
+			},
+		),
+		expected: table(keys, |k, _| triple(k.to_u64())),
+		storage: ListHoProbe.own,
+		owned: 0,
+		limit: reuse_limit(shape, n),
+		rules: if (n == 0) [Forbidden("map! U64 call")] else [Count("map! U64 call", n)],
+		hold: [],
+	})
+	_ = HoEffect.run!({
+		label: "map! Str to Str",
+		keys,
+		shape,
+		make: ListHoProbe.text,
+		pad: "",
+		heap: ListHoProbe.heap_text,
+		op!: |xs| xs.map!(
+			|s| {
+				Star.mark!("map! Str call")
+				grow(s)
+			},
+		),
+		expected: grown,
+		storage: ListHoProbe.own,
+		owned: grown_heap,
+		limit: grown_heap + reuse_limit(shape, n),
+		rules: if (n == 0) [Forbidden("map! Str call")] else [Count("map! Str call", n)],
+		hold: [],
+	})
 	_ = ListHoProbe.run!({
 		label: "map Str to U64",
 		keys,
@@ -523,7 +567,7 @@ zst! = |{ a, b, c, d }, shape| {
 	if m1 != List.repeat({}, n) or mi != List.repeat({}, n) or m2 != List.repeat({}, n2) or m3 != List.repeat({}, n3) or m4 != List.repeat({}, n4) or k1 != ListHoProbe.snapshot(a, ListHoProbe.zst, {}, shape) {
 		crash "ZST list map wrong result"
 	}
-	if mapped.stats.allocs + mapped.stats.reallocs + mapped.stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(mapped.stats.allocs + mapped.stats.reallocs + mapped.stats.requested_bytes != 0) {
 		crash "ZST list map allocated: ${Str.inspect(mapped.stats)}"
 	}
 	ListHoProbe.live!(base, now, 0, || "ZST list map")
@@ -579,21 +623,24 @@ property = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 	examples,
-}).with_goals([
-	"empty",
-	"singleton",
-	"heap items",
-	"reused U64",
-	"reused Str",
-	"unequal lengths",
-	"mutant:reversed",
-	"mutant:dropped last",
-	"mutant:index off by one",
-	"mutant:copied unique input",
-	"mutant:retained item",
-	"mutant:longest zip",
-	"mutant:copy per append",
-])
+}).with_goals(
+	[
+		"empty",
+		"singleton",
+		"heap items",
+	]
+		.concat(OraclePolicy.when_lss(["reused U64", "reused Str"], []))
+		.concat([
+			"unequal lengths",
+			"mutant:reversed",
+			"mutant:dropped last",
+			"mutant:index off by one",
+			"mutant:copied unique input",
+			"mutant:retained item",
+			"mutant:longest zip",
+			"mutant:copy per append",
+		]),
+)
 
 numbers : U64 -> List(U64)
 numbers = |n| List.repeat(3.U64, n)

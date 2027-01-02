@@ -4,6 +4,7 @@ import pf.Fuzz
 import pf.Star
 import DecModel
 import Limb
+import OraclePolicy
 
 ## A composed value, or one shaped as an exact square, an exact square one
 ## atto away, or a negative number.
@@ -130,7 +131,7 @@ test! = |input| {
 	if Star.live_alloc_count!() != live {
 		crash "Dec.sqrt left a live allocation"
 	}
-	failure = judge(x, o, stats.allocs + stats.reallocs + stats.requested_bytes)
+	failure = judge(x, o, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 	if failure != Correct {
 		crash "Dec square root ${Str.inspect(failure)} for ${Str.inspect(d)}: ${Str.inspect(o)}"
 	}

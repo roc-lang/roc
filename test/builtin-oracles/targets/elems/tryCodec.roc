@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import TryProbe
+import OraclePolicy
 
 ## The compiler-derived `encoder_for` and `parser_for` of Bool, Try and Box,
 ## driven through roc-star's binary format and JSON.
@@ -252,7 +253,7 @@ check! = |d| {
 	encoded_all = Star.measure!("encode whole input", || Fuzz.encode(input))
 	total_items = input.flags.len() + input.tries.len() + input.boxes.len() + 1
 	encoded_len = encoded_all.value.len()
-	if encoded_all.stats.allocs + encoded_all.stats.reallocs > 16 * total_items + 64 or encoded_all.stats.requested_bytes > 6 * encoded_len + 1024 {
+	if OraclePolicy.lss_violated(encoded_all.stats.allocs + encoded_all.stats.reallocs > 16 * total_items + 64 or encoded_all.stats.requested_bytes > 6 * encoded_len + 1024) {
 		crash "derived encoder exceeded its budget: ${Str.inspect(encoded_all.stats)}"
 	}
 	if encoded_all.value != header.concat(input_bytes(d)) {

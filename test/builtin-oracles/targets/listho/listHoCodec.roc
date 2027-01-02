@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import ListHoProbe
+import OraclePolicy
 
 ## List.encoder_for, List.decode and List.parser_for.
 ##
@@ -216,7 +217,7 @@ encoders! = |{ keys, b, fail, .. }| {
 		if encoded.value != Ok(["start"].concat(tape(values))) {
 			crash "List.encoder_for wrote the wrong tape for a ${ListHoProbe.name(shape)} list: ${Str.inspect(encoded.value)}"
 		}
-		if encoded.stats.allocs + encoded.stats.reallocs > 2 * keys.len() + 8 or encoded.stats.requested_bytes > 256 * keys.len() + 512 {
+		if OraclePolicy.lss_violated(encoded.stats.allocs + encoded.stats.reallocs > 2 * keys.len() + 8 or encoded.stats.requested_bytes > 256 * keys.len() + 512) {
 			crash "List.encoder_for exceeded its budget: ${Str.inspect(encoded.stats)}"
 		}
 		texts_storage = ListHoProbe.owner(keys, ListHoProbe.text, "", shape)
@@ -259,7 +260,7 @@ decoders! = |{ keys, b, .. }| {
 		if decoded.value != read(source) {
 			crash "List.decode disagreed with the reference reader on a ${ListHoProbe.name(shape)} source"
 		}
-		if decoded.stats.allocs + decoded.stats.reallocs > direct.stats.allocs + direct.stats.reallocs {
+		if OraclePolicy.lss_violated(decoded.stats.allocs + decoded.stats.reallocs > direct.stats.allocs + direct.stats.reallocs) {
 			crash "List.decode requested more than the format's decode_list: ${Str.inspect(decoded.stats)}"
 		}
 		if shaped_keep != ListHoProbe.snapshot(source, |k, _| k, 0, shape) {

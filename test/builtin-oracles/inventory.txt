@@ -190,5 +190,6 @@ listHoSplit targets/listho/listHoSplit.roc 0102000304000005060700080900020103
 listHoJoin targets/listho/listHoJoin.roc 0102030003040500060708090a0b0c0302
 listHoBuild targets/listho/listHoBuild.roc 0102030405060708090a0b0c0d0e0f0711
 listHoReduce targets/listho/listHoReduce.roc 7f80ff00017e81fe0203fd040506070803
+listHoTally targets/listho/listHoTally.roc 0102040608090c0d1011141516ff0503
 listHoTry targets/listho/listHoTry.roc 0a0b0c0d0e0f10111213ff0302
 listHoFold targets/listho/listHoFold.roc 0102030405060708090a0b0c0d0e0f1003

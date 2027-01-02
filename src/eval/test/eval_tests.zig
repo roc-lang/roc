@@ -1416,7 +1416,7 @@ const core_tests = [_]TestCase{
         \\add : I64, I64 -> I64
         \\add = |left, right| left + right
         \\
-        \\main = (1->add(2), 1|>add(2), 1->add_one(), 1|>add_one, 1 |> add_one(), 1 |> (|value| value + 1), 1 |> (|value| value + 1)(), 2 |> Ok, 2 |> Ok())
+        \\main = (1 |> add(2), 1|>add(2), 1 |> add_one(), 1|>add_one, 1 |> add_one(), 1 |> (|value| value + 1), 1 |> (|value| value + 1)(), 2 |> Ok, 2 |> Ok())
         ,
         .expected = .{ .inspect_str = "(3, 3, 2, 2, 2, 2.0, 2.0, Ok(2.0), Ok(2.0))" },
     },
@@ -1623,7 +1623,8 @@ const core_tests = [_]TestCase{
         \\        var $outer = [List.repeat(0.U64, len)]
         \\        var $i = 0.U64
         \\        while $i < count {
-        \\            $outer = $outer.update(0, |inner| inner.set(0, $i) ?? inner)?
+        \\            i = $i
+        \\            $outer = $outer.update(0, |inner| inner.set(0, i) ?? inner)?
         \\            $i = $i + 1
         \\        }
         \\        inner = $outer.get(0)?
@@ -1942,6 +1943,82 @@ const core_tests = [_]TestCase{
         .name = "inspect: List.keep_while over zero-sized items",
         .source = "List.len(List.keep_while([{}, {}, {}], |_| True)).to_str()",
         .expected = .{ .inspect_str = "\"3\"" },
+    },
+    // List.tally's entries are in order of each item's first appearance.
+    .{
+        .name = "inspect: List.tally counts each distinct item in order of first appearance",
+        .source = "List.tally([3.U64, 1, 3, 2, 3, 1])",
+        .expected = .{ .inspect_str = "Dict.from_list([(3, 3), (1, 2), (2, 1)])" },
+    },
+    .{
+        .name = "inspect: List.tally of an empty list",
+        .source =
+        \\{
+        \\    empty : List(Str)
+        \\    empty = []
+        \\    List.tally(empty)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "Dict.from_list([])" },
+    },
+    .{
+        .name = "inspect: List.tally over tags",
+        .source = "List.tally([Red, Green, Red, Blue, Red]).to_list()",
+        .expected = .{ .inspect_str = "[(Red, 3), (Green, 1), (Blue, 1)]" },
+    },
+    .{
+        .name = "inspect: List.tally over zero-sized items",
+        .source = "List.tally([{}, {}, {}]).to_list()",
+        .expected = .{ .inspect_str = "[({}, 3)]" },
+    },
+    .{
+        .name = "inspect: List.tally over a unique list of heap strings",
+        .source = "List.tally(List.concat([Str.repeat(\"x\", 30), Str.repeat(\"y\", 30)], [Str.repeat(\"x\", 30)])).to_list()",
+        .expected = .{ .inspect_str = "[(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", 2), (\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", 1)]" },
+    },
+    .{
+        .name = "inspect: List.tally leaves a shared string list unchanged",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30), Str.repeat("y", 30)], [Str.repeat("x", 30)])
+        \\    counts = List.tally(a)
+        \\    (a, counts.to_list())
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"], [(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", 2), (\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", 1)])" },
+    },
+    .{
+        .name = "inspect: List.tally grows its Dict past the initial capacity",
+        .source =
+        \\{
+        \\    counts = List.tally(List.from_iter((0.U64..<200).iter()).map(|n| n % 20))
+        \\    (counts.len(), counts.get(0), counts.get(19), counts.get(20), List.sum(counts.values()))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(20, Ok(10), Ok(10), Err(KeyNotFound), 200)" },
+    },
+    .{
+        .name = "inspect: List.tally keeps the first of several equal items as the key",
+        .source_kind = .module,
+        .source =
+        \\Key := { key : U64, label : Str }.{
+        \\    is_eq : Key, Key -> Bool
+        \\    is_eq = |a, b| a.key == b.key
+        \\    to_hash : Key, Hasher -> Hasher
+        \\    to_hash = |_, hasher| Hasher.write_u64(hasher, 0)
+        \\}
+        \\main = {
+        \\    items = [
+        \\        Key.{ key: 1, label: "first representative with refcounted storage" },
+        \\        Key.{ key: 2, label: "other key with refcounted storage" },
+        \\        Key.{ key: 1, label: "second representative with refcounted storage" },
+        \\        Key.{ key: 3, label: "third key with refcounted storage" },
+        \\        Key.{ key: 2, label: "another representative with refcounted storage" },
+        \\    ]
+        \\    List.tally(items).to_list().map(|(item, count)| (item.label, count))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[(\"first representative with refcounted storage\", 2), (\"other key with refcounted storage\", 2), (\"third key with refcounted storage\", 1)]" },
     },
     .{
         .name = "inspect: List.keep_oks and List.keep_errs with nothing to keep",
@@ -6899,6 +6976,42 @@ const core_tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "Iter.bounded: zero never calls advance",
+        .source =
+        \\{
+        \\    advance : U64 -> Try((U64, U64), [NoMore])
+        \\    advance = |_n| crash "unexpected advance"
+        \\    List.from_iter(Iter.bounded(7, 0, advance))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[]" },
+    },
+    .{
+        .name = "Iter.bounded: a fresh custom iterator as the next state cannot reset the limit",
+        .source =
+        \\{
+        \\    fresh : U64 -> Iter(U64)
+        \\    fresh = |n| Iter.custom(n, Err(Unknown), |i| if i < 10 Ok((i, i + 1)) else Err(NoMore))
+        \\    advance = |source| match Iter.next(source) {
+        \\        One({ item, .. }) => Ok((item, fresh(item + 2)))
+        \\        _ => Err(NoMore)
+        \\    }
+        \\    List.from_iter(Iter.bounded(fresh(1), 3, advance))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[1, 3, 5]" },
+    },
+    .{
+        .name = "Iter.bounded: NoMore ends iteration before the limit",
+        .source =
+        \\{
+        \\    iter = Iter.bounded(0.U64, 18446744073709551615, |n| if n < 2 Ok((n, n + 1)) else Err(NoMore))
+        \\    (iter.len_if_known() == Err(Unknown), List.from_iter(iter))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [0, 1])" },
     },
     .{
         .name = "inspect: Iter.step_by yields first then every nth",

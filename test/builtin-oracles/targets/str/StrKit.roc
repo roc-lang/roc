@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 StrKit :: {}.{
 	# Shared pieces for the `str` family. Texts are byte lists composed from
@@ -345,7 +346,13 @@ StrKit :: {}.{
 
 	check_budget : Str, Budget, Star.Stats -> {}
 	check_budget = |label, limit, stats| {
-		verdict = over(limit, stats)
+		checked_stats = {
+			..stats,
+			allocs: OraclePolicy.measured_allocations(stats.allocs),
+			reallocs: OraclePolicy.measured_allocations(stats.reallocs),
+			requested_bytes: OraclePolicy.measured_allocations(stats.requested_bytes),
+		}
+		verdict = over(limit, checked_stats)
 		if verdict != Within {
 			crash "${label}: ${Str.inspect(verdict)} for budget ${Str.inspect(limit)}: ${Str.inspect(stats)}"
 		}

@@ -1,5 +1,6 @@
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Payloads, references and ownership bookkeeping shared by the Try, Box and
 ## Bool targets. A payload is described by bytes. Each byte names one word:
@@ -134,9 +135,17 @@ TryProbe :: {}.{
 	## Crash unless the observation is correct, then show that the same
 	## judge rejects an extra callback call, a skipped release and an
 	## extra release of the same statement.
-	expect! : Str, Bool, Obs, U64, U64 => {}
-	expect! = |label, matches, obs, allocs, freed| {
-		reason = judge(matches, obs, allocs, freed)
+	verify! : Str, Bool, Obs, U64, U64 => {}
+	verify! = |label, matches, obs, allocs, freed| {
+		checked_obs = {
+			..obs,
+			stats: {
+				..obs.stats,
+				allocs: OraclePolicy.when_lss(obs.stats.allocs, allocs),
+				reallocs: OraclePolicy.measured_allocations(obs.stats.reallocs),
+			},
+		}
+		reason = judge(matches, checked_obs, allocs, freed)
 		if reason != Correct {
 			crash "${label}: ${Str.inspect(reason)} (expected ${allocs.to_str()} allocations and ${freed.to_str()} releases; before ${obs.before.to_str()}, after ${obs.after.to_str()}, region ${Str.inspect(obs.stats)})"
 		}

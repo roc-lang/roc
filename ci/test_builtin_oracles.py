@@ -1,6 +1,7 @@
 """Negative controls for the PR smoke gate and the coverage listing check."""
 
 import argparse
+import json
 import stat
 import sys
 import tempfile
@@ -120,6 +121,134 @@ class GateTests(unittest.TestCase):
         self.assertIn("--fuzz --time 12 control", repro)
         self.assertIn("--replay", repro)
         self.assertIn("crash-1", repro)
+
+
+class PolicyStagingTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name) / "repo"
+        (self.root / "targets" / "sub").mkdir(parents=True)
+        (self.root / "set-model").mkdir(parents=True)
+        self.in_repo_policy = (
+            "OraclePolicy :: {}.{\n"
+            "\tenforce_lss_budgets : Bool\n"
+            "\tenforce_lss_budgets = Bool.True\n"
+            "\tin_place_list_map : Bool\n"
+            "\tin_place_list_map = Bool.True\n"
+            "\tboxy_closures : Bool\n"
+            "\tboxy_closures = Bool.False\n"
+            "\tdev_capture_prefix : U64\n"
+            "\tdev_capture_prefix = 0\n"
+            "\tmeasured_allocations : U64 -> U64\n"
+            "\tmeasured_allocations = |count| if (enforce_lss_budgets) count else 0\n"
+            "}\n"
+        )
+        (self.root / "targets" / "OraclePolicy.roc").write_text(self.in_repo_policy)
+        (self.root / "targets" / "sub" / "OraclePolicy.roc").write_text(self.in_repo_policy)
+        self.source = self.root / "targets" / "sub" / "foo.roc"
+        self.source.write_text("app [target] {}\nimport OraclePolicy\n")
+        (self.root / "set-model" / "Model.roc").write_text("Model :: {}.{}\n")
+        self.run_dir = Path(work.name) / "run"
+
+    def test_oracle_policy_matrix(self):
+        cases = [
+            ("speed", None, False, {"enforce_lss_budgets": True, "in_place_list_map": True, "boxy_closures": False, "dev_capture_prefix": 0}),
+            ("speed", "yes", False, {"enforce_lss_budgets": True, "in_place_list_map": True, "boxy_closures": False, "dev_capture_prefix": 0}),
+            ("speed", "no", True, {"enforce_lss_budgets": False, "in_place_list_map": True, "boxy_closures": True, "dev_capture_prefix": 0}),
+            ("dev", None, True, {"enforce_lss_budgets": False, "in_place_list_map": True, "boxy_closures": True, "dev_capture_prefix": 16}),
+            ("dev", "no", True, {"enforce_lss_budgets": False, "in_place_list_map": True, "boxy_closures": True, "dev_capture_prefix": 16}),
+            ("dev", "yes", True, {"enforce_lss_budgets": False, "in_place_list_map": False, "boxy_closures": False, "dev_capture_prefix": 16}),
+            ("size", None, True, {"enforce_lss_budgets": False, "in_place_list_map": True, "boxy_closures": True, "dev_capture_prefix": 0}),
+            ("size", "yes", True, {"enforce_lss_budgets": False, "in_place_list_map": True, "boxy_closures": False, "dev_capture_prefix": 0}),
+        ]
+        for opt, spec, staged, expected in cases:
+            with self.subTest(opt=opt, spec=spec):
+                self.assertEqual(runner.needs_policy_staging(opt, spec), staged)
+                self.assertEqual(runner.oracle_policy(opt, spec), expected)
+
+    def test_speed_uses_in_repo_source_without_staging(self):
+        args = argparse.Namespace(
+            opt="speed", specialize=None, fuzz=False, bench=False, replay=None,
+            time=None, fail_on=None, scale=None, sizes=None,
+        )
+        seen_builds = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0].endswith("roc"):
+                seen_builds.append(cmd)
+            else:
+                mode = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--report-dir="))
+                report_dir = kwargs["cwd"] / mode
+                report_dir.mkdir(parents=True, exist_ok=True)
+                report = {
+                    "format": "roc-star-quality/2", "target": "foo", "command": mode,
+                    "outcome": "passed",
+                    "examples": [{
+                        "name": "boundary", "outcome": "passed", "metric_valid": True,
+                        "trace_rules_passed": True,
+                        "observations": [{"name": "op", "complete": True}],
+                    }],
+                    "goals": {
+                        "status": "reached", "required": True, "declared": 2,
+                        "inventory": [{"name": "boundary", "reached": True},
+                                      {"name": "mutant:x", "reached": True}],
+                    },
+                }
+                (report_dir / "report.json").write_text(json.dumps(report))
+
+        with patch.object(runner, "ROOT", self.root), patch.object(runner.subprocess, "run", side_effect=fake_run):
+            status = runner.run_target(Path("/bin/roc"), [], "foo", self.source, b"\x00", self.run_dir, args)
+        self.assertEqual(status, "passed")
+        self.assertIn(str(self.source), seen_builds[0])
+        self.assertFalse((self.run_dir / "src").exists())
+
+    def test_dev_and_size_and_boxy_stage_oracle_policy(self):
+        for opt, spec, expected_lines in [
+            ("dev", "yes", [
+                "enforce_lss_budgets = Bool.False",
+                "in_place_list_map = Bool.False",
+                "boxy_closures = Bool.False",
+                "dev_capture_prefix = 16",
+            ]),
+            ("dev", None, [
+                "enforce_lss_budgets = Bool.False",
+                "in_place_list_map = Bool.True",
+                "boxy_closures = Bool.True",
+                "dev_capture_prefix = 16",
+            ]),
+            ("speed", "no", [
+                "enforce_lss_budgets = Bool.False",
+                "in_place_list_map = Bool.True",
+                "boxy_closures = Bool.True",
+                "dev_capture_prefix = 0",
+            ]),
+            ("size", None, [
+                "enforce_lss_budgets = Bool.False",
+                "in_place_list_map = Bool.True",
+                "boxy_closures = Bool.True",
+                "dev_capture_prefix = 0",
+            ]),
+        ]:
+            with self.subTest(opt=opt, spec=spec):
+                target_dir = self.run_dir / f"{opt}_{spec}"
+                args = argparse.Namespace(
+                    opt=opt, specialize=spec, fuzz=False, bench=False, replay=None,
+                    time=None, fail_on=None, scale=None, sizes=None,
+                )
+                staged_source = runner.resolve_build_source(self.source, target_dir, args, root=self.root)
+                self.assertNotEqual(staged_source, self.source)
+                self.assertTrue(staged_source.exists())
+                self.assertTrue((target_dir / "src" / "set-model" / "Model.roc").exists())
+                for policy_path in [
+                    target_dir / "src" / "targets" / "OraclePolicy.roc",
+                    target_dir / "src" / "targets" / "sub" / "OraclePolicy.roc",
+                ]:
+                    text = policy_path.read_text()
+                    self.assertNotIn("if (", text)
+                    for line in expected_lines:
+                        self.assertIn(line, text)
+                self.assertEqual((self.root / "targets" / "OraclePolicy.roc").read_text(), self.in_repo_policy)
 
 
 class CoverageTests(unittest.TestCase):

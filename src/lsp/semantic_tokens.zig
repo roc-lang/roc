@@ -459,6 +459,7 @@ const CheckedClassifier = struct {
             .s_infinite_loop,
             .s_breakable_loop,
             .s_break,
+            .s_continue,
             .s_return,
             .s_runtime_error,
             => {},
@@ -563,6 +564,7 @@ const CheckedClassifier = struct {
             .e_derived_method,
             .e_return,
             .e_break,
+            .e_continue,
             .e_for,
             .e_hosted_lambda,
             .e_run_low_level,
@@ -1093,7 +1095,7 @@ const Classifier = struct {
                 if (a.where) |where| try self.push(.{ .where = where });
                 try self.push(.{ .type_anno = a.anno });
             },
-            .@"break", .malformed => {},
+            .@"break", .@"continue", .malformed => {},
         }
     }
 
@@ -1232,6 +1234,11 @@ const Classifier = struct {
                 try self.push(.{ .set = .{ .token = m.method_token, .class = .function } });
                 try self.push(.{ .expr = m.receiver });
             },
+            .var_update_call => |v| {
+                try self.pushExprs(self.ast.store.exprSlice(v.args));
+                try self.push(.{ .set = .{ .token = v.method_token, .class = .function } });
+                try self.push(.{ .expr = v.target });
+            },
             .tuple_access => |t| try self.push(.{ .expr = t.expr }),
             .incomplete_access => |access| try self.push(.{ .expr = access.expr }),
             .arrow_call => |a| {
@@ -1285,6 +1292,7 @@ const Classifier = struct {
             .record_updater,
             .ellipsis,
             .@"break",
+            .@"continue",
             .malformed,
             => {},
         }

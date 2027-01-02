@@ -1039,6 +1039,81 @@ test "live concrete extraction and validation remain candidates until request pu
     try std.testing.expectEqual(roots[0].body.pattern_extraction.scrutinee_pattern, roots[1].body.pattern_validation.scrutinee_pattern);
 }
 
+test "refutable destructure needing its enclosing function's evidence selects no validation root" {
+    var test_env = try TestEnv.init("Test",
+        \\mk : List(a) -> Try(List(a), [Bad]) where [a.to_str : a -> Str]
+        \\mk = |xs| {
+        \\    _ = List.map(xs, |x| x.to_str())
+        \\    Ok(xs)
+        \\}
+        \\
+        \\f = |_x| {
+        \\    Try.Ok(v) = mk([])
+        \\    v
+        \\}
+    );
+    defer test_env.deinit();
+
+    for (test_env.checker.selectedHoistedRoots()) |root| {
+        try std.testing.expect(root.body != .pattern_validation);
+    }
+}
+
+test "refutable destructure inside a function whose value needs no evidence selects a validation root" {
+    // `f`'s type does not mention the list item's numeral, so `f` supplies
+    // no evidence for it and every call sees the same value.
+    var test_env = try TestEnv.init("Test",
+        \\f = |_x| {
+        \\    Ok(_) = List.get([1], 0)
+        \\    0
+        \\}
+    );
+    defer test_env.deinit();
+
+    var validations: usize = 0;
+    for (test_env.checker.selectedHoistedRoots()) |root| {
+        if (root.body == .pattern_validation) validations += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), validations);
+}
+
+test "a value whose closed tag row each call copies selects no root" {
+    // `beside`'s parameter ends in the same closed row as `fixed`, so each
+    // call decides whether `fixed` is a nominal type's value.
+    var test_env = try TestEnv.init("Test",
+        \\beside = |c| {
+        \\    fixed = Blue
+        \\    match c {
+        \\        Red => [fixed, c]
+        \\        Blue => [c, fixed]
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 0), test_env.checker.selectedHoistedRoots().len);
+}
+
+test "a value whose closed tag row no call copies selects a root" {
+    // The closed row of `fixed` occurs only inside `apart`, so it is one
+    // value for every call.
+    var test_env = try TestEnv.init("Test",
+        \\apart = |arg| {
+        \\    fixed = Blue
+        \\    match fixed {
+        \\        Red => 1.I64
+        \\        Blue => arg
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    const roots = test_env.checker.selectedHoistedRoots();
+    try std.testing.expect(roots.len >= 1);
+    try std.testing.expect(roots[0].pattern != .none);
+}
+
 test "non-concrete extraction retains refutable destructure validation root" {
     var test_env = try TestEnv.init("Test",
         \\main = |arg| {
@@ -1484,6 +1559,7 @@ fn countMatchExprRoots(test_env: *const TestEnv) usize {
             .e_for,
             .e_return,
             .e_break,
+            .e_continue,
             .e_run_low_level,
             => {},
             .e_deferred_import_ref => std.debug.panic("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),

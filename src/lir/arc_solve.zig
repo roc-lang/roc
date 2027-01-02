@@ -88,6 +88,8 @@ pub var outcome_scratch_entries: u64 = 0;
 const UseOrder = @import("use_order.zig").UseOrder;
 const UseAnswers = @import("use_order.zig").UseAnswers;
 threadlocal var uniqueness_analysis_rounds: usize = 0;
+/// Place members the dead-lender queries visit, counted for scaling tests.
+threadlocal var dead_lender_members: usize = 0;
 
 /// Exact work performed by uniqueness settlements, accumulated by the coordinator.
 pub const UniquenessMetrics = struct {
@@ -158,7 +160,11 @@ pub const TailCallLifetime = struct {
     /// Each argument's anchoring parameter position, absent when the
     /// argument has no anchor.
     anchor_params: [arc_sig.tracked_param_count]collections.OptionalU8 = @splat(.none),
-    carriers: [arc_sig.tracked_param_count]collections.OptionalId(LIR.LocalId) = @splat(.none),
+    /// The callee positions that hold a demand hole. The callee reads only
+    /// the bytes it is passed there, never an allocation they name, so the
+    /// caller may release the argument before its frame is replaced
+    /// (design.md "Specialization By Demand").
+    bytes_only_params: arc_sig.ParamMask = 0,
 
     comptime {
         std.debug.assert(arc_sig.tracked_param_count < std.math.maxInt(u8));
@@ -169,16 +175,17 @@ pub const TailCallLifetime = struct {
         return if (self.anchor_params[position].get()) |anchor| anchor else null;
     }
 
-    pub fn carrier(self: *const TailCallLifetime, position: usize) ?LIR.LocalId {
-        if (position >= arc_sig.tracked_param_count) return null;
-        return self.carriers[position].get();
-    }
-
+    /// Whether the callee may borrow the argument across the frame
+    /// replacement: it reads no allocation the argument names, or a borrowed
+    /// parameter of the caller keeps them live.
     pub fn argumentOutlivesScc(
         self: *const TailCallLifetime,
         position: usize,
         caller_sig: arc_sig.RcSig,
     ) bool {
+        if (arc_sig.paramBit(position)) |bit| {
+            if ((self.bytes_only_params & bit) != 0) return true;
+        }
         const anchor = self.anchorParam(position) orelse return false;
         return caller_sig.paramMode(anchor) == .borrowed;
     }
@@ -300,6 +307,10 @@ pub const Solution = struct {
     unique_conds: []arc_sig.ParamMask,
     /// Flat conditional-return rows referenced by `RcSig.ret_conditions`.
     ret_conditions: []arc_sig.RetCondition,
+    /// Flat borrowed read-slot rows and each procedure's span of them
+    /// (`arc_read_slots.solve`, `SigTable.read_slot_spans`).
+    read_slots: []arc_sig.ParamReadSlots = &.{},
+    read_slot_spans: []arc_sig.ReadSlotSpan = &.{},
     /// Bit set => the proc's signature is pinned by ABI (roots, hosted,
     /// erased-callable, bodyless, and address-escaping procs) or for
     /// stability (`LIR.LirProcSpec.stable_signature`). Pinned procs are never
@@ -312,12 +323,15 @@ pub const Solution = struct {
     /// Every statement reachable from each proc, in the structural
     /// depth-first order of `collectProcStatements`.
     proc_statements: FrozenProcRows(LIR.CFStmtId) = .{},
+    /// Every erased frame's capture record.
+    capture_records: std.ArrayList(CaptureRecord) = .empty,
     /// Store-shaped settlement inputs built by the first uniqueness
     /// settlement and reused by every later one on this solution. Null when
     /// the solve does not prove uniqueness.
     uniqueness_structure: ?*UniquenessStructure = null,
 
     pub fn deinit(self: *Solution) void {
+        self.capture_records.deinit(self.allocator);
         self.borrowed.deinit(self.allocator);
         self.borrowed_call_result.deinit(self.allocator);
         self.representation_alias.deinit(self.allocator);
@@ -333,6 +347,8 @@ pub const Solution = struct {
         self.allocator.free(self.sigs);
         self.allocator.free(self.outcomes);
         self.allocator.free(self.ret_conditions);
+        self.allocator.free(self.read_slots);
+        self.allocator.free(self.read_slot_spans);
         self.allocator.free(self.proc_statements.starts);
         self.allocator.free(self.proc_statements.items);
         self.allocator.free(self.available_outcome_spans);
@@ -625,6 +641,38 @@ pub const Solution = struct {
         try self.reresolveLeftGroups(allocator, left_groups.items);
     }
 
+    /// Binds each dynamic capture record that borrows its owner, and each
+    /// dynamic captured value that borrows its record, as a view of the bytes
+    /// it borrows rather than a copy of them in the frame. A borrow keeps its
+    /// record's bytes in place: the record is bound once, in the callable's
+    /// allocation, whose owner outlives the borrow, or in the frame.
+    ///
+    /// An erased worker's signature is pinned, so it has no variant that
+    /// could own one of these locals. Runs once `adoptHeldBindings` has
+    /// settled which bindings hold a unit of their own.
+    pub fn viewBorrowedCaptures(self: *const Solution, store: *LirStore) void {
+        for (self.capture_records.items) |capture| {
+            if (store.localDyn(capture.record) == null) continue;
+            if (!self.isPinnedProc(capture.proc)) solveInvariant("ARC solved an erased worker without pinning its signature");
+            if (self.borrowsLender(capture.record)) store.getLocalPtr(capture.record).dyn_storage = .view;
+            for (self.procStatements(capture.proc)) |stmt| switch (store.getCFStmt(stmt)) {
+                .assign_ref => |assign| {
+                    if (assign.op.kind != .field or assign.op.source != capture.record) continue;
+                    if (store.localDyn(assign.target) == null or !self.borrowsLender(assign.target)) continue;
+                    store.getLocalPtr(assign.target).dyn_storage = .view;
+                },
+                .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+            };
+        }
+    }
+
+    /// Whether `local`, bound by one statement, holds no unit of its own
+    /// anywhere: another local's unit keeps its value alive.
+    fn borrowsLender(self: *const Solution, local: LIR.LocalId) bool {
+        const index = @backingInt(local);
+        return self.borrowed.isSet(index) and self.leader[index] != index and !self.multiple_definitions.isSet(index);
+    }
+
     /// Owns parameter positions of a solved signature after the solve:
     /// positions taken totally, or beneficial positions committed owned by
     /// the producer of an exported worker. Callers retain any argument they
@@ -678,7 +726,7 @@ pub const Solution = struct {
     }
 
     pub fn sigTable(self: *const Solution) arc_sig.SigTable {
-        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions };
+        return .{ .sigs = self.sigs, .outcomes = self.outcomes, .ret_conditions = self.ret_conditions, .read_slots = self.read_slots, .read_slot_spans = self.read_slot_spans };
     }
 
     pub fn sigOf(self: *const Solution, proc: LIR.LirProcSpecId) arc_sig.RcSig {
@@ -842,7 +890,7 @@ pub fn computeLocalContainsRefcounted(
     for (0..local_count) |index| {
         const local_id: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const local = store.getLocal(local_id);
-        contains[index] = layouts.layoutContainsRefcounted(layouts.getLayout(local.layout_idx));
+        contains[index] = layouts.layoutIsCounted(local.layout_idx);
     }
 
     return contains;
@@ -874,7 +922,7 @@ fn computeLocalCarriesRefcounted(
     for (carries, 0..) |*carried, index| {
         const held = layouts.getLayout(store.getLocal(@fromBackingInt(@intCast(index))).layout_idx);
         const pointee = if (held.tag == .ptr) layouts.getLayout(held.getIdx()) else held;
-        carried.* = layouts.layoutContainsRefcounted(pointee);
+        carried.* = layouts.layoutContainsRefcounted(pointee) and !layouts.layoutHoldsHole(store.getLocal(@fromBackingInt(@intCast(index))).layout_idx);
     }
     return carries;
 }
@@ -963,6 +1011,30 @@ const LenderBorrow = struct {
     proc: u32,
 };
 
+/// One operand `local` that the operation at `stmt` of procedure `proc`
+/// consumes, or consumes once `result` is demanded, and may check at runtime
+/// to mutate in place.
+const CheckedConsume = struct {
+    local: LIR.LocalId,
+    stmt: LIR.CFStmtId,
+    proc: u32,
+    /// The result whose demand makes the operation consume `local`, for an
+    /// operation that otherwise runs as its borrowing variant (a slice
+    /// borrows its list until its result is owned).
+    result: ?LIR.LocalId = null,
+
+    fn consumes(self: CheckedConsume, solver: *const Solver) bool {
+        const result = self.result orelse return true;
+        // The result shares its operand's allocation, so it is tracked
+        // whenever the operand is.
+        return solver.demand[solver.domain.indexOf(result).?];
+    }
+};
+
+/// One erased frame's capture record, the reuse argument owning the
+/// allocation it is loaded from, and the procedure loading it.
+const CaptureRecord = struct { record: LIR.LocalId, owner: LIR.LocalId, proc: LIR.LirProcSpecId };
+
 const BindingFact = union(enum) {
     fresh: LIR.LocalId,
     multi: LIR.LocalId,
@@ -1026,6 +1098,8 @@ const AliasDef = struct {
 const ParamUseFact = struct {
     key: u32,
     argument: u32,
+    /// Whether the call may select an ownership variant of its callee.
+    selects_variant: bool,
 };
 
 const PendingJump = struct {
@@ -1139,6 +1213,17 @@ const Solver = struct {
     /// Written for exactly the locals `maybe_uninitialized_join_param`
     /// marks and read only for them.
     maybe_uninitialized_condition: WriteFirstSlice(u32),
+    /// Every reachable operand an operation consumes and may check at
+    /// runtime to mutate in place (`RcEffect.may_runtime_uniqueness_check_args`
+    /// within `consume_args`; a count query only reads), once per procedure
+    /// the statement is reachable from.
+    checked_consumes: std.ArrayList(CheckedConsume),
+    /// Bit set => the local is the borrowed result of an operation that
+    /// points into its lender's payload without sharing the lender's outer
+    /// allocation (`result_borrows_args` without `result_shares_args`): an
+    /// item of a list, the payload of a box. Owning it retains that
+    /// component, never the lender's own allocation.
+    component_borrow: std.bit_set.DynamicBitSetUnmanaged,
     maybe_uninitialized_condition_mask: WriteFirstSlice(u64),
     /// Exact reverse dependencies from one callee parameter position to the
     /// caller argument locals whose ownership demand changes when that
@@ -1153,6 +1238,14 @@ const Solver = struct {
     /// procedure it was lifted from, so the dead-lender transfer can ask
     /// what its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
+    /// Every reachable operation that builds a single-unit aggregate from its
+    /// operand or writes a value into a join parameter: the definitions
+    /// through which a merged borrow takes a unit when it is demanded.
+    merged_defs: std.ArrayList(LenderBorrow),
+    /// Every erased frame's capture record. The record borrows its owner
+    /// while nothing consumes it or a value read through it, and is otherwise
+    /// acquired as an owned container of its own (`erased_capture_take`).
+    capture_records: std.ArrayList(CaptureRecord),
     visibility_facts: std.ArrayList(VisibilityFact),
     unique_facts: std.ArrayList(UniqueFact),
     address_taken: std.bit_set.DynamicBitSetUnmanaged,
@@ -1180,8 +1273,11 @@ const Solver = struct {
     /// Lender lists of `DefKind.borrow_many` definitions.
     many_sources: std.ArrayList(u32) = .empty,
     /// The statement binding each ARC local: its first definition, or for a
-    /// join parameter the join that binds it for the body.
+    /// join parameter the join that binds it for the body, wherever its
+    /// entry value is written. A parameter several joins bind lists the
+    /// others in `extra_param_joins`.
     def_stmt: []OptionalU32 = &.{},
+    extra_param_joins: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
     /// The innermost join whose body or remainder holds each statement on
     /// the first path that reaches it. A statement shared between paths
     /// inside different joins lists its other innermost joins in
@@ -1255,6 +1351,10 @@ pub fn solveWithOptions(
         .param_uses = .empty,
         .binding_facts = .empty,
         .lender_borrows = .empty,
+        .merged_defs = .empty,
+        .checked_consumes = .empty,
+        .component_borrow = .{},
+        .capture_records = .empty,
         .visibility_facts = .empty,
         .unique_facts = .empty,
         .address_taken = .{},
@@ -1287,6 +1387,10 @@ pub fn solveWithOptions(
         solver.param_uses.deinit(allocator);
         solver.binding_facts.deinit(allocator);
         solver.lender_borrows.deinit(allocator);
+        solver.merged_defs.deinit(allocator);
+        solver.checked_consumes.deinit(allocator);
+        solver.component_borrow.deinit(allocator);
+        solver.capture_records.deinit(allocator);
         solver.visibility_facts.deinit(allocator);
         solver.unique_facts.deinit(allocator);
         solver.address_taken.deinit(allocator);
@@ -1306,6 +1410,9 @@ pub fn solveWithOptions(
         allocator.free(solver.join_def_offsets);
         solver.many_sources.deinit(allocator);
         allocator.free(solver.def_stmt);
+        var param_joins = solver.extra_param_joins.valueIterator();
+        while (param_joins.next()) |joins| joins.deinit(allocator);
+        solver.extra_param_joins.deinit(allocator);
         allocator.free(solver.enclosing_join);
         var extra_joins = solver.extra_enclosing_joins.valueIterator();
         while (extra_joins.next()) |joins| joins.deinit(allocator);
@@ -1325,6 +1432,7 @@ pub fn solveWithOptions(
     solver.param_position = try .init(allocator, arc_local_count);
     solver.param_proc = try allocator.alloc(OptionalU32, arc_local_count);
     solver.join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
+    solver.component_borrow = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_condition = try .init(allocator, arc_local_count);
     solver.maybe_uninitialized_condition_mask = try .init(allocator, arc_local_count);
@@ -1383,11 +1491,13 @@ pub fn solveWithOptions(
                 .ret_unique_fields = proc.rc_ret_unique_fields,
                 .ret_conditions = .{ .start = @intCast(rows_start), .len = @intCast(external_rows.items.len - rows_start) },
                 .read_only_params = @intCast(proc.rc_read_only_params),
+                .checked_params = @intCast(proc.rc_checked_params),
             };
         } else if (!solver.pinned.isSet(proc_index)) {
             const params = store.getLocalSpan(proc.args);
             for (0..GuardedList.borrowLen(params)) |position| {
                 const param = GuardedList.at(params, position);
+                if (layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) sig = sig.withBorrowedParam(position);
                 const param_index = domain.indexOf(param) orelse continue;
                 solver.param_position.set(param_index, @intCast(position));
                 solver.param_proc[param_index] = .some(@intCast(proc_index));
@@ -1398,19 +1508,13 @@ pub fn solveWithOptions(
         } else {
             // A pinned signature is the one the procedure's types determine,
             // and a parameter holding a demand hole is borrowed by its type:
-            // the body demands nothing of the hole, and no refcount operation
-            // exists for a value holding one (design.md "Specialization By
-            // Demand"). Such a parameter is a borrowed binding like any
-            // borrowed parameter, which nothing demands, so no demand flips
-            // the pinned position.
+            // it is plain bytes to the body, and the caller keeps the units
+            // behind it (design.md "Specialization By Demand"). It is outside
+            // the ARC domain, so no demand flips the position.
             const params = store.getLocalSpan(proc.args);
             for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
                 const param = GuardedList.at(params, position);
-                if (!layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) continue;
-                sig = sig.withBorrowedParam(position);
-                const param_index = domain.indexOf(param) orelse continue;
-                solver.param_position.set(param_index, @intCast(position));
-                solver.param_proc[param_index] = .some(@intCast(proc_index));
+                if (layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) sig = sig.withBorrowedParam(position);
             }
         }
         solver.sigs[proc_index] = sig;
@@ -1454,16 +1558,31 @@ pub fn solveWithOptions(
     // Merged borrows that a consumer would have to retain are demanded. A
     // demand can flip a parameter to owned, which can leave a borrowed
     // return without its lender; such a return becomes owned, its callers'
-    // results become fresh, and the demands settle again.
+    // results become fresh, and the demands settle again. A demanded
+    // dead-lender or mutation-crossing borrow anchors what borrows through
+    // it, which can leave a join parameter without a qualifying lender; that
+    // parameter owns its value, so its demand settles with the others.
     {
         var merged_borrows = try mergedBorrowTargets(&solver);
         defer merged_borrows.deinit(allocator);
         const call_of_target = try callOfTarget(&solver);
         defer allocator.free(call_of_target);
-        while (true) {
+        var merged_defs = try lenderBorrowRows(&solver, solver.merged_defs.items, .target);
+        defer merged_defs.deinit(allocator);
+        var lender_inputs = try lenderBorrowRows(&solver, solver.lender_borrows.items, .source);
+        defer lender_inputs.deinit(allocator);
+        settle: while (true) {
             changed.clearRetainingCapacity();
-            try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, call_of_target, &changed);
-            if (changed.items.len == 0) break;
+            try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
+            while (changed.items.len == 0) {
+                if (!try demandDeadLenderBorrows(&solver, &binding_updates, &binding, &lender_inputs)) {
+                    // A demanded slice result makes its slice consume the
+                    // list, so any demand can add checked parameters.
+                    try solveCheckedParams(&solver);
+                    if (!try demandMutationCrossingBorrows(&solver, &binding_updates, &binding)) break :settle;
+                }
+                try demandOwnedJoinParams(&solver, &binding, &changed);
+            }
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
             if (try withdrawUnlentReturns(&solver, &binding)) {
@@ -1473,7 +1592,6 @@ pub fn solveWithOptions(
             }
         }
     }
-    try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
     try collectMergeLenders(&solver, &binding);
 
     // Allocation-level cleanup ends at this ownership-transfer boundary.
@@ -1677,8 +1795,10 @@ pub fn solveWithOptions(
             .ret_conditions = initial_ret_conditions,
             .pinned = solver.pinned,
             .stability_pinned = solver.stability_pinned,
+            .capture_records = solver.capture_records,
         };
     };
+    solver.capture_records = .empty;
     solver.sigs = &.{};
     solver.pinned = .{};
     solver.stability_pinned = .{};
@@ -1701,19 +1821,45 @@ pub fn solveWithOptions(
     return solution;
 }
 
+/// What a path has done with one entry parameter's unit.
+const EntryUnit = enum(u8) {
+    /// The exact unit is untouched and can be handed back.
+    present,
+    /// Components read out of the parameter moved on, and their units with
+    /// them, so the unit can no longer be handed back whole.
+    components_spent,
+    /// The unit itself moved on.
+    spent,
+
+    /// The state of a unit that is `self` on one path and `other` on another.
+    fn meet(self: EntryUnit, other: EntryUnit) EntryUnit {
+        return @fromBackingInt(@max(@backingInt(self), @backingInt(other)));
+    }
+
+    /// Whether an outcome in this state hands the unit back, where `worst` is
+    /// the most a path may have done with a unit that goes back.
+    fn handedBack(self: EntryUnit, worst: EntryUnit) bool {
+        return @backingInt(self) <= @backingInt(worst);
+    }
+};
+
 const OutcomeWalkState = struct {
     stmt: u32,
-    present: bool,
-    /// The discriminant the returned local was last tagged with, absent
-    /// when no fixed-discriminant constructor witnesses it.
+    unit: EntryUnit,
+    /// The discriminant `witness` was last tagged with, absent when no
+    /// fixed-discriminant constructor witnesses a returned local.
     discriminant: OptionalU32,
+    /// The returned local `discriminant` describes. Meaningful only while
+    /// `discriminant` is present, and zero otherwise.
+    witness: u32,
 };
 
 /// One walk state a statement was entered with; `next` chains the other
 /// states of the same statement.
 const OutcomeSeenState = struct {
-    present: bool,
+    unit: EntryUnit,
     discriminant: OptionalU32,
+    witness: u32,
     next: OptionalU32,
 };
 
@@ -1750,11 +1896,11 @@ fn enterOutcomeWalk(
     var next = head;
     while (next) |cursor| {
         const state = states.items[cursor];
-        if (state.present == walk.present and state.discriminant == walk.discriminant) return true;
+        if (state.unit == walk.unit and state.discriminant == walk.discriminant and state.witness == walk.witness) return true;
         next = state.next.get();
     }
     const position = try collections.nextBiasedId(states.items.len);
-    try states.append(allocator, .{ .present = walk.present, .discriminant = walk.discriminant, .next = .of(head) });
+    try states.append(allocator, .{ .unit = walk.unit, .discriminant = walk.discriminant, .witness = walk.witness, .next = .of(head) });
     heads.set(index, position);
     return false;
 }
@@ -1782,22 +1928,85 @@ const OutcomeSuccessors = struct {
 };
 
 const OutcomeBitAccum = struct {
-    present_on_all_paths: bool,
+    /// The parameter's unit met over every path returning the discriminant.
+    unit: EntryUnit,
 };
 
-/// Whether RC statements may lie between a call and the switch that refines
-/// its outcome. Insertion and field dismantling read the program before ARC
-/// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines.
+/// Whether ARC's own statements may lie between a call and the switch that
+/// refines its outcome. Insertion and field dismantling read the program
+/// before ARC places any; certification reads it after. There, RC statements
+/// may sit anywhere on the way, and the release of a partly taken container
+/// the call read last sits before the result's discriminant is read. Neither
+/// changes which switch refines.
 pub const RefinementRcStatements = enum { absent, skipped };
+
+/// Whether `start` reaches `stop` through nothing but the statements that
+/// release what a partly taken container still holds: field reads and RC
+/// statements.
+fn onlyReleasesUntil(store: *const LirStore, start: LIR.CFStmtId, stop: LIR.CFStmtId) bool {
+    var cursor = start;
+    while (cursor != stop) {
+        switch (store.getCFStmt(cursor)) {
+            .assign_ref => |assign| switch (assign.op.kind) {
+                .field => cursor = assign.next,
+                .local, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return false,
+            },
+            inline .incref, .decref, .decref_if_initialized, .free => |rc| cursor = rc.next,
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .set_local,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => return false,
+        }
+    }
+    return true;
+}
+
+/// Where control continues after the release of a partly taken tag union
+/// whose discriminant read continues at `dispatch`: ARC switches on that
+/// discriminant, and every arm only releases before reaching the switch's
+/// continuation. Null when `dispatch` is anything else.
+fn afterUnionRelease(store: *const LirStore, discriminant: LIR.LocalId, dispatch: LIR.CFStmtId) ?LIR.CFStmtId {
+    const stmt = store.getCFStmtImmediate(dispatch);
+    if (stmt.* != .switch_stmt or stmt.switch_stmt.cond != discriminant) return null;
+    const continuation = stmt.switch_stmt.continuation orelse return null;
+    const branches = store.getCFSwitchBranches(stmt.switch_stmt.branches);
+    for (0..GuardedList.borrowLen(branches)) |index| {
+        if (!onlyReleasesUntil(store, GuardedList.at(branches, index).body, continuation)) return null;
+    }
+    return if (onlyReleasesUntil(store, stmt.switch_stmt.default_branch, continuation)) continuation else null;
+}
 
 /// The switch that refines a direct call's outcome, when the result-control
 /// relation is explicit in LIR: starting at `next`, the call result `target`
 /// passes through pure same-value aliases and join declarations (a join
 /// executes only its remainder), then exactly one discriminant read of the
-/// result feeds that switch. Any other statement on the way leaves the call
-/// unrefined. Insertion, field dismantling, and certification all key
-/// restitution on this one statement.
+/// result feeds that switch. Any other statement on the way, except ARC's own
+/// where `rc_statements` skips them, leaves the call unrefined. Insertion,
+/// field dismantling, and certification all key restitution on this one
+/// statement.
 pub fn findOutcomeRefinement(
     allocator: Allocator,
     store: *const LirStore,
@@ -1829,11 +2038,57 @@ pub fn findOutcomeRefinement(
                 },
                 .discriminant => {
                     if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) return null;
-                    discriminant = assign.target;
-                    cursor = assign.next;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) {
+                        cursor = switch (rc_statements) {
+                            .absent => return null,
+                            .skipped => afterUnionRelease(store, assign.target, assign.next) orelse return null,
+                        };
+                    } else {
+                        discriminant = assign.target;
+                        cursor = assign.next;
+                    }
                 },
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+                .field => switch (rc_statements) {
+                    .absent => return null,
+                    .skipped => {
+                        if (discriminant != null) return null;
+                        if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) return null;
+                        cursor = assign.next;
+                    },
+                },
+                .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+            },
+            .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
+                // A result known by its descriptor reads its discriminant
+                // through it; a union with a closed row switches on the same
+                // constant positions its callee's `dyn.tag` constructs.
+                .tag_discriminant => |read| {
+                    if (discriminant != null) return null;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, read.base) == null) return null;
+                    discriminant = dyn_stmt.target.?;
+                    cursor = dyn_stmt.next;
+                },
+                .frame_alloc,
+                .erased_slot,
+                .table_entry,
+                .copy,
+                .field_addr,
+                .list_item_addr,
+                .box_payload_addr,
+                .tag_payload_addr,
+                .record,
+                .record_update,
+                .tag,
+                .list,
+                .box,
+                .eq,
+                .hash,
+                .inspect,
+                .call_erased,
+                .closure,
+                .view,
+                .adapt,
+                => return null,
             },
             .join => |join| {
                 // A statement `match` over the result declares its merge join
@@ -1873,7 +2128,6 @@ pub fn findOutcomeRefinement(
             .jump,
             .ret,
             .crash,
-            .dyn,
             => return null,
         }
     }
@@ -1891,9 +2145,12 @@ fn outcomeLessThan(_: void, lhs: arc_sig.Outcome, rhs: arc_sig.Outcome) bool {
 /// `alias_source` names the pure aliases with one definition; `view_source`
 /// names each capture view with one definition; and `ambiguous` gives each
 /// binding with more than one definition the entry parameters some
-/// definition may carry, since its origin differs by path.
+/// definition may carry, since its origin differs by path. `component_source`
+/// is not a same-value relation: it names, for each refcounted field or tag
+/// payload read with one definition, the value it was read out of.
 const OutcomeOrigins = struct {
     solution: *const Solution,
+    component_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
     view_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
     ambiguous: *const collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
 
@@ -1918,6 +2175,20 @@ const OutcomeOrigins = struct {
         }
     }
 
+    /// Whether `origin` was read, through any depth of fields and payloads,
+    /// out of `container`.
+    fn isComponentOf(self: *const OutcomeOrigins, origin: LIR.LocalId, container: LIR.LocalId) bool {
+        var cursor = origin;
+        var steps: usize = 0;
+        while (self.component_source.get(cursor)) |source| {
+            cursor = self.originOf(source);
+            if (cursor == container) return true;
+            steps += 1;
+            if (steps > self.component_source.count()) solveInvariant("ARC outcome component chain contained a cycle");
+        }
+        return false;
+    }
+
     /// The entry parameters, as a mask over `params`, whose unit an
     /// occurrence of `local` may move.
     fn carriedParams(self: *const OutcomeOrigins, params: anytype, local: LIR.LocalId) arc_sig.ParamMask {
@@ -1936,25 +2207,26 @@ const OutcomeParam = struct {
     local: LIR.LocalId,
     bit: arc_sig.ParamMask,
 
-    /// Applies a consumption of `local` to the parameter's presence row.
-    /// False rejects the capability: the parameter was already spent on this
-    /// path, or `local`'s same-value origin is ambiguous and may be the
-    /// parameter.
-    fn consume(self: *const OutcomeParam, present: *bool, local: LIR.LocalId) bool {
+    /// Applies a consumption of `local` to the parameter's ownership row.
+    /// False rejects the capability: the parameter itself was already spent
+    /// on this path, or `local`'s same-value origin is ambiguous and may be
+    /// the parameter.
+    fn consume(self: *const OutcomeParam, unit: *EntryUnit, local: LIR.LocalId) bool {
         const origin = self.origins.originOf(local);
         if (origin != self.local) {
+            if (unit.* == .present and self.origins.isComponentOf(origin, self.local)) unit.* = .components_spent;
             const carried = self.origins.ambiguous.get(origin) orelse 0;
             return (carried & self.bit) == 0;
         }
-        if (!present.*) return false;
-        present.* = false;
+        if (unit.* == .spent) return false;
+        unit.* = .spent;
         return true;
     }
 
-    fn consumeSpan(self: *const OutcomeParam, store: *const LirStore, present: *bool, span: LIR.LocalSpan) bool {
+    fn consumeSpan(self: *const OutcomeParam, store: *const LirStore, unit: *EntryUnit, span: LIR.LocalSpan) bool {
         const locals = store.getLocalSpan(span);
         for (0..GuardedList.borrowLen(locals)) |index| {
-            if (!self.consume(present, GuardedList.at(locals, index))) return false;
+            if (!self.consume(unit, GuardedList.at(locals, index))) return false;
         }
         return true;
     }
@@ -2052,12 +2324,16 @@ fn computeOutcomeRestitution(
     defer mask_buffer.deinit(allocator);
     var bit_discriminant_buffer = std.ArrayList(EscapeDiscriminant).empty;
     defer bit_discriminant_buffer.deinit(allocator);
-    var bit_present_buffer = std.ArrayList(bool).empty;
-    defer bit_present_buffer.deinit(allocator);
+    var bit_unit_buffer = std.ArrayList(EntryUnit).empty;
+    defer bit_unit_buffer.deinit(allocator);
+    var returned_locals = collections.DenseMap(LIR.LocalId, void).init(allocator);
+    defer returned_locals.deinit();
     var joins = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator);
     defer joins.deinit();
     var view_source = collections.DenseMap(LIR.LocalId, LIR.LocalId).init(allocator);
     defer view_source.deinit();
+    var component_source = collections.DenseMap(LIR.LocalId, LIR.LocalId).init(allocator);
+    defer component_source.deinit();
     var ambiguous = collections.DenseMap(LIR.LocalId, arc_sig.ParamMask).init(allocator);
     defer ambiguous.deinit();
     var ambiguous_bindings = std.ArrayList(SameValueBinding).empty;
@@ -2092,7 +2368,7 @@ fn computeOutcomeRestitution(
         }
 
         const proc_stmts = statements_by_proc.of(proc_index);
-        var returned_local: ?LIR.LocalId = null;
+        returned_locals.clearRetainingCapacity();
         const dyn_result = proc.dyn_result.get();
         var has_result_constructor = dyn_result == null;
         var return_shape_valid = true;
@@ -2103,20 +2379,14 @@ fn computeOutcomeRestitution(
             }
             if (stmt.* != .ret) continue;
             const local = stmt.ret.value;
-            if (returned_local) |expected| {
-                if (local != expected) {
-                    return_shape_valid = false;
-                    break;
-                }
-            } else {
-                returned_local = local;
+            const local_index = @backingInt(local);
+            if ((dyn_result != null and dyn_result != local) or local_index >= rc_local.len or !rc_local[local_index]) {
+                return_shape_valid = false;
+                break;
             }
+            try returned_locals.put(local, {});
         }
-        if (!return_shape_valid or returned_local == null or !has_result_constructor) continue;
-        const ret_local = returned_local.?;
-        if (dyn_result != null and dyn_result != ret_local) continue;
-        const ret_index = @backingInt(ret_local);
-        if (ret_index >= rc_local.len or !rc_local[ret_index]) continue;
+        if (!return_shape_valid or returned_locals.count() == 0 or !has_result_constructor) continue;
 
         var initial: arc_sig.ParamMask = 0;
         const params = store.getLocalSpan(proc.args);
@@ -2135,12 +2405,12 @@ fn computeOutcomeRestitution(
         try discriminant_buffer.resize(allocator, proc_stmts.len);
         try mask_buffer.resize(allocator, proc_stmts.len);
         try bit_discriminant_buffer.resize(allocator, proc_stmts.len);
-        try bit_present_buffer.resize(allocator, proc_stmts.len);
+        try bit_unit_buffer.resize(allocator, proc_stmts.len);
         try seen_heads.ensureLen(allocator, proc_stmts.len);
         const escape_discriminants = discriminant_buffer.items;
         const escape_masks = mask_buffer.items;
         const bit_escape_discriminants = bit_discriminant_buffer.items;
-        const bit_escape_present = bit_present_buffer.items;
+        const bit_escape_units = bit_unit_buffer.items;
         // Per-procedure scratch over its own statements, read by full scans.
         @memset(escape_discriminants, .none);
         @memset(escape_masks, 0);
@@ -2148,6 +2418,7 @@ fn computeOutcomeRestitution(
 
         joins.clearRetainingCapacity();
         view_source.clearRetainingCapacity();
+        component_source.clearRetainingCapacity();
         ambiguous.clearRetainingCapacity();
         ambiguous_bindings.clearRetainingCapacity();
         const collect: SameValueCollect = .{
@@ -2159,13 +2430,24 @@ fn computeOutcomeRestitution(
         for (proc_stmts) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
             try forEachSameValueBinding(store, stmt.*, &collect, SameValueCollect.visit);
+            if (stmt.* == .assign_ref) switch (stmt.assign_ref.op.kind) {
+                .field, .tag_payload, .tag_payload_struct => {
+                    const target = @backingInt(stmt.assign_ref.target);
+                    if (target < rc_local.len and rc_local[target] and
+                        (target >= solution.multiple_definitions.bit_length or !solution.multiple_definitions.isSet(target)))
+                    {
+                        try component_source.put(stmt.assign_ref.target, stmt.assign_ref.op.source);
+                    }
+                },
+                .local, .discriminant, .list_reinterpret, .nominal => {},
+            };
             if (stmt.* != .join) continue;
             const join_point = stmt.join;
             const entry = try joins.getOrPut(join_point.id);
             if (entry.found_existing) solveInvariant("ARC outcome solve saw duplicate join ids");
             entry.value_ptr.* = join_point.body;
         }
-        const origins: OutcomeOrigins = .{ .solution = solution, .view_source = &view_source, .ambiguous = &ambiguous };
+        const origins: OutcomeOrigins = .{ .solution = solution, .component_source = &component_source, .view_source = &view_source, .ambiguous = &ambiguous };
         // A binding with more than one definition carries every entry
         // parameter some definition's source may carry, through chains of
         // such bindings; each pass only adds bits.
@@ -2192,16 +2474,17 @@ fn computeOutcomeRestitution(
             const active_param = GuardedList.at(params, param_position);
             const active: OutcomeParam = .{ .origins = &origins, .local = active_param, .bit = param_bit };
             @memset(bit_escape_discriminants, .none);
-            @memset(bit_escape_present, false);
-            if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_present.len;
+            @memset(bit_escape_units, .spent);
+            if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_units.len;
             bit_accum.clearRetainingCapacity();
             stack.clearRetainingCapacity();
             seen_heads.reset();
             seen_states.clearRetainingCapacity();
             try stack.append(allocator, .{
                 .stmt = @backingInt(body),
-                .present = true,
+                .unit = .present,
                 .discriminant = .none,
+                .witness = 0,
             });
             while (stack.pop()) |walk| {
                 const walk_index = statement_indices.get(@fromBackingInt(walk.stmt)) orelse
@@ -2211,10 +2494,19 @@ fn computeOutcomeRestitution(
                 const current: LIR.CFStmtId = @fromBackingInt(@intCast(walk.stmt));
                 const stmt = store.getCFStmtImmediate(current);
                 var next_state = walk;
-                // A constructor with a fixed discriminant can establish a new
-                // witness. Every write first kills the previous one.
+                // A constructor of a returned local with a fixed discriminant
+                // establishes a new witness. Any other write of the witnessed
+                // local kills the previous one.
                 if (body_clone.writtenLocal(stmt.*)) |target| {
-                    if (target == ret_local) next_state.discriminant = .of(body_clone.constructedDiscriminant(store, stmt.*));
+                    if (returned_locals.contains(target)) {
+                        if (body_clone.constructedDiscriminant(store, stmt.*)) |discriminant| {
+                            next_state.discriminant = .of(discriminant);
+                            next_state.witness = @backingInt(target);
+                        } else if (next_state.discriminant != .none and next_state.witness == @backingInt(target)) {
+                            next_state.discriminant = .none;
+                            next_state.witness = 0;
+                        }
+                    }
                 }
 
                 const pushNext = struct {
@@ -2237,27 +2529,35 @@ fn computeOutcomeRestitution(
                         const args = store.getLocalSpan(assign.args);
                         for (0..GuardedList.borrowLen(args)) |position| {
                             if (callee_sig.paramMode(position) != .owned) continue;
-                            if (!active.consume(&next_state.present, GuardedList.at(args, position))) {
+                            if (!active.consume(&next_state.unit, GuardedList.at(args, position))) {
                                 valid = false;
                                 break;
                             }
                         }
                         if (!valid) break;
                     },
-                    .assign_call_erased => {
-                        valid = false;
-                        break;
+                    .assign_call_erased => |assign_stmt| {
+                        // An erased call demands its closure's unit and owns
+                        // its argument records, as an all-owned direct call
+                        // does: neither returns to the caller on this path.
+                        const assign = store.stmtRow(assign_stmt.data);
+                        if (!active.consume(&next_state.unit, LIR.erasedCallOwner(assign)) or
+                            !active.consumeSpan(store, &next_state.unit, assign.args))
+                        {
+                            valid = false;
+                            break;
+                        }
                     },
                     .assign_packed_erased_fn => |assign_stmt| {
                         const assign = store.stmtRow(assign_stmt.data);
                         if (assign.capture.get()) |capture| {
-                            if (!active.consume(&next_state.present, capture)) {
+                            if (!active.consume(&next_state.unit, capture)) {
                                 valid = false;
                                 break;
                             }
                         }
                         if (assign.reuse.get()) |reuse| {
-                            if (!active.consume(&next_state.present, reuse)) {
+                            if (!active.consume(&next_state.unit, reuse)) {
                                 valid = false;
                                 break;
                             }
@@ -2280,7 +2580,7 @@ fn computeOutcomeRestitution(
                             }
                             const bit = @as(u64, 1) << @as(u6, @intCast(position));
                             if ((transferred_args & bit) == 0) continue;
-                            if (!active.consume(&next_state.present, GuardedList.at(args, position))) {
+                            if (!active.consume(&next_state.unit, GuardedList.at(args, position))) {
                                 valid = false;
                                 break;
                             }
@@ -2288,20 +2588,20 @@ fn computeOutcomeRestitution(
                         if (!valid) break;
                     },
                     .assign_list => |assign| {
-                        if (!active.consumeSpan(store, &next_state.present, assign.elems)) {
+                        if (!active.consumeSpan(store, &next_state.unit, assign.elems)) {
                             valid = false;
                             break;
                         }
                     },
                     inline .assign_struct, .store_struct => |assign| {
-                        if (!active.consumeSpan(store, &next_state.present, assign.fields)) {
+                        if (!active.consumeSpan(store, &next_state.unit, assign.fields)) {
                             valid = false;
                             break;
                         }
                     },
                     .assign_tag => |assign| {
                         if (assign.payload) |payload| {
-                            if (!active.consume(&next_state.present, payload)) {
+                            if (!active.consume(&next_state.unit, payload)) {
                                 valid = false;
                                 break;
                             }
@@ -2313,7 +2613,7 @@ fn computeOutcomeRestitution(
                     },
                     .store_tag => |assign| {
                         if (assign.payload) |payload| {
-                            if (!active.consume(&next_state.present, payload)) {
+                            if (!active.consume(&next_state.unit, payload)) {
                                 valid = false;
                                 break;
                             }
@@ -2321,7 +2621,7 @@ fn computeOutcomeRestitution(
                     },
                     .set_local => |assign| {
                         if (assign.target != assign.value and
-                            !active.consume(&next_state.present, assign.value))
+                            !active.consume(&next_state.unit, assign.value))
                         {
                             valid = false;
                             break;
@@ -2348,14 +2648,14 @@ fn computeOutcomeRestitution(
                             .construct => {
                                 const Consume = struct {
                                     active: *const OutcomeParam,
-                                    present: *bool,
+                                    unit: *EntryUnit,
                                     valid: bool = true,
 
                                     fn visit(self: *@This(), value: LIR.LocalId) error{}!void {
-                                        if (!self.active.consume(self.present, value)) self.valid = false;
+                                        if (!self.active.consume(self.unit, value)) self.valid = false;
                                     }
                                 };
-                                var consume: Consume = .{ .active = &active, .present = &next_state.present };
+                                var consume: Consume = .{ .active = &active, .unit = &next_state.unit };
                                 DynOps.Operands.of(op).each(store, &consume, Consume.visit) catch |err| switch (err) {};
                                 if (!consume.valid) {
                                     valid = false;
@@ -2363,8 +2663,15 @@ fn computeOutcomeRestitution(
                                 }
                             },
                             .call_erased => {
-                                valid = false;
-                                break;
+                                const call = op.call_erased;
+                                if (!active.consume(&next_state.unit, LIR.erasedCallOwner(call))) {
+                                    valid = false;
+                                    break;
+                                }
+                                if (call.args) |args| if (!active.consume(&next_state.unit, args)) {
+                                    valid = false;
+                                    break;
+                                };
                             },
                         }
                     },
@@ -2374,51 +2681,49 @@ fn computeOutcomeRestitution(
                             break;
                         };
                         const target_stmt = store.getCFStmtImmediate(target);
-                        if (next_state.discriminant != .none and
-                            !(target_stmt.* == .ret and target_stmt.ret.value == ret_local))
-                        {
-                            valid = false;
-                            break;
-                        }
-                        if (target_stmt.* == .ret and target_stmt.ret.value == ret_local) if (next_state.discriminant.get()) |discriminant| {
+                        if (next_state.discriminant.get()) |discriminant| {
+                            if (target_stmt.* != .ret or @backingInt(target_stmt.ret.value) != next_state.witness) {
+                                valid = false;
+                                break;
+                            }
                             const stmt_index = statement_indices.get(current) orelse
                                 solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
                             const old = bit_escape_discriminants[stmt_index];
                             if (old == .none) {
                                 bit_escape_discriminants[stmt_index] = .of(discriminant);
-                                bit_escape_present[stmt_index] = next_state.present;
+                                bit_escape_units[stmt_index] = next_state.unit;
                             } else if (old == EscapeDiscriminant.of(discriminant)) {
-                                bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.present;
+                                bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
                             } else {
                                 bit_escape_discriminants[stmt_index] = .ambiguous;
-                                bit_escape_present[stmt_index] = false;
+                                bit_escape_units[stmt_index] = .spent;
                             }
-                        };
+                        }
                         try pushNext(&stack, allocator, next_state, target);
                     },
                     .ret => |ret_stmt| {
-                        if (ret_stmt.value != ret_local or next_state.discriminant == .none) {
+                        if (next_state.discriminant == .none or @backingInt(ret_stmt.value) != next_state.witness) {
                             valid = false;
                             break;
                         }
                         const discriminant: u32 = next_state.discriminant.get().?;
                         const entry = try bit_accum.getOrPut(discriminant);
                         if (entry.found_existing) {
-                            entry.value_ptr.present_on_all_paths = entry.value_ptr.present_on_all_paths and next_state.present;
+                            entry.value_ptr.unit = entry.value_ptr.unit.meet(next_state.unit);
                         } else {
-                            entry.value_ptr.* = .{ .present_on_all_paths = next_state.present };
+                            entry.value_ptr.* = .{ .unit = next_state.unit };
                         }
                         const stmt_index = statement_indices.get(current) orelse
                             solveInvariant("ARC outcome escape was outside its lifted procedure inventory");
                         const old = bit_escape_discriminants[stmt_index];
                         if (old == .none) {
                             bit_escape_discriminants[stmt_index] = .of(discriminant);
-                            bit_escape_present[stmt_index] = next_state.present;
+                            bit_escape_units[stmt_index] = next_state.unit;
                         } else if (old == EscapeDiscriminant.of(discriminant)) {
-                            bit_escape_present[stmt_index] = bit_escape_present[stmt_index] and next_state.present;
+                            bit_escape_units[stmt_index] = bit_escape_units[stmt_index].meet(next_state.unit);
                         } else {
                             bit_escape_discriminants[stmt_index] = .ambiguous;
-                            bit_escape_present[stmt_index] = false;
+                            bit_escape_units[stmt_index] = .spent;
                         }
                     },
                     .assign_literal, .debug, .expect, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .crash => {},
@@ -2432,11 +2737,21 @@ fn computeOutcomeRestitution(
             }
             if (!valid) break;
 
+            // An outcome that leaves the unit untouched hands it back, and the
+            // paths that move components spend it. When no outcome does, each
+            // component a path moves is retained instead, and the unit goes
+            // back whole.
+            var worst_handed_back: EntryUnit = .components_spent;
+            var unit_iter = bit_accum.valueIterator();
+            while (unit_iter.next()) |outcome| {
+                if (outcome.unit == .present) worst_handed_back = .present;
+            }
+
             if (solved_param_count == 0) {
                 var bit_iter = bit_accum.iterator();
                 while (bit_iter.next()) |entry| {
                     try accum.put(entry.key_ptr.*, .{
-                        .remaining_on_all_paths = if (entry.value_ptr.present_on_all_paths) param_bit else 0,
+                        .remaining_on_all_paths = if (entry.value_ptr.unit.handedBack(worst_handed_back)) param_bit else 0,
                     });
                 }
             } else {
@@ -2450,7 +2765,7 @@ fn computeOutcomeRestitution(
                         valid = false;
                         break;
                     };
-                    if (bit_result.present_on_all_paths) entry.value_ptr.remaining_on_all_paths |= param_bit;
+                    if (bit_result.unit.handedBack(worst_handed_back)) entry.value_ptr.remaining_on_all_paths |= param_bit;
                 }
                 if (!valid) break;
             }
@@ -2466,7 +2781,7 @@ fn computeOutcomeRestitution(
                     escape_masks[stmt_index] = 0;
                     continue;
                 }
-                if (discriminant != .ambiguous and bit_escape_present[stmt_index]) {
+                if (discriminant != .ambiguous and bit_escape_units[stmt_index].handedBack(worst_handed_back)) {
                     escape_masks[stmt_index] |= param_bit;
                 }
             }
@@ -2784,14 +3099,30 @@ fn anchorCapable(solver: *const Solver, index: u32) bool {
     return leaderIsInitializedJoinParam(solver, index) or solver.defs[index].boundOnce();
 }
 
-/// Whether the owned `anchor` is bound outside the join that binds the
-/// join parameter `param`: its binding statement is neither that join nor
-/// inside the join's body or remainder. A procedure parameter is bound
-/// before every statement.
-fn anchorBoundOutsideJoin(solver: *const Solver, anchor: u32, param: u32) bool {
+/// Whether the owned `anchor` is bound outside every join that binds the
+/// join parameter `param`: no statement binding it is one of those joins or
+/// inside one's body or remainder. A procedure parameter is bound before
+/// every statement.
+fn anchorBoundOutsideJoins(solver: *const Solver, anchor: u32, param: u32) bool {
     const join = solver.def_stmt[param].get() orelse solveInvariant("ARC join parameter had no binding join");
-    const bound = solver.def_stmt[anchor].get() orelse return true;
-    return !stmtInsideJoin(solver, bound, join);
+    if (boundInsideJoin(solver, anchor, join)) return false;
+    const extra = solver.extra_param_joins.get(param) orelse return true;
+    for (extra.items) |extra_join| {
+        if (boundInsideJoin(solver, anchor, extra_join)) return false;
+    }
+    return true;
+}
+
+/// Whether a statement binding `anchor` is `join` or inside its body or
+/// remainder.
+fn boundInsideJoin(solver: *const Solver, anchor: u32, join: u32) bool {
+    const bound = solver.def_stmt[anchor].get() orelse return false;
+    if (stmtInsideJoin(solver, bound, join)) return true;
+    const extra = solver.extra_param_joins.get(anchor) orelse return false;
+    for (extra.items) |extra_join| {
+        if (stmtInsideJoin(solver, extra_join, join)) return true;
+    }
+    return false;
 }
 
 /// Whether some path reaches `stmt` as `join` itself or inside its body or
@@ -3204,7 +3535,7 @@ fn solveBindingRegion(
             if (!solver.join_param.isSet(param) or !borrowed.isSet(param)) continue;
             var single: [1]u32 = undefined;
             for (sets.members(anchors.by_slot[param_slot], &single)) |anchor| {
-                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoin(solver, anchor, param)) continue;
+                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoins(solver, anchor, param)) continue;
                 borrowed.unset(param);
                 owned_any = true;
                 break;
@@ -3336,10 +3667,14 @@ fn buildTailCallTable(
 
         var fact = TailCallLifetime{ .stmt = call.stmt, .frame_call = tailFrameCall(solver.store, call) };
         const args = solver.store.getLocalSpan(call.args);
+        const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(call.callee).args);
         for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if (solver.layouts.layoutHoldsHole(solver.store.getLocal(GuardedList.at(params, position)).layout_idx)) {
+                fact.bytes_only_params |= arc_sig.paramBit(position).?;
+                continue;
+            }
             const argument = solver.domain.indexOf(GuardedList.at(args, position)) orelse continue;
             if (!binding.borrowed.isSet(argument)) continue;
-            fact.carriers[position] = .some(@fromBackingInt(tailArgumentCarrier(solver, binding, argument)));
             // A borrow of several anchors outlives the frame only through
             // all of them, which one anchoring position cannot name.
             if (binding.extrasOf(argument).len != 0) continue;
@@ -3421,20 +3756,6 @@ test "issue 13364: check frame views and closed slots beyond the RC prefix" {
             .tail = true,
         }));
     }
-}
-
-/// Mirrors `Solution.unitLocalOf` in the dense solver domain. Borrowed pure
-/// aliases transfer their source's unit; other borrowed definitions need an
-/// owned override on their own binding when a tail-call lifetime escapes.
-fn tailArgumentCarrier(solver: *const Solver, binding: *const BindingResult, argument: u32) u32 {
-    var cursor = argument;
-    var steps: usize = 0;
-    while (binding.borrowed.isSet(cursor)) {
-        cursor = solver.alias_source[cursor].get() orelse break;
-        steps += 1;
-        if (steps > solver.alias_source.len) solveInvariant("ARC tail-call carrier alias chain contained a cycle");
-    }
-    return solver.domain.localAt(cursor);
 }
 
 fn paramIsBorrowed(solver: *const Solver, local_index: u32) bool {
@@ -3587,6 +3908,22 @@ fn liftProcStmtFacts(
                 break :blk next.* == .ret and next.ret.value == assign.target;
             },
         }),
+        .assign_low_level => |assign| {
+            const result: ?LIR.LocalId = if (assign.op.arcOwnedResultConsumesLender()) assign.target else null;
+            const declared = solver.store.stmtRow(assign.rc_effect);
+            const rc_effect = if (result != null) declared else inferenceRcEffect(solver, assign.op, declared);
+            // A count query reads its operand's count without an in-place
+            // path; only a consumed operand's check can mutate or copy.
+            const checked = rc_effect.may_runtime_uniqueness_check_args & rc_effect.consume_args;
+            if (checked == 0) return;
+            const args = solver.store.getLocalSpan(assign.args);
+            for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
+                if ((checked & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
+                const arg = GuardedList.at(args, position);
+                if (solver.domain.indexOf(arg) == null) continue;
+                try solver.checked_consumes.append(solver.allocator, .{ .local = arg, .stmt = current, .proc = proc_index, .result = result });
+            }
+        },
         .ret => |ret_stmt| try solver.proc_returns.append(solver.allocator, @backingInt(ret_stmt.value)),
         .join => |join_stmt| {
             const joins = &solver.proc_join_bodies;
@@ -3620,7 +3957,6 @@ fn liftProcStmtFacts(
         .init_uninitialized,
         .assign_ref,
         .assign_literal,
-        .assign_low_level,
         .assign_call_erased,
         .assign_packed_erased_fn,
         .assign_list,
@@ -3808,6 +4144,8 @@ fn collectAll(solver: *Solver) SolveError!void {
     // lifetime fact after borrowed-return lenders settle.
     for (solver.direct_calls.items) |call| {
         const callee_sig = solver.sigs[@backingInt(call.callee)];
+        const selects_variant = !solver.pinned.isSet(@backingInt(call.callee)) and
+            sharesEmissionUnit(solver.store, @fromBackingInt(call.caller), call.callee);
         const args = solver.store.getLocalSpan(call.args);
         for (0..GuardedList.borrowLen(args)) |position| {
             const arg = GuardedList.at(args, position);
@@ -3817,6 +4155,7 @@ fn collectAll(solver: *Solver) SolveError!void {
                 try solver.param_uses.append(solver.allocator, .{
                     .key = @intCast(key),
                     .argument = argument,
+                    .selects_variant = selects_variant,
                 });
             }
             if (callee_sig.paramMode(position) == .borrowed) continue;
@@ -3875,6 +4214,9 @@ fn multiDefWrite(solver: *const Solver, fact: BindingFact) ?MultiDefWrite {
 const ParamModeGraph = struct {
     offsets: []u32,
     edges: []u32,
+    /// The rows of `edges` whose call may select an ownership variant of its
+    /// callee.
+    variant_edges: std.bit_set.DynamicBitSetUnmanaged,
     flow_offsets: []u32,
     flow_sources: []u32,
 
@@ -3892,10 +4234,13 @@ const ParamModeGraph = struct {
 
         const edges = try allocator.alloc(u32, solver.param_uses.items.len);
         errdefer allocator.free(edges);
+        var variant_edges = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, edges.len);
+        errdefer variant_edges.deinit(allocator);
         const fill = try allocator.dupe(u32, offsets[0..key_count]);
         defer allocator.free(fill);
         for (solver.param_uses.items) |use| {
             edges[fill[use.key]] = use.argument;
+            if (use.selects_variant) variant_edges.set(fill[use.key]);
             fill[use.key] += 1;
         }
 
@@ -3923,14 +4268,25 @@ const ParamModeGraph = struct {
             flow_sources[flow_fill[target]] = source;
             flow_fill[target] += 1;
         }
-        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
+        return .{ .offsets = offsets, .edges = edges, .variant_edges = variant_edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
     }
 
     fn deinit(self: *ParamModeGraph, allocator: Allocator) void {
         allocator.free(self.offsets);
         allocator.free(self.edges);
+        self.variant_edges.deinit(allocator);
         allocator.free(self.flow_offsets);
         allocator.free(self.flow_sources);
+    }
+
+    /// Appends the arguments that calls which may select an ownership variant
+    /// of the callee pass at the tracked parameter `param`'s position.
+    fn appendVariantArguments(self: *const ParamModeGraph, solver: *const Solver, param: u32, arguments: *std.ArrayList(u32)) Allocator.Error!void {
+        const proc_index = solver.param_proc[param].get().?;
+        const key = proc_index * arc_sig.tracked_param_count + solver.param_position.get(param);
+        for (self.offsets[key]..self.offsets[key + 1]) |edge| {
+            if (self.variant_edges.isSet(edge)) try arguments.append(solver.allocator, self.edges[edge]);
+        }
     }
 };
 
@@ -4034,17 +4390,24 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
     }
 }
 
-/// The single-unit aggregates and join parameters: the bindings that borrow
-/// only because borrowing is optional for them, and that own their value
-/// at no extra cost when it is consumed.
+/// The single-unit aggregates, capture records, immortal values and join
+/// parameters: the bindings that borrow only because borrowing is optional
+/// for them, and that own their value when it is consumed. An immortal
+/// value's unit is one no runtime count observes, so owning it from its
+/// definition lets a consumer move it instead of retaining it.
 fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     var targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
     errdefer targets.deinit(solver.allocator);
     for (solver.binding_facts.items) |fact| {
-        if (fact != .aggregate_unit) continue;
-        const target = solver.domain.indexOf(fact.aggregate_unit.target) orelse continue;
+        const local = switch (fact) {
+            .aggregate_unit => |unit| unit.target,
+            .immortal => |local| local,
+            .fresh, .multi, .borrow, .alias, .join_write, .demand, .consuming_result, .complete_projection, .call_result => continue,
+        };
+        const target = solver.domain.indexOf(local) orelse continue;
         targets.set(target);
     }
+    for (solver.capture_records.items) |record| targets.set(solver.domain.indexOf(record.record) orelse continue);
     var join_params = solver.join_param.iterator(.{});
     while (join_params.next()) |index| targets.set(index);
     return targets;
@@ -4072,12 +4435,12 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
     }
 }
 
-/// A merged borrow (a single-unit aggregate or a join parameter) borrows
-/// only while nothing consumes it or a value read through it. A consumed
-/// borrow is retained where it is consumed and its lenders are released at
-/// their own deaths; owning the merged borrow instead moves its sources'
-/// units into it, so the consumer (or a complete read of the aggregate's
-/// payload) can take that unit, which never costs more. A merged borrow the
+/// A merged borrow (a single-unit aggregate, a capture record, an immortal
+/// value or a join parameter) borrows only while nothing consumes it or a
+/// value read through it. A consumed borrow is retained where it is consumed
+/// and its lenders are released at their own deaths; owning the merged borrow
+/// instead moves its sources' units into it, so the consumer (or a complete
+/// read of the aggregate's payload) can take that unit. A merged borrow the
 /// solve leaves owned (no lender qualifies) is demanded too, so its sources
 /// move their units into it as an owned aggregate or join parameter always
 /// does. These consumptions demand a borrowed merged borrow:
@@ -4090,22 +4453,36 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   proc whose borrowed result a caller consumes (`appendLentReturns`);
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a proc in the caller's emission unit whose
-///   parameter a demanded binding reads through (`retainedReadParams`):
-///   dismantle analysis may give that call an owned variant that takes the
-///   read, and that variant takes the unit the merged borrow can hold;
+///   parameter is consumed: a demanded binding reads through it, or the proc
+///   passes it, or a borrowed binding that borrows through it, to a position
+///   that is itself one of these. Dismantle analysis may give that call an
+///   owned variant that takes the read or forwards the unit to one that
+///   does, and that variant takes the unit the merged borrow can hold. No
+///   borrow in that chain is a component of its lender's allocation
+///   (`Solver.component_borrow`), whose unit nobody can take from the lender.
+///   This demands the merged borrow only where it outlives the other reads of
+///   its operand (`OperandPlaces.takesUnit`): the callee may consume its
+///   parameter on some paths and only a part of it, so owning a value whose
+///   operand is needed afterwards anyway would pay more than the callee's own
+///   retain;
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a worker another module may call that dismantle
 ///   analysis may still commit owned (`openWorkerParams`): that convention is
 ///   selected after this solve, and an owned position takes the unit the
-///   merged borrow can hold.
+///   merged borrow can hold;
+/// - for a capture record, a consumption of the allocation it is loaded from:
+///   the frame repacks or hands on its reuse argument, which reads of a
+///   borrowed record would hold shared.
 ///
 /// A demand can flip a parameter to owned, which can make another proc's
 /// return owned in turn, so the caller settles the demands to a fixpoint.
 /// Appends each newly demanded binding to `demanded`.
 fn demandConsumedMergedBorrows(
     solver: *Solver,
+    graph: *const ParamModeGraph,
     binding: *const BindingResult,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
+    merged_defs: *const EdgeRows,
     call_of_target: []const OptionalU32,
     demanded: *std.ArrayList(u32),
 ) SolveError!void {
@@ -4120,11 +4497,12 @@ fn demandConsumedMergedBorrows(
         solver.demand[index] = true;
         try demanded.append(allocator, @intCast(index));
     }
-    for (0..solver.store.procSpecCount()) |proc_index| {
-        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
-        for (solver.proc_returns.of(proc_index)) |value_local| {
-            try work.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
-        }
+    for (solver.capture_records.items) |record| {
+        const target = solver.domain.indexOf(record.record) orelse continue;
+        const owner = solver.domain.indexOf(record.owner) orelse continue;
+        if (solver.demand[target] or !solver.demand[owner]) continue;
+        solver.demand[target] = true;
+        try demanded.append(allocator, target);
     }
     for (solver.direct_calls.items) |call| {
         const mask = openWorkerParams(solver, call.callee);
@@ -4135,23 +4513,89 @@ fn demandConsumedMergedBorrows(
             try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
         }
     }
-    var retained_reads = try retainedReadParams(solver, binding);
-    defer retained_reads.deinit(allocator);
-    for (solver.direct_calls.items) |call| {
-        if (solver.pinned.isSet(@backingInt(call.callee))) continue;
-        if (!sharesEmissionUnit(solver.store, @fromBackingInt(call.caller), call.callee)) continue;
-        const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(call.callee).args);
-        const args = solver.store.getLocalSpan(call.args);
-        for (0..@min(GuardedList.borrowLen(args), GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-            const param = solver.domain.indexOf(GuardedList.at(params, position)) orelse continue;
-            if (!retained_reads.isSet(param)) continue;
-            try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
-        }
-    }
+    // What a callee's owned variant could take a unit from: the work above,
+    // and below everything whose unit a demanded binding can hold.
+    var arguments = try work.clone(allocator);
+    defer arguments.deinit(allocator);
     for (0..solver.demand.len) |index| {
         if (!solver.demand[index]) continue;
         try appendDefSources(solver, @intCast(index), &work);
+        if (!solver.component_borrow.isSet(index)) try appendDefSources(solver, @intCast(index), &arguments);
     }
+    var lent = std.ArrayList(u32).empty;
+    defer lent.deinit(allocator);
+    var passed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.demand.len);
+    defer passed.deinit(allocator);
+    var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs };
+    defer places.deinit();
+    var asked = std.ArrayList(OperandPlaces.Asked).empty;
+    defer asked.deinit(allocator);
+    while (true) {
+        // Walk everything a consumed value borrows through.
+        while (work.pop()) |source| {
+            if (visited.isSet(source)) continue;
+            visited.set(source);
+            if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+            try appendDefSources(solver, source, &work);
+            if (merged_borrows.isSet(source)) {
+                solver.demand[source] = true;
+                try demanded.append(allocator, source);
+                try appendDefSources(solver, source, &arguments);
+                continue;
+            }
+            try lent.append(allocator, source);
+        }
+
+        // A borrowed parameter whose unit a consumed value could hold is
+        // consumed by its procedure, so an owned variant can take the unit of
+        // the argument at that position: walk what each such argument borrows
+        // through, and so on through any number of procedures that only
+        // forward it. Nothing takes a unit through a component borrow: an item
+        // of a list is retained where it is consumed whoever owns the list.
+        while (arguments.pop()) |source| {
+            if (passed.isSet(source)) continue;
+            passed.set(source);
+            if (paramIsBorrowed(solver, source)) {
+                try graph.appendVariantArguments(solver, source, &arguments);
+                continue;
+            }
+            if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+            if (merged_borrows.isSet(source)) {
+                try asked.append(allocator, places.ask(source));
+                continue;
+            }
+            if (solver.component_borrow.isSet(source)) continue;
+            try appendDefSources(solver, source, &arguments);
+            if (!visited.isSet(source)) try lent.append(allocator, source);
+        }
+        if (asked.items.len == 0) break;
+
+        // Ask the merged borrows this pass reached in procedure order, so that
+        // the pass orders the uses of each procedure once. One that takes a
+        // unit consumes its sources.
+        std.mem.sortUnstable(OperandPlaces.Asked, asked.items, {}, OperandPlaces.Asked.lessThan);
+        for (asked.items) |merged_borrow| {
+            if (!try places.takesUnit(merged_borrow.local)) continue;
+            solver.demand[merged_borrow.local] = true;
+            try demanded.append(allocator, merged_borrow.local);
+            try appendDefSources(solver, merged_borrow.local, &work);
+            try appendDefSources(solver, merged_borrow.local, &arguments);
+        }
+        asked.clearRetainingCapacity();
+    }
+
+    // Walk what a procedure returns: every value of an owned return, and
+    // every value of a borrowed return whose result a consumed value borrows
+    // through. A procedure that only returns a read of its parameter consumes
+    // nothing of its argument: a caller that consumes the result reaches its
+    // own argument through that result above.
+    for (0..solver.store.procSpecCount()) |proc_index| {
+        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
+        for (solver.proc_returns.of(proc_index)) |value_local| {
+            try work.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
+        }
+    }
+    for (lent.items) |source| try appendLentReturns(solver, call_of_target, source, &work);
     while (work.pop()) |source| {
         if (visited.isSet(source)) continue;
         visited.set(source);
@@ -4166,36 +4610,303 @@ fn demandConsumedMergedBorrows(
     }
 }
 
-/// The borrowed parameters, by dense index, that a demanded binding reads
-/// through: a field or payload read of the parameter, or a borrow of such a
-/// read, that the procedure consumes. The base procedure retains that read;
-/// dismantle analysis, after this solve, may give a caller in the same
-/// emission unit an owned variant that takes it instead (design.md "Mode
-/// Specialization"), and that variant takes the unit its argument holds.
-fn retainedReadParams(solver: *const Solver, binding: *const BindingResult) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
-    var result = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
-    for (0..solver.demand.len) |index| {
-        if (!solver.demand[index]) continue;
-        var cursor: u32 = switch (solver.defs[index]) {
-            .borrow_capable => |source| source,
-            .none, .multi, .fresh, .immortal, .borrow_many => continue,
-        };
-        var steps: usize = 0;
-        while (true) : (steps += 1) {
-            if (steps > solver.demand.len) solveInvariant("ARC borrow-source chain contained a cycle");
-            if (paramIsBorrowed(solver, cursor)) {
-                result.set(cursor);
-                break;
+/// Asks whether a merged borrow should take a unit from its operand once a
+/// callee may consume it. The operand names a place: a binding, and the
+/// fields and payloads read out of it to reach the operand. When some use of
+/// the merged borrow is the last read of that place, the place's unit is free
+/// there: owned, the merged borrow hands it to the callee, and a container
+/// that the same call or an earlier read uses last can be handed over too,
+/// where a borrow would keep the container live and shared past its own last
+/// read. When the place is read after every use, it keeps its unit
+/// throughout, and owning would only add a retain. Reads of the container's
+/// other parts need neither.
+const OperandPlaces = struct {
+    solver: *const Solver,
+    merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
+    /// The indices of `Solver.merged_defs` by target.
+    merged_defs: *const EdgeRows,
+    /// The ordered uses of the procedure a query last asked about.
+    order: ?UseOrder = null,
+    order_proc: u32 = 0,
+    /// The parts that lead from the current query's root to its operand.
+    path: std.ArrayList(LIR.RefOp) = .empty,
+    /// The place `reads` describes, which the order's marks are made from.
+    read_root: OptionalU32 = .none,
+    read_path: std.ArrayList(LIR.RefOp) = .empty,
+    reads: std.ArrayList(u32) = .empty,
+    /// The statements that read the merged borrow a query asks about.
+    uses: std.ArrayList(u32) = .empty,
+    /// The merged borrow a query asks about and the undemanded ones its
+    /// operands are read out of.
+    holders: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    members: std.ArrayList(Member) = .empty,
+
+    /// A merged borrow to ask about and the procedure defining it.
+    const Asked = struct {
+        local: u32,
+        proc: u32,
+
+        fn lessThan(_: void, a: Asked, b: Asked) bool {
+            return if (a.proc != b.proc) a.proc < b.proc else a.local < b.local;
+        }
+    };
+
+    /// A binding that reads part of a place's root: `depth` of the path's
+    /// parts lead to it, or it is at or inside the place (or may overlap it)
+    /// when `depth` is the path's length.
+    const Member = struct { local: u32, depth: u32 };
+
+    const Overlap = enum { same, disjoint, partial };
+
+    fn deinit(self: *OperandPlaces) void {
+        const allocator = self.solver.allocator;
+        if (self.order) |*order| order.deinit();
+        self.path.deinit(allocator);
+        self.read_path.deinit(allocator);
+        self.reads.deinit(allocator);
+        self.uses.deinit(allocator);
+        self.holders.deinit(allocator);
+        self.members.deinit(allocator);
+    }
+
+    fn ask(self: *const OperandPlaces, local: u32) Asked {
+        const defs = self.merged_defs.row(local);
+        return .{ .local = local, .proc = if (defs.len == 0) 0 else self.solver.merged_defs.items[defs[0]].proc };
+    }
+
+    /// Whether `local` should take a unit at some definition. One that would
+    /// take a unit on one path and retain on another is worth owning: its
+    /// consumer can then take the unit on the first path, and pays one retain
+    /// either way on the second.
+    ///
+    /// A unit is free where some use of `local` is the last read of the
+    /// operand's place. An operand without a place never hands a unit over,
+    /// and neither does one that is read after every use. An operand that is
+    /// itself an undemanded merged borrow holds no unit of its own, so the
+    /// question passes to each of its own operands. A capture record has no
+    /// operand to wait for: `erased_capture_take` acquires its values apart
+    /// from the allocation holding them, so their units are always free.
+    fn takesUnit(self: *OperandPlaces, local: u32) SolveError!bool {
+        const solver = self.solver;
+        const first = self.merged_defs.row(local);
+        if (first.len == 0) return true;
+        try self.collectUses(local, solver.merged_defs.items[first[0]].proc);
+        self.holders.clearRetainingCapacity();
+        try self.holders.put(solver.allocator, local, {});
+        var retains = false;
+        var next: usize = 0;
+        while (next < self.holders.count()) : (next += 1) {
+            const holder = self.holders.keys()[next];
+            if (self.isCaptureRecord(holder)) return true;
+            const defs = self.merged_defs.row(holder);
+            if (solver.join_param.isSet(holder) and self.boundToAUnit(holder, defs.len)) return true;
+            for (defs) |index| {
+                const source = solver.domain.indexOf(solver.merged_defs.items[index].flow.source) orelse continue;
+                if (solver.defs[source] == .immortal) continue;
+                const root = try self.resolve(source) orelse {
+                    retains = true;
+                    continue;
+                };
+                if (self.holders.contains(root)) continue;
+                if (try self.readAfterEveryUse(root)) {
+                    retains = true;
+                    continue;
+                }
+                if (!self.merged_borrows.isSet(root) or solver.demand[root]) return true;
+                try self.holders.put(solver.allocator, root, {});
             }
-            if (!binding.borrowed.isSet(cursor)) break;
-            cursor = switch (solver.defs[cursor]) {
-                .borrow_capable => |source| source,
-                .none, .multi, .fresh, .immortal, .borrow_many => break,
-            };
+        }
+        return !retains;
+    }
+
+    /// Whether `local` is an erased frame's capture record.
+    fn isCaptureRecord(self: *const OperandPlaces, local: u32) bool {
+        const stmt = self.solver.def_stmt[local].get() orelse return false;
+        const defining = self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*;
+        return defining == .assign_low_level and defining.assign_low_level.op == .erased_capture_load;
+    }
+
+    /// Whether some statement binds the join parameter `param` directly to a
+    /// value that may have a unit of its own, such as a call result. `written`
+    /// of its definitions are the ones in `merged_defs`. A constant has no
+    /// unit, and keeping the value it has gives the parameter no new one.
+    fn boundToAUnit(self: *const OperandPlaces, param: u32, written: usize) bool {
+        const solver = self.solver;
+        var others: usize = 0;
+        for (solver.join_defs.items[solver.join_def_offsets[param]..solver.join_def_offsets[param + 1]]) |def| {
+            switch (def.kind) {
+                .immortal => {},
+                .borrow_capable => |source| others += @intFromBool(source != param),
+                .none, .multi, .fresh, .borrow_many => others += 1,
+            }
+        }
+        return others > written;
+    }
+
+    /// Collects the statements that read `local`, defined in `proc`, or an
+    /// undemanded borrow of it.
+    fn collectUses(self: *OperandPlaces, local: u32, proc: u32) SolveError!void {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        if (self.order == null or self.order_proc != proc) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.read_root = .none;
+            self.order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(proc)));
+            self.order_proc = proc;
+        }
+        self.uses.clearRetainingCapacity();
+        self.members.clearRetainingCapacity();
+        try self.members.append(allocator, .{ .local = local, .depth = 0 });
+        while (self.members.pop()) |member| {
+            const value: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member.local)));
+            for (self.order.?.topology.reads_of.row(value)) |read| {
+                try self.uses.append(allocator, read);
+                const result = self.borrowBuiltBy(read, member.local) orelse continue;
+                try self.members.append(allocator, .{ .local = result, .depth = 0 });
+            }
         }
     }
-    return result;
-}
+
+    /// Finds the place of `operand`: returns its root and leaves the parts
+    /// that lead from there in `path`. A borrowed call result cannot move out
+    /// of its lender, so its place is the whole lender. A component of its
+    /// lender's allocation, or a part of one, has no place: nobody can take a
+    /// unit of it from the lender.
+    fn resolve(self: *OperandPlaces, operand: u32) SolveError!?u32 {
+        const solver = self.solver;
+        self.path.clearRetainingCapacity();
+        var cursor = operand;
+        while (!self.merged_borrows.isSet(cursor) and !solver.demand[cursor]) {
+            if (solver.component_borrow.isSet(cursor)) return null;
+            const lender = switch (solver.defs[cursor]) {
+                .borrow_capable => |source| source,
+                .borrow_many, .immortal, .none, .multi, .fresh => break,
+            };
+            if (self.partRead(cursor)) |op| {
+                if (!isSameValue(op)) try self.path.append(solver.allocator, op);
+            } else {
+                self.path.clearRetainingCapacity();
+            }
+            cursor = lender;
+        }
+        std.mem.reverse(LIR.RefOp, self.path.items);
+        // Name the root in every part, so that equal places have equal paths
+        // whichever bindings read them.
+        const root: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(cursor)));
+        for (self.path.items) |*op| op.source = root;
+        return cursor;
+    }
+
+    /// The reference operation that defines `local`, when one does.
+    fn partRead(self: *const OperandPlaces, local: u32) ?LIR.RefOp {
+        const stmt = self.solver.def_stmt[local].get() orelse return null;
+        const defining = self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*;
+        return if (defining == .assign_ref) defining.assign_ref.op else null;
+    }
+
+    fn isSameValue(op: LIR.RefOp) bool {
+        return switch (op.kind) {
+            .local, .list_reinterpret, .nominal => true,
+            .field, .tag_payload, .tag_payload_struct, .discriminant => false,
+        };
+    }
+
+    /// How two parts read out of one value relate.
+    fn overlap(a: LIR.RefOp, b: LIR.RefOp) Overlap {
+        if (a == b.withSource(a.source)) return .same;
+        if (a.kind == .field and b.kind == .field) return .disjoint;
+        if (a.kind == .field or b.kind == .field) return .partial;
+        // Two payloads: of different variants, or of one.
+        if (a.variant_index != b.variant_index) return .disjoint;
+        return if (a.kind == .tag_payload and b.kind == .tag_payload) .disjoint else .partial;
+    }
+
+    /// Whether the place at `path` of `root` is read after each of `uses`.
+    fn readAfterEveryUse(self: *OperandPlaces, root: u32) SolveError!bool {
+        const solver = self.solver;
+        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(root)));
+        if (self.read_root != OptionalU32.some(root) or !std.mem.eql(LIR.RefOp, self.read_path.items, self.path.items)) {
+            self.read_root = .none;
+            try self.collectReads(root);
+            try self.order.?.markAmong(local, self.reads.items);
+            self.read_path.clearRetainingCapacity();
+            try self.read_path.appendSlice(solver.allocator, self.path.items);
+            self.read_root = .some(root);
+        }
+        for (self.uses.items) |use| {
+            if (!self.order.?.after(use, local)) return false;
+        }
+        return true;
+    }
+
+    /// Collects the statements that need the unit of the place at `path` of
+    /// `root`. Reading a part out of a value into a borrow needs nothing;
+    /// the reads of that borrow do. The reads of another merged borrow of
+    /// the place are not counted: only building it is.
+    fn collectReads(self: *OperandPlaces, root: u32) SolveError!void {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        const place: u32 = @intCast(self.path.items.len);
+        self.reads.clearRetainingCapacity();
+        self.members.clearRetainingCapacity();
+        try self.members.append(allocator, .{ .local = root, .depth = 0 });
+        while (self.members.pop()) |member| {
+            const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member.local)));
+            for (self.order.?.topology.reads_of.row(local)) |read| {
+                const stmt = solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*;
+                var depth = place;
+                if (stmt == .assign_ref and stmt.assign_ref.op.kind != .discriminant) {
+                    const op = stmt.assign_ref.op;
+                    // A part that holds no counted data is a copy of bytes.
+                    const part = solver.domain.indexOf(stmt.assign_ref.target) orelse continue;
+                    if (isSameValue(op)) {
+                        depth = member.depth;
+                    } else if (member.depth < place) {
+                        switch (overlap(op, self.path.items[member.depth])) {
+                            .same => depth = member.depth + 1,
+                            .disjoint => continue,
+                            .partial => {},
+                        }
+                    }
+                    if (self.borrowsFrom(part, member.local)) {
+                        try self.members.append(allocator, .{ .local = part, .depth = depth });
+                        continue;
+                    }
+                }
+                try self.reads.append(allocator, read);
+                const result = self.borrowBuiltBy(read, member.local) orelse continue;
+                try self.members.append(allocator, .{ .local = result, .depth = place });
+            }
+        }
+    }
+
+    /// The undemanded borrow of `lender`, other than a merged one, that the
+    /// statement `read` defines, when it defines one.
+    fn borrowBuiltBy(self: *const OperandPlaces, read: u32, lender: u32) ?u32 {
+        const stmt = self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*;
+        const target = if (stmt == .assign_ref)
+            stmt.assign_ref.target
+        else if (stmt == .assign_call)
+            stmt.assign_call.target
+        else if (stmt == .assign_low_level)
+            stmt.assign_low_level.target
+        else
+            return null;
+        const local = self.solver.domain.indexOf(target) orelse return null;
+        return if (self.borrowsFrom(local, lender)) local else null;
+    }
+
+    /// Whether `local` is an undemanded borrow of `lender` other than a
+    /// merged one.
+    fn borrowsFrom(self: *const OperandPlaces, local: u32, lender: u32) bool {
+        if (self.merged_borrows.isSet(local) or self.solver.demand[local]) return false;
+        return switch (self.solver.defs[local]) {
+            .borrow_capable => |source| source == lender,
+            .borrow_many, .immortal, .none, .multi, .fresh => false,
+        };
+    }
+};
 
 /// The direct call that defines each ARC local, by dense index: the call a
 /// once-bound result names, absent for every other local. A join parameter's
@@ -4291,52 +5002,113 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// items it drops at once, an aggregate owns its operand's unit, and the
 /// lender is released at its own last use. A demand removes the borrow's
 /// readers from its lender's place, which can leave another borrow of that
-/// place outliving the rest of it in turn, so the demands are settled to a
-/// fixpoint.
-fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
-    if (solver.lender_borrows.items.len == 0) return;
+/// place outliving the rest of it in turn, so the caller settles the demands
+/// to a fixpoint. Runs one round and returns whether it demanded any borrow.
+/// `inputs` holds the rows of `solver.lender_borrows` by the input each borrows.
+fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult, inputs: *const EdgeRows) SolveError!bool {
+    if (solver.lender_borrows.items.len == 0) return false;
     const allocator = solver.allocator;
     var demanded = std.ArrayList(u32).empty;
     defer demanded.deinit(allocator);
-    while (true) {
-        var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
-        defer places.deinit(allocator);
-        var order: ?UseOrder = null;
-        defer if (order) |*active| active.deinit();
-        var order_proc: u32 = 0;
-        demanded.clearRetainingCapacity();
-        for (solver.lender_borrows.items) |slice| {
-            const target = solver.domain.indexOf(slice.flow.target) orelse continue;
-            if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
-            const lender = binding.leader[target];
-            if (binding.borrowed.isSet(lender)) continue;
-            if (binding.extrasOf(target).len != 0) continue;
-            if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
-            if (order == null or order_proc != slice.proc) {
-                if (order) |*active| active.deinit();
-                order = null;
-                order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
-                order_proc = slice.proc;
+    // Locals holding the unit of a borrow this round demanded.
+    var units = std.ArrayList(struct { local: u32, lender: u32 }).empty;
+    defer units.deinit(allocator);
+    var places = try BorrowPlaces.init(solver, binding);
+    defer places.deinit(allocator);
+    for (solver.lender_borrows.items) |slice| {
+        const target = solver.domain.indexOf(slice.flow.target) orelse continue;
+        if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
+        const lender = binding.leader[target];
+        if (binding.borrowed.isSet(lender)) continue;
+        if (binding.extrasOf(target).len != 0) continue;
+        if (!unitIsLenders(solver, slice.flow.source, lender)) continue;
+        if (!try places.borrowOutlivesLender(slice, lender, target)) continue;
+        try demandUnit(solver, &demanded, slice, lender, target);
+
+        // The demanded borrow owns the unit from here on, so it is the
+        // lender of the borrows that take their input from it, and the
+        // same question decides each of them. Its place is its part of
+        // the lender's, and a merge, which may leave that part, still
+        // counts as a reader. That can only withhold a demand, which the
+        // next round then makes. Asking here rather than in the next
+        // round hands a unit down a chain of nested borrows in one round
+        // instead of one round per link.
+        units.clearRetainingCapacity();
+        if (ownsOnceDemanded(solver, target)) try units.append(allocator, .{ .local = target, .lender = target });
+        while (units.pop()) |unit| {
+            for (inputs.row(unit.local)) |index| {
+                const nested = solver.lender_borrows.items[index];
+                const nested_target = solver.domain.indexOf(nested.flow.target) orelse continue;
+                // A join parameter's other definitions decide with it.
+                if (solver.join_param.isSet(nested_target)) continue;
+                if (solver.demand[nested_target] or !binding.borrowed.isSet(nested_target)) continue;
+                if (binding.extrasOf(nested_target).len != 0) continue;
+                if (!try places.borrowOutlivesLender(nested, unit.lender, nested_target)) continue;
+                try demandUnit(solver, &demanded, nested, unit.lender, nested_target);
+                if (ownsOnceDemanded(solver, nested_target)) try units.append(allocator, .{ .local = nested_target, .lender = nested_target });
             }
-            if (!try borrowOutlivesLender(solver, binding, places, &order.?, slice.stmt, lender, target)) continue;
-            // The demand flows exactly as the ownership-flow edges carry it:
-            // into the consumed input and along its pure aliases to the
-            // lender, which is already owned, so no signature changes and a
-            // lender read after the slice is retained for it.
-            solver.demand[target] = true;
-            try demanded.append(allocator, target);
-            var cursor = solver.domain.indexOf(slice.flow.source).?;
-            while (true) {
-                if (!solver.demand[cursor]) {
-                    solver.demand[cursor] = true;
-                    try demanded.append(allocator, cursor);
+            for (places.borrowers.row(unit.local)) |borrower| {
+                if (solver.alias_source[borrower] == OptionalU32.some(unit.local)) {
+                    try units.append(allocator, .{ .local = borrower, .lender = unit.lender });
                 }
-                if (cursor == lender) break;
-                cursor = solver.alias_source[cursor].get().?;
             }
         }
-        if (demanded.items.len == 0) return;
-        try updateBindings(solver, updates, binding, demanded.items);
+    }
+    if (demanded.items.len == 0) return false;
+    try updateBindings(solver, updates, binding, demanded.items);
+    return true;
+}
+
+/// Demands each join parameter that owns its value although nothing demands
+/// it, appending it to `demanded`. An owned parameter takes a unit from every
+/// value written into it, so each of those values must be demanded too: one
+/// left borrowed may borrow from the parameter's own previous value, which
+/// the write releases.
+fn demandOwnedJoinParams(solver: *Solver, binding: *const BindingResult, demanded: *std.ArrayList(u32)) Allocator.Error!void {
+    var join_params = solver.join_param.iterator(.{});
+    while (join_params.next()) |index| {
+        if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
+        solver.demand[index] = true;
+        try demanded.append(solver.allocator, @intCast(index));
+    }
+}
+
+/// The indices of `borrows` by the local each names at `end` of its flow.
+fn lenderBorrowRows(solver: *const Solver, borrows: []const LenderBorrow, comptime end: std.meta.FieldEnum(OwnershipFlow)) Allocator.Error!EdgeRows {
+    const local_count = solver.domain.arc_to_local.len;
+    const keys = try solver.allocator.alloc(u32, borrows.len);
+    defer solver.allocator.free(keys);
+    // A local outside the ARC domain neither lends nor borrows; its rows
+    // follow the last local's.
+    for (borrows, keys) |borrow, *key| {
+        key.* = solver.domain.indexOf(@field(borrow.flow, @tagName(end))) orelse @intCast(local_count);
+    }
+    return EdgeRows.build(solver.allocator, local_count + 1, keys);
+}
+
+/// Whether demanding the borrowed `local` makes it an owned lender: a
+/// dynamic view stays a borrow whatever demands it, and a local that cannot
+/// anchor borrows lends to none.
+fn ownsOnceDemanded(solver: *const Solver, local: u32) bool {
+    return !isDynamicView(solver, local) and anchorCapable(solver, local);
+}
+
+/// Demands the borrow `target` that `slice` makes of `lender`'s unit. The
+/// demand flows exactly as the ownership-flow edges carry it: into the
+/// consumed input and along its pure aliases to the lender, which is already
+/// owned, so no signature changes and a lender read after the slice is
+/// retained for it.
+fn demandUnit(solver: *Solver, demanded: *std.ArrayList(u32), slice: LenderBorrow, lender: u32, target: u32) Allocator.Error!void {
+    solver.demand[target] = true;
+    try demanded.append(solver.allocator, target);
+    var cursor = solver.domain.indexOf(slice.flow.source).?;
+    while (true) {
+        if (!solver.demand[cursor]) {
+            solver.demand[cursor] = true;
+            try demanded.append(solver.allocator, cursor);
+        }
+        if (cursor == lender) break;
+        cursor = solver.alias_source[cursor].get().?;
     }
 }
 
@@ -4350,63 +5122,111 @@ fn unitIsLenders(solver: *const Solver, source: LIR.LocalId, lender: u32) bool {
     return true;
 }
 
-/// Whether the borrow `slice`, or a borrow anchored through it, has a read
-/// (or its definition at `stmt`) after which no other member of the lender's
-/// place is read, so that the borrow would keep the lender live past its own
-/// last use.
-fn borrowOutlivesLender(
+/// The places of one binding solution, each lender's borrows as a tree that
+/// a query walks only as far as it needs.
+const BorrowPlaces = struct {
     solver: *const Solver,
     binding: *const BindingResult,
-    places: EdgeRows,
-    order: *UseOrder,
-    stmt: LIR.CFStmtId,
-    lender: u32,
-    slice: u32,
-) SolveError!bool {
-    const allocator = solver.allocator;
-    var slice_members: std.ArrayList(u32) = .empty;
-    defer slice_members.deinit(allocator);
-    var lender_members: std.ArrayList(u32) = .empty;
-    defer lender_members.deinit(allocator);
-    members: for (places.row(lender)) |member| {
-        std.debug.assert(binding.leader[member] == lender);
-        var cursor = member;
-        while (cursor != lender) {
-            if (cursor == slice) {
-                try slice_members.append(allocator, member);
-                continue :members;
-            }
-            // A borrow that merges several lenders reads through more than
-            // the slice, so it counts as a read of the lender's place.
-            if (solver.join_param.isSet(cursor)) break;
-            cursor = switch (solver.defs[cursor]) {
-                .borrow_capable => |source| source,
-                .borrow_many => break,
-                .none, .multi, .fresh, .immortal => solveInvariant("ARC borrowed binding had no lender link"),
-            };
-        }
-        try lender_members.append(allocator, member);
-    }
-    if (!try lenderReadAfter(solver, order, lender_members.items, @backingInt(stmt), false)) return true;
-    for (slice_members.items) |member| {
-        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
-        for (order.topology.reads_of.row(local)) |read| {
-            if (!try lenderReadAfter(solver, order, lender_members.items, read, true)) return true;
-        }
-    }
-    return false;
-}
+    /// The bindings that borrow through each local alone.
+    borrowers: EdgeRows,
+    /// The borrows of each lender's place that merge several lenders.
+    merges: EdgeRows,
+    /// The ordered uses of the procedure a query last asked about.
+    order: ?UseOrder = null,
+    order_proc: u32 = 0,
+    rest: std.ArrayList(u32) = .empty,
+    through: std.ArrayList(u32) = .empty,
 
-/// Whether a member of `lender_members` is read after the statement `from`,
-/// or, when `inclusive`, by `from` itself.
-fn lenderReadAfter(solver: *const Solver, order: *UseOrder, lender_members: []const u32, from: u32, inclusive: bool) SolveError!bool {
-    for (lender_members) |member| {
-        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
-        if (inclusive and order.reads(from, local)) return true;
-        if (try order.usesAfter(from, local)) return true;
+    fn init(solver: *const Solver, binding: *const BindingResult) SolveError!BorrowPlaces {
+        const allocator = solver.allocator;
+        const local_count = binding.leader.len;
+        // A local in neither table takes the row past the last local.
+        const absent: u32 = @intCast(local_count);
+        const lenders = try allocator.alloc(u32, local_count);
+        defer allocator.free(lenders);
+        const merged = try allocator.alloc(u32, local_count);
+        defer allocator.free(merged);
+        for (lenders, merged, 0..) |*lender, *merge, index| {
+            const local: u32 = @intCast(index);
+            lender.* = absent;
+            merge.* = absent;
+            if (!binding.borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
+            // A borrow that merges several lenders reads through more than
+            // any one of them, so it counts as a read of the whole place.
+            if (solver.join_param.isSet(local)) {
+                merge.* = binding.leader[local];
+                continue;
+            }
+            switch (solver.defs[local]) {
+                .borrow_capable => |source| lender.* = source,
+                .borrow_many => merge.* = binding.leader[local],
+                .immortal => {},
+                .none, .multi, .fresh => solveInvariant("ARC borrowed binding had no lender link"),
+            }
+        }
+        var borrowers = try EdgeRows.build(allocator, local_count + 1, lenders);
+        errdefer borrowers.deinit(allocator);
+        return .{
+            .solver = solver,
+            .binding = binding,
+            .borrowers = borrowers,
+            .merges = try EdgeRows.build(allocator, local_count + 1, merged),
+        };
     }
-    return false;
-}
+
+    fn deinit(self: *BorrowPlaces, allocator: Allocator) void {
+        if (self.order) |*order| order.deinit();
+        self.borrowers.deinit(allocator);
+        self.merges.deinit(allocator);
+        self.rest.deinit(allocator);
+        self.through.deinit(allocator);
+    }
+
+    /// Whether the borrow `target` that `slice` makes of `lender`, or a
+    /// borrow anchored through it, has a read (or its definition) after
+    /// which no other member of the lender's place is read, so that the
+    /// borrow would keep the lender live past its own last use.
+    fn borrowOutlivesLender(self: *BorrowPlaces, slice: LenderBorrow, lender: u32, target: u32) SolveError!bool {
+        const allocator = self.solver.allocator;
+        if (self.order == null or self.order_proc != slice.proc) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.order = try UseOrder.initFromStore(allocator, self.solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
+            self.order_proc = slice.proc;
+        }
+        if (!try self.restReadAfter(lender, target, @backingInt(slice.stmt), false)) return true;
+        self.through.clearRetainingCapacity();
+        try self.through.append(allocator, target);
+        while (self.through.pop()) |member| {
+            if (builtin.is_test) dead_lender_members += 1;
+            const local: LIR.LocalId = @fromBackingInt(@intCast(self.solver.domain.localAt(member)));
+            for (self.order.?.topology.reads_of.row(local)) |read| {
+                if (!try self.restReadAfter(lender, target, read, true)) return true;
+            }
+            try self.through.appendSlice(allocator, self.borrowers.row(member));
+        }
+        return false;
+    }
+
+    /// Whether a member of `lender`'s place that does not borrow through
+    /// `target` is read after the statement `from`, or, when `inclusive`, by
+    /// `from` itself.
+    fn restReadAfter(self: *BorrowPlaces, lender: u32, target: u32, from: u32, inclusive: bool) SolveError!bool {
+        const allocator = self.solver.allocator;
+        self.rest.clearRetainingCapacity();
+        try self.rest.appendSlice(allocator, self.merges.row(self.binding.leader[target]));
+        try self.rest.append(allocator, lender);
+        while (self.rest.pop()) |member| {
+            if (member == target) continue;
+            if (builtin.is_test) dead_lender_members += 1;
+            const local: LIR.LocalId = @fromBackingInt(@intCast(self.solver.domain.localAt(member)));
+            if (inclusive and self.order.?.reads(from, local)) return true;
+            if (try self.order.?.usesAfter(from, local)) return true;
+            try self.rest.appendSlice(allocator, self.borrowers.row(member));
+        }
+        return false;
+    }
+};
 
 /// Whether a local bound more than once must own its unit whatever its
 /// occurrences demand: a rebound local, or a join parameter that a fresh
@@ -4420,6 +5240,286 @@ fn multiBoundOwned(solver: *const Solver, index: u32) bool {
         if (def.kind == .fresh and def.call == .none) return true;
     }
     return false;
+}
+
+/// The tracked parameter bit of `proc` whose unit `local` carries: the root
+/// of `local`'s chain of pure same-value aliases, when that root is one of
+/// the procedure's tracked parameters.
+fn paramBitOfUnit(solver: *const Solver, proc: u32, local: LIR.LocalId) ?arc_sig.ParamMask {
+    var cursor = solver.domain.indexOf(local) orelse return null;
+    while (solver.alias_source[cursor].get()) |source| cursor = source;
+    const root = solver.domain.localAt(cursor);
+    const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(@fromBackingInt(proc)).args);
+    for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+        if (@backingInt(GuardedList.at(params, position)) == root) return arc_sig.paramBit(position);
+    }
+    return null;
+}
+
+/// Solves `RcSig.checked_params` for every procedure with a body: the least
+/// fixpoint of the parameters whose unit reaches a checked operand of the
+/// body, and of those whose unit reaches an argument position the callee's
+/// mask names. An external procedure's mask is the one its object solved.
+fn solveCheckedParams(solver: *Solver) SolveError!void {
+    const allocator = solver.allocator;
+    const tracked = arc_sig.tracked_param_count;
+    var work = std.ArrayList(u32).empty;
+    defer work.deinit(allocator);
+    for (solver.checked_consumes.items) |site| {
+        if (!site.consumes(solver)) continue;
+        const bit = paramBitOfUnit(solver, site.proc, site.local) orelse continue;
+        solver.sigs[site.proc].checked_params |= bit;
+    }
+    for (solver.sigs, 0..) |sig, proc_index| {
+        var bits = sig.checked_params;
+        while (bits != 0) : (bits &= bits - 1) {
+            try work.append(allocator, @intCast(proc_index * tracked + @ctz(bits)));
+        }
+    }
+
+    // Propagate from each newly checked callee position to the direct calls
+    // that pass an argument there, so only the arguments at checked
+    // positions are traced back to the caller's parameters.
+    if (work.items.len != 0 and solver.direct_calls.items.len != 0) {
+        const proc_count = solver.sigs.len;
+        const offsets = try allocator.alloc(u32, proc_count + 1);
+        defer allocator.free(offsets);
+        @memset(offsets, 0);
+        for (solver.direct_calls.items) |call| offsets[@backingInt(call.callee) + 1] += 1;
+        for (1..offsets.len) |index| offsets[index] += offsets[index - 1];
+        const calls = try allocator.alloc(u32, solver.direct_calls.items.len);
+        defer allocator.free(calls);
+        const fill = try allocator.dupe(u32, offsets[0..proc_count]);
+        defer allocator.free(fill);
+        for (solver.direct_calls.items, 0..) |call, index| {
+            calls[fill[@backingInt(call.callee)]] = @intCast(index);
+            fill[@backingInt(call.callee)] += 1;
+        }
+        while (work.pop()) |key| {
+            const callee = key / tracked;
+            const position = key % tracked;
+            for (calls[offsets[callee]..offsets[callee + 1]]) |call_index| {
+                const call = solver.direct_calls.items[call_index];
+                const args = solver.store.getLocalSpan(call.args);
+                if (position >= GuardedList.borrowLen(args)) continue;
+                const bit = paramBitOfUnit(solver, call.caller, GuardedList.at(args, position)) orelse continue;
+                const caller_sig = &solver.sigs[call.caller];
+                if ((caller_sig.checked_params & bit) != 0) continue;
+                caller_sig.checked_params |= bit;
+                try work.append(allocator, @intCast(call.caller * tracked + @ctz(bit)));
+            }
+        }
+    }
+    // A checked operand is consumed, and a demand on an alias is a demand on
+    // its source, so every parameter whose unit reaches one is owned.
+    for (solver.sigs) |sig| {
+        if ((sig.checked_params & sig.borrowed_params) != 0) solveInvariant("ARC solved a borrowed parameter whose unit reaches a uniqueness check");
+    }
+}
+
+/// A borrow of a component of an owned lender (an item of a list, the
+/// payload of a box) keeps the lender live, and so shared, across every
+/// statement up to the borrow's last read. When the lender's unit is
+/// consumed at an operand that may check its count at runtime and only such
+/// borrows are read afterwards, the borrow forces the check down its copy
+/// path. Each such borrow is demanded: it retains its component, which
+/// leaves the lender's own count untouched, and the lender's unit reaches
+/// the check unshared. A borrow is detachable when the link of its lender
+/// chain nearest the lender is a component borrow; a member of the lender's
+/// place that is not (the lender, a pure alias of it, a slice sharing its
+/// allocation, a borrow from a call, a borrow merging several lenders), or a
+/// borrow with the lender among its further anchors, pins the lender, and
+/// when one is read after the check nothing is demanded, since the check
+/// copies either way.
+/// Demands only flip false to true and every demanded local leaves its
+/// lender's place, so the demands are settled to a fixpoint. Returns whether
+/// any was demanded.
+fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
+    if (solver.component_borrow.count() == 0) return false;
+    const allocator = solver.allocator;
+    var sites = std.ArrayList(CheckedConsume).empty;
+    defer sites.deinit(allocator);
+    try sites.appendSlice(allocator, solver.checked_consumes.items);
+    for (solver.direct_calls.items) |call| {
+        const callee_sig = solver.sigs[@backingInt(call.callee)];
+        const checked = callee_sig.checked_params & ~callee_sig.borrowed_params;
+        if (checked == 0) continue;
+        const args = solver.store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if ((checked & arc_sig.paramBit(position).?) == 0) continue;
+            const arg = GuardedList.at(args, position);
+            if (solver.domain.indexOf(arg) == null) continue;
+            try sites.append(allocator, .{ .local = arg, .stmt = call.stmt, .proc = call.caller });
+        }
+    }
+    if (sites.items.len == 0) return false;
+    std.mem.sort(CheckedConsume, sites.items, {}, struct {
+        fn lessThan(_: void, a: CheckedConsume, b: CheckedConsume) bool {
+            return a.proc < b.proc;
+        }
+    }.lessThan);
+
+    const Detachable = struct { root: u32, member: u32 };
+    var pinned_members: std.ArrayList(u32) = .empty;
+    defer pinned_members.deinit(allocator);
+    var detachable: std.ArrayList(Detachable) = .empty;
+    defer detachable.deinit(allocator);
+    var anchors = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, binding.leader.len);
+    defer anchors.deinit(allocator);
+    var demanded: std.ArrayList(u32) = .empty;
+    defer demanded.deinit(allocator);
+    var any = false;
+    while (true) {
+        // Only a lender some borrowed component is anchored on can have a
+        // detachable member; a site whose alias chain reaches none is
+        // skipped without building the places.
+        anchors.unsetAll();
+        var components = solver.component_borrow.iterator(.{});
+        while (components.next()) |component| {
+            if (binding.borrowed.isSet(component) and !solver.demand[component]) anchors.set(binding.leader[component]);
+        }
+        var candidate = false;
+        for (sites.items) |site| {
+            if (site.consumes(solver) and anchoredAlongChain(solver, binding, &anchors, solver.domain.indexOf(site.local).?)) {
+                candidate = true;
+                break;
+            }
+        }
+        if (!candidate) return any;
+        var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
+        defer places.deinit(allocator);
+        var further = try FurtherAnchorRows.build(allocator, binding);
+        defer further.deinit(allocator);
+        var order: ?UseOrder = null;
+        defer if (order) |*active| active.deinit();
+        var order_proc: u32 = 0;
+        demanded.clearRetainingCapacity();
+        for (sites.items) |site| {
+            if (!site.consumes(solver)) continue;
+            const consumed = solver.domain.indexOf(site.local).?;
+            if (!anchoredAlongChain(solver, binding, &anchors, consumed)) continue;
+            pinned_members.clearRetainingCapacity();
+            detachable.clearRetainingCapacity();
+            // The consumed unit is the operand's, carried to it through pure
+            // aliases from each owned local along the alias chain; a borrow
+            // of any of them keeps the unit shared.
+            var lender = consumed;
+            while (true) {
+                try pinned_members.append(allocator, lender);
+                for (places.row(lender)) |member| {
+                    if (member == lender) continue;
+                    if (detachRoot(solver, member, lender)) |root| {
+                        try detachable.append(allocator, .{ .root = root, .member = member });
+                    } else {
+                        try pinned_members.append(allocator, member);
+                    }
+                }
+                try pinned_members.appendSlice(allocator, further.row(lender));
+                lender = solver.alias_source[lender].get() orelse break;
+                if (binding.borrowed.isSet(lender)) break;
+            }
+            if (detachable.items.len == 0) continue;
+            if (order == null or order_proc != site.proc) {
+                if (order) |*active| active.deinit();
+                order = null;
+                order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(site.proc)));
+                order_proc = site.proc;
+            }
+            if (try anyReadAfter(solver, &order.?, pinned_members.items, @backingInt(site.stmt))) continue;
+            for (detachable.items) |entry| {
+                if (solver.demand[entry.root]) continue;
+                const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(entry.member)));
+                if (!try order.?.usesAfter(@backingInt(site.stmt), local)) continue;
+                solver.demand[entry.root] = true;
+                try demanded.append(allocator, entry.root);
+            }
+        }
+        if (demanded.items.len == 0) return any;
+        any = true;
+        try updateBindings(solver, updates, binding, demanded.items);
+    }
+}
+
+/// Whether one of `members` is read after the statement `from`.
+fn anyReadAfter(solver: *const Solver, order: *UseOrder, members: []const u32, from: u32) SolveError!bool {
+    for (members) |member| {
+        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
+        if (try order.usesAfter(from, local)) return true;
+    }
+    return false;
+}
+
+/// The borrowed locals with several anchors, listed under each anchor
+/// beyond their `leader`: the members of other places that also read an
+/// anchor's allocation.
+const FurtherAnchorRows = struct {
+    offsets: []u32,
+    borrowers: []u32,
+
+    fn build(allocator: Allocator, binding: *const BindingResult) Allocator.Error!FurtherAnchorRows {
+        if (binding.extras.count() == 0) return .{ .offsets = &.{}, .borrowers = &.{} };
+        const offsets = try allocator.alloc(u32, binding.leader.len + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+        var entries = binding.extras.iterator();
+        while (entries.next()) |entry| {
+            for (binding.extrasOf(entry.key_ptr.*)) |anchor| offsets[anchor + 1] += 1;
+        }
+        for (1..offsets.len) |index| offsets[index] += offsets[index - 1];
+        const borrowers = try allocator.alloc(u32, offsets[binding.leader.len]);
+        errdefer allocator.free(borrowers);
+        const fill = try allocator.dupe(u32, offsets[0..binding.leader.len]);
+        defer allocator.free(fill);
+        entries = binding.extras.iterator();
+        while (entries.next()) |entry| {
+            for (binding.extrasOf(entry.key_ptr.*)) |anchor| {
+                borrowers[fill[anchor]] = entry.key_ptr.*;
+                fill[anchor] += 1;
+            }
+        }
+        return .{ .offsets = offsets, .borrowers = borrowers };
+    }
+
+    fn deinit(self: *FurtherAnchorRows, allocator: Allocator) void {
+        allocator.free(self.offsets);
+        allocator.free(self.borrowers);
+    }
+
+    fn row(self: *const FurtherAnchorRows, anchor: u32) []const u32 {
+        if (self.offsets.len == 0) return &.{};
+        return self.borrowers[self.offsets[anchor]..self.offsets[anchor + 1]];
+    }
+};
+
+/// Whether `consumed` is owned and it, or an owned local its pure alias
+/// chain leads back to, is in `anchors`.
+fn anchoredAlongChain(solver: *const Solver, binding: *const BindingResult, anchors: *const std.bit_set.DynamicBitSetUnmanaged, consumed: u32) bool {
+    var lender = consumed;
+    while (!binding.borrowed.isSet(lender)) {
+        if (anchors.isSet(lender)) return true;
+        lender = solver.alias_source[lender].get() orelse return false;
+    }
+    return false;
+}
+
+/// The link of `member`'s lender chain nearest `lender` that is a
+/// detachable component borrow, or null when the chain has none or merges
+/// several lenders (a borrowed join parameter or a several-lender call
+/// result) before reaching `lender`, since such a borrow reads more than one
+/// component.
+fn detachRoot(solver: *const Solver, member: u32, lender: u32) ?u32 {
+    var root: ?u32 = null;
+    var cursor = member;
+    while (cursor != lender) {
+        if (solver.join_param.isSet(cursor)) return null;
+        if (solver.component_borrow.isSet(cursor) and !isDynamicView(solver, cursor)) root = cursor;
+        cursor = switch (solver.defs[cursor]) {
+            .borrow_capable => |source| source,
+            .borrow_many => return null,
+            .none, .multi, .fresh, .immortal => solveInvariant("ARC borrowed binding had no lender link"),
+        };
+    }
+    return root;
 }
 
 fn flipParamIfRequired(solver: *Solver, local_index: u32, work: *std.ArrayList(u32)) SolveError!void {
@@ -4508,12 +5608,16 @@ fn noteAlias(solver: *Solver, target: LIR.LocalId, source: LIR.LocalId) void {
         .none;
 }
 
+/// Records one definition of `local`. A local defined more than once is
+/// `.multi`: no single definition names its value, so it carries no pure
+/// same-value alias edge either, whichever definition came first.
 fn noteDef(solver: *Solver, local: LIR.LocalId, kind: DefKind) void {
     const index = solver.domain.indexOf(local) orelse return;
     solver.defs[index] = switch (solver.defs[index]) {
         .none => kind,
         .multi, .fresh, .borrow_capable, .immortal, .borrow_many => .multi,
     };
+    if (solver.defs[index] == .multi) solver.alias_source[index] = .none;
 }
 
 fn noteBorrowDef(solver: *Solver, target: LIR.LocalId, source: LIR.LocalId) void {
@@ -4551,16 +5655,6 @@ fn liftVisibilitySeed(solver: *Solver, local: LIR.LocalId) SolveError!void {
     try solver.visibility_facts.append(solver.allocator, .{ .seed = local });
 }
 
-/// Whether a join parameter carries an ownership unit into its body. One
-/// holding a demand hole carries none (design.md "Specialization By
-/// Demand"): only a tail loop over a demand-shaped procedure binds such a
-/// parameter, which is one of that procedure's own parameters, borrowed by
-/// its type, and every value the loop rebinds it to holds a hole too, so it
-/// is a borrow of one of those parameters, which live for the whole call.
-fn joinParamCarriesUnit(solver: *const Solver, param: LIR.LocalId) bool {
-    return !solver.layouts.layoutHoldsHole(solver.store.getLocal(param).layout_idx);
-}
-
 /// The binding facts of an `assign_struct` or `assign_tag`. Its layout is
 /// by value, so the aggregate holds exactly the units of its refcounted
 /// operands: with none it is immortal, with one it holds that operand's unit
@@ -4581,7 +5675,9 @@ fn liftAggregateBinding(solver: *Solver, proc_index: u32, current: LIR.CFStmtId,
         1 => {
             try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = target, .source = counted.? } });
             try solver.binding_facts.append(allocator, .{ .aggregate_unit = .{ .target = target, .source = counted.? } });
-            try solver.lender_borrows.append(allocator, .{ .flow = .{ .target = target, .source = counted.? }, .stmt = current, .proc = proc_index });
+            const built: LenderBorrow = .{ .flow = .{ .target = target, .source = counted.? }, .stmt = current, .proc = proc_index };
+            try solver.lender_borrows.append(allocator, built);
+            try solver.merged_defs.append(allocator, built);
         },
         else => {
             try solver.binding_facts.append(allocator, .{ .fresh = target });
@@ -4597,6 +5693,20 @@ fn liftAggregateBinding(solver: *Solver, proc_index: u32, current: LIR.CFStmtId,
 fn noteDefStmt(solver: *Solver, local: LIR.LocalId) void {
     const index = solver.domain.indexOf(local) orelse return;
     if (solver.def_stmt[index] == .none) solver.def_stmt[index] = .some(solver.current_def_stmt);
+}
+
+/// Records `join` as binding its parameter `param`, in place of any
+/// statement before the join that writes the parameter's entry value.
+fn noteParamJoin(solver: *Solver, param: u32, join: LIR.CFStmtId) SolveError!void {
+    if (solver.def_stmt[param].get()) |bound| {
+        if (bound != @backingInt(join) and solver.store.getCFStmtImmediate(@fromBackingInt(bound)).* == .join) {
+            const entry = try solver.extra_param_joins.getOrPut(solver.allocator, param);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(solver.allocator, @backingInt(join));
+            return;
+        }
+    }
+    solver.def_stmt[param] = .some(@backingInt(join));
 }
 
 fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) SolveError!void {
@@ -4751,6 +5861,9 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             if (rc_effect.retain_result and borrow_source != null) {
                 const source: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(borrow_source.?)));
                 try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = assign.target, .source = source } });
+                if (rc_effect.result_shares_args == 0) {
+                    if (solver.domain.indexOf(assign.target)) |target| solver.component_borrow.set(target);
+                }
             } else {
                 try solver.binding_facts.append(allocator, .{ .fresh = assign.target });
             }
@@ -4768,6 +5881,11 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 }
             }
             if (assign.op == .erased_capture_load) {
+                try solver.capture_records.append(allocator, .{
+                    .record = assign.target,
+                    .owner = GuardedList.at(args, assign.op.deadLenderArg().?),
+                    .proc = @fromBackingInt(@intCast(proc_index)),
+                });
                 try liftVisibilitySeed(solver, assign.target);
             } else {
                 for (0..@min(GuardedList.borrowLen(args), 64)) |address| {
@@ -4777,21 +5895,10 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                         try liftVisibilityLink(solver, GuardedList.at(args, address), GuardedList.at(args, stored));
                     }
                 }
-                const share_mask = rc_effect.result_aliases_consumed_args |
-                    rc_effect.result_borrows_args |
-                    rc_effect.retain_args |
-                    rc_effect.result_shares_args;
-                if (share_mask != 0) {
-                    for (0..GuardedList.borrowLen(args)) |position| {
-                        if (position >= 64) break;
-                        const bit = @as(u64, 1) << @as(u6, @intCast(position));
-                        if ((share_mask & bit) == 0) continue;
-                        try liftVisibilityLink(solver, assign.target, GuardedList.at(args, position));
-                    }
-                } else if (rc_effect.consume_args == 0) {
-                    for (0..GuardedList.borrowLen(args)) |arg_index| {
-                        try liftVisibilityLink(solver, assign.target, GuardedList.at(args, arg_index));
-                    }
+                const shared = resultSharedArgs(assign.op, rc_effect);
+                for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
+                    if ((shared & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
+                    try liftVisibilityLink(solver, assign.target, GuardedList.at(args, position));
                 }
             }
             for (0..GuardedList.borrowLen(args)) |position| {
@@ -4861,17 +5968,17 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             }
         },
         .set_local => |assign| {
-            // A join parameter holding a demand hole carries no ownership
-            // unit (`joinParamCarriesUnit`): initializing it neither defines
-            // a unit nor demands one of its value.
-            if (assign.mode == .initialize_join_param and !joinParamCarriesUnit(solver, assign.target)) return;
             switch (assign.mode) {
                 // A write into a join parameter is a flow edge: the parameter
                 // borrows the value when nothing demands the parameter, and a
                 // demand on it is a demand on the value.
                 .initialize_join_param => if (assign.target != assign.value) {
                     try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = assign.target, .source = assign.value } });
-                    try solver.binding_facts.append(allocator, .{ .join_write = .{ .target = assign.target, .source = assign.value } });
+                    const write: OwnershipFlow = .{ .target = assign.target, .source = assign.value };
+                    try solver.binding_facts.append(allocator, .{ .join_write = write });
+                    if (solver.domain.indexOf(assign.target) != null) {
+                        try solver.merged_defs.append(allocator, .{ .flow = write, .stmt = current, .proc = proc_index });
+                    }
                 } else {
                     try solver.binding_facts.append(allocator, .{ .multi = assign.target });
                 },
@@ -4952,8 +6059,10 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             const params = store.getLocalSpan(join_stmt.params);
             for (0..GuardedList.borrowLen(params)) |param_index| {
                 const param = GuardedList.at(params, param_index);
-                if (!joinParamCarriesUnit(solver, param)) continue;
-                if (solver.domain.indexOf(param)) |arc_index| solver.join_param.set(arc_index);
+                if (solver.domain.indexOf(param)) |arc_index| {
+                    try noteParamJoin(solver, arc_index, current);
+                    solver.join_param.set(arc_index);
+                }
                 try solver.unique_facts.append(allocator, .{ .join_target = param });
             }
             const join_extra = store.stmtRowOrDefault(join_stmt.extra);
@@ -5235,6 +6344,20 @@ fn computeVisibilityFromFacts(
     return visible;
 }
 
+/// The argument positions whose allocations a low-level operation's result
+/// may share, which host visibility flows through. When the operation's
+/// ownership effect names none and consumes nothing, the operation's own
+/// declaration says which ones the result may hold; a retained result holds
+/// something the effect does not name, so it may share any of them.
+fn resultSharedArgs(op: LIR.LowLevel, effect: LIR.LowLevel.RcEffect) u64 {
+    const named = effect.result_aliases_consumed_args |
+        effect.result_borrows_args |
+        effect.retain_args |
+        effect.result_shares_args;
+    if (named != 0 or effect.consume_args != 0) return named;
+    return if (effect.retain_result) std.math.maxInt(u64) else op.resultMayHoldArgMask();
+}
+
 /// Marks every local that may hold a host-visible allocation: a may-bit
 /// propagated to a fixpoint over same-value, containment, call, and
 /// low-level sharing edges, seeded from pinned procs' parameters and
@@ -5509,26 +6632,10 @@ fn computeVisibilityFromLift(
                         addEdge(&sets, carries, @backingInt(GuardedList.at(args, address)), @backingInt(GuardedList.at(args, stored)));
                     }
                 }
-                const share_mask = effect.result_aliases_consumed_args |
-                    effect.result_borrows_args |
-                    effect.retain_args |
-                    effect.result_shares_args;
-                if (share_mask != 0) {
-                    for (0..GuardedList.borrowLen(args)) |position| {
-                        const arg = GuardedList.at(args, position);
-                        if (position >= 64) break;
-                        const bit = @as(u64, 1) << @as(u6, @intCast(position));
-                        if ((share_mask & bit) == 0) continue;
-                        addEdge(&sets, carries, target, @backingInt(arg));
-                    }
-                } else if (effect.consume_args == 0) {
-                    // The masks say nothing about this op; a refcounted
-                    // result conservatively shares every refcounted
-                    // argument's allocation.
-                    for (0..GuardedList.borrowLen(args)) |arg_index| {
-                        const arg = GuardedList.at(args, arg_index);
-                        addEdge(&sets, carries, target, @backingInt(arg));
-                    }
+                const shared = resultSharedArgs(assign.op, effect);
+                for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
+                    if ((shared & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
+                    addEdge(&sets, carries, target, @backingInt(GuardedList.at(args, position)));
                 }
             },
             .dyn => |dyn_stmt| {
@@ -5736,7 +6843,22 @@ pub const BorrowFacts = struct {
 
 const FieldStoreEdge = struct { source: u32, container: u32, field: u32, stmt: u32 };
 const MaskAliasEdge = struct { source: u32, target: u32 };
-const FieldReadEdge = struct { container: u32, target: u32, field: u32, stmt: u32, take: bool };
+const FieldReadEdge = struct {
+    container: u32,
+    target: u32,
+    field: u32,
+    stmt: u32,
+    take: bool,
+    /// A take whose value the next statement drops, which is how emission
+    /// releases a dying field. It hands its value to no one, so no copy of
+    /// the field or the container that reaches it can be observed through it.
+    released: bool,
+
+    /// Whether the read hands the container's stored unit on.
+    fn moves(self: FieldReadEdge) bool {
+        return self.take and !self.released;
+    }
+};
 /// One definition's statement about a container's fields: the fields in
 /// `mask` are born under no condition, the fields in `vetoed` are unborn,
 /// and the rest are left to the container's other inputs.
@@ -8520,13 +9642,13 @@ fn computeUniquenessDetailed(
         for (0..local_count) |container_index| {
             const reads = read_rows.row(@intCast(container_index));
             var any_take = false;
-            for (reads) |read_index| any_take = any_take or field_reads.items[read_index].take;
+            for (reads) |read_index| any_take = any_take or field_reads.items[read_index].moves();
             if (!any_take) continue;
             const container: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[container_index]));
             // Marks: the container's takes. A consume of the container
             // from which a take follows kills the container's takes.
             sources.clearRetainingCapacity();
-            for (reads) |read_index| if (field_reads.items[read_index].take) try sources.append(allocator, field_reads.items[read_index].stmt);
+            for (reads) |read_index| if (field_reads.items[read_index].moves()) try sources.append(allocator, field_reads.items[read_index].stmt);
             try order.markAmong(container, sources.items);
             var container_killed = false;
             for (consume_rows.row(@intCast(container_index))) |consume_index| {
@@ -8536,18 +9658,18 @@ fn computeUniquenessDetailed(
                 }
             }
             if (container_killed) {
-                for (reads) |read_index| if (field_reads.items[read_index].take) killed.set(read_index);
+                for (reads) |read_index| if (field_reads.items[read_index].moves()) killed.set(read_index);
                 continue;
             }
             // Per field: a retained read of the field from which a take of
             // that field follows kills the field's takes.
             for (reads) |take_index| {
                 const take = field_reads.items[take_index];
-                if (!take.take or killed.isSet(take_index)) continue;
+                if (!take.moves() or killed.isSet(take_index)) continue;
                 sources.clearRetainingCapacity();
                 for (reads) |read_index| {
                     const read = field_reads.items[read_index];
-                    if (read.take and read.field == take.field) try sources.append(allocator, read.stmt);
+                    if (read.moves() and read.field == take.field) try sources.append(allocator, read.stmt);
                 }
                 try order.markAmong(container, sources.items);
                 var field_killed = false;
@@ -8566,7 +9688,7 @@ fn computeUniquenessDetailed(
                 if (field_killed) {
                     for (reads) |read_index| {
                         const read = field_reads.items[read_index];
-                        if (read.take and read.field == take.field) killed.set(read_index);
+                        if (read.moves() and read.field == take.field) killed.set(read_index);
                     }
                 }
             }
@@ -8683,12 +9805,25 @@ fn noteFieldRead(
 ) SolveError!void {
     const target = marks.indexOf(target_local) orelse return;
     const container = marks.indexOf(container_local) orelse return;
+    var released = false;
     const take = switch (takes) {
         .none => false,
-        .stamped => store.stmtRowOrDefault(store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref.extra).take_kind == .take,
+        .stamped => stamped: {
+            const read = store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).assign_ref;
+            const next = store.getCFStmtImmediate(read.next);
+            released = next.* == .decref and next.decref.value == target_local;
+            break :stamped store.stmtRowOrDefault(read.extra).take_kind == .take;
+        },
         .set => |set| set.takes.isSet(stmt),
     };
-    try reads.append(allocator, .{ .container = container, .target = target, .field = field, .stmt = stmt, .take = take });
+    try reads.append(allocator, .{
+        .container = container,
+        .target = target,
+        .field = field,
+        .stmt = stmt,
+        .take = take,
+        .released = take and released,
+    });
 }
 
 /// Strongly connected components of the direct-call graph.
@@ -8714,6 +9849,26 @@ fn computeSccs(solver: *Solver) SolveError!void {
 
 fn solveInvariant(comptime message: []const u8) noreturn {
     invariant(message, .{});
+}
+
+test "parts of one value overlap only where they share a slot" {
+    const value: LIR.LocalId = @fromBackingInt(@as(u32, 1));
+    const other: LIR.LocalId = @fromBackingInt(@as(u32, 2));
+    const Case = struct { a: LIR.RefOp, b: LIR.RefOp, expected: OperandPlaces.Overlap };
+    for ([_]Case{
+        // The binding a part is read through does not matter.
+        .{ .a = .field(value, 1), .b = .field(other, 1), .expected = .same },
+        .{ .a = .field(value, 1), .b = .field(value, 2), .expected = .disjoint },
+        .{ .a = .tagPayload(value, 0, 1, 1), .b = .tagPayload(other, 0, 1, 1), .expected = .same },
+        .{ .a = .tagPayload(value, 0, 1, 1), .b = .tagPayload(value, 1, 1, 1), .expected = .disjoint },
+        .{ .a = .tagPayload(value, 0, 1, 1), .b = .tagPayload(value, 0, 2, 2), .expected = .disjoint },
+        // The whole payload struct holds every payload of its own variant.
+        .{ .a = .tagPayloadStruct(value, 1, 1), .b = .tagPayload(value, 1, 1, 1), .expected = .partial },
+        .{ .a = .tagPayloadStruct(value, 1, 1), .b = .tagPayload(value, 0, 2, 2), .expected = .disjoint },
+    }) |case| {
+        try std.testing.expectEqual(case.expected, OperandPlaces.overlap(case.a, case.b));
+        try std.testing.expectEqual(case.expected, OperandPlaces.overlap(case.b, case.a));
+    }
 }
 
 test "solve declarations are referenced" {
@@ -8863,6 +10018,134 @@ test "binding: a borrow chain from a twice-bound local anchors on its first link
     try testing.expect(!solution.isBorrowed(view));
     try testing.expect(solution.isBorrowed(result));
     try testing.expectEqual(view, solution.leaderOf(result));
+}
+
+/// A loop over the parameter `state` whose body reads `state` and either
+/// returns or, when `rebinds`, continues with a list made in the body.
+fn listLoop(f: *UniquenessTest, flag: LIR.LocalId, state: LIR.LocalId, rebinds: bool, id: u32, entry: ?LIR.LocalId) SolveError!LIR.CFStmtId {
+    const join_id: LIR.JoinPointId = @fromBackingInt(id);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    var body = try f.ret(flag);
+    if (rebinds) {
+        const fresh = try f.local(f.list);
+        const rebind = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = fresh, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+        const make = try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh, .elems = LIR.LocalSpan.empty(), .next = rebind } }, .test_fixture);
+        body = try listSwitch(f, flag, body, make);
+    }
+    return f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{state}),
+        .body = try f.store.addCFStmt(.{ .expect = .{ .condition = state, .next = body } }, .test_fixture),
+        .remainder = if (entry) |value|
+            try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = value, .mode = .initialize_join_param, .next = jump } }, .test_fixture)
+        else
+            jump,
+    } }, .test_fixture);
+}
+
+fn listSwitch(f: *UniquenessTest, cond: LIR.LocalId, one: LIR.CFStmtId, other: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+    return f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = one }}),
+        .default_branch = other,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+}
+
+/// Whether `state` solves borrowed in a procedure over `flag` and `list`.
+fn solvesBorrowed(f: *UniquenessTest, flag: LIR.LocalId, list: LIR.LocalId, body: LIR.CFStmtId, state: LIR.LocalId) SolveError!bool {
+    const allocator = std.testing.allocator;
+    const root = try f.proc(&.{ flag, list }, body, .u64);
+    const rc_local = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc_local);
+    @memset(rc_local, true);
+    rc_local[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc_local, &.{root}, true);
+    defer solution.deinit();
+    return solution.isBorrowed(state);
+}
+
+test "binding: a loop parameter copied from a procedure parameter before the loop owns the lists its body makes" {
+    for ([_]bool{ false, true }) |rebinds| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const state = try f.local(f.list);
+        const body = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = state,
+            .op = .local(list),
+            .next = try listLoop(&f, flag, state, rebinds, 0, null),
+        } }, .test_fixture);
+        try std.testing.expectEqual(!rebinds, try solvesBorrowed(&f, flag, list, body, state));
+    }
+}
+
+test "binding: a parameter two separate loops share owns the lists either loop's body makes" {
+    for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, false } }) |rebinds| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const state = try f.local(f.list);
+        const body = try listSwitch(
+            &f,
+            flag,
+            try listLoop(&f, flag, state, rebinds[0], 0, list),
+            try listLoop(&f, flag, state, rebinds[1], 1, list),
+        );
+        try std.testing.expectEqual(!rebinds[0] and !rebinds[1], try solvesBorrowed(&f, flag, list, body, state));
+    }
+}
+
+/// Solves a procedure that wraps a list in `depth` nested one-field
+/// aggregates and reads only the outermost, checks that each takes the unit
+/// of the one inside it, and returns the place members visited.
+fn nestedBorrowMembers(depth: usize) (SolveError || error{TestUnexpectedResult})!usize {
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const wrapper = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+    const param = try f.local(wrapper);
+    const reader = try f.proc(&.{param}, try f.ret(param), wrapper);
+
+    const wrapped = try allocator.alloc(LIR.LocalId, depth + 1);
+    defer allocator.free(wrapped);
+    wrapped[0] = try f.local(f.list);
+    for (wrapped[1..]) |*local| local.* = try f.local(wrapper);
+    const result = try f.local(.u64);
+    var body = try f.ret(result);
+    body = try f.store.addCFStmt(.{ .assign_literal = .{ .target = result, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = body } }, .test_fixture);
+    const read = try f.local(wrapper);
+    body = try f.call(read, reader, &.{wrapped[depth]}, body);
+    var level = depth;
+    while (level > 0) : (level -= 1) {
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = wrapped[level],
+            .fields = try f.store.addLocalSpan(&.{wrapped[level - 1]}),
+            .next = body,
+        } }, .test_fixture);
+    }
+    body = try f.store.addCFStmt(.{ .assign_list = .{ .target = wrapped[0], .elems = LIR.LocalSpan.empty(), .next = body } }, .test_fixture);
+    const root = try f.proc(&.{}, body, .u64);
+
+    const rc_local = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc_local);
+    @memset(rc_local, true);
+    rc_local[@backingInt(result)] = false;
+    const before = dead_lender_members;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc_local, &.{root}, true);
+    defer solution.deinit();
+    for (wrapped) |local| try std.testing.expect(!solution.isBorrowed(local));
+    return dead_lender_members - before;
+}
+
+test "binding: a unit passes down a chain of nested borrows in work linear in the chain" {
+    const small = try nestedBorrowMembers(32);
+    const large = try nestedBorrowMembers(256);
+    try std.testing.expect(small > 0);
+    try std.testing.expect(large <= small * 9);
 }
 
 test "ordered-use inventory transfer cleans up on allocation failure" {
@@ -9882,6 +11165,7 @@ test "ARC shared predicates have one definition across the ARC stage" {
         .{ .name = "findOutcomeRefinement", .owner = "arc_solve.zig" },
         .{ .name = "outcomeMaskForValue", .owner = "arc_sig.zig" },
         .{ .name = "defaultOutcomeMask", .owner = "arc_sig.zig" },
+        .{ .name = "defaultOutcomeConflict", .owner = "arc_sig.zig" },
     };
     inline for (predicates) |predicate| {
         const decl = "fn " ++ predicate.name ++ "(";

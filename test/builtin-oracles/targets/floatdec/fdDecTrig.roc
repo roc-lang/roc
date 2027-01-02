@@ -5,6 +5,7 @@ import pf.Star
 import DecFixed
 import DecModel
 import Limb
+import OraclePolicy
 
 ## An angle and a ratio in [-1, 1], each composed from a typed piece and a
 ## shape that pulls it toward the hard cases: the accuracy domain, the
@@ -288,7 +289,7 @@ test! = |input| {
 		crash "Dec trigonometry left a live allocation"
 	}
 	o = { sin: pair.sin, cos: pair.cos, sin_neg: pair.sin_neg, cos_neg: pair.cos_neg, tan, asin: pair.asin, acos: pair.acos }
-	allocations = pair_stats.allocs + pair_stats.reallocs + pair_stats.requested_bytes + tan_stats.allocs + tan_stats.reallocs + tan_stats.requested_bytes
+	allocations = OraclePolicy.measured_allocations(pair_stats.allocs + pair_stats.reallocs + pair_stats.requested_bytes + tan_stats.allocs + tan_stats.reallocs + tan_stats.requested_bytes)
 	failure = judge(x, y, r, o, allocations)
 	if failure != Correct {
 		crash "Dec trigonometry ${Str.inspect(failure)} for ${Str.inspect((a, b))}: observed ${Str.inspect(o)}, reference ${Str.inspect(r)}"

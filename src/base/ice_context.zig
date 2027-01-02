@@ -310,7 +310,7 @@ const max_label_len = blk: {
 /// Write `path` relative to the absolute directory `cwd`. Relative paths, and
 /// absolute paths on a different Windows drive than `cwd`, have no other
 /// spelling. Reports are written while crashing, so this does not allocate.
-fn writeRelativePath(w: *std.Io.Writer, cwd: ?[]const u8, path: []const u8) std.Io.Writer.Error!void {
+pub fn writeRelativePath(w: *std.Io.Writer, cwd: ?[]const u8, path: []const u8) std.Io.Writer.Error!void {
     const base_dir = cwd orelse return w.writeAll(path);
     if (!std.fs.path.isAbsolute(path)) return w.writeAll(path);
     const separators = "/\\";

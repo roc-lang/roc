@@ -49,11 +49,8 @@ pub const NodeFlags = packed struct(u8) {
     rejected_method_decl: bool = false,
     /// The binding pattern of a promoted local procedure.
     promoted_pattern: bool = false,
-    /// A reached `s_decl` statement of a recursive value.
-    recursive_decl: bool = false,
-    /// A binder bound by a recursive value declaration.
-    recursive_binder: bool = false,
-    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`).
+    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`), or of a
+    /// local method bound to a function by name (`indexDeclarations`).
     scheme_alias_binder: bool = false,
     /// A defaulted-field default expression.
     default: bool = false,
@@ -61,6 +58,7 @@ pub const NodeFlags = packed struct(u8) {
     /// (`bindsDestructuredSchemeAlias`): set on its statement and on each
     /// binder its pattern binds.
     destructured_alias: bool = false,
+    _padding: u2 = 0,
 };
 
 /// Whether an expression's own kind is a literal or a construction: it does
@@ -119,6 +117,7 @@ fn exprKindIsInert(kind: CIR.Expr.Kind) bool {
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -356,14 +355,6 @@ pub const ModuleIndex = struct {
         return self.flags(@backingInt(pattern)).promoted_pattern;
     }
 
-    pub fn isRecursiveDecl(self: *const ModuleIndex, statement: StatementId) bool {
-        return self.flags(@backingInt(statement)).recursive_decl;
-    }
-
-    pub fn isRecursiveBinder(self: *const ModuleIndex, pattern: PatternId) bool {
-        return self.flags(@backingInt(pattern)).recursive_binder;
-    }
-
     pub fn isSchemeAlias(self: *const ModuleIndex, pattern: PatternId) bool {
         return self.flags(@backingInt(pattern)).scheme_alias_binder;
     }
@@ -586,6 +577,7 @@ pub const ModuleIndex = struct {
                     .s_breakable_loop,
                     .s_runtime_error,
                     .s_break,
+                    .s_continue,
                     => continue,
                 };
                 if (self.node_kinds[@backingInt(statement_idx)] != .unreached) continue;
@@ -847,6 +839,7 @@ pub const ModuleIndex = struct {
                 .e_anno_only,
                 .e_derived_method,
                 .e_break,
+                .e_continue,
                 => {},
                 .e_lookup_associated_local, .e_lookup_associated => invariant("an unresolved associated lookup reached a checked body"),
                 .e_deferred_import_ref => invariant("a deferred import reference reached a checked body"),
@@ -945,6 +938,7 @@ pub const ModuleIndex = struct {
                 },
                 .s_crash,
                 .s_break,
+                .s_continue,
                 .s_import,
                 .s_alias_decl,
                 .s_nominal_decl,
@@ -955,8 +949,11 @@ pub const ModuleIndex = struct {
             }
         }
 
-        /// Rejected method declarations, recursive value declarations and
-        /// their binders, and scheme alias declarations.
+        /// Rejected method declarations and scheme alias declarations. A local
+        /// method bound to a function by name (`label = shown`) is a scheme alias
+        /// even where its binding generalizes nothing: a dispatch on it reads the
+        /// lookup in the alias's own scope, whose scheme then holds the type
+        /// variables its annotation takes from the enclosing function.
         fn indexDeclarations(self: *Builder) Allocator.Error!void {
             const env = self.env;
             const store = &env.store;
@@ -964,18 +961,14 @@ pub const ModuleIndex = struct {
                 if (store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
                 const statement: StatementId = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
                 const decl = store.statementView(statement).s_decl.decode();
-                if (store.exprKind(decl.expr) != .e_runtime_error) continue;
-                self.node_flags[@backingInt(statement)].rejected_method_decl = true;
-            }
-
-            var recursively_referenced = collections.DenseMap(u32, void).init(self.allocator);
-            defer recursively_referenced.deinit();
-            for (env.scheme_uses.items()) |record| {
-                if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.recursive_value_reference)) continue;
-                const node: CIR.Node.Idx = @fromBackingInt(@intCast(record.node_idx));
-                if (store.nodes.get(node).tag != .expr_var) continue;
-                const lookup = store.exprAs(@fromBackingInt(@intCast(record.node_idx)), .e_lookup_local) orelse continue;
-                try recursively_referenced.put(@backingInt(lookup.pattern_idx), {});
+                if (store.exprKind(decl.expr) == .e_runtime_error) {
+                    self.node_flags[@backingInt(statement)].rejected_method_decl = true;
+                } else if (bindsLookup(env, decl.pattern, decl.expr) and
+                    !self.node_flags[@backingInt(decl.pattern)].promoted_pattern and
+                    env.types.varResolvesToFunction(ModuleEnv.varFrom(decl.pattern)))
+                {
+                    self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
+                }
             }
 
             var binders: std.ArrayList(PatternId) = .empty;
@@ -991,26 +984,14 @@ pub const ModuleIndex = struct {
                 if (bindsLocalSchemeAlias(env, decl.pattern, decl.expr)) {
                     self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
                 }
-                // Only a destructuring scheme alias and a recursive value
-                // need the declaration's binders.
-                const destructured_alias = bindsDestructuredSchemeAlias(env, decl.pattern, decl.expr);
-                if (!destructured_alias and recursively_referenced.count() == 0) continue;
+                if (!bindsDestructuredSchemeAlias(env, decl.pattern, decl.expr)) continue;
                 binders.clearRetainingCapacity();
                 try can.DependencyGraph.appendPatternBinders(env, decl.pattern, &binders, &scratch, self.allocator);
-                if (destructured_alias) {
-                    self.node_flags[@backingInt(statement)].destructured_alias = true;
-                    for (binders.items) |binder| {
-                        self.node_flags[@backingInt(binder)].destructured_alias = true;
-                        try self.destructured_aliases.append(self.allocator, .{ .binder = @backingInt(binder), .statement = statement });
-                    }
+                self.node_flags[@backingInt(statement)].destructured_alias = true;
+                for (binders.items) |binder| {
+                    self.node_flags[@backingInt(binder)].destructured_alias = true;
+                    try self.destructured_aliases.append(self.allocator, .{ .binder = @backingInt(binder), .statement = statement });
                 }
-                if (recursively_referenced.count() == 0) continue;
-                const recursive = for (binders.items) |binder| {
-                    if (recursively_referenced.contains(@backingInt(binder))) break true;
-                } else false;
-                if (!recursive) continue;
-                self.node_flags[@backingInt(statement)].recursive_decl = true;
-                for (binders.items) |binder| self.node_flags[@backingInt(binder)].recursive_binder = true;
             }
         }
     };
@@ -1030,11 +1011,15 @@ pub fn bindsProcedureAlias(env: *const ModuleEnv, pattern: PatternId, expr: Expr
 /// way a use lowers the lookup at the use's own instantiation; the
 /// declaration computes nothing.
 pub fn bindsLocalSchemeAlias(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
+    return bindsLookup(env, pattern, expr) and env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
+}
+
+/// Whether `pattern = expr` names a looked-up value.
+fn bindsLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
     const rhs_kind = env.store.exprKind(expr);
     const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
         rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
-    return is_lookup and env.store.patternKind(pattern) == .assign and
-        env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
+    return is_lookup and env.store.patternKind(pattern) == .assign;
 }
 
 /// Whether the local declaration `pattern = expr` is a destructuring scheme
@@ -1048,7 +1033,7 @@ pub fn bindsDestructuredSchemeAlias(env: *const ModuleEnv, pattern: PatternId, e
 }
 
 /// Whether `pattern = expr` takes a looked-up value apart.
-fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
+pub fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
     const rhs_kind = env.store.exprKind(expr);
     const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
         rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
@@ -1461,6 +1446,7 @@ pub fn exprDivergence(kind: ExprKind) ExprDivergence {
         .crash,
         .ellipsis,
         .break_,
+        .continue_,
         .return_,
         .runtime_error,
         .expect_err,
@@ -1572,6 +1558,7 @@ pub fn exprEvaluationHasNoEffect(kind: ExprKind) bool {
         .ellipsis,
         .anno_only,
         .break_,
+        .continue_,
         .return_,
         .for_,
         .run_low_level,
@@ -1752,6 +1739,7 @@ const DivergenceScan = struct {
             .crash,
             .ellipsis,
             .break_,
+            .continue_,
             .return_,
             .runtime_error,
             .expect_err,
@@ -1854,6 +1842,7 @@ const DivergenceScan = struct {
         return switch (self.bodies.statementData(id)) {
             .crash,
             .break_,
+            .continue_,
             .return_,
             .runtime_error,
             .infinite_loop,
@@ -1989,7 +1978,7 @@ const InspectElision = struct {
             switch (data) {
                 .lambda, .closure, .lookup_local, .lookup_external, .lookup_required => break true,
                 .field_access => {},
-                .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => break false,
+                .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => break false,
             }
             const access = data.field_access;
             if (bodies.rowCoercion(access.receiver) != null) break false;
@@ -2120,7 +2109,7 @@ const ReassignmentPublisher = struct {
                 switch (self.bodies.statementData(id)) {
                     .for_, .while_, .infinite_loop, .breakable_loop => try self.publishPlan(.{ .loop = raw }),
                     .expr => try self.publishPlan(.{ .expr_statement = id }),
-                    .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+                    .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
                 }
             },
             .pattern => {},
@@ -2156,7 +2145,7 @@ const ReassignmentPublisher = struct {
             .statement => switch (self.bodies.statementData(@fromBackingInt(@intCast(raw)))) {
                 .for_ => |for_| .{ .cond = null, .body = for_.body, .iterable = for_.expr },
                 .while_, .infinite_loop, .breakable_loop => |loop| .{ .cond = loop.cond, .body = loop.body, .iterable = null },
-                .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("loop mutations referenced a statement that is not a loop"),
+                .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("loop mutations referenced a statement that is not a loop"),
             },
             .pattern, .unreached => invariant("loop mutations referenced a node that is not a loop"),
         };
@@ -2165,7 +2154,7 @@ const ReassignmentPublisher = struct {
     fn statementExpr(self: *ReassignmentPublisher, id: StatementId) ExprId {
         return switch (self.bodies.statementData(id)) {
             .expr => |expr| expr,
-            .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a state merge referenced a statement that is not an expression statement"),
+            .decl, .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a state merge referenced a statement that is not an expression statement"),
         };
     }
 
@@ -2404,6 +2393,7 @@ const ReassignmentPublisher = struct {
             .ellipsis,
             .anno_only,
             .break_,
+            .continue_,
             => {},
             .dispatch_call, .method_eq, .type_dispatch_call => try appendDispatchOperands(bodies, @backingInt(id), self),
         }
@@ -2422,7 +2412,7 @@ const ReassignmentPublisher = struct {
             .expect => {},
             .for_, .while_, .infinite_loop, .breakable_loop => try self.push(.{ .nested = .{ .loop = @backingInt(id) } }),
             .return_ => |ret| try self.pushExpr(ret.expr),
-            .promoted_proc, .var_uninitialized, .crash, .break_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+            .promoted_proc, .var_uninitialized, .crash, .break_, .continue_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
         }
     }
 };
@@ -2679,6 +2669,7 @@ const DiagnosticScan = struct {
             .ellipsis,
             .anno_only,
             .break_,
+            .continue_,
             => {},
         }
     }
@@ -2739,6 +2730,7 @@ const DiagnosticScan = struct {
             .return_ => |ret| try self.pushExpr(ret.expr),
             .crash,
             .break_,
+            .continue_,
             .rejected_method_decl,
             .import_,
             .alias_decl,
@@ -2922,11 +2914,10 @@ const SourceCallShapes = struct {
                     const id: StatementId = @fromBackingInt(raw);
                     switch (bodies.statementData(id)) {
                         .decl => |decl| {
-                            if (bodies.declIsRecursive(id)) continue;
                             if (bodies.patternDataKind(decl.pattern) != .assign) continue;
                             try shapes.bound_by.put(@backingInt(decl.expr), @backingInt(decl.pattern));
                         },
-                        .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+                        .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
                     }
                 },
                 .pattern, .unreached => {},

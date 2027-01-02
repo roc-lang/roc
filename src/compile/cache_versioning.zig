@@ -74,7 +74,7 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// evidence parameters recording the edge that hands a captured codec
 /// requirement on, an alias-bound dispatch edge's among them, private codec
 /// instances whose copies of a template's variables the ambiguity rule does
-/// not judge, procedure templates' closed row nodes, and compile-time roots
+/// not judge, procedure templates' named row nodes, and compile-time roots
 /// the checked-value writer completes when they read only constants it
 /// completes. It rejects every earlier format, including the independent
 /// version 19 through 51 formats.
@@ -116,7 +116,22 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 68 records unchanged imported-file ranges in stored images.
 /// Version 69 stores a recursive tag union's payload that is a record or
 /// tuple through nominal wrappers inline, with its own recursive slots boxed.
-const checked_envelope_version: u32 = 69;
+/// Version 71 stores a separate base lookup per pattern root and preserves
+/// the payload scheme of a destructuring alias across field-kind judgment.
+/// Version 72 marks the own root of a top-level binding that always crashes as
+/// `valueless`, and resolves its body against no evidence chain.
+/// Version 73 stores each capture of a stored function at the capture's own
+/// Monotype type, never at a row its program joined it to.
+/// Version 74 lists the named row nodes of generalized local scopes as of
+/// procedure templates, open ones with another's labels and row variable
+/// among them; marks a row tail that holds method requirements; types a
+/// polymorphic constant's instance and a literal's conversion at the nominal
+/// types their use has; and records the type each destructured use
+/// instantiates its declaration's lookup at.
+/// Version 75 publishes a top-level constant whose type holds an uncommitted
+/// tag tail as a polymorphic constant, with an instance for each type its
+/// uses lift the tail's tag union into.
+const checked_envelope_version: u32 = 75;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
@@ -218,8 +233,8 @@ test "module_env_layout golden value" {
     // an *intentional* layout change, bump `Constants.CACHE_VERSION` and replace the
     // golden bytes below with the ones this assertion prints.
     const golden: [32]u8 = .{
-        0x86, 0x38, 0x71, 0x49, 0xEF, 0xA6, 0x81, 0xD2, 0xBF, 0xB3, 0xB2, 0xDC, 0x40, 0xC1, 0x24, 0x08,
-        0xED, 0xB5, 0x84, 0xD4, 0xCA, 0x4B, 0x81, 0xB1, 0x18, 0x9F, 0x94, 0x1E, 0xAD, 0xEF, 0xB7, 0x4C,
+        0x40, 0x1B, 0x3D, 0x52, 0x0E, 0xC3, 0xBF, 0x64, 0x8A, 0x9D, 0xDD, 0xFD, 0x52, 0x1C, 0xF9, 0xD4,
+        0x0A, 0x42, 0xDF, 0xE6, 0xB3, 0x9D, 0xA7, 0xCF, 0xA8, 0x0A, 0x34, 0x44, 0xDA, 0x6E, 0xCC, 0x19,
     };
     try std.testing.expectEqualSlices(u8, &golden, &module_env_layout);
 }

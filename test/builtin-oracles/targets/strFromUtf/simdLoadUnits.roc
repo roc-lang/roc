@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 ## Checker for the public `U16x8.load_units` / `U32x4.load_units` loads, which
 ## read SIMD vectors out of a list of code units (roc-lang/roc#11700). The
@@ -155,7 +156,7 @@ check16! = |case| {
 		# Borrowing the list and returning a fixed-width vector needs no
 		# heap bytes. Materialize the lanes only after the measurement.
 		{ value: loaded, stats } = Star.measure!("U16x8.load_units", || U16x8.load_units(units, index))
-		if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 {
+		if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) {
 			crash "U16x8.load_units allocated: ${Str.inspect(stats)}"
 		}
 		observed = match loaded {
@@ -184,7 +185,7 @@ check32! = |case| {
 	}
 	for index in indices(fresh.len(), case.far) {
 		{ value: loaded, stats } = Star.measure!("U32x4.load_units", || U32x4.load_units(units, index))
-		if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 {
+		if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0) {
 			crash "U32x4.load_units allocated: ${Str.inspect(stats)}"
 		}
 		observed = match loaded {

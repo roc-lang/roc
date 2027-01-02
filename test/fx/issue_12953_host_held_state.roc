@@ -14,7 +14,7 @@ main! = || {
 	state = { count: 1, on_event: |count, event| count + event + offset, label, render: |n| "${label}: ${U64.to_str(n)}", twice: |f| |n| f(f(n)) }
 	Host.store_seed!(Box.box(state))
 	returned : Box(State)
-	returned = Host.take_seed!()
+	returned = Host.take_seed!(Host.SeedType.SeedType)
 	back = Box.unbox(returned)
 	next = ((back.twice)(|n| (back.on_event)(n, 10)))(back.count)
 	Stdout.line!((back.render)(next))

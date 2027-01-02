@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import ListHoPair
 import ListHoProbe
+import OraclePolicy
 
 ## List.split_on, split_if, split_on_list, split_first, split_last and
 ## chunks_of.
@@ -172,7 +173,7 @@ within = |limit, stats| stats.allocs + stats.reallocs <= limit.calls and stats.r
 
 growth! : Str, Budget, Star.Stats => {}
 growth! = |what, limit, stats| {
-	if !within(limit, stats) {
+	if OraclePolicy.lss_violated(!within(limit, stats)) {
 		crash "${what} exceeded geometric growth ${Str.inspect(limit)}: ${Str.inspect(stats)}"
 	}
 }
@@ -481,7 +482,8 @@ copy_each = |keys| {
 	var $out = []
 	var $i = 0
 	while $i < keys.len() {
-		copy = ListHoProbe.fresh(ListHoProbe.ramp($out.len(), 0), |_, j| $out.get(j) ?? 0).release_excess_capacity()
+		out = $out
+		copy = ListHoProbe.fresh(ListHoProbe.ramp(out.len(), 0), |_, j| out.get(j) ?? 0).release_excess_capacity()
 		$out = copy.append((keys.get($i) ?? 0).to_u64())
 		$i = $i + 1
 	}

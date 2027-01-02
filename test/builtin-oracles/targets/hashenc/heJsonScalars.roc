@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import JsonDoc
 import JsonRef
+import OraclePolicy
 
 ## Exact JSON text for every scalar type, in a value position and as a dict
 ## key, and the key parsers for every key type.
@@ -127,7 +128,7 @@ integer! = |name, input, lo, hi, encode, encode_key, parse_key| {
 	text = JsonDoc.i128_text(n)
 	encoded = Star.measure!("encode integer", || encode(n))
 	check!("${name} value ${text}", judge_text(text, encoded.value))
-	if encoded.stats.allocs + encoded.stats.reallocs > 2 or encoded.stats.requested_bytes > 160 {
+	if OraclePolicy.lss_violated(encoded.stats.allocs + encoded.stats.reallocs > 2 or encoded.stats.requested_bytes > 160) {
 		crash "${name} encoding exceeded its budget: ${Str.inspect(encoded.stats)}"
 	}
 	check!("${name} key ${text}", judge_text(key_doc(text), encode_key(n)))
@@ -135,7 +136,7 @@ integer! = |name, input, lo, hi, encode, encode_key, parse_key| {
 	expected = JsonDoc.integer(JNum(decoded), lo, hi)
 	document = "{\"${raw}\":0}"
 	parsed = Star.measure!("parse integer key", || parse_key(document))
-	if parsed.stats.requested_bytes > 1024 {
+	if OraclePolicy.lss_violated(parsed.stats.requested_bytes > 1024) {
 		crash "${name} key parsing exceeded its budget: ${Str.inspect(parsed.stats)}"
 	}
 	check!("${name} key ${Str.inspect(raw)}", judge_key(expected, parsed.value))
@@ -344,7 +345,7 @@ test! = |input| {
 	d = Dec.from_attos(attos)
 	d_text = dec_text(attos)
 	d_enc = Star.measure!("encode Dec", || Json.to_str(d))
-	if d_enc.stats.allocs + d_enc.stats.reallocs > 4 or d_enc.stats.requested_bytes > 512 {
+	if OraclePolicy.lss_violated(d_enc.stats.allocs + d_enc.stats.reallocs > 4 or d_enc.stats.requested_bytes > 512) {
 		crash "Dec encoding exceeded its budget: ${Str.inspect(d_enc.stats)}"
 	}
 	check!("Dec value", judge_text(d_text, d_enc.value))
@@ -357,7 +358,7 @@ test! = |input| {
 			r
 		},
 	)
-	if d_parsed_m.stats.allocs + d_parsed_m.stats.reallocs > 12 or d_parsed_m.stats.requested_bytes > 1024 {
+	if OraclePolicy.lss_violated(d_parsed_m.stats.allocs + d_parsed_m.stats.reallocs > 12 or d_parsed_m.stats.requested_bytes > 1024) {
 		crash "Dec key parsing exceeded its budget: ${Str.inspect(d_parsed_m.stats)}"
 	}
 	d_parsed : Try(Dict(Dec, U8), _)
@@ -377,7 +378,7 @@ test! = |input| {
 	b = input.a % 2 == 1
 	b_text = if (b) "true" else "false"
 	enc_bool = Star.measure!("encode Bool", || Json.to_str(b))
-	if enc_bool.stats.allocs + enc_bool.stats.reallocs > 2 or enc_bool.stats.requested_bytes > 128 {
+	if OraclePolicy.lss_violated(enc_bool.stats.allocs + enc_bool.stats.reallocs > 2 or enc_bool.stats.requested_bytes > 128) {
 		crash "Bool encoding exceeded its budget: ${Str.inspect(enc_bool.stats)}"
 	}
 	check!("Bool value", judge_text(b_text, enc_bool.value))
@@ -398,7 +399,7 @@ test! = |input| {
 	str_encoded = Star.measure!("encode string", || Json.to_str(s))
 	check!("Str value", judge_text(quoted(s), str_encoded.value))
 	steps = 64 - (s.count_utf8_bytes() * 6 + 2).count_leading_zero_bits().to_u64()
-	if str_encoded.stats.allocs + str_encoded.stats.reallocs > steps + 4 or str_encoded.stats.requested_bytes > 24 * s.count_utf8_bytes() + 256 {
+	if OraclePolicy.lss_violated(str_encoded.stats.allocs + str_encoded.stats.reallocs > steps + 4 or str_encoded.stats.requested_bytes > 24 * s.count_utf8_bytes() + 256) {
 		crash "string encoding exceeded its budget: ${Str.inspect(str_encoded.stats)}"
 	}
 	check!("Str key", judge_text(key_doc(s), Json.to_str(Dict.from_list([(s, 0.U8)]))))

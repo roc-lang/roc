@@ -40,10 +40,10 @@ TYPE MISMATCH - dispatch_instantiated_constraint_owner.md:3:8:3:22
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "Try(_ok, [ListWasEmpty, ..]) -> Bool")
+			(text "Try(ok, [ListWasEmpty, ..]) -> Bool")
 			(line-break)
 			(indent 1)
-			(text "  where [_ok.from_numeral : Numeral -> Try(_ok, [InvalidNumeral(Str)])]")
+			(text "  where [ok.from_numeral : Numeral -> Try(ok, [InvalidNumeral(Str)])]")
 			(annotation-end)
 			(line-break)
 			(line-break)
@@ -52,10 +52,10 @@ TYPE MISMATCH - dispatch_instantiated_constraint_owner.md:3:8:3:22
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "Try(_ok, [ListWasEmpty, ..]) -> { x: _field, .. }")
+			(text "Try(ok, [ListWasEmpty, ..]) -> { x: _field, .. }")
 			(line-break)
 			(indent 1)
-			(text "  where [_ok.from_numeral : Numeral -> Try(_ok, [InvalidNumeral(Str)])]")
+			(text "  where [ok.from_numeral : Numeral -> Try(ok, [InvalidNumeral(Str)])]")
 			(annotation-end)
 			(line-break)
 			(line-break)
@@ -119,7 +119,7 @@ expect f([1].first())
 		(e-lambda
 			(args
 				(p-assign (ident "r")))
-			(e-dispatch-call (method "is_ok") (constraint-fn-var 268)
+			(e-dispatch-call (method "is_ok") (constraint-fn-var 226)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "r"))))
@@ -131,7 +131,7 @@ expect f([1].first())
 				(p-assign (ident "a")))
 			(e-field-access
 				(receiver
-					(e-call (constraint-fn-var 273)
+					(e-call (constraint-fn-var 231)
 						(e-lookup-local
 							(p-assign (ident "g")))
 						(e-lookup-local
@@ -139,40 +139,7 @@ expect f([1].first())
 				(segments
 					(segment (name "x") (mode "required"))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect f([1].first())")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 331)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 335)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

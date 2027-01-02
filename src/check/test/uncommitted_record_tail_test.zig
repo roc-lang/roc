@@ -372,7 +372,7 @@ fn expectPaddedPatternRefusal(comptime source: []const u8, omits: bool) TestEnv.
     const refusal = test_env.checker.problems.problems.items[0].type_mismatch.record_tail_refusal orelse return error.TestUnexpectedResult;
     const padded = switch (refusal) {
         .padded_nominal => |padded| padded,
-        .added_field, .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union => return error.TestUnexpectedResult,
+        .added_field, .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => return error.TestUnexpectedResult,
     };
     try std.testing.expect(padded.taken_apart);
     try std.testing.expectEqual(omits, padded.omits_omittable_field);
@@ -544,7 +544,7 @@ fn expectPlainRowRefusal(comptime source: []const u8, kind: Refusal.Kind, plain_
     try std.testing.expectEqual(kind, std.meta.activeTag(refusal));
     const plain_row = switch (refusal) {
         .plain_record, .plain_tag_union => |plain_row| plain_row,
-        .padded_nominal, .added_field, .compared_plain, .compared_plain_tags => return error.TestUnexpectedResult,
+        .padded_nominal, .added_field, .compared_plain, .compared_plain_tags, .closed_tags_non_exhaustive => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(plain_side, plain_row.plain_side);
     try std.testing.expectEqual(padded, plain_row.nominal_padded);

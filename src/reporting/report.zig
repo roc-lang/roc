@@ -259,7 +259,25 @@ pub const Report = struct {
     /// The 1-based position in `file` the report is about, for a report that
     /// shows the source there itself instead of through a source region.
     file_position: ?FilePosition = null,
+    /// Whether the report says that a top-level `expect` performs effects.
+    /// Set where the report is created. `roc repl` holds each input in an
+    /// `expect` and runs the input in an `expect!` instead when this is all
+    /// that checking found wrong with it.
+    expect_performs_effects: bool = false,
+    /// Set when the report says that an `expect!` cannot run because its
+    /// platform has no isolated-effects host. Set where the report is
+    /// created; `roc repl` says the same of the input it held in that
+    /// `expect!`.
+    lacks_isolated_effects_host: ?IsolatedEffectsHostLack = null,
     allocator: Allocator,
+
+    /// What `lacks_isolated_effects_host` records.
+    pub const IsolatedEffectsHostLack = struct {
+        /// The platform's root file. Owned by `owned_strings`.
+        platform_path: []const u8,
+        /// Where in its module's source the `expect!` begins.
+        expect_offset: u32,
+    };
 
     pub const FilePosition = struct { line: u32, column: u32 };
 
@@ -402,40 +420,55 @@ pub const Report = struct {
         try self.document.addLineBreak();
     }
 
+    /// Where a report's diagnostic location is.
+    pub const Location = struct {
+        /// The highlighted region, in 1-based display coordinates.
+        region: RegionInfo,
+        /// The file the region is in, or null for source that has no name.
+        filename: ?[]const u8,
+    };
+
     /// Extract region information from the document elements.
     /// Returns the first highlighted region in 1-based display coordinates,
     /// or null if none exists. Context surrounding an underline is not part
     /// of the diagnostic location.
     pub fn getRegionInfo(self: *const Report) ?RegionInfo {
+        const location = self.getLocation() orelse return null;
+        return location.region;
+    }
+
+    /// The region `getRegionInfo` returns, and the file it is in: a report
+    /// about one module can highlight the source of another.
+    pub fn getLocation(self: *const Report) ?Location {
         for (self.document.elements.items) |element| {
             switch (element) {
                 .source_code_region => |region_data| {
-                    return RegionInfo{
+                    return .{ .filename = region_data.filename, .region = .{
                         .start_line_idx = region_data.start_line,
                         .start_col_idx = region_data.start_column,
                         .end_line_idx = region_data.end_line,
                         .end_col_idx = region_data.end_column,
-                    };
+                    } };
                 },
                 .source_code_with_underlines => |underlines_data| {
                     if (underlines_data.underline_regions.len == 0) continue;
                     const region = underlines_data.underline_regions[0];
-                    return RegionInfo{
+                    return .{ .filename = underlines_data.display_region.filename, .region = .{
                         .start_line_idx = region.start_line,
                         .start_col_idx = region.start_column,
                         .end_line_idx = region.end_line,
                         .end_col_idx = region.end_column,
-                    };
+                    } };
                 },
                 .source_code_multi_region => |multi| {
                     if (multi.regions.len == 0) continue;
                     const region = multi.regions[0];
-                    return RegionInfo{
+                    return .{ .filename = multi.filename, .region = .{
                         .start_line_idx = region.start_line,
                         .start_col_idx = region.start_column,
                         .end_line_idx = region.end_line,
                         .end_col_idx = region.end_column,
-                    };
+                    } };
                 },
                 .text,
                 .annotated,

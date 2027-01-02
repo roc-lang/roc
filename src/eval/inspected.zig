@@ -43,7 +43,6 @@ pub const Error = Allocator.Error || lir.CheckedPipeline.LowerResourceError || s
     WasmExecFailed,
     TypeCheckError,
     ParseError,
-    CorruptEmbeddedBuiltins,
     Crash,
     RuntimeError,
     DivisionByZero,
@@ -383,6 +382,9 @@ pub const BoolRoot = struct {
     proc: LirProcSpecId,
     arg_layouts: []const LayoutIdx,
     ret_layout: LayoutIdx,
+    /// What the report of an interrupted run says while the root runs
+    /// (`base.in_progress`). Its strings must live until the run ends.
+    activity: ?base.in_progress.Activity = null,
 };
 
 /// Frozen value exports and slot count required by an inspected runtime.
@@ -614,20 +616,34 @@ pub const CompiledTargetProgram = struct {
 };
 
 /// How a parsed program selects the roots it checks and publishes.
-pub const ProgramRoots = enum {
+pub const ProgramRoots = union(enum) {
     /// One runtime eval root over the unwrapped source.
     eval,
     /// One runtime eval root over the inspect-wrapped source.
     inspected,
-    /// One compile-time REPL root.
-    comptime_repl,
+    /// One runtime eval root over the unwrapped source: the top-level
+    /// definition with this name (see `parse.ReplRootName`).
+    named_eval: []const u8,
+    /// One compile-time REPL root: the zero-argument top-level definition
+    /// with this name (see `parse.ReplRootName`).
+    comptime_repl: []const u8,
     /// Only the roots the checker selects on its own.
     published_only,
 
     fn inspectWrap(self: ProgramRoots) bool {
         return switch (self) {
             .inspected => true,
-            .eval, .comptime_repl, .published_only => false,
+            .eval, .named_eval, .comptime_repl, .published_only => false,
+        };
+    }
+
+    /// The name of the top-level definition this selection roots, if any.
+    fn rootName(self: ProgramRoots, source_kind: SourceKind) ?[]const u8 {
+        return switch (self) {
+            .eval => evalRootName(source_kind, false),
+            .inspected => evalRootName(source_kind, true),
+            .named_eval, .comptime_repl => |name| name,
+            .published_only => null,
         };
     }
 };
@@ -772,12 +788,12 @@ fn checkProgram(
     var executable_root_storage: [1]ExecutableRootInput = undefined;
     var executable_roots: []const ExecutableRootInput = &.{};
     switch (roots) {
-        .eval, .inspected, .comptime_repl => {
+        .eval, .inspected, .named_eval, .comptime_repl => {
             executable_root_storage[0] = .{
-                .name = evalRootName(source_kind, roots.inspectWrap()),
+                .name = roots.rootName(source_kind).?,
                 .evaluation = switch (roots) {
                     .comptime_repl => .compile_time,
-                    .eval, .inspected, .published_only => .runtime,
+                    .eval, .inspected, .named_eval, .published_only => .runtime,
                 },
             };
             executable_roots = executable_root_storage[0..];
@@ -1009,6 +1025,24 @@ pub fn parseAndCanonicalizeInspectedProgram(
     imports: []const ModuleSource,
 ) Error!ParsedResources {
     return parseProgram(allocator, source_kind, source, imports, .{ .io = io, .roots = .inspected });
+}
+
+/// Parse, canonicalize, type-check and publish a module whose runtime eval
+/// root is its top-level definition `root_name`, reusing a pre-published
+/// Builtin artifact owned by the caller when one is given. Lower the result
+/// with `lowerInspectedProgram`.
+pub fn parseAndCanonicalizeNamedRootModuleWithBuiltin(
+    allocator: Allocator,
+    io: std.Io,
+    source: []const u8,
+    root_name: []const u8,
+    pre_published_builtin: ?PrePublishedBuiltin,
+) Error!ParsedResources {
+    return parseProgram(allocator, .module, source, &.{}, .{
+        .io = io,
+        .roots = .{ .named_eval = root_name },
+        .pre_published_builtin = pre_published_builtin,
+    });
 }
 
 /// Same as `parseAndCanonicalizeInspectedProgram` but reuses a pre-published
@@ -1276,12 +1310,14 @@ pub fn devEvalTopLevelExpects(
 /// the exact checked resources that own both its diagnostics and finalized
 /// `ConstStore` values. Unlike the runtime inspected-program helpers, this does
 /// not publish or lower an executable root. `strategy`'s evaluator completes
-/// the program's compile-time roots, the interactive root among them.
+/// the program's compile-time roots, the interactive root among them: the
+/// zero-argument top-level definition named `root_name`.
 pub fn publishProgramKeepingReportedComptimeProblemsWithBuiltinAndContext(
     allocator: Allocator,
     io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
+    root_name: []const u8,
     imports: []const ModuleSource,
     pre_published_builtin: PrePublishedBuiltin,
     roc_ctx: ?CoreCtx,
@@ -1290,7 +1326,7 @@ pub fn publishProgramKeepingReportedComptimeProblemsWithBuiltinAndContext(
 ) Error!ParsedResources {
     return parseProgram(allocator, source_kind, source, imports, .{
         .io = io,
-        .roots = .comptime_repl,
+        .roots = .{ .comptime_repl = root_name },
         .pre_published_builtin = pre_published_builtin,
         .problem_reporting = .report_comptime_problems,
         .strategy = strategy,
@@ -1383,7 +1419,7 @@ pub fn parseProgram(
         .event_callback = options.event_callback,
     };
     const hoisted_roots: check.CheckedArtifact.HoistedRootSelection = switch (options.roots) {
-        .eval, .inspected, .comptime_repl => .top_level,
+        .eval, .inspected, .named_eval, .comptime_repl => .top_level,
         .published_only => .selected,
     };
     const import_artifacts = try publishImportArtifacts(
@@ -1411,8 +1447,8 @@ pub fn parseProgram(
     var explicit_root_storage: [1]check.CheckedArtifact.ExplicitRootRequestInput = undefined;
     var explicit_roots: []const check.CheckedArtifact.ExplicitRootRequestInput = &.{};
     switch (options.roots) {
-        .eval, .inspected => {
-            const root_name = evalRootName(source_kind, options.roots.inspectWrap());
+        .eval, .inspected, .named_eval => {
+            const root_name = options.roots.rootName(source_kind).?;
             const root_def_idx = main_checked.can.explicitRootDefByName(root_name) orelse base.invariant("eval helper invariant violated: explicit eval root `{s}` was not found", .{root_name});
             explicit_root_storage[0] = .{
                 .kind = .dev_expr,
@@ -1422,8 +1458,7 @@ pub fn parseProgram(
             };
             explicit_roots = explicit_root_storage[0..];
         },
-        .comptime_repl => {
-            const root_name = evalRootName(source_kind, false);
+        .comptime_repl => |root_name| {
             const root_def_idx = main_checked.can.explicitRootDefByName(root_name) orelse base.invariant("eval helper invariant violated: compile-time REPL root `{s}` was not found", .{root_name});
             const root_def = main_checked.module_env.store.getDef(root_def_idx);
             if (main_checked.module_env.store.exprKind(root_def.expr) != .e_runtime_error) {
@@ -1732,7 +1767,9 @@ fn lowerCheckedRootWithViews(
         .root = check.CheckedArtifact.loweringView(root_module),
         .imports = import_views,
     };
-    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = root_module.root_requests.runtime_requests.items() };
+    const runtime_requests = try root_module.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
+    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = runtime_requests };
     const target = lowerToLirTarget(target_usize, options);
     // The modules were published under the strategy they are lowered under,
     // so every value the program restores, a function value included, is
@@ -1843,6 +1880,7 @@ fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRo
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -1905,6 +1943,7 @@ fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRo
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -2139,6 +2178,53 @@ pub fn parsedResourcesHaveErrorDiagnostics(
     return false;
 }
 
+/// What stands between checked REPL resources and evaluating their
+/// expression at compile time.
+pub const ErrorClass = enum {
+    /// No error diagnostics.
+    none,
+    /// The only errors say that the REPL expression performs effects
+    /// (checking's `effectful_comptime_expression` problem), so the
+    /// expression is sound and can run where effects can.
+    effectful_repl_expression,
+    /// Some other error.
+    other,
+};
+
+/// Classify the error diagnostics of checked REPL resources from the
+/// problems checking recorded.
+pub fn classifyParsedResourcesErrors(
+    allocator: Allocator,
+    parsed: *const ParsedResources,
+) Allocator.Error!ErrorClass {
+    for (parsed.extra_modules) |*module| {
+        if (try moduleDiagnosticsHaveErrors(allocator, module.module_env, module.checker)) return .other;
+    }
+    const error_count = try moduleErrorDiagnosticCount(allocator, parsed.module_env, parsed.checker);
+    if (error_count == 0) return .none;
+    var effectful_count: usize = 0;
+    for (parsed.checker.problems.problems.items) |problem| {
+        effectful_count += @intFromBool(problem == .effectful_comptime_expression);
+    }
+    return if (effectful_count == error_count) .effectful_repl_expression else .other;
+}
+
+fn moduleErrorDiagnosticCount(
+    allocator: Allocator,
+    module_env: *ModuleEnv,
+    checker: *Check,
+) Allocator.Error!usize {
+    var reports: std.ArrayList(reporting.Report) = .empty;
+    defer check.module_reports.deinit(allocator, &reports);
+    try check.module_reports.appendCanonicalize(allocator, &reports, module_env, 0, "repl");
+    try check.module_reports.appendTypes(allocator, &reports, module_env, checker, "repl", &.{}, null);
+    var count: usize = 0;
+    for (reports.items) |report| {
+        if (report.severity.isError()) count += 1;
+    }
+    return count;
+}
+
 fn moduleDiagnosticsHaveErrors(
     allocator: Allocator,
     module_env: *ModuleEnv,
@@ -2173,6 +2259,22 @@ pub fn renderParsedResourcesProblemsWithConfig(
     return renderCheckedModuleProblemsWithConfig(allocator, &main, "repl", config);
 }
 
+/// Render the problems that keep an input from running in a REPL session
+/// that runs effectful inputs: every problem except that the input's
+/// expression performs effects.
+pub fn renderEffectsReplProblemsWithConfig(
+    allocator: Allocator,
+    parsed: *const ParsedResources,
+    config: reporting.ReportingConfig,
+) Error![]u8 {
+    var reports: std.ArrayList(reporting.Report) = .empty;
+    defer check.module_reports.deinit(allocator, &reports);
+    try check.module_reports.appendSyntax(allocator, &reports, parsed.parse_ast, &parsed.module_env.common, "repl");
+    try check.module_reports.appendCanonicalize(allocator, &reports, parsed.module_env, 0, "repl");
+    try check.module_reports.appendTypesOfEffectsRepl(allocator, &reports, parsed.module_env, parsed.checker, "repl");
+    return renderReports(allocator, reports.items, config);
+}
+
 /// Render reported problems for a source string checked with explicit import modules.
 pub fn renderProblemsWithConfigAndImports(
     allocator: Allocator,
@@ -2197,11 +2299,14 @@ fn renderCheckedModuleProblemsWithConfig(
     var reports: std.ArrayList(reporting.Report) = .empty;
     defer check.module_reports.deinit(allocator, &reports);
     try check.module_reports.appendModule(allocator, &reports, main.parse_ast, main.module_env, main.checker, filename, &.{});
+    return renderReports(allocator, reports.items, config);
+}
 
+fn renderReports(allocator: Allocator, reports: []const reporting.Report, config: reporting.ReportingConfig) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    for (reports.items) |report| {
-        try reporting.renderReportWithConfig(&report, &out.writer, config);
+    for (reports) |*report| {
+        try reporting.renderReportWithConfig(report, &out.writer, config);
     }
     const raw = try out.toOwnedSlice();
     return reporting.trimOwnedTrailingLineBreaks(allocator, raw);
@@ -2579,6 +2684,7 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
                     .target = .{ .dev = .{ .executable = &executable, .entry_offset = entry_offsets[i] } },
                     .expect_site_count = partition.expect_site_count,
                     .expect_site_base = expect_site_base,
+                    .activity = root.activity,
                 };
             }
             expect_site_base += partition.expect_site_count;
@@ -2608,6 +2714,7 @@ fn callBoolRoot(
     allocator: Allocator,
     shape: ?BoolRootShape,
     target: BoolRootCallTarget,
+    activity: ?base.in_progress.Activity,
     call_index: usize,
     event_callback: ?BoolRootEventCallback,
     expect_passed: []u64,
@@ -2656,7 +2763,11 @@ fn callBoolRoot(
         .ret = ret_buf.ptr,
         .args = if (arg_buffer) |buf| @ptrCast(buf.ptr) else null,
     };
-    _ = try crash_boundary.run(BoolRootEntryCall, &root_call, BoolRootEntryCall.call);
+    {
+        const work: ?base.in_progress.Guard = if (activity) |described| base.in_progress.begin(described) else null;
+        defer if (work) |guard| guard.end();
+        _ = try crash_boundary.run(BoolRootEntryCall, &root_call, BoolRootEntryCall.call);
+    }
 
     const outcome: BoolRootEvalOutcome = switch (runtime_env.crashState()) {
         .did_not_crash => .{ .passed = ret_buf[0] != 0 },
@@ -2744,6 +2855,7 @@ const BoolRootCall = struct {
     target: BoolRootCallTarget,
     expect_site_base: usize = 0,
     expect_site_count: usize = 0,
+    activity: ?base.in_progress.Activity = null,
 };
 
 /// The `(ret_ptr, args_ptr)` wrapper a test unit exports for a test root.
@@ -2752,6 +2864,8 @@ pub const UnitImageBoolRootEntryFn = *const fn ([*]u8, ?*anyopaque) callconv(.c)
 /// One test root of a loaded test unit's image.
 pub const UnitImageBoolRoot = struct {
     entry: UnitImageBoolRootEntryFn,
+    /// As `BoolRoot.activity`.
+    activity: ?base.in_progress.Activity = null,
 };
 
 /// The roots of one planned module, run from loaded test units' images.
@@ -2780,6 +2894,7 @@ pub fn runUnitImageBoolRootModules(allocator: Allocator, modules: []const UnitIm
                 .target = .{ .unit_image = root.entry },
                 .expect_site_base = expect_site_base,
                 .expect_site_count = expect_site_count,
+                .activity = root.activity,
             };
             cursor += 1;
         }
@@ -2841,6 +2956,7 @@ fn boolRootWorker(args: *BoolRootWorkerArgs) void {
             state.allocator,
             call.shape,
             call.target,
+            call.activity,
             index,
             state.event_callback,
             state.worker_expect_passed[expect_start..expect_end],
@@ -3204,6 +3320,7 @@ pub fn llvmEvalBoolRootModules(
                 .target = .{ .llvm = lib.lookup(LlvmBoolRootEntryFn, root.symbol_name) orelse return error.LlvmBackendUnavailable },
                 .expect_site_base = expect_site_base,
                 .expect_site_count = module.expect_site_count,
+                .activity = root.activity,
             };
             call_index += 1;
         }

@@ -28,8 +28,9 @@ processItems = |items| {
 # EXPECTED
 VAR NAME MISSING `$` - can_var_scoping_regular_var.md:3:6:3:12
 VAR NAME MISSING `$` - can_var_scoping_regular_var.md:4:6:4:12
-VAR REASSIGNMENT ERROR - :0:0:0:0
-VAR REASSIGNMENT ERROR - :0:0:0:0
+VAR REASSIGNMENT ERROR - can_var_scoping_regular_var.md:12:3:12:9
+VAR REASSIGNMENT ERROR - can_var_scoping_regular_var.md:13:3:13:9
+CLOSING OVER A VAR - can_var_scoping_regular_var.md:14:3:14:9
 UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 # PROBLEMS
 ~~~clojure
@@ -79,25 +80,53 @@ UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 	(report
 		(severity runtime_error)
 		(title "Var Reassignment Error")
+		(region (start 12 3) (end 12 9))
 		(headline
 			(reflow "Cannot reassign a ")
 			(annotated keyword "var")
 			(reflow " from outside the function where it was declared."))
 		(document
+			(source-region (file "can_var_scoping_regular_var.md") (start 12 3) (end 12 9) (annotation error) (line-text "\t\tcount_ = count_ + 5 # Should cause error - different function"))
+			(line-break)
 			(reflow "Variables declared with ")
 			(annotated keyword "var")
 			(reflow " can only be reassigned within the same function scope.")))
 	(report
 		(severity runtime_error)
 		(title "Var Reassignment Error")
+		(region (start 13 3) (end 13 9))
 		(headline
 			(reflow "Cannot reassign a ")
 			(annotated keyword "var")
 			(reflow " from outside the function where it was declared."))
 		(document
+			(source-region (file "can_var_scoping_regular_var.md") (start 13 3) (end 13 9) (annotation error) (line-text "\t\ttotal_ = total_ * 2 # Should cause error - different function"))
+			(line-break)
 			(reflow "Variables declared with ")
 			(annotated keyword "var")
 			(reflow " can only be reassigned within the same function scope.")))
+	(report
+		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 14 3) (end 14 9))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "count_")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "can_var_scoping_regular_var.md") (start 14 3) (end 14 9) (annotation error) (line-text "\t\tcount_"))
+			(line-break)
+			(reflow "Functions can't close over a ")
+			(annotated keyword "var")
+			(reflow ", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "current_count_ = count_")
+			(annotation-end)))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -204,7 +233,7 @@ NO CHANGE
 					(e-num (value "0")))
 				(s-reassign
 					(p-var-assign (ident "count_"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 252)
+					(e-dispatch-call (method "plus") (constraint-fn-var 248)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "count_"))))
@@ -212,7 +241,7 @@ NO CHANGE
 							(e-num (value "1")))))
 				(s-reassign
 					(p-var-assign (ident "total_"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 253)
+					(e-dispatch-call (method "plus") (constraint-fn-var 249)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "total_"))))
@@ -220,24 +249,20 @@ NO CHANGE
 							(e-num (value "10")))))
 				(s-let
 					(p-assign (ident "nestedFunc"))
-					(e-closure
-						(captures
-							(capture (ident "count_")))
-						(e-lambda
-							(args
-								(p-underscore))
-							(e-block
-								(s-runtime-error (tag "var_across_function_boundary"))
-								(s-runtime-error (tag "var_across_function_boundary"))
-								(e-lookup-local
-									(p-var-assign (ident "count_")))))))
+					(e-lambda
+						(args
+							(p-underscore))
+						(e-block
+							(s-runtime-error (tag "var_across_function_boundary"))
+							(s-runtime-error (tag "var_across_function_boundary"))
+							(e-runtime-error (tag "var_captured_by_function")))))
 				(s-let
 					(p-assign (ident "result"))
-					(e-call (constraint-fn-var 256)
+					(e-call (constraint-fn-var 253)
 						(e-lookup-local
 							(p-assign (ident "nestedFunc")))
 						(e-empty_record)))
-				(e-dispatch-call (method "plus") (constraint-fn-var 257)
+				(e-dispatch-call (method "plus") (constraint-fn-var 254)
 					(receiver
 						(e-lookup-local
 							(p-var-assign (ident "total_"))))

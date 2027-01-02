@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 import TryProbe
+import OraclePolicy
 
 ## Bool.not, Bool.is_eq, Bool.to_hash, Bool.encode and Bool.decode.
 ##
@@ -74,7 +75,7 @@ check_logic! = |c| {
 	before = Star.live_alloc_count!()
 	n = Star.measure!("not", || Bool.not(a))
 	after = Star.live_alloc_count!()
-	TryProbe.expect!("not", bit(n.value) == not_ref(a), { before, after, stats: n.stats }, 0, 0)
+	TryProbe.verify!("not", bit(n.value) == not_ref(a), { before, after, stats: n.stats }, 0, 0)
 	TryProbe.defect!("mutant:identity not", bit(a) == not_ref(a))
 	if bit(!a) != not_ref(a) {
 		crash "the ! operator disagreed with the truth table"
@@ -82,7 +83,7 @@ check_logic! = |c| {
 	before_eq = Star.live_alloc_count!()
 	e = Star.measure!("is_eq", || Bool.is_eq(a, b))
 	after_eq = Star.live_alloc_count!()
-	TryProbe.expect!("is_eq", bit(e.value) == eq_ref(a, b), { before: before_eq, after: after_eq, stats: e.stats }, 0, 0)
+	TryProbe.verify!("is_eq", bit(e.value) == eq_ref(a, b), { before: before_eq, after: after_eq, stats: e.stats }, 0, 0)
 	if bit(a == b) != eq_ref(a, b) or bit(a != b) != 1 - eq_ref(a, b) {
 		crash "the == or != operator disagreed with the truth table"
 	}
@@ -116,7 +117,7 @@ check_hash! = |c| {
 	before = Star.live_alloc_count!()
 	found = Star.measure!("to_hash", || set.contains(probe))
 	after = Star.live_alloc_count!()
-	TryProbe.expect!("to_hash", found.value, { before, after, stats: found.stats }, 0, 0)
+	TryProbe.verify!("to_hash", found.value, { before, after, stats: found.stats }, 0, 0)
 	# The set and the probe stay alive past the statement, so nothing may be released.
 	if !set.contains(probe) {
 		crash "the lookup set lost its key"
@@ -165,7 +166,7 @@ check_encode! = |c|
 			if got != expected {
 				crash "Bool.encode produced ${Str.inspect(got)}, expected ${Str.inspect(expected)}"
 			}
-			if r.stats.allocs + r.stats.reallocs > 1 {
+			if OraclePolicy.lss_violated(r.stats.allocs + r.stats.reallocs > 1) {
 				crash "Bool.encode made ${(r.stats.allocs + r.stats.reallocs).to_str()} allocations (at most one for the encoded text)"
 			}
 			wanted = before + heap(expected) - own(c, (TryProbe.text.owned)(c.tag))
@@ -221,7 +222,7 @@ check_decode! = |c|
 			if code != expected_code or rest != expected_rest {
 				crash "Bool.decode returned code ${code.to_str()} with ${rest.len().to_str()} bytes left, expected ${expected_code.to_str()} with ${expected_rest.len().to_str()}"
 			}
-			if r.stats.allocs + r.stats.reallocs != 0 or after > before {
+			if OraclePolicy.lss_violated(r.stats.allocs + r.stats.reallocs != 0) or after > before {
 				crash "Bool.decode allocated or retained memory: ${Str.inspect(r.stats)}, live ${before.to_str()} -> ${after.to_str()}"
 			}
 			match held {

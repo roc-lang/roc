@@ -7,7 +7,9 @@ import ListMut
 
 ## Copies within one list: `List.append_range_within`, which appends `count`
 ## elements read one at a time from `start` onward (so a range that runs past
-## the original end repeats the freshly appended elements), and
+## the original end repeats the freshly appended elements),
+## `append_nonempty_range_within`, which does the same but rejects a zero
+## count, so every result it returns is longer than its input, and
 ## `copy_range_within`, which overwrites a range with another range of the
 ## same list as if every source were read before any destination were
 ## written. Both write in place when the list is unique; append_range_within
@@ -16,7 +18,7 @@ import ListMut
 ## element identities and releases only elements no position holds any more.
 Count : [Small(U8), Huge(U8)]
 
-Op : [AppendRange(ListMut.Pos, U8), CopyRange(ListMut.Pos, ListMut.Pos, Count), CopyThenSet(ListMut.Pos, ListMut.Pos, Count, ListMut.Pos, U64)]
+Op : [AppendRange(ListMut.Pos, U8), AppendNonempty(ListMut.Pos, U8), CopyRange(ListMut.Pos, ListMut.Pos, Count), CopyThenSet(ListMut.Pos, ListMut.Pos, Count, ListMut.Pos, U64)]
 
 Step : { shape : ListMut.Shape, op : Op }
 
@@ -24,7 +26,7 @@ Case : { values : List(U64), steps : List(Step) }
 
 op_gen : Fuzz.Generator(Op)
 op_gen = |state0| {
-	{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 2)
+	{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 3)
 	{ value: p, state: state2 } = ListMut.pos_gen(state1)
 	{ value: q, state: state3 } = ListMut.pos_gen(state2)
 	{ value: size, state: state4 } = state3.u64_in_inclusive_range(0, 12)
@@ -36,6 +38,7 @@ op_gen = |state0| {
 	op = match kind {
 		0 => AppendRange(p, small)
 		1 => CopyRange(p, q, count)
+		2 => AppendNonempty(p, small)
 		_ => CopyThenSet(p, q, count, r, v)
 	}
 	{ value: op, state: state7 }
@@ -119,7 +122,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			if count == 0 {
 				result = value ?? crash "append_range_within rejected a zero count"
 				contract = { calls: 0, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "append_range_within zero", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "append_range_within zero", stats)
 				ListMut.check_content(result, values, kind, "append_range_within zero")
 				Star.mark!(if (start >= n) "append_range_within zero past the end" else "append_range_within zero")
 				{ cells, list: result }
@@ -128,7 +131,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = appended_range(cells, start, count)
 				room = range_room(info, count)
 				contract = { calls: if (room) 0 else 1, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "append_range_within", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "append_range_within", stats)
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "append_range_within")
 				if result.capacity() < n + count {
 					crash "append_range_within left less capacity than the length"
@@ -149,8 +152,48 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if value.is_ok() {
 					crash "append_range_within accepted a start past the end"
 				}
-				ListMut.require(ListMut.footprint(info, rejected, stats), "append_range_within out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "append_range_within out of bounds", stats)
 				Star.mark!("append_range_within out of bounds")
+				{ cells, list: ListMut.build(values, kind, 0) }
+			}
+		}
+		AppendNonempty(p, size) => {
+			start = ListMut.resolve(p, n)
+			count = size.to_u64()
+			{ value, stats } = Star.measure!("append_nonempty_range_within", || list.append_nonempty_range_within(start, count))
+			if count == 0 {
+				match value {
+					Err(EmptyRange) => {}
+					_ => crash "append_nonempty_range_within did not reject a zero count as an empty range"
+				}
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "append_nonempty_range_within empty range", stats)
+				Star.mark!("append_nonempty_range_within empty range")
+				{ cells, list: ListMut.build(values, kind, 0) }
+			} else if start < n {
+				result = match value {
+					Ok(grown) => grown
+					Err(_) => crash "append_nonempty_range_within rejected a start inside the list"
+				}
+				expected = appended_range(cells, start, count)
+				room = range_room(info, count)
+				contract = { calls: if (room) 0 else 1, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "append_nonempty_range_within", stats)
+				ListMut.check_content(result, ListMut.cell_values(expected), kind, "append_nonempty_range_within")
+				if result.len() <= n {
+					crash "append_nonempty_range_within returned a list that is no longer than its input"
+				}
+				Star.mark!(if (room) "append_nonempty_range_within in place" else "append_nonempty_range_within grew")
+				if start + count > n {
+					Star.mark!("append_nonempty_range_within repeats")
+				}
+				{ cells: expected, list: result }
+			} else {
+				match value {
+					Err(OutOfBounds) => {}
+					_ => crash "append_nonempty_range_within did not reject a start past the end as out of bounds"
+				}
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "append_nonempty_range_within out of bounds", stats)
+				Star.mark!("append_nonempty_range_within out of bounds")
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
 		}
@@ -162,7 +205,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 			if count == 0 {
 				result = value ?? crash "copy_range_within rejected a zero count"
 				contract = { calls: 0, released: 0, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "copy_range_within zero", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "copy_range_within zero", stats)
 				ListMut.check_content(result, values, kind, "copy_range_within zero")
 				Star.mark!("copy_range_within zero")
 				{ cells, list: result }
@@ -171,7 +214,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = copied_range(cells, dest, src, count)
 				released = ListMut.released_cells(cells, expected, kind.weight)
 				contract = { calls: if (info.storage == Aliased) 1 else 0, released, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "copy_range_within", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "copy_range_within", stats)
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "copy_range_within")
 				ListMut.footprint_mutants!(info, contract, stats)
 				Star.mark!(
@@ -207,7 +250,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				if value.is_ok() {
 					crash "copy_range_within accepted a range outside the list"
 				}
-				ListMut.require(ListMut.footprint(info, rejected, stats), "copy_range_within out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, rejected, stats), "copy_range_within out of bounds", stats)
 				Star.mark!(if (count > n) "copy_range_within count too large" else "copy_range_within out of bounds")
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
@@ -232,7 +275,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				expected = between.sublist({ start: 0, len: k }).concat([{ value: v, id: ListMut.next_id(cells) }]).concat(between.sublist({ start: k + 1, len: n }))
 				released = ListMut.released_cells(cells, expected, kind.weight)
 				contract = { calls: if (info.storage == Aliased) 1 else 0, released, discarded: 0, out_block: result.capacity() > 0, lingering: 0 }
-				ListMut.require(ListMut.footprint(info, contract, stats), "copy then set", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, contract, stats), "copy then set", stats)
 				ListMut.check_content(result, ListMut.cell_values(expected), kind, "copy then set")
 				Star.mark!(if (dest == src and count > 0) "copy onto itself then set" else "copy then set")
 				{ cells: expected, list: result }
@@ -242,7 +285,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 				}
 				copy_calls = if (in_range and count > 0 and info.storage == Aliased) 1 else 0
 				temp_freed = if (info.storage == Aliased) stats.allocs else 0
-				ListMut.require(ListMut.footprint(info, { ..rejected, calls: copy_calls, discarded: (kind.weight)(v) + temp_freed }, stats), "copy then set out of bounds", stats)
+				ListMut.require(ListMut.footprint_for_policy(info, { ..rejected, calls: copy_calls, discarded: (kind.weight)(v) + temp_freed }, stats), "copy then set out of bounds", stats)
 				{ cells, list: ListMut.build(values, kind, 0) }
 			}
 		}
@@ -256,7 +299,7 @@ step! = |{ shape, op }, carried_cells, carried, kind| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
-	if case.values.len() > 24 or case.steps.len() > 24 {
+	if case.values.len() > 24 or case.steps.len() > 24 or case.steps.any(|s| !ListMut.valid_shape(s.shape)) {
 		return Fuzz.reject
 	}
 	if case.steps.is_empty() {
@@ -286,6 +329,10 @@ cases = [
 	{ name: "single", case: { values: [3], steps: across(AppendRange(Front(0), 4)).concat(across(CopyRange(Front(0), Front(0), Small(1)))) } },
 	{ name: "doc examples", case: { values: [1, 2], steps: [{ shape: Exact, op: AppendRange(Back(0), 4) }, { shape: Exact, op: AppendRange(Front(0), 3) }, { shape: Exact, op: AppendRange(Past(3), 1) }] } },
 	{ name: "repeat past the end", case: { values: eight, steps: across(AppendRange(Back(1), 12)) } },
+	{ name: "nonempty appends", case: { values: eight, steps: across(AppendNonempty(Front(2), 3)).concat(across(AppendNonempty(Back(1), 12))) } },
+	{ name: "nonempty rejections", case: { values: eight, steps: across(AppendNonempty(Front(3), 0)).concat(across(AppendNonempty(Past(0), 1))).concat([{ shape: Exact, op: AppendNonempty(Past(0), 0) }]) } },
+	{ name: "nonempty spare room", case: { values: eight, steps: [{ shape: Spare(20), op: AppendNonempty(Front(2), 12) }, { shape: Spare(16), op: AppendNonempty(Front(0), 12) }] } },
+	{ name: "empty nonempty appends", case: { values: [], steps: across(AppendNonempty(Front(0), 0)).concat(across(AppendNonempty(Front(0), 1))) } },
 	{ name: "zero count", case: { values: eight, steps: across(AppendRange(Front(3), 0)) } },
 	{ name: "copy then set", case: { values: eight, steps: across(CopyThenSet(Front(0), Front(4), Small(4), Back(0), 191)).concat(across(CopyThenSet(Front(0), Front(4), Small(0), Back(0), 192))) } },
 	{ name: "copy onto itself then set", case: { values: eight, steps: across(CopyThenSet(Front(2), Front(2), Small(3), Front(0), 190)) } },
@@ -314,6 +361,12 @@ property = Fuzz.target_with!({
 		"append_range_within grew",
 		"append_range_within repeats",
 		"append_range_within out of bounds",
+		"append_nonempty_range_within",
+		"append_nonempty_range_within empty range",
+		"append_nonempty_range_within in place",
+		"append_nonempty_range_within grew",
+		"append_nonempty_range_within repeats",
+		"append_nonempty_range_within out of bounds",
 		"copy_range_within zero",
 		"copy_range_within onto itself",
 		"copy_range_within disjoint",

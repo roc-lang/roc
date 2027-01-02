@@ -18,6 +18,7 @@ List.find_first_index listHoSearch
 List.find_last listHoSearch
 List.find_last_index listHoSearch
 List.fold listHoFold
+List.fold! listHoFold
 List.fold_rev listHoFold
 List.fold_try listHoTry
 List.fold_try! listHoTry
@@ -43,6 +44,7 @@ List.keep_until listHoPrefix
 List.keep_while listHoPrefix
 List.len listLen
 List.map listHoMap
+List.map! listHoMap
 List.map2 listHoMap
 List.map3 listHoMap
 List.map4 listHoMap
@@ -74,5 +76,6 @@ List.subscript listHoBuild
 List.sum listHoReduce
 List.take_first listHoPrefix
 List.take_last listHoPrefix
+List.tally listHoTally
 List.to_hash listHoEq
 List.with_capacity listHoBuild,listHoJoin

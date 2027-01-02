@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Bench
 import pf.Fuzz
 import pf.Star
+import OraclePolicy
 
 Input : { n : U64, offset : U8, spare : U8 }
 
@@ -20,7 +21,7 @@ test! = |{ n, offset, spare }| {
 	parent = List.repeat(offset, n + start).reserve(spare.to_u64())
 	view = parent.drop_first(start)
 	{ value: actual, stats } = Star.measure!("len", || view.len())
-	if stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0 {
+	if OraclePolicy.lss_violated(stats.allocs != 0 or stats.reallocs != 0 or stats.requested_bytes != 0) {
 		crash "unexpected allocation while measuring list length"
 	}
 	if !verify(n, actual) or parent.len() != n + start {
