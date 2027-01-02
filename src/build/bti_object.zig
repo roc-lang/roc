@@ -63,10 +63,6 @@ const EmitOptions = extern struct {
     coverage: Coverage = .{},
     no_target_libcalls: bool = false,
     lower_memory_intrinsics_to_loops: bool = false,
-    extra_bin_filenames: ?[*]const [*:0]const u8 = null,
-    extra_bin_filename_count: c_uint = 0,
-    codegen_threads: c_uint = 1,
-    bin_files_written: ?*c_uint = null,
 };
 
 /// `ZigLLVMCoverageOptions` in zig_llvm.h, all off.
