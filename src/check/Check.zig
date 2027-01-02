@@ -72417,8 +72417,6 @@ const DerivedMapAnalysis = struct {
     plan: types_mod.DerivedMapPlan,
     selected_payload: Var,
     open_ext: ?Var,
-    nominal: ?types_mod.NominalType,
-    flexible_nominal_arg: ?u32,
 };
 
 fn collectDerivedMapTags(
@@ -72651,25 +72649,14 @@ fn collectDerivedMapTypeVars(
     }
 }
 
-/// The declared arguments of a named dispatcher. Judging an argument can grow
-/// the types store, so each one is read from the store when it is judged.
-const DeclaredMapArgs = union(enum) {
-    nominal: types_mod.NominalType,
-    alias: types_mod.Alias,
-
-    fn slice(self: DeclaredMapArgs, store: *const types_mod.Store) []const Var {
-        return switch (self) {
-            .nominal => |nominal| store.sliceNominalArgs(nominal),
-            .alias => |alias| store.sliceAliasArgs(alias),
-        };
-    }
-};
-
-fn declaredMapArgsAreEligible(self: *Self, args: DeclaredMapArgs, env: *Env, region: Region) Allocator.Error!bool {
+/// Whether at most one declared argument of an alias dispatcher holds data.
+/// Judging an argument can grow the types store, so each one is read from
+/// the store when it is judged.
+fn declaredMapArgsAreEligible(self: *Self, alias: types_mod.Alias, env: *Env, region: Region) Allocator.Error!bool {
     var non_zst: u32 = 0;
-    const len = args.slice(self.types).len;
+    const len = self.types.sliceAliasArgs(alias).len;
     for (0..len) |index| {
-        const arg = args.slice(self.types)[index];
+        const arg = self.types.sliceAliasArgs(alias)[index];
         if (!try self.varIsDerivedMapZstRoot(arg, env, region)) {
             non_zst += 1;
             if (non_zst > 1) return false;
@@ -72688,17 +72675,12 @@ fn analyzeDerivedMap(
 ) Allocator.Error!?DerivedMapAnalysis {
     const dispatcher = self.types.resolveVar(dispatcher_var);
     var backing_var = dispatcher.var_;
-    var nominal: ?types_mod.NominalType = null;
 
     switch (dispatcher.desc.content) {
-        .structure => |structure| if (structure == .nominal_type) {
-            const named = structure.nominal_type;
-            if (!try self.declaredMapArgsAreEligible(.{ .nominal = named }, env, region)) return null;
-            backing_var = (try self.openNominalBackingForApp(named, env, region)) orelse return null;
-            nominal = named;
-        },
+        // A nominal type's `map` is a method of its own, never this relation.
+        .structure => |structure| std.debug.assert(structure != .nominal_type),
         .alias => |alias| {
-            if (!try self.declaredMapArgsAreEligible(.{ .alias = alias }, env, region)) return null;
+            if (!try self.declaredMapArgsAreEligible(alias, env, region)) return null;
             backing_var = self.types.getAliasBackingVar(alias);
         },
         .flex, .rigid, .field_presence, .err => {},
@@ -72757,28 +72739,10 @@ fn analyzeDerivedMap(
     if (non_zst_count > 1) return null;
     if (non_zst_count == 0 and total_payload_count != 1) return null;
 
-    var flexible_nominal_arg: ?u32 = null;
-    if (nominal) |named| {
-        const args = self.types.sliceNominalArgs(named);
-        for (args, 0..) |arg, arg_index| {
-            // Opening a named backing substitutes an argument var directly
-            // into every occurrence of its declared parameter. Raw identity
-            // therefore distinguishes a parameter-backed slot even after the
-            // argument has become concrete; structural equality of the two
-            // types would incorrectly confuse a hardcoded payload of the same
-            // concrete type with the declared parameter.
-            if (arg == selected_payload) {
-                flexible_nominal_arg = @intCast(arg_index);
-            }
-        }
-    }
-
     return .{
         .plan = .{ .tag_name = selected_tag, .payload_index = selected_index },
         .selected_payload = selected_payload,
         .open_ext = open_ext,
-        .nominal = nominal,
-        .flexible_nominal_arg = flexible_nominal_arg,
     };
 }
 
@@ -72851,27 +72815,8 @@ fn satisfyDerivedMapConstraint(
         }
     }
 
-    const output_payload = if (analysis.nominal != null and analysis.flexible_nominal_arg == null)
-        analysis.selected_payload
-    else
-        try self.fresh(env, region);
-
-    const output_union = if (analysis.nominal) |nominal| blk: {
-        const flexible_arg = analysis.flexible_nominal_arg orelse break :blk dispatcher_var;
-        const args_top = self.scratch_vars.top();
-        defer self.scratch_vars.clearFrom(args_top);
-        for (0..self.types.sliceNominalArgs(nominal).len) |index| try self.scratch_vars.append(self.types.sliceNominalArgs(nominal)[index]);
-        const args = self.scratch_vars.sliceFromStart(args_top);
-        args[flexible_arg] = output_payload;
-        break :blk try self.freshFromContent(try self.types.mkNominalWithSourceDeclAndBuiltinOrigin(
-            nominal.ident,
-            args,
-            nominal.origin_module,
-            nominal.sourceDeclOptional(),
-            nominal.isOpaque(),
-            nominal.originIsBuiltin(),
-        ), env, region);
-    } else try self.mappedStructuralTagUnion(tags.items, analysis.plan, output_payload, env, region);
+    const output_payload = try self.fresh(env, region);
+    const output_union = try self.mappedStructuralTagUnion(tags.items, analysis.plan, output_payload, env, region);
 
     const transform_content = if (effectful)
         try self.types.mkFuncEffectful(&.{analysis.selected_payload}, output_payload)
